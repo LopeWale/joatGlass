@@ -2209,6 +2209,349 @@ private func testRemindersOverhaulSyncSnoozePagingRecurringUndatedAndTools() asy
     expect(backend.record(withIdentifier: extDueItem.id) == nil, "Confirmed update_reminder(delete) removed reminder")
 }
 
+// ============================================================================
+// 9. Glasses Reminders Native Speed, Rich Config, Selective QuickNote Picker,
+//    & Context-Aware Time/Details Extraction ("at 10:00" fix)
+// ============================================================================
+
+@MainActor
+private func testGlassesRemindersNativeSpeedConfigSelectiveQuickNotePickerAndContextTime() async {
+    let cal = Calendar.current
+
+    // 9a. Direct unit checks for context-rich commitment extraction & accurate "at 10:00" due resolution!
+    let recAfternoon = cal.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 16, minute: 30))! // Sat Nov 28, 4:30 PM
+    let multiSentenceTranscript = """
+    Tomorrow morning is packed. Dr. Patel's office on Oak Street called about my bloodwork paperwork. I need to go there at 10:00 and bring my insurance card.
+    """
+    let rawBlocks = """
+    TASK: Go to Dr. Patel's office on Oak Street
+    DETAILS: Bring insurance card for bloodwork paperwork
+    QUOTE: I need to go there at 10:00 and bring my insurance card.
+    WHEN: 2026-11-29 10:00
+    """
+    let parsedBlocks = QuickNotes.parseBlocks(rawBlocks)
+    let kept = QuickNotes.keepBacked(parsedBlocks, transcript: multiSentenceTranscript, page: false)
+    expectEqual(kept.count, 1, "keepBacked accepts context-enriched TASK grounded across adjacent sentences")
+    expectEqual(kept.first?.task, "Go to Dr. Patel's office on Oak Street", "Preserves specific place/person in TASK")
+    expectEqual(kept.first?.details, "Bring insurance card for bloodwork paperwork", "Parses DETAILS field cleanly")
+    expect((kept.first?.context ?? "").contains("Dr. Patel's office"), "Context window includes preceding sentence")
+
+    // Verify all "at 10:00" variations resolve to 10:00 (NEVER 09:00 AM next day!):
+    for whenVariant in [Optional("2026-11-29 10:00"), Optional("2026-11-29 10:00 AM"), Optional("2026-11-28 10:00"), Optional("10:00"), Optional("NONE"), nil] {
+        let c = QuickNotes.Commitment(
+            task: "Go to Westside Clinic",
+            quote: "I need to go to Westside Clinic at 10:00",
+            day: nil,
+            when: whenVariant,
+            context: "I need to go to Westside Clinic at 10:00.",
+            details: "Bring insurance card"
+        )
+        let resolved = QuickNotes.due(for: c, recorded: recAfternoon, now: recAfternoon)
+        expectEqual(resolved.allDay, false, "'at 10:00' is timed (when=\(whenVariant ?? "nil"))")
+        expectEqual(cal.component(.hour, from: resolved.date), 10, "'at 10:00' resolves to hour 10, never 9 (when=\(whenVariant ?? "nil"))")
+        expectEqual(cal.component(.minute, from: resolved.date), 0, "'at 10:00' resolves to minute 0 (when=\(whenVariant ?? "nil"))")
+        expectEqual(cal.component(.day, from: resolved.date), 29, "'at 10:00' recorded at 16:30 rolls to Nov 29 at 10:00 (when=\(whenVariant ?? "nil"))")
+    }
+
+    // Spoken / preposition variants ("by 10", "at ten thirty") that previously failed timeWords and fell back to 09:00:
+    let byTen = QuickNotes.Commitment(
+        task: "Drop off lab sample",
+        quote: "I need to drop off the lab sample by 10",
+        day: nil,
+        when: "2026-11-29 10:00",
+        context: "I need to drop off the lab sample by 10."
+    )
+    let byTenDue = QuickNotes.due(for: byTen, recorded: recAfternoon, now: recAfternoon)
+    expectEqual(cal.component(.hour, from: byTenDue.date), 10, "'by 10' keeps 10:00 instead of falling back to 09:00")
+
+    let spokenTenThirty = QuickNotes.Commitment(
+        task: "Call clinic",
+        quote: "I need to call the clinic at ten thirty",
+        day: nil,
+        when: "2026-11-29 10:30",
+        context: "I need to call the clinic at ten thirty."
+    )
+    let tenThirtyDue = QuickNotes.due(for: spokenTenThirty, recorded: recAfternoon, now: recAfternoon)
+    expectEqual(cal.component(.hour, from: tenThirtyDue.date), 10, "'at ten thirty' resolves to hour 10")
+    expectEqual(cal.component(.minute, from: tenThirtyDue.date), 30, "'at ten thirty' resolves to minute 30")
+
+    // 9b. Pure native firmware REMINDERS list (no hybrid reminderCard PNG!), rich config rows, & instant delete/complete!
+    let server = LoopbackServer(port: 0)
+    let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test-rem-native-fast")
+    let voice = Voice()
+    voice.spokenReplies = false
+    let link = RecordingLink()
+    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    let backend = TestInMemoryReminderBackend()
+    brain.reminders.store.backend = backend
+    brain.reminders.pluginConnected()
+
+    let clinicDue = cal.date(byAdding: .hour, value: 3, to: Date())!
+    let clinicComps = cal.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute], from: clinicDue)
+    let clinicRec = try! backend.createRecord(
+        title: "Go to Westside Clinic",
+        due: clinicComps,
+        listTitle: "Work",
+        notes: "Bring insurance card and ask Dr. Patel for bloodwork copy"
+    )
+    let supplierDue = cal.date(byAdding: .day, value: 1, to: clinicDue)!
+    let supplierComps = cal.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute], from: supplierDue)
+    let supplierRec = try! backend.createRecord(
+        title: "Call lab supplier",
+        due: supplierComps,
+        listTitle: "Reminders",
+        notes: nil
+    )
+
+    link.clear()
+    brain.capabilities.open("Reminders", requestId: "req-fast-rem", anchorMs: nil)
+    for _ in 0..<20 where !link.sent.contains(where: { ($0.string("title") ?? "").hasPrefix("REMINDERS") }) {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let remListFrame = link.sent.last { ($0.string("title") ?? "").hasPrefix("REMINDERS") }
+    expect(remListFrame?["reminderCard"] == nil, "REMINDERS list omits hybrid reminderCard PNG split so full-width uniform font renders instantly")
+    let remRows = remListFrame?["items"] as? [String] ?? []
+    expect(remRows.contains { $0.contains("Go to Westside Clinic") && $0.contains("Work") },
+           "Full-width REMINDERS row includes reminder title and non-default list name (got: \(remRows))")
+
+    // Tap row 1 (clinicRec) -> REMINDERS · ACTIONS shows configuration (title, due/list, note) + actions immediately!
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "REMINDERS",
+                "selectedIndex": 1,
+                "requestId": "req-fast-rem",
+                "traceId": "trace-fast-cfg",
+            ],
+        ]
+    )
+    let cfgFrame = link.sent.last { $0.string("title") == "REMINDERS · ACTIONS" }
+    let cfgItems = cfgFrame?["items"] as? [String] ?? []
+    expect(cfgItems.contains { $0.contains("Go to Westside Clinic") }, "REMINDERS · ACTIONS displays reminder title at top (\(cfgItems))")
+    expect(cfgItems.contains { $0.contains("Work") }, "REMINDERS · ACTIONS displays list configuration (\(cfgItems))")
+    expect(cfgItems.contains { $0.contains("Note:") && $0.contains("Bring insurance card") },
+           "REMINDERS · ACTIONS displays note preview (\(cfgItems))")
+
+    // Tap config row 0 -> opens REMINDERS · DETAIL with full unwrapped notes; planning-back returns to REMINDERS · ACTIONS!
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "REMINDERS",
+                "selectedIndex": 0,
+                "requestId": "req-fast-rem",
+                "traceId": "trace-fast-detail",
+            ],
+        ]
+    )
+    let detailFrame = link.sent.last { $0.string("title") == "REMINDERS · DETAIL" }
+    expect(detailFrame != nil, "Tapping configuration row opens REMINDERS · DETAIL")
+    expect((detailFrame?.string("body") ?? "").contains("Dr. Patel"), "REMINDERS · DETAIL shows full unwrapped note text")
+
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "capability-lifecycle", "selectedName": "planning-back", "requestId": "req-fast-rem"],
+        ]
+    )
+    expect(link.sent.contains { $0.string("title") == "REMINDERS · ACTIONS" },
+           "planning-back from REMINDERS · DETAIL returns to REMINDERS · ACTIONS")
+
+    // Fast Delete from REMINDERS · ACTIONS: tap 'Delete reminder' -> REMINDERS · DELETE? -> tap row 0 ->
+    // deletes immediately in 1 list frame with ZERO verifying/completed productivity screens or 6s overlays!
+    let updatedCfgItems = (link.sent.last { $0.string("title") == "REMINDERS · ACTIONS" }?["items"] as? [String]) ?? cfgItems
+    guard let deleteIdx = updatedCfgItems.firstIndex(of: "Delete reminder") else {
+        expect(false, "Expected 'Delete reminder' in REMINDERS · ACTIONS (\(updatedCfgItems))")
+        return
+    }
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "REMINDERS",
+                "selectedIndex": deleteIdx,
+                "requestId": "req-fast-rem",
+                "traceId": "trace-fast-del-1",
+            ],
+        ]
+    )
+    let delAskFrame = link.sent.last { $0.string("title") == "REMINDERS · DELETE?" }
+    expect(delAskFrame != nil, "Tapping Delete reminder opens lightweight REMINDERS · DELETE? firmware list")
+    expect(!brain.confirm.hasPending, "Glasses menu delete uses fast inline list instead of multi-rebuild ConfirmGate")
+
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "REMINDERS",
+                "selectedIndex": 0,
+                "requestId": "req-fast-rem",
+                "traceId": "trace-fast-del-2",
+            ],
+        ]
+    )
+    for _ in 0..<20 where !link.sent.contains(where: { ($0.string("title") ?? "").hasPrefix("REMINDERS · 1 OPEN") }) {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    expect(backend.record(withIdentifier: clinicRec.id) == nil, "Clinic reminder deleted immediately")
+    expect(!link.sent.contains { $0.string("kind") == "productivity.view" }, "Zero slow productivity.view rebuilds when deleting on glasses")
+    expect(!link.sent.contains { $0.string("kind") == "assistant.overlay" }, "Zero 6-second assistant.overlay lockouts covering refreshed list")
+    let postDeleteList = link.sent.last { ($0.string("title") ?? "").hasPrefix("REMINDERS") }
+    expect((postDeleteList?.string("hint") ?? "").contains("Deleted"), "Refreshed REMINDERS list confirms deletion in footer hint")
+
+    // Fast Complete from REMINDERS · ACTIONS: tap supplierRec -> tap '✓ Mark complete' -> completes in 1 frame!
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "REMINDERS",
+                "selectedIndex": 1,
+                "requestId": "req-fast-rem",
+                "traceId": "trace-fast-sup",
+            ],
+        ]
+    )
+    let supActions = (link.sent.last { $0.string("title") == "REMINDERS · ACTIONS" }?["items"] as? [String]) ?? []
+    if let completeIdx = supActions.firstIndex(of: "✓ Mark complete") {
+        link.clear()
+        brain.capabilities.handle(
+            kind: "input",
+            message: [
+                "kind": "input",
+                "event": [
+                    "containerName": "capdata",
+                    "selectedName": "REMINDERS",
+                    "selectedIndex": completeIdx,
+                    "requestId": "req-fast-rem",
+                    "traceId": "trace-fast-comp",
+                ],
+            ]
+        )
+        for _ in 0..<20 where !link.sent.contains(where: { ($0.string("title") ?? "").hasPrefix("REMINDERS · EMPTY") }) {
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        expectEqual(backend.record(withIdentifier: supplierRec.id)?.isCompleted, true, "1-tap Mark complete from REMINDERS · ACTIONS completed reminder")
+        expect(!link.sent.contains { $0.string("kind") == "productivity.view" }, "Zero productivity.view rebuilds on glasses menu complete")
+    }
+
+    // 9c. Selective QuickNote -> Reminder picker on glasses (pick 2 out of 3 instead of auto-creating all 3) + notes saved!
+    let urlCfg = URLSessionConfiguration.ephemeral
+    urlCfg.protocolClasses = [MockRelayURLProtocol.self]
+    let mockSession = URLSession(configuration: urlCfg)
+    let prevEngine = OnPhoneAI.shared.engineChoice
+    OnPhoneAI.shared.engineChoice = .mac
+    defer { OnPhoneAI.shared.engineChoice = prevEngine }
+
+    MockRelayURLProtocol.install { req, _ in
+        if (req.url?.path ?? "").hasSuffix("/agent") {
+            let reply = """
+            TASK: Go to Westside Clinic
+            DETAILS: Bring insurance card and fasting bloodwork order
+            QUOTE: I need to go to Westside Clinic at 10:00.
+            WHEN: 2027-05-12 10:00
+
+            TASK: Call supplier about spare relays
+            DETAILS: Ask for quote on part R-204
+            QUOTE: I will call the supplier tomorrow at 2:30 PM.
+            WHEN: 2027-05-12 14:30
+
+            TASK: Send quarterly deck to Maya
+            DETAILS: Include Q2 margin chart
+            QUOTE: I have to send the quarterly deck on Friday.
+            WHEN: 2027-05-14
+            """
+            let resp: [String: Any] = ["choices": [["message": ["content": reply]]]]
+            return .init(statusCode: 200, body: try! JSONSerialization.data(withJSONObject: resp))
+        }
+        return .init(statusCode: 200, body: Data("{}".utf8))
+    }
+
+    brain.quickNotes.macLink = MacLink(
+        config: .init(url: "https://mac-mini.example.ts.net/agent", token: "tok-qn-pick"),
+        session: mockSession
+    )
+    let pageId = brain.quickNotes.savePage(
+        id: nil,
+        typed: "Clinic prep: bring insurance card and fasting bloodwork order. I need to go to Westside Clinic at 10:00.\nI will call the supplier tomorrow at 2:30 PM about spare relays (part R-204).\nI have to send the quarterly deck on Friday to Maya with Q2 margin chart.",
+        inkChanged: false
+    )
+    link.clear()
+    brain.capabilities.open("QuickNotes", requestId: "req-qn-sel", anchorMs: nil)
+    var createOutcome: String?
+    brain.quickNotes.createReminders(pageId) { result in
+        createOutcome = result
+    }
+    for _ in 0..<25 where !link.sent.contains(where: { $0.string("title") == "QUICKNOTES · REMINDERS" }) {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let pickFrame1 = link.sent.last { $0.string("title") == "QUICKNOTES · REMINDERS" }
+    expect(pickFrame1 != nil, "Multi-item QuickNote opens interactive QUICKNOTES · REMINDERS checklist instead of auto-creating all")
+    let pickItems1 = pickFrame1?["items"] as? [String] ?? []
+    expectEqual(pickItems1.filter { $0.hasPrefix("[ ] ") }.count, 3, "All 3 candidate reminders start unchecked so wearer picks only wanted ones (\(pickItems1))")
+    expect(pickItems1.contains("Add all (3)"), "Checklist also offers 'Add all (3)' shortcut")
+
+    let activeQnReq = pickFrame1?.string("requestId") ?? "req-qn-sel"
+    // Toggle item 0 ('Go to Westside Clinic') -> row 0 becomes '✓ Add 1 selected', row 1 is '[✓] ...', row 2 & 3 '[ ] ...'
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "capdata", "selectedName": "QUICKNOTES", "selectedIndex": 0, "requestId": activeQnReq, "traceId": "t-sel-0"],
+        ]
+    )
+    let pickItems2 = link.sent.last { $0.string("title") == "QUICKNOTES · REMINDERS" }?["items"] as? [String] ?? []
+    expectEqual(pickItems2.first, "✓ Add 1 selected", "Selecting 1 item places '✓ Add 1 selected' at top row 0 (\(pickItems2))")
+
+    // Toggle 3rd candidate (now at row 3 because row 0 is '✓ Add 1 selected') -> row 0 becomes '✓ Add 2 selected'!
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "capdata", "selectedName": "QUICKNOTES", "selectedIndex": 3, "requestId": activeQnReq, "traceId": "t-sel-2"],
+        ]
+    )
+    let pickItems3 = link.sent.last { $0.string("title") == "QUICKNOTES · REMINDERS" }?["items"] as? [String] ?? []
+    expectEqual(pickItems3.first, "✓ Add 2 selected", "Selecting 2nd item updates top row to '✓ Add 2 selected' (\(pickItems3))")
+
+    // Tap row 0 ('✓ Add 2 selected') -> creates ONLY those 2 reminders (NOT the unselected supplier reminder)!
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "capdata", "selectedName": "QUICKNOTES", "selectedIndex": 0, "requestId": activeQnReq, "traceId": "t-commit"],
+        ]
+    )
+    for _ in 0..<25 where createOutcome == nil {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let openAfterPick = backend.items.filter { !$0.isCompleted }
+    expectEqual(openAfterPick.count, 2, "Created ONLY the 2 selected reminders instead of all 3 (\(openAfterPick.map(\.title)))")
+    let createdClinic = openAfterPick.first { $0.title.contains("Westside Clinic") }
+    expect(createdClinic != nil, "Selected clinic reminder was created")
+    expectEqual(createdClinic?.notes, "Bring insurance card and fasting bloodwork order", "Extracted DETAILS saved into ReminderRecord.notes")
+    expectEqual(cal.component(.hour, from: createdClinic?.dueDate ?? .distantPast), 10, "Clinic reminder preserved exact 10:00 due hour")
+    expect(!openAfterPick.contains { $0.title.lowercased().contains("supplier") }, "Unselected supplier task was NOT auto-created")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -2220,6 +2563,7 @@ func runEntry() {
         await testNotificationAndMessageReadSyncAcrossGlassesThreadsMailAndMac()
         await testQuickNotesGlassesAppendResumeDiscardUndoAndTools()
         await testRemindersOverhaulSyncSnoozePagingRecurringUndatedAndTools()
+        await testGlassesRemindersNativeSpeedConfigSelectiveQuickNotePickerAndContextTime()
         print("PASS: all \(passedAssertions) phone-brain surfaces, notifications, and multi-clause prompt assertions succeeded.")
         sema.signal()
     }

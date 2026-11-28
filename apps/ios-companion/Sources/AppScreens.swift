@@ -591,7 +591,7 @@ struct HomeRemindersCard: View {
                             JoatStatusPill(label: "\(armedCount) G2 alert\(armedCount == 1 ? "" : "s")", color: JoatTheme.accent)
                         }
                     }
-                    Text(open.isEmpty ? "No open reminders · tap to add or inspect" : "\(open.count) open reminder\(open.count == 1 ? "" : "s") synced with Even G2")
+                    Text(open.isEmpty ? "No open reminders · synced with Even G2" : "\(open.count) open reminder\(open.count == 1 ? "" : "s") synced with Even G2")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -621,38 +621,9 @@ struct HomeRemindersCard: View {
 
 struct RemindersInspectorView: View {
     @ObservedObject var reminders: Reminders
-    @State private var newTitle = ""
-    @State private var includeDue = false
-    @State private var newDue = Date().addingTimeInterval(3600)
-    @State private var statusFeedback: String?
 
     var body: some View {
         List {
-            Section("Quick Add") {
-                TextField("Reminder title", text: $newTitle)
-                Toggle("Set due date & G2 alert", isOn: $includeDue)
-                if includeDue {
-                    DatePicker("Due", selection: $newDue, displayedComponents: [.date, .hourAndMinute])
-                }
-                Button {
-                    let t = newTitle
-                    let d = includeDue ? newDue : nil
-                    newTitle = ""
-                    Task {
-                        statusFeedback = await reminders.createFromPhone(title: t, due: d)
-                    }
-                } label: {
-                    Label("Add Reminder", systemImage: "plus.circle.fill")
-                }
-                .disabled(newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                if let statusFeedback {
-                    Text(statusFeedback)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
             Section("Open Reminders (\(reminders.openRecordsSnapshot.count))") {
                 if reminders.openRecordsSnapshot.isEmpty {
                     Text("No open reminders.")
@@ -682,6 +653,12 @@ struct RemindersInspectorView: View {
                                 }
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                if let notes = item.notes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+                                    Text(notes)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
                             }
                             Spacer()
                         }

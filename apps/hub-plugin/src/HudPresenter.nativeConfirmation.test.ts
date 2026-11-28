@@ -129,6 +129,21 @@ describe('HudPresenter native confirmation over the visual HUD', () => {
     expect(r.frames[r.frames.length - 1]).toMatchObject({ kind: 'overview', main: 'after refused gate' });
   });
 
+  it('enters confirmation from a firmware list directly as one text rebuild, with zero intermediate image rebuilds', async () => {
+    const r = rig();
+    expect(await r.hud.showList(['+ New reminder', '[10:00 AM] Go to clinic'], {
+      title: 'REMINDERS · 1 OPEN', hint: 'tap: actions', selectable: true, nativeFirmwareList: true,
+    })).toBe(true);
+    const before = r.operations.length;
+
+    expect(await r.hud.showConfirmation('Delete reminder “Go to clinic”?', 'del-from-list')).toBe(true);
+
+    const since = r.operations.slice(before);
+    expect(since.filter((op) => op.startsWith('rebuild:4:'))).toHaveLength(0);
+    expect(since.filter((op) => op.startsWith('visual:'))).toHaveLength(0);
+    expect(since.filter((op) => op.startsWith('rebuild:0:5:0'))).toHaveLength(1);
+  });
+
   it('returns a firmware list directly to its own page, without an intermediate image rebuild', async () => {
     const r = rig();
     expect(await r.hud.showList(['New message', 'Taylor · Call me'], {

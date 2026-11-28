@@ -28,9 +28,11 @@ enum ReminderTime {
     static let namedTimeOfDay = Grammar.regex(
         #"\b(?<phrase>tomorrow afternoon|this afternoon|tomorrow evening|tomorrow night|this evening|after lunch|(?:at (?:the )?)?end of (?:the )?day|by eod)\b"#)
     static let bareHour = Grammar.regex(
-        #"\bat (?<h>\d{1,2})(?::(?<m>\d{2}))?\b(?!\s*(?:am|pm|a\.m\.|p\.m\.|o'clock))"#)
+        #"\b(?:at|by|around|before|for) (?<h>\d{1,2})(?::(?<m>\d{2}))?\b(?!\s*(?:am|pm|a\.m\.|p\.m\.|o'clock|\s*(?:minutes?|mins?|hours?|days?|weeks?|months?|years?)\b))"#)
+    static let spokenClock = Grammar.regex(
+        #"\b(?:at|by|around|before) (?<h>one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s+(?<m>fifteen|thirty|forty[-\s]?five|o'clock))?(?:\s*(?<ampm>am|pm|a\.m\.|p\.m\.|in the morning|in the afternoon|in the evening|at night))?\b"#)
     static let timeWords = Grammar.regex(
-        #"\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)|\d{1,2}:\d{2}|\bnoon\b|\bmidnight\b|\bmorning\b|\bafternoon\b|\bevening\b|\btonight\b|\bat \d{1,2}\b|o'clock"#)
+        #"\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)|\d{1,2}:\d{2}|\bnoon\b|\bmidnight\b|\bmorning\b|\bafternoon\b|\bevening\b|\btonight\b|\b(?:at|by|around|before|for) \d{1,2}\b(?!\s*(?:minutes?|mins?|hours?|days?|weeks?|months?|years?)\b)|\b(?:at|by|around|before) (?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b|o'clock"#)
     static let dateWords = Grammar.regex(
         #"\b(?:today|tomorrow|tonight|next|this|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,2}/\d{1,2})\b"#)
 
@@ -210,6 +212,41 @@ enum ReminderTime {
             }
             var due = at(hour, dayOffset: 0)!
             if due <= now, (7...11).contains(hour), let pm = at(hour + 12, dayOffset: 0), pm > now { due = pm }
+            if due <= now { due = at(hour, dayOffset: 1)! }
+            guard let whole = Range(m.range, in: rest) else { return nil }
+            return Parsed(title: cleanTitle(rest.replacingCharacters(in: whole, with: " ")),
+                          due: due, explicitTime: true)
+        }
+
+        // 5. Spoken clock words: "at ten", "at ten thirty", "by nine fifteen".
+        if let m = spokenClock.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+           let hr = Range(m.range(withName: "h"), in: lower),
+           var hour = Grammar.spokenNumber(String(lower[hr])),
+           (1...12).contains(hour) {
+            let minToken = Range(m.range(withName: "m"), in: lower).map { String(lower[$0]) } ?? ""
+            let minute: Int
+            switch minToken.replacingOccurrences(of: "-", with: " ") {
+            case "fifteen": minute = 15
+            case "thirty": minute = 30
+            case "forty five": minute = 45
+            default: minute = 0
+            }
+            let ampm = Range(m.range(withName: "ampm"), in: lower).map { String(lower[$0]) } ?? ""
+            if ampm.contains("pm") || ampm.contains("p.m") || ampm.contains("afternoon") || ampm.contains("evening") || ampm.contains("night") {
+                if hour < 12 { hour += 12 }
+            } else if ampm.contains("am") || ampm.contains("a.m") || ampm.contains("morning") {
+                if hour == 12 { hour = 0 }
+            } else if (1...6).contains(hour) {
+                hour += 12
+            }
+            func at(_ h: Int, dayOffset: Int) -> Date? {
+                let day = calendar.date(byAdding: .day, value: dayOffset, to: now)!
+                return calendar.date(bySettingHour: h, minute: minute, second: 0, of: day)
+            }
+            var due = at(hour, dayOffset: 0)!
+            if due <= now, ampm.isEmpty, (7...11).contains(hour), let pm = at(hour + 12, dayOffset: 0), pm > now {
+                due = pm
+            }
             if due <= now { due = at(hour, dayOffset: 1)! }
             guard let whole = Range(m.range, in: rest) else { return nil }
             return Parsed(title: cleanTitle(rest.replacingCharacters(in: whole, with: " ")),

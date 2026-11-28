@@ -665,9 +665,21 @@ final class QuickNotes: VoiceCommand, PanelProvider {
 
     /// cues: the AI cues & prep list; reader: one cue, or the prep notes;
     /// prepPick: the prep note for a new note, or Skip & start;
-    /// noteActions: actions for a saved note (`Add to note`, `Create reminders`, `Back to note`).
-    private enum Page { case list, live, finish, discard, cues, reader, prepPick, noteActions }
+    /// noteActions: actions for a saved note (`Add to note`, `Create reminders`, `Back to note`);
+    /// reminderPick: selective checklist to pick 1, 2, or all extracted reminders.
+    private enum Page { case list, live, finish, discard, cues, reader, prepPick, noteActions, reminderPick }
     private enum Row { case control(String, String), voice(VoiceNote), text(TextNote), cue(Int), prep }
+
+    private enum OfferRowAction {
+        case commitSelected
+        case toggle(Int)
+        case addAll
+        case cancel
+    }
+    private var activeOffer: ReminderOffer?
+    private var selectedOfferIndices = Set<Int>()
+    private var offerCompletion: ((String) -> Void)?
+    private var offerRowActions: [OfferRowAction] = []
 
     private var viewedNote: (id: String, title: String, isTextNote: Bool, traceId: String)?
     var viewedNoteContext: (id: String, title: String, kind: String)? {
@@ -1022,8 +1034,12 @@ final class QuickNotes: VoiceCommand, PanelProvider {
 
     /// capdata on QUICKNOTES.
     func select(_ index: Int, traceId: String?, pageIndex: Int?) {
-        // A tap inside an open reader is the reader's own action (add the
-        // note's reminders, go on to the confirmation), never a list row.
+        if page == .reminderPick {
+            handleReminderPickerSelect(index)
+            return
+        }
+        // A tap inside an open reader is the reader's own action (open the
+        // saved note's action menu or dictate onto a text note), never a list row.
         if readerOpen {
             readerTap?()
             return
@@ -1047,18 +1063,58 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         let previewTitle = collapsed.isEmpty ? "QuickNote" : String(collapsed.prefix(40))
         viewedNote = (id: t.id, title: previewTitle, isTextNote: true, traceId: traceId)
         readerOpen = true
+        let canExtractReminders = insightsAvailable && reminders != nil && !collapsed.isEmpty
         let canDictate = (prompts != nil)
         let id = t.id
-        readerTap = canDictate ? { [weak self] in
-            self?.promptAppendToTextNote(id: id, traceId: traceId)
-        } : nil
+        if canExtractReminders {
+            readerTap = { [weak self] in
+                self?.showTextNoteActions(id: id, traceId: traceId)
+            }
+        } else if canDictate {
+            readerTap = { [weak self] in
+                self?.promptAppendToTextNote(id: id, traceId: traceId)
+            }
+        } else {
+            readerTap = nil
+        }
+        let hintAction = canExtractReminders ? "tap: actions · " : (canDictate ? "tap: add to note · " : "")
         menu?.sendCurrent([
             "title": "QUICKNOTES · DETAIL",
             "items": [String](),
             "body": "Exact text\n\n\(t.text)",
-            "hint": (canDictate ? "tap: add to note · " : "") + CapabilityMenu.backHint,
-            "selectable": canDictate,
+            "hint": hintAction + CapabilityMenu.backHint,
+            "selectable": canExtractReminders || canDictate,
             "readerPage": ["id": traceId, "index": 0, "count": 1],
+        ])
+    }
+
+    private func showTextNoteActions(id: String, traceId: String) {
+        guard let t = stored.text.first(where: { $0.id == id && !$0.deleted }) else {
+            show()
+            return
+        }
+        readerOpen = false
+        readerTap = nil
+        let collapsed = t.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let shownTitle = collapsed.isEmpty ? "QuickNote" : String(collapsed.prefix(32))
+        viewedNote = (id: t.id, title: shownTitle, isTextNote: true, traceId: traceId)
+        var controls: [(String, String)] = []
+        if prompts != nil {
+            controls.append(("Add to note", "append_text:\(t.id)|\(traceId)"))
+        }
+        if insightsAvailable && reminders != nil && !collapsed.isEmpty {
+            controls.append(("Create reminders", "note_reminders:\(t.id)"))
+        }
+        controls.append(("Back to note", "reopen_text:\(t.id)|\(traceId)"))
+        rows = controls.map { .control($0.0, $0.1) }
+        page = .noteActions
+        livePainted = nil
+        stopTicker()
+        menu?.sendCurrent([
+            "title": "QUICKNOTES · ACTIONS",
+            "items": controls.map(\.0),
+            "hint": "\(String(shownTitle.prefix(20))) · tap: choose · left x2: back",
+            "selectable": true,
         ])
     }
 
@@ -1138,12 +1194,26 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             return
         case let act where act.hasPrefix("note_reminders:"):
             let id = String(act.dropFirst("note_reminders:".count))
-            hud.receipt("Finding your reminders…")
             createReminders(id) { [weak self] r in
-                self?.hud.receipt(r)
-                self?.say?(r)
+                guard let self else { return }
+                self.say?(r)
+                if !self.current { self.hud.receipt(r) }
             }
             return
+        case let act where act.hasPrefix("append_text:"):
+            let payload = String(act.dropFirst("append_text:".count))
+            let parts = payload.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if let id = parts.first {
+                promptAppendToTextNote(id: id, traceId: parts.count > 1 ? parts[1] : "hud")
+                return
+            }
+        case let act where act.hasPrefix("reopen_text:"):
+            let payload = String(act.dropFirst("reopen_text:".count))
+            let parts = payload.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if let id = parts.first, let t = stored.text.first(where: { $0.id == id && !$0.deleted }) {
+                openTextReader(t, traceId: parts.count > 1 ? parts[1] : "hud")
+                return
+            }
         case let act where act.hasPrefix("reopen_voice:"):
             let payload = String(act.dropFirst("reopen_voice:".count))
             let parts = payload.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
@@ -1236,9 +1306,19 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             if active, page == .live { finishShown = true; showLive() }
         case "quicknotes-back":
             if page == .prepPick, !active { show(); return }
+            if page == .reminderPick, !active {
+                cancelReminderPicker()
+                return
+            }
             if page == .noteActions, !active {
-                if let v = viewedNote, !v.isTextNote, let n = stored.voice.first(where: { $0.id == v.id }) {
-                    openVoiceReader(n, traceId: v.traceId)
+                if let v = viewedNote {
+                    if v.isTextNote, let t = stored.text.first(where: { $0.id == v.id && !$0.deleted }) {
+                        openTextReader(t, traceId: v.traceId)
+                    } else if !v.isTextNote, let n = stored.voice.first(where: { $0.id == v.id }) {
+                        openVoiceReader(n, traceId: v.traceId)
+                    } else {
+                        show()
+                    }
                 } else {
                     show()
                 }
@@ -1858,13 +1938,15 @@ extension QuickNotes {
         """
     static let askSystem = "You answer one question about a recorded note. Use ONLY the note content provided. If the answer is not in it, say the note does not cover that. Answer in under 60 words of plain text."
     static let commitmentSystem = """
-        You read the transcript of a recorded note and list the tasks the speaker said THEY will do, need to do, must do, or asked to be reminded of.
+        You read a recorded or written note and list the tasks the speaker/author said THEY will do, need to do, must do, or asked to be reminded of.
+        Use surrounding sentences in the note to resolve pronouns ("there", "him", "that"), locations, people, preparation details, and dates/times.
         Reply with one block per task, in exactly this shape and nothing else:
-        TASK: the task as a short instruction of 3 to 12 words
-        QUOTE: the speaker's own words, copied exactly from the transcript
-        WHEN: the day and time the speaker said for this task, as YYYY-MM-DD HH:MM (24-hour clock); YYYY-MM-DD when they said a day but no time; NONE when they said neither
-        Never invent a task. Do not list opinions, facts, ideas, or things other people will do. One task for each sentence. If the speaker named no task of their own, reply with the single word NONE.
-        Work WHEN out from the speaker's own words only, counting from the moment the note was recorded (given below): "Wednesday next week at 5 o'clock" said on a Saturday is the Wednesday four days later at 17:00; "tomorrow" is the day after the recording; a bare hour from 1 to 6 is in the afternoon.
+        TASK: specific actionable title (3 to 15 words) naming what, where, or who from context
+        DETAILS: 1 concise line of helpful context from surrounding sentences (address, items to bring, person, details), or NONE
+        QUOTE: the exact sentence from the note where the task was stated
+        WHEN: exact due date and time as YYYY-MM-DD HH:MM (24-hour clock); YYYY-MM-DD only when a day/date was stated with no clock time; NONE when neither date nor time was stated
+        Never invent a task. Do not list opinions, facts, ideas, or things other people will do. If there are no tasks for the speaker, reply with the single word NONE.
+        Work WHEN out from the note's words and surrounding sentences, counting from the recording moment below: if a clock time like "at 10:00" or "at 10" is given without a day, use that exact HH:MM on the recording day if still ahead of the recording time, otherwise the next day at that exact HH:MM (never substitute 09:00 for an explicit clock time); "tomorrow" is the day after the recording; a bare hour from 1 to 6 without AM means 13:00 to 18:00.
         """
 
     /// A notebook page is the person's own writing: imperative to-dos written
@@ -2072,19 +2154,61 @@ extension QuickNotes {
         let quote: String
         let day: String?
         var when: String? = nil
-        /// The whole transcript sentence the quote sits in: Claude may quote
-        /// only "I need to drop the forms" from "…on Wednesday next week at
-        /// 5 o'clock, I need to drop the forms".
+        /// Surrounding multi-sentence window around `quote` so dates, times,
+        /// places, and people stated in adjacent sentences are preserved.
         var context: String = ""
+        /// Optional concise context note saved into `EKReminder.notes`.
+        var details: String? = nil
+    }
+
+    private static let abbreviationTailRe = try! NSRegularExpression(
+        pattern: #"(?:^|\s)(?:dr|mr|mrs|ms|prof|sr|jr|st|ave|blvd|rd|no|vs|etc|e\.g|i\.e|a\.m|p\.m)\.$"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func splitSentences(_ transcript: String) -> [String] {
+        var out: [String] = []
+        for line in transcript.components(separatedBy: .newlines) {
+            let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedLine.isEmpty else { continue }
+            let rawParts = trimmedLine
+                .replacingOccurrences(of: #"(?<=[.!?])\s+"#, with: "\u{1}", options: .regularExpression)
+                .components(separatedBy: "\u{1}")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            var merged: [String] = []
+            for part in rawParts {
+                if let prev = merged.last,
+                   abbreviationTailRe.firstMatch(in: prev, range: NSRange(prev.startIndex..., in: prev)) != nil {
+                    merged[merged.count - 1] = prev + " " + part
+                } else {
+                    merged.append(part)
+                }
+            }
+            out.append(contentsOf: merged)
+        }
+        return out
     }
 
     /// The transcript sentence holding these words, else the words.
     static func sentence(containing quoteWords: [String], in transcript: String) -> String {
         let needle = " " + quoteWords.joined(separator: " ") + " "
-        let parts = transcript.replacingOccurrences(of: #"(?<=[.!?])\s+|\n+"#, with: "\u{1}", options: .regularExpression)
-            .components(separatedBy: "\u{1}")
-        return parts.first { (" " + words($0).joined(separator: " ") + " ").contains(needle) }?
-            .trimmingCharacters(in: .whitespaces) ?? quoteWords.joined(separator: " ")
+        let parts = splitSentences(transcript)
+        return parts.first { (" " + words($0).joined(separator: " ") + " ").contains(needle) }
+            ?? quoteWords.joined(separator: " ")
+    }
+
+    /// Multi-sentence context window (`[i - radius ... i + radius]`) around the quote
+    /// so dates, times, and details spoken in adjacent sentences stay attached.
+    static func contextWindow(containing quoteWords: [String], in transcript: String, radius: Int = 1) -> String {
+        let needle = " " + quoteWords.joined(separator: " ") + " "
+        let parts = splitSentences(transcript)
+        guard let idx = parts.firstIndex(where: { (" " + words($0).joined(separator: " ") + " ").contains(needle) }) else {
+            return quoteWords.joined(separator: " ")
+        }
+        let lo = max(0, idx - max(0, radius))
+        let hi = min(parts.count - 1, idx + max(0, radius))
+        return parts[lo...hi].joined(separator: " ")
     }
 
     static let cue = try! NSRegularExpression(pattern: #"\b(?:i need to|i will|i'll|i have to|i must|i'm going to|i am going to|i'm gonna|i've got to|i have got to|i gotta|i've gotta|remind me|don't forget|do not forget|we need to)\b"#)
@@ -2103,17 +2227,30 @@ extension QuickNotes {
         Set(words(text).filter { !filler.contains($0) }.map { $0.count > 5 ? String($0.prefix(5)) : $0 })
     }
 
-    /// commitments.parse_blocks: TASK/QUOTE pairs, tolerant of decoration.
-    static func parseBlocks(_ raw: String) -> [(String, String, String?)] {
-        let header = try! NSRegularExpression(pattern: #"^[\s>*_#\-•\d.)]*(task|quote|when)\s*[*_]*\s*:\s*[*_]*\s*(.*)$"#, options: [.caseInsensitive])
-        var pairs: [(String, String, String?)] = []
+    struct ProposedCommitment {
+        let task: String
+        let quote: String
+        let when: String?
+        let details: String?
+    }
+
+    /// commitments.parse_blocks: TASK / DETAILS / QUOTE / WHEN blocks, tolerant of decoration.
+    static func parseBlocks(_ raw: String) -> [ProposedCommitment] {
+        let header = try! NSRegularExpression(
+            pattern: #"^[\s>*_#\-•\d.)]*(task|details|quote|when)\s*[*_]*\s*:\s*[*_]*\s*(.*)$"#,
+            options: [.caseInsensitive]
+        )
+        var out: [ProposedCommitment] = []
         var task: String?
+        var details: String?
         var quote: String?
         var when: String?
         var current: String?
         func flush() {
-            if let t = task, let q = quote, !t.isEmpty, !q.isEmpty { pairs.append((t, q, when)) }
-            task = nil; quote = nil; when = nil; current = nil
+            if let t = task, let q = quote, !t.isEmpty, !q.isEmpty {
+                out.append(ProposedCommitment(task: t, quote: q, when: when, details: details))
+            }
+            task = nil; details = nil; quote = nil; when = nil; current = nil
         }
         for line in raw.components(separatedBy: .newlines) {
             if let m = header.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
@@ -2122,6 +2259,7 @@ extension QuickNotes {
                     .trimmingCharacters(in: CharacterSet(charactersIn: "\"“”")).trimmingCharacters(in: .whitespaces)
                 switch line[f].lowercased() {
                 case "task": flush(); task = value; current = "task"
+                case "details": details = value; current = "details"
                 case "quote": quote = value; current = "quote"
                 default: when = value.trimmingCharacters(in: CharacterSet(charactersIn: "*_ ")); current = "when"
                 }
@@ -2129,30 +2267,34 @@ extension QuickNotes {
             }
             let text = line.trimmingCharacters(in: .whitespaces)
             if text.isEmpty { continue }
-            if current == "quote", let q = quote { quote = q + " " + text } else if current == "task", let t = task { task = t + " " + text }
+            switch current {
+            case "quote": if let q = quote { quote = q + " " + text }
+            case "task": if let t = task { task = t + " " + text }
+            case "details": if let d = details { details = d + " " + text }
+            default: break
+            }
         }
         flush()
-        return pairs
+        return out
     }
 
-    /// commitments.keep_backed_commitments: only what the transcript says.
-    /// `page`: a notebook page, where a written to-do ("Order two spare
-    /// relays") is the writer's own task with no "I will" in it.
-    static func keepBacked(_ proposed: [(String, String, String?)], transcript: String, page: Bool = false) -> [Commitment] {
+    /// commitments.keep_backed_commitments: only what the note actually says,
+    /// while grounding titles and details against the surrounding multi-sentence window.
+    static func keepBacked(_ proposed: [ProposedCommitment], transcript: String, page: Bool = false) -> [Commitment] {
         let haystack = " " + words(transcript).joined(separator: " ") + " "
+        let transcriptStems = content(transcript)
         var kept: [Commitment] = []
         var seenQuotes = Set<String>()
-        for (taskText, quoteText, whenText) in proposed {
-            let collapsed = quoteText.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-            let sentences = collapsed.replacingOccurrences(of: #"(?<=[.!?])\s+"#, with: "\u{1}", options: .regularExpression)
-                .components(separatedBy: "\u{1}")
+        for block in proposed {
+            let collapsed = block.quote.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            let sentences = Self.splitSentences(collapsed)
             guard let sentence = (page ? sentences.first : sentences.first(where: { s in
                 let w = words(s).joined(separator: " ")
                 return cue.firstMatch(in: w, range: NSRange(w.startIndex..., in: w)) != nil
             }))?.trimmingCharacters(in: .whitespaces) else { continue }
             let quoteWords = words(sentence)
             guard quoteWords.count >= 3, haystack.contains(" " + quoteWords.joined(separator: " ") + " ") else { continue }
-            var task = taskText.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            var task = block.task.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
                 .trimmingCharacters(in: CharacterSet(charactersIn: " \"“”'.,;:!-–—"))
             task = task.replacingOccurrences(of: #"^(?:to|please)\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
             if task.count > 160 {
@@ -2162,20 +2304,39 @@ extension QuickNotes {
             task = task.prefix(1).uppercased() + task.dropFirst()
             let taskStems = content(task)
             guard !taskStems.isEmpty else { continue }
-            guard Double(taskStems.intersection(content(sentence)).count) / Double(taskStems.count) >= 0.6 else { continue }
+
+            let window = Self.contextWindow(containing: quoteWords, in: transcript, radius: 2)
+            let groundingPool = content(sentence).union(content(window))
+            guard Double(taskStems.intersection(groundingPool).count) / Double(taskStems.count) >= 0.55 else { continue }
+
             let normalized = quoteWords.joined(separator: " ")
             guard !seenQuotes.contains(normalized) else { continue }
             if kept.contains(where: { other in
                 let o = content(other.task)
-                return Double(taskStems.intersection(o).count) / Double(max(1, taskStems.union(o).count)) >= 0.6
+                return Double(taskStems.intersection(o).count) / Double(max(1, taskStems.union(o).count)) >= 0.65
             }) { continue }
             seenQuotes.insert(normalized)
-            let context = Self.sentence(containing: quoteWords, in: transcript)
-            let lowered = (sentence + " " + context).lowercased()
-            let day = dayRe.firstMatch(in: lowered, range: NSRange(lowered.startIndex..., in: lowered))
-                .flatMap { Range($0.range(at: 1), in: lowered) }
-                .map { lowered[$0] == "tonight" ? "today" : String(lowered[$0]) }
-            kept.append(Commitment(task: task, quote: sentence, day: day, when: whenText, context: context))
+
+            let context = Self.contextWindow(containing: quoteWords, in: transcript, radius: 2)
+            let sentencePlusContext = (sentence + " " + context).lowercased()
+            let day = dayRe.firstMatch(in: sentencePlusContext, range: NSRange(sentencePlusContext.startIndex..., in: sentencePlusContext))
+                .flatMap { Range($0.range(at: 1), in: sentencePlusContext) }
+                .map { sentencePlusContext[$0] == "tonight" ? "today" : String(sentencePlusContext[$0]) }
+
+            var cleanDetails: String?
+            if let rawDetails = block.details?.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \"“”'.,;:!-–—")),
+               !rawDetails.isEmpty,
+               !["none", "n/a", "nil"].contains(rawDetails.lowercased()),
+               rawDetails.caseInsensitiveCompare(task) != .orderedSame {
+                let detailStems = content(rawDetails)
+                if !detailStems.isEmpty, !detailStems.intersection(transcriptStems).isEmpty {
+                    let firstUpper = rawDetails.prefix(1).uppercased() + rawDetails.dropFirst()
+                    cleanDetails = String(firstUpper.prefix(280))
+                }
+            }
+
+            kept.append(Commitment(task: task, quote: sentence, day: day, when: block.when, context: context, details: cleanDetails))
             if kept.count == 8 { break }
         }
         return kept
@@ -2200,28 +2361,139 @@ extension QuickNotes {
         return ahead
     }
 
-    /// When a note's task is due (e.g. "Wednesday next week at 5 o'clock"
-    /// resolves to that Wednesday at 5 PM). Claude's WHEN, counted from the recording, is taken only when the sentence itself
-    /// names a day or a time; a day with no time is an all-day reminder.
-    /// Nothing said: the old rule, 09:00 on the note's day or the next 09:00.
+    private static func parseFlexibleWhen(
+        _ rawWhen: String,
+        recorded: Date,
+        now: Date,
+        saidDay: Bool,
+        calendar cal: Calendar
+    ) -> (date: Date, hasTime: Bool)? {
+        let trimmed = rawWhen.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !trimmed.isEmpty, trimmed.lowercased() != "none" else { return nil }
+
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = cal.timeZone
+
+        let dateTimeFormats = [
+            "yyyy-MM-dd HH:mm",
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd'T'HH:mm",
+            "yyyy-MM-dd'T'HH:mm:ss",
+            "yyyy-MM-dd h:mm a",
+            "yyyy-MM-dd h:mma",
+        ]
+        for fmt in dateTimeFormats {
+            f.dateFormat = fmt
+            if var d = f.date(from: trimmed) {
+                // If no explicit day/date was spoken (e.g. "I need to go there at 10:00"
+                // recorded at 16:30) and the model wrote the recording's own calendar day
+                // in the past, roll forward to the next day at that EXACT HH:MM (never 09:00!).
+                if !saidDay {
+                    let threshold = max(recorded, now)
+                    while d <= threshold {
+                        d = cal.date(byAdding: .day, value: 1, to: d) ?? d.addingTimeInterval(86_400)
+                    }
+                }
+                return (d, true)
+            }
+        }
+
+        // Bare clock formats from model ("10:00", "10:00 AM", "2:30 PM")
+        let clockOnlyFormats = ["HH:mm", "H:mm", "h:mm a", "h:mma", "h a"]
+        for fmt in clockOnlyFormats {
+            f.dateFormat = fmt
+            if let parsedClock = f.date(from: trimmed) {
+                let hm = cal.dateComponents([.hour, .minute], from: parsedClock)
+                guard let hour = hm.hour, let minute = hm.minute else { continue }
+                let threshold = max(recorded, now)
+                var candidate = cal.date(bySettingHour: hour, minute: minute, second: 0, of: recorded) ?? recorded
+                while candidate <= threshold {
+                    candidate = cal.date(byAdding: .day, value: 1, to: candidate) ?? candidate.addingTimeInterval(86_400)
+                }
+                return (candidate, true)
+            }
+        }
+
+        // Date-only format ("yyyy-MM-dd") ONLY when there is no trailing clock suffix
+        if trimmed.count == 10 {
+            f.dateFormat = "yyyy-MM-dd"
+            if let d = f.date(from: trimmed) {
+                return (cal.startOfDay(for: d), false)
+            }
+        }
+        return nil
+    }
+
+    /// Resolves the due date/time of an extracted QuickNote commitment using both
+    /// the model's `WHEN` and `ReminderTime.parse` over the quote + surrounding
+    /// sentence window so explicit clock times like `"at 10:00"` always land at
+    /// `10:00` instead of falling back to `09:00` next day.
     static func due(for c: Commitment, recorded: Date, now: Date) -> (date: Date, allDay: Bool) {
-        let lower = (c.quote + " " + c.context).lowercased()
+        let combined = c.quote + ". " + c.context
+        let lower = combined.lowercased()
         let range = NSRange(lower.startIndex..., in: lower)
         let saidTime = ReminderTime.timeWords.firstMatch(in: lower, range: range) != nil
         let saidDay = ReminderTime.dateWords.firstMatch(in: lower, range: range) != nil
             || lower.contains("week") || lower.contains("month")
         let cal = Calendar.current
         let earliest = cal.startOfDay(for: recorded)
-        if let when = c.when?.trimmingCharacters(in: .whitespaces), saidTime || saidDay {
-            let f = DateFormatter()
-            f.locale = Locale(identifier: "en_US_POSIX")
-            f.dateFormat = "yyyy-MM-dd HH:mm"
-            if saidTime, let d = f.date(from: when), d >= earliest { return (d, false) }
-            f.dateFormat = "yyyy-MM-dd"
-            if let d = f.date(from: String(when.prefix(10))), d >= earliest {
-                return saidTime ? (d, true) : (cal.startOfDay(for: d), true)
+
+        if let when = c.when,
+           let parsedWhen = parseFlexibleWhen(when, recorded: recorded, now: now, saidDay: saidDay, calendar: cal) {
+            if parsedWhen.hasTime {
+                if saidTime, parsedWhen.date >= earliest {
+                    return (parsedWhen.date, false)
+                }
+                if saidDay, !saidTime, parsedWhen.date >= earliest {
+                    return (cal.startOfDay(for: parsedWhen.date), true)
+                }
+            } else if parsedWhen.date >= earliest {
+                // Model gave YYYY-MM-DD: if the speaker ALSO said a clock time in the sentence,
+                // merge that clock time onto the date instead of dropping it!
+                if saidTime,
+                   let rt = ReminderTime.parse(c.quote, now: recorded, calendar: cal)
+                    ?? ReminderTime.parse(c.context, now: recorded, calendar: cal),
+                   rt.explicitTime {
+                    let hm = cal.dateComponents([.hour, .minute], from: rt.due)
+                    if let merged = cal.date(bySettingHour: hm.hour ?? 9, minute: hm.minute ?? 0, second: 0, of: parsedWhen.date) {
+                        return (merged, false)
+                    }
+                }
+                if saidDay {
+                    return (cal.startOfDay(for: parsedWhen.date), true)
+                }
             }
         }
+
+        // Direct natural-language fallback (`ReminderTime.parse`) on quote, then surrounding context window!
+        let reference = max(recorded, now)
+        if let rt = ReminderTime.parse(c.quote, now: reference, calendar: cal)
+            ?? ReminderTime.parse(c.context, now: reference, calendar: cal) {
+            if rt.explicitTime {
+                var resolvedDue = rt.due
+                let hr = cal.component(.hour, from: resolvedDue)
+                let hasExplicitEvening = lower.range(
+                    of: #"\b(?:pm|p\.m\.|tonight|evening|night)\b"#,
+                    options: [.regularExpression]
+                ) != nil
+                let hasColonMorningHour = lower.range(
+                    of: #"\b(?:0?[7-9]|1[01]):[0-5]\d\b"#,
+                    options: [.regularExpression]
+                ) != nil
+                if (19...23).contains(hr), !saidDay, hasColonMorningHour, !hasExplicitEvening,
+                   let nextDayMorning = cal.date(byAdding: .day, value: 1, to: resolvedDue)
+                    .flatMap({ cal.date(bySettingHour: hr - 12, minute: cal.component(.minute, from: resolvedDue), second: 0, of: $0) }) {
+                    resolvedDue = nextDayMorning
+                }
+                return (resolvedDue, false)
+            }
+            if saidDay {
+                return (cal.startOfDay(for: rt.due), true)
+            }
+        }
+
         if c.day != nil {
             return (cal.startOfDay(for: dueDate(c.day, noteDay: recorded, now: now)), true)
         }
@@ -2235,6 +2507,13 @@ extension QuickNotes {
         return f.string(from: due.date) + (due.allDay ? " (all day)" : "")
     }
 
+    static func shortDueLabel(_ due: (date: Date, allDay: Bool)) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = due.allDay ? "EEE MMM d" : "EEE h:mm a"
+        return f.string(from: due.date)
+    }
+
     /// Reminders found in a note, not added yet.
     struct ReminderOffer {
         let noteId: String
@@ -2244,20 +2523,35 @@ extension QuickNotes {
         let already: Int
     }
 
-    /// Claude reads the note for what the speaker said they will do and
-    /// when (commitments.py); what is already in Reminders is left out.
-    /// `nil` with the reason when there is nothing to offer.
+    /// Extracts commitments from a Voice Note, Notebook Page, or Quick Text Note;
+    /// items already created in Reminders are skipped.
     func proposeReminders(_ id: String, _ completion: @escaping (ReminderOffer?, String) -> Void) {
         guard let reminders else { completion(nil, "Reminders are unavailable on this phone."); return }
         guard let link = macLink, link.configured else {
             completion(nil, "Finding reminders in a note needs Gemini, Claude, or the Mac, and none is set up on this phone.")
             return
         }
-        guard let n = stored.voice.first(where: { $0.id == id }) else { completion(nil, "That note no longer exists."); return }
-        let title = n.title.isEmpty ? "Untitled" : n.title
-        let text = transcript(n)
+        let title: String
+        let text: String
+        let createdAt: Date
+        let isWrittenPage: Bool
+        if let n = stored.voice.first(where: { $0.id == id }) {
+            title = n.title.isEmpty ? "Untitled" : n.title
+            text = transcript(n)
+            createdAt = n.created
+            isWrittenPage = (n.page == true)
+        } else if let t = stored.text.first(where: { $0.id == id && !$0.deleted }) {
+            let collapsed = t.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            title = collapsed.isEmpty ? "QuickNote" : String(collapsed.prefix(36))
+            text = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            createdAt = t.created
+            isWrittenPage = true
+        } else {
+            completion(nil, "That note no longer exists.")
+            return
+        }
         guard !text.isEmpty else { completion(nil, "“\(title)” has no transcript."); return }
-        let instructions = Self.commitmentInstructions(recorded: n.created) + (n.page == true ? Self.pageCommitmentNote : "")
+        let instructions = Self.commitmentInstructions(recorded: createdAt) + (isWrittenPage ? Self.pageCommitmentNote : "")
         link.complete(instructions: instructions, text: text) { result in
             let raw: String
             switch result {
@@ -2266,7 +2560,7 @@ extension QuickNotes {
             }
             let none = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) == "none"
             let proposed = none ? [] : Self.parseBlocks(raw)
-            let found = Self.keepBacked(proposed, transcript: text, page: n.page == true)
+            let found = Self.keepBacked(proposed, transcript: text, page: isWrittenPage)
             Log.add("commitments: \(proposed.count) proposed, \(found.count) kept")
             guard !found.isEmpty else { completion(nil, "“\(title)” has no reminders: I add only what you said you will do."); return }
             var already = 0
@@ -2275,9 +2569,15 @@ extension QuickNotes {
                 let key = String(ConfirmGate.sha256(Self.words(c.quote).joined(separator: " ")).prefix(20))
                 let origin = "voice_note.commitment:\(id):\(key)"
                 if reminders.isCreated(origin: origin) { already += 1; continue }
-                let due = Self.due(for: c, recorded: n.created, now: Date())
+                let due = Self.due(for: c, recorded: createdAt, now: Date())
                 Log.add("commitment due: when=\(c.when ?? "-") → \(Self.dueLabel(due))")
-                items.append(Reminders.BatchItem(title: c.task, due: due.date, origin: origin, allDay: due.allDay))
+                items.append(Reminders.BatchItem(
+                    title: c.task,
+                    due: due.date,
+                    origin: origin,
+                    allDay: due.allDay,
+                    notes: c.details
+                ))
             }
             guard !items.isEmpty else {
                 completion(nil, "The reminder\(already == 1 ? "" : "s") from “\(title)” \(already == 1 ? "is" : "are") already in Reminders.")
@@ -2287,9 +2587,8 @@ extension QuickNotes {
         }
     }
 
-    /// Add what the wearer accepted (a tap on the glasses' list, or Add in
-    /// JOAT Brain's Notes tab): that act is the confirmation, so nothing asks
-    /// a second time.
+    /// Add what the wearer accepted (selected items on the glasses' checklist, or
+    /// Add in JOAT Brain's Notes tab): that selection is the confirmation.
     func addReminders(_ offer: ReminderOffer, _ completion: @escaping (String) -> Void) {
         guard let reminders else { completion("Reminders are unavailable on this phone."); return }
         let title = offer.title
@@ -2305,14 +2604,148 @@ extension QuickNotes {
         }
     }
 
-    /// The list on the glasses: a tap adds them all, 2x tap leaves.
+    /// Interactive selective checklist on the glasses (`QUICKNOTES · REMINDERS`):
+    /// single-item offers start checked for 1-tap creation; multi-item offers
+    /// start unchecked (`[ ]`) so the wearer can pick 1, 2, or `Add all (N)`.
     private func presentOffer(_ offer: ReminderOffer, _ completion: @escaping (String) -> Void) {
-        let lines = offer.items.map { "□ \($0.title) — \(Self.dueLabel(($0.due, $0.allDay)))" }
-        reviewReminders(title: offer.title, lines: lines) { [weak self] decision in
-            guard let self else { return }
-            guard let decision else { completion("Reminders were not added: the list was not answered in time."); return }
-            guard decision else { completion("Reminders not added."); return }
-            self.addReminders(offer, completion)
+        leaveReview()
+        if !current { menu?.claim("QUICKNOTES") }
+        readerOpen = false
+        readerTap = nil
+        activeOffer = offer
+        offerCompletion = completion
+        selectedOfferIndices = offer.items.count == 1 ? [0] : []
+        page = .reminderPick
+        livePainted = nil
+        stopTicker()
+        armReminderPickerTimeout()
+        sendReminderPickerPage()
+    }
+
+    private func armReminderPickerTimeout() {
+        reviewTimer?.cancel()
+        let timer = DispatchWorkItem { [weak self] in
+            self?.finishReminderPicker(selected: nil, timedOut: true)
+        }
+        reviewTimer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: timer)
+    }
+
+    private func sendReminderPickerPage() {
+        guard let offer = activeOffer else { return }
+        var labels: [String] = []
+        var actions: [OfferRowAction] = []
+
+        let selectedCount = selectedOfferIndices.count
+        if selectedCount > 0 {
+            let commitLabel = (offer.items.count == 1 && selectedCount == 1)
+                ? "✓ Add reminder"
+                : "✓ Add \(selectedCount) selected"
+            labels.append(commitLabel)
+            actions.append(.commitSelected)
+        }
+        for (idx, item) in offer.items.enumerated() {
+            let mark = selectedOfferIndices.contains(idx) ? "[✓]" : "[ ]"
+            let whenShort = Self.shortDueLabel((item.due, item.allDay))
+            labels.append("\(mark) \(whenShort) · \(item.title)")
+            actions.append(.toggle(idx))
+        }
+        if offer.items.count > 1 && selectedCount < offer.items.count {
+            labels.append("Add all (\(offer.items.count))")
+            actions.append(.addAll)
+        }
+        labels.append("Cancel")
+        actions.append(.cancel)
+
+        offerRowActions = actions
+        page = .reminderPick
+        let hint = selectedCount == 0
+            ? "tap: select · " + CapabilityMenu.backHint
+            : "tap: choose · " + CapabilityMenu.backHint
+        menu?.sendCurrent([
+            "title": "QUICKNOTES · REMINDERS",
+            "items": labels,
+            "hint": hint,
+            "selectable": true,
+        ])
+    }
+
+    private func handleReminderPickerSelect(_ index: Int) {
+        guard let offer = activeOffer, offerRowActions.indices.contains(index) else { return }
+        armReminderPickerTimeout()
+        switch offerRowActions[index] {
+        case .toggle(let itemIdx):
+            if selectedOfferIndices.contains(itemIdx) {
+                selectedOfferIndices.remove(itemIdx)
+            } else {
+                selectedOfferIndices.insert(itemIdx)
+            }
+            sendReminderPickerPage()
+        case .commitSelected:
+            let chosen = offer.items.enumerated()
+                .filter { selectedOfferIndices.contains($0.offset) }
+                .map(\.element)
+            finishReminderPicker(selected: chosen, timedOut: false)
+        case .addAll:
+            finishReminderPicker(selected: offer.items, timedOut: false)
+        case .cancel:
+            cancelReminderPicker()
+        }
+    }
+
+    private func returnFromReminderPickerAfterSettle() {
+        guard current, !active else { return }
+        if let v = viewedNote {
+            if v.isTextNote, let t = stored.text.first(where: { $0.id == v.id && !$0.deleted }) {
+                openTextReader(t, traceId: v.traceId)
+                return
+            }
+            if !v.isTextNote, let n = stored.voice.first(where: { $0.id == v.id }) {
+                openVoiceReader(n, traceId: v.traceId)
+                return
+            }
+        }
+        show()
+    }
+
+    private func cancelReminderPicker() {
+        finishReminderPicker(selected: [], timedOut: false)
+    }
+
+    private func finishReminderPicker(selected: [Reminders.BatchItem]?, timedOut: Bool) {
+        guard let offer = activeOffer else {
+            if let decide = reviewDecide {
+                reviewDecide = nil
+                reviewTimer?.cancel()
+                reviewTimer = nil
+                readerTap = nil
+                decide(timedOut ? nil : false)
+            }
+            return
+        }
+        let completion = offerCompletion
+        activeOffer = nil
+        offerCompletion = nil
+        selectedOfferIndices = []
+        offerRowActions = []
+        reviewTimer?.cancel()
+        reviewTimer = nil
+        if page == .reminderPick { page = nil }
+
+        guard let selected else {
+            completion?("Reminders were not added: the list was not answered in time.")
+            returnFromReminderPickerAfterSettle()
+            return
+        }
+        guard !selected.isEmpty else {
+            completion?("Reminders not added.")
+            returnFromReminderPickerAfterSettle()
+            return
+        }
+        let subsetOffer = ReminderOffer(noteId: offer.noteId, title: offer.title, items: selected, already: offer.already)
+        addReminders(subsetOffer) { [weak self] summary in
+            completion?(summary)
+            self?.returnFromReminderPickerAfterSettle()
         }
     }
 
@@ -2323,7 +2756,11 @@ extension QuickNotes {
             guard let self else { return }
             guard let offer else { Log.add("reminders offer: \(why)"); return }
             if self.current, self.page == .list, !self.readerOpen, !self.active {
-                self.presentOffer(offer) { [weak self] r in self?.hud.receipt(r); self?.say?(r) }
+                self.presentOffer(offer) { [weak self] r in
+                    guard let self else { return }
+                    self.say?(r)
+                    if !self.current { self.hud.receipt(r) }
+                }
             } else {
                 self.pendingOffer = offer
                 Log.add("reminders offer kept for QuickNotes: \(offer.items.count)")
@@ -2331,7 +2768,7 @@ extension QuickNotes {
         }
     }
 
-    /// "Create reminders from the last note", or the saved note's tap.
+    /// "Create reminders from the last note", or the saved note's action menu.
     func createReminders(_ id: String, _ completion: @escaping (String) -> Void) {
         proposeReminders(id) { [weak self] offer, why in
             guard let self else { return }
@@ -2340,40 +2777,25 @@ extension QuickNotes {
         }
     }
 
-    // MARK: The review page (capabilities.review_note_reminders)
-
-    private func reviewReminders(title: String, lines: [String], completion: @escaping (Bool?) -> Void) {
-        leaveReview()
-        let count = lines.count
-        // From the note's own page the list answers that tap in the same
-        // visit; said from anywhere else it is a request of its own.
-        if !(readerOpen && current) { menu?.claim("QUICKNOTES") }
-        reviewDecide = completion
-        readerOpen = true
-        readerTap = { [weak self] in self?.finishReview(true) }
-        let timer = DispatchWorkItem { [weak self] in self?.finishReview(nil) }
-        reviewTimer = timer
-        DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: timer)
-        menu?.sendCurrent([
-            "title": "QUICKNOTES · DETAIL", "items": [String](),
-            "body": "Add \(count) reminder\(count == 1 ? "" : "s") from “\(title)”\n\n" + lines.joined(separator: "\n"),
-            "hint": "tap: add \(count) · " + CapabilityMenu.backHint, "selectable": true,
-            "readerPage": ["id": "review-" + ConfirmGate.hex(16), "index": 0, "count": 1],
-        ])
-    }
-
-    private func finishReview(_ decision: Bool?) {
-        guard let decide = reviewDecide else { return }
-        reviewDecide = nil
-        reviewTimer?.cancel()
-        reviewTimer = nil
-        readerTap = nil
-        decide(decision)
-    }
-
-    /// The wearer left the review page: that is a no.
+    /// The wearer left the review/picker page: cancel without creating reminders.
     func leaveReview() {
-        if reviewDecide != nil { finishReview(false) }
+        if activeOffer != nil {
+            let completion = offerCompletion
+            activeOffer = nil
+            offerCompletion = nil
+            selectedOfferIndices = []
+            offerRowActions = []
+            reviewTimer?.cancel()
+            reviewTimer = nil
+            completion?("Reminders not added.")
+        }
+        if let decide = reviewDecide {
+            reviewDecide = nil
+            reviewTimer?.cancel()
+            reviewTimer = nil
+            readerTap = nil
+            decide(false)
+        }
     }
 }
 

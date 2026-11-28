@@ -28,7 +28,7 @@ const TEXT_PAGE_TITLES = new Set([
   'MAIL · RETRY', 'MAIL · SENT', 'MAIL · FAILED', 'MAIL · CANCELLED',
   'MAIL · UNCERTAIN',
   'ACTIVITY · EMPTY',
-  'PLANNING · REFRESH', 'PLANNING · REMINDER', 'AGENT TERMINAL · CHECK',
+  'PLANNING · REFRESH', 'PLANNING · REMINDER', 'REMINDERS · DETAIL', 'AGENT TERMINAL · CHECK',
 ]);
 
 /** Readers that are a review: the tap sends what the wearer has just read,
@@ -85,10 +85,14 @@ const LIVE_NOTE_TITLE = QUICKNOTES_NOTE_TITLE;
  * the discard confirmation. 2x tap on them returns to the note. */
 const NOTE_QUESTION_TITLES = new Set(['QUICKNOTES · DISCARD?', 'QUICKNOTES · FINISH']);
 /** Pages of an open or saved note the phone brain draws (Even's Conversate +
- * saved-note action sheet): the AI cues & prep list, one cue, the prep notes,
- * and `QUICKNOTES · ACTIONS`. 2x tap asks the brain (`quicknotes-back`), which
+ * saved-note action sheet + selective reminder checklist): the AI cues & prep
+ * list, one cue, the prep notes, `QUICKNOTES · ACTIONS`, and
+ * `QUICKNOTES · REMINDERS`. 2x tap asks the brain (`quicknotes-back`), which
  * returns to the note reader, cues list, or live note. */
-const NOTE_VIEW_TITLES = new Set(['QUICKNOTES · AI CUES', 'QUICKNOTES · CUE', 'QUICKNOTES · PREP', 'QUICKNOTES · ACTIONS']);
+const NOTE_VIEW_TITLES = new Set([
+  'QUICKNOTES · AI CUES', 'QUICKNOTES · CUE', 'QUICKNOTES · PREP',
+  'QUICKNOTES · ACTIONS', 'QUICKNOTES · REMINDERS',
+]);
 
 /** The QuickNotes reader pages: a note the Mac pages, shown as a text page. */
 function isQuickNotesReaderTitle(title: string): boolean {
@@ -2133,8 +2137,8 @@ export class CapabilityMenu {
     }
     if (
       this.pendingTitle === 'QUICKNOTES'
-      && current === 'QUICKNOTES · ACTIONS'
-      && isQuickNotesReaderTitle(next)
+      && (current === 'QUICKNOTES · ACTIONS' || current === 'QUICKNOTES · REMINDERS')
+      && (isQuickNotesReaderTitle(next) || next === 'QUICKNOTES · REMINDERS')
     ) {
       return undefined;
     }

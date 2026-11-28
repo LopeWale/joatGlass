@@ -417,7 +417,6 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
     }
 
     private func write(title: String, due: Date?, dueMs: Int?, listTitle: String?) {
-        view("verifying", title: title, kind: "create")
         let comps = due.map {
             Calendar.current.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute], from: $0)
         }
@@ -438,14 +437,19 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
             if let dueMs {
                 arm(DueItem(id: UUID().uuidString.lowercased(), reminderId: back.id,
                             title: title, dueMs: dueMs, alerted: false))
-                view("saved", title: title, kind: "create", anchor: dueMs, monitoringArmed: true)
-            } else {
-                view("saved", title: title, kind: "create", monitoringArmed: false)
             }
-            finish("Created Reminder: \(title).")
-            Task { @MainActor in
-                await self.reloadPanel()
-                await self.refreshOpenListIfShowing()
+            if menu?.isRemindersOnGlass == true {
+                transientListNotice = "Added"
+                glassPage = .list
+                finish("Created Reminder: \(title).")
+                Task { @MainActor in
+                    await self.reloadPanel()
+                    await self.refreshOpenListIfShowing()
+                }
+            } else {
+                view("saved", title: title, kind: "create", anchor: dueMs, monitoringArmed: dueMs != nil)
+                finish("Created Reminder: \(title).")
+                Task { @MainActor in await self.reloadPanel() }
             }
         } catch {
             Log.add("reminder create failed: \(error)")
@@ -545,7 +549,6 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
                 self.view("not_saved", title: title, kind: "complete", anchor: anchor)
                 self.finish("Reminder completion was not saved because confirmation could not be verified.")
             case .accepted:
-                self.view("verifying", title: title, kind: "complete")
                 let previousDue = target.dueDate
                 do {
                     let back = try self.store.completeRecord(id: target.id)
@@ -559,11 +562,18 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
                     self.dues.removeAll { $0.reminderId == target.id }
                     self.saveDues()
                     if self.lastDueReminderId == target.id { self.lastDueReminderId = nil }
-                    self.view("completed", title: title, kind: "complete", anchor: anchor)
-                    self.finish("Completed Reminder: \(title).")
-                    Task { @MainActor in
-                        await self.reloadPanel()
-                        await self.refreshOpenListIfShowing()
+                    if self.menu?.isRemindersOnGlass == true {
+                        self.transientListNotice = "Completed"
+                        self.glassPage = .list
+                        self.finish("Completed Reminder: \(title).")
+                        Task { @MainActor in
+                            await self.reloadPanel()
+                            await self.refreshOpenListIfShowing()
+                        }
+                    } else {
+                        self.view("completed", title: title, kind: "complete", anchor: anchor)
+                        self.finish("Completed Reminder: \(title).")
+                        Task { @MainActor in await self.reloadPanel() }
                     }
                 } catch {
                     Log.add("reminder complete failed: \(error)")
@@ -694,7 +704,6 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
                 self.view("not_saved", title: title, kind: "create", anchor: dueMs)
                 self.finish("Reminder was not changed because confirmation could not be verified.")
             case .accepted:
-                self.view("verifying", title: title, kind: "create")
                 let comps = due.map {
                     Calendar.current.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute], from: $0)
                 }
@@ -715,16 +724,23 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
                     if let dueMs {
                         self.arm(DueItem(id: UUID().uuidString.lowercased(), reminderId: target.id,
                                          title: title, dueMs: dueMs, alerted: false))
-                        self.view("saved", title: title, kind: "create", anchor: dueMs, monitoringArmed: true)
                     } else {
                         self.saveDues()
-                        self.view("saved", title: title, kind: "create", monitoringArmed: false)
                     }
                     if self.lastDueReminderId == target.id { self.lastDueReminderId = nil }
-                    self.finish("\(verb == "Snooze" ? "Snoozed" : "Updated") Reminder: \(title).")
-                    Task { @MainActor in
-                        await self.reloadPanel()
-                        await self.refreshOpenListIfShowing()
+                    let spokenVerb = verb == "Snooze" ? "Snoozed" : "Updated"
+                    if self.menu?.isRemindersOnGlass == true {
+                        self.transientListNotice = spokenVerb
+                        self.glassPage = .list
+                        self.finish("\(spokenVerb) Reminder: \(title).")
+                        Task { @MainActor in
+                            await self.reloadPanel()
+                            await self.refreshOpenListIfShowing()
+                        }
+                    } else {
+                        self.view("saved", title: title, kind: "create", anchor: dueMs, monitoringArmed: dueMs != nil)
+                        self.finish("\(spokenVerb) Reminder: \(title).")
+                        Task { @MainActor in await self.reloadPanel() }
                     }
                 } catch {
                     Log.add("reminder reschedule failed: \(error)")
@@ -750,7 +766,6 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
                 self.view("not_saved", title: oldTitle, kind: "create")
                 self.finish("Reminder was not renamed because confirmation could not be verified.")
             case .accepted:
-                self.view("verifying", title: newTitle, kind: "create")
                 do {
                     let back = try self.store.updateRecord(id: target.id, title: newTitle, due: nil)
                     guard back?.title == newTitle else {
@@ -764,11 +779,18 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
                                                  dueMs: d.dueMs, alerted: d.alerted, attemptId: d.attemptId, generation: d.generation)
                     }
                     self.saveDues()
-                    self.view("saved", title: newTitle, kind: "create")
-                    self.finish("Renamed Reminder to: \(newTitle).")
-                    Task { @MainActor in
-                        await self.reloadPanel()
-                        await self.refreshOpenListIfShowing()
+                    if self.menu?.isRemindersOnGlass == true {
+                        self.transientListNotice = "Renamed"
+                        self.glassPage = .list
+                        self.finish("Renamed Reminder to: \(newTitle).")
+                        Task { @MainActor in
+                            await self.reloadPanel()
+                            await self.refreshOpenListIfShowing()
+                        }
+                    } else {
+                        self.view("saved", title: newTitle, kind: "create")
+                        self.finish("Renamed Reminder to: \(newTitle).")
+                        Task { @MainActor in await self.reloadPanel() }
                     }
                 } catch {
                     Log.add("reminder rename failed: \(error)")
@@ -792,7 +814,6 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
                 self.view("not_saved", title: title, kind: "complete")
                 self.finish("Reminder was not deleted because confirmation could not be verified.")
             case .accepted:
-                self.view("verifying", title: title, kind: "complete")
                 do {
                     try self.store.deleteRecord(id: target.id)
                     guard self.store.record(withIdentifier: target.id) == nil else {
@@ -803,11 +824,18 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
                     self.dues.removeAll { $0.reminderId == target.id }
                     self.saveDues()
                     if self.lastDueReminderId == target.id { self.lastDueReminderId = nil }
-                    self.view("completed", title: title, kind: "complete")
-                    self.finish("Deleted Reminder: \(title).")
-                    Task { @MainActor in
-                        await self.reloadPanel()
-                        await self.refreshOpenListIfShowing()
+                    if self.menu?.isRemindersOnGlass == true {
+                        self.transientListNotice = "Deleted"
+                        self.glassPage = .list
+                        self.finish("Deleted Reminder: \(title).")
+                        Task { @MainActor in
+                            await self.reloadPanel()
+                            await self.refreshOpenListIfShowing()
+                        }
+                    } else {
+                        self.view("completed", title: title, kind: "complete")
+                        self.finish("Deleted Reminder: \(title).")
+                        Task { @MainActor in await self.reloadPanel() }
                     }
                 } catch {
                     Log.add("reminder delete failed: \(error)")
@@ -1138,11 +1166,13 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
         return text.utf16Prefix(max(1, units - 1)) + "…"
     }
 
-    // MARK: - Interactive Glasses Surface (`REMINDERS`, `REMINDERS · ACTIONS`, `REMINDERS · DUE`)
+    // MARK: - Interactive Glasses Surface (`REMINDERS`, `REMINDERS · ACTIONS`, `REMINDERS · DETAIL`, `REMINDERS · DELETE?`, `REMINDERS · DUE`)
 
     private enum GlassPage: Equatable {
         case list
         case itemActions(String)
+        case itemDetail(String)
+        case confirmDelete(String)
         case dueActions(String)
     }
 
@@ -1150,18 +1180,75 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
     private var glassPage: GlassPage = .list
     private var listPageIndex = 0
     private var pageRowActions: [String] = []
+    private var transientListNotice: String?
 
     func leaveUI() {
         glassPage = .list
         listPageIndex = 0
         pageRowActions = []
+        transientListNotice = nil
+    }
+
+    private static func twelveHour(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "h:mm a"
+        return f.string(from: d)
+    }
+
+    static func glassListRow(_ r: ReminderRecord, today: Date, now: Date, defaultList: String) -> String {
+        let cal = Calendar.current
+        let title = r.title.isEmpty ? "Reminder" : r.title
+        var suffix = ""
+        if !r.listTitle.isEmpty,
+           r.listTitle.caseInsensitiveCompare(defaultList) != .orderedSame,
+           r.listTitle.caseInsensitiveCompare("Reminders") != .orderedSame {
+            suffix += " · \(r.listTitle)"
+        }
+        if r.isRecurring {
+            suffix += " ↻"
+        }
+        guard let due = r.dueDate else {
+            return "[No date] \(title)\(suffix)"
+        }
+        let delta = cal.dateComponents([.day], from: today, to: cal.startOfDay(for: due)).day ?? 0
+        let isLate = r.hasTime ? (due < now) : (due < today)
+        if isLate {
+            if delta == 0, r.hasTime {
+                return "[Late \(twelveHour(due))] \(title)\(suffix)"
+            }
+            return "[Late] \(title)\(suffix)"
+        }
+        if delta == 0 {
+            return (r.hasTime ? "[\(twelveHour(due))] " : "[Today] ") + title + suffix
+        }
+        if delta == 1 {
+            return (r.hasTime ? "[Tmrw \(twelveHour(due))] " : "[Tmrw] ") + title + suffix
+        }
+        let dayFmt = DateFormatter()
+        dayFmt.locale = Locale(identifier: "en_US_POSIX")
+        dayFmt.dateFormat = delta < 7 ? "EEE" : "MMM d"
+        let dayLabel = dayFmt.string(from: due)
+        return (r.hasTime ? "[\(dayLabel) \(twelveHour(due))] " : "[\(dayLabel)] ") + title + suffix
+    }
+
+    static func configDueSummary(_ r: ReminderRecord) -> String {
+        guard let due = r.dueDate else { return "No date" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = r.hasTime ? "EEE MMM d, h:mm a" : "EEE MMM d"
+        return f.string(from: due) + (r.hasTime ? "" : " (all day)")
     }
 
     @MainActor
-    private func refreshOpenListIfShowing() async {
+    private func refreshOpenListIfShowing(requestId: String? = nil) async {
         guard let menu, menu.isRemindersOnGlass, glassPage == .list else { return }
         let page = await listPage(resetPage: false)
-        menu.sendCurrent(page.list)
+        if let requestId {
+            menu.sendList(page.list, requestId: requestId)
+        } else {
+            menu.sendCurrent(page.list)
+        }
     }
 
     @MainActor
@@ -1169,7 +1256,11 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
         if resetPage {
             glassPage = .list
             listPageIndex = 0
+            transientListNotice = nil
         }
+        let notice = transientListNotice
+        transientListNotice = nil
+
         guard store.authorized else {
             pageRowActions = []
             return (["title": "REMINDERS · SETUP", "items": ["Allow Reminders for JOAT Brain in Settings."],
@@ -1182,10 +1273,11 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
         if open.isEmpty {
             glassPage = .list
             pageRowActions = ["new"]
+            let hintPrefix = notice.map { "\($0) · " } ?? ""
             return ([
                 "title": "REMINDERS · EMPTY",
                 "items": ["+ New reminder"],
-                "hint": "tap: new reminder · " + CapabilityMenu.backHint,
+                "hint": "\(hintPrefix)tap: new reminder · " + CapabilityMenu.backHint,
                 "selectable": true,
             ], [nil])
         }
@@ -1193,14 +1285,14 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
         let now = Date()
         let cal = Calendar.current
         let today = cal.startOfDay(for: now)
-        let tomorrow = cal.date(byAdding: .day, value: 1, to: today)!
-        let dayAfter = cal.date(byAdding: .day, value: 2, to: today)!
         let dated = open.filter { $0.dueDate != nil }.sorted { $0.dueDate! < $1.dueDate! }
         let undated = open.filter { $0.dueDate == nil }
         func late(_ r: ReminderRecord) -> Bool {
             guard let due = r.dueDate else { return false }
             return r.hasTime ? due < now : due < today
         }
+        let lateCount = dated.filter(late).count
+        let defaultList = store.defaultListTitle()
 
         let ordered = dated + undated
         let totalPages = max(1, (ordered.count + Self.listPageSize - 1) / Self.listPageSize)
@@ -1214,7 +1306,7 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
         var ids: [String?] = [nil]
 
         for r in shown {
-            let formatted = r.dueDate == nil ? "[No date] \(r.title)" : Self.row(r, today: today, twelveHour: true)
+            let formatted = Self.glassListRow(r, today: today, now: now, defaultList: defaultList)
             itemRows.append(formatted.utf16Prefix(64))
             actions.append("item:\(r.id)")
             ids.append(r.id)
@@ -1233,25 +1325,14 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
         glassPage = .list
         pageRowActions = actions
 
-        var card: [String: Any] = [
-            "late": dated.filter(late).count,
-            "today": dated.filter { !late($0) && $0.dueDate! < tomorrow }.count,
-            "tomorrow": dated.filter { $0.dueDate! >= tomorrow && $0.dueDate! < dayAfter }.count,
-            "later": dated.filter { $0.dueDate! >= dayAfter }.count,
-            "undated": undated.count,
-        ]
-        if let next = dated.first(where: { !late($0) }), let due = next.dueDate {
-            card["title"] = next.title
-            card["dueUnixMs"] = Int(due.timeIntervalSince1970 * 1000)
-            card["allDay"] = !next.hasTime
-        }
+        let lateTag = lateCount > 0 ? " · \(lateCount) LATE" : ""
         let pageTag = totalPages > 1 ? " · \(listPageIndex + 1)/\(totalPages)" : ""
+        let hintPrefix = notice.map { "\($0) · " } ?? ""
         return ([
-            "title": "REMINDERS · \(open.count) OPEN\(pageTag)",
+            "title": "REMINDERS · \(open.count) OPEN\(lateTag)\(pageTag)",
             "items": itemRows,
-            "hint": "tap: actions · " + CapabilityMenu.backHint,
+            "hint": "\(hintPrefix)tap: inspect/act · " + CapabilityMenu.backHint,
             "selectable": true,
-            "reminderCard": card,
         ], ids)
     }
 
@@ -1276,6 +1357,33 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
         case let s where s.hasPrefix("item:"):
             let id = String(s.dropFirst("item:".count))
             showItemActions(id: id, requestId: requestId)
+        case let s where s.hasPrefix("detail:"):
+            let id = String(s.dropFirst("detail:".count))
+            showItemDetail(id: id, requestId: requestId)
+        case let s where s.hasPrefix("fast_complete:"):
+            let id = String(s.dropFirst("fast_complete:".count))
+            performFastComplete(id: id, requestId: requestId)
+        case let s where s.hasPrefix("fast_snooze15:"):
+            let id = String(s.dropFirst("fast_snooze15:".count))
+            performFastSnooze(id: id, minutes: 15, requestId: requestId)
+        case let s where s.hasPrefix("fast_snooze60:"):
+            let id = String(s.dropFirst("fast_snooze60:".count))
+            performFastSnooze(id: id, minutes: 60, requestId: requestId)
+        case let s where s.hasPrefix("fast_tomorrow9:"):
+            let id = String(s.dropFirst("fast_tomorrow9:".count))
+            let cal = Calendar.current
+            let tomorrow = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: Date()))!
+            let nineAM = cal.date(bySettingHour: ReminderTime.defaultHour, minute: 0, second: 0, of: tomorrow)!
+            performFastReschedule(id: id, due: nineAM, notice: "Moved to 9 AM", requestId: requestId)
+        case let s where s.hasPrefix("ask_delete:"):
+            let id = String(s.dropFirst("ask_delete:".count))
+            showDeleteConfirm(id: id, requestId: requestId)
+        case let s where s.hasPrefix("cancel_delete:"):
+            let id = String(s.dropFirst("cancel_delete:".count))
+            showItemActions(id: id, requestId: requestId)
+        case let s where s.hasPrefix("exec_delete:"):
+            let id = String(s.dropFirst("exec_delete:".count))
+            performFastDelete(id: id, requestId: requestId)
         case let s where s.hasPrefix("complete:"):
             let id = String(s.dropFirst("complete:".count))
             complete(identifier: id)
@@ -1300,37 +1408,201 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
     }
 
     func handleBack(requestId: String?) {
-        glassPage = .list
-        Task { @MainActor in
-            let page = await self.listPage(resetPage: false)
-            self.menu?.sendList(page.list, requestId: requestId)
+        switch glassPage {
+        case .itemDetail(let id), .confirmDelete(let id):
+            showItemActions(id: id, requestId: requestId)
+        default:
+            glassPage = .list
+            Task { @MainActor in
+                let page = await self.listPage(resetPage: false)
+                self.menu?.sendList(page.list, requestId: requestId)
+            }
         }
     }
 
     private func showItemActions(id: String, requestId: String?) {
         guard let r = store.record(withIdentifier: id), !r.isCompleted else {
-            tell("That reminder is already done or no longer exists.")
-            handleBack(requestId: requestId)
+            transientListNotice = "Already done"
+            glassPage = .list
+            Task { @MainActor in
+                let page = await self.listPage(resetPage: false)
+                self.menu?.sendList(page.list, requestId: requestId)
+            }
             return
         }
         glassPage = .itemActions(id)
-        let rows: [(String, String)] = [
-            ("✓ Mark complete", "complete:\(id)"),
-            ("Snooze · +15 min", "snooze15:\(id)"),
-            ("Snooze · +1 hour", "snooze60:\(id)"),
-            ("Tomorrow · 9:00 AM", "tomorrow9:\(id)"),
+        let titleText = r.title.isEmpty ? "Reminder" : r.title
+        let dueSummary = "Due: \(Self.configDueSummary(r)) · \(r.listTitle)" + (r.isRecurring ? " · Repeats" : "")
+        var rows: [(String, String)] = [
+            ("● \(titleText)", "detail:\(id)"),
+            (dueSummary, "detail:\(id)"),
+        ]
+        if let rawNotes = r.notes?.split(whereSeparator: { $0.isWhitespace }).joined(separator: " "), !rawNotes.isEmpty {
+            rows.append(("Note: \(rawNotes)", "detail:\(id)"))
+        }
+        rows += [
+            ("✓ Mark complete", "fast_complete:\(id)"),
+            ("Snooze · +15 min", "fast_snooze15:\(id)"),
+            ("Delete reminder", "ask_delete:\(id)"),
+            ("Snooze · +1 hour", "fast_snooze60:\(id)"),
+            ("Tomorrow · 9:00 AM", "fast_tomorrow9:\(id)"),
             ("Reschedule by voice", "voice_resched:\(id)"),
-            ("Delete reminder", "delete:\(id)"),
         ]
         pageRowActions = rows.map(\.1)
-        let shortTitle = String(r.title.prefix(20))
         menu?.sendList([
             "title": "REMINDERS · ACTIONS",
             "items": rows.map(\.0),
-            "hint": "\(shortTitle) · tap: choose · left x2: back",
+            "hint": "tap: choose · left x2: back",
             "selectable": true,
             "planningNavigation": ["canGoBack": true, "selectedIndex": 0],
         ], requestId: requestId)
+    }
+
+    private func showItemDetail(id: String, requestId: String?) {
+        guard let r = store.record(withIdentifier: id), !r.isCompleted else {
+            handleBack(requestId: requestId)
+            return
+        }
+        glassPage = .itemDetail(id)
+        pageRowActions = []
+        let titleText = r.title.isEmpty ? "Reminder" : r.title
+        var lines: [String] = [
+            titleText,
+            "Due: \(Self.configDueSummary(r))",
+            "List: \(r.listTitle)" + (r.isRecurring ? " · Repeats" : ""),
+        ]
+        if let notes = r.notes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+            lines += ["", notes]
+        }
+        let body = lines.joined(separator: "\n")
+        menu?.sendList([
+            "title": "REMINDERS · DETAIL",
+            "items": ReaderText.rows(body),
+            "body": body,
+            "hint": CapabilityMenu.backHint,
+            "selectable": false,
+            "planningNavigation": ["canGoBack": true, "selectedIndex": 0],
+        ], requestId: requestId)
+    }
+
+    private func showDeleteConfirm(id: String, requestId: String?) {
+        guard let r = store.record(withIdentifier: id), !r.isCompleted else {
+            glassPage = .list
+            Task { @MainActor in
+                let page = await self.listPage(resetPage: false)
+                self.menu?.sendList(page.list, requestId: requestId)
+            }
+            return
+        }
+        glassPage = .confirmDelete(id)
+        let shortTitle = Self.fit(r.title.isEmpty ? "Reminder" : r.title, units: 42)
+        let rows: [(String, String)] = [
+            ("Delete “\(shortTitle)”", "exec_delete:\(id)"),
+            ("Cancel", "cancel_delete:\(id)"),
+        ]
+        pageRowActions = rows.map(\.1)
+        menu?.sendList([
+            "title": "REMINDERS · DELETE?",
+            "items": rows.map(\.0),
+            "hint": "tap: confirm · " + CapabilityMenu.backHint,
+            "selectable": true,
+            "planningNavigation": ["canGoBack": true, "selectedIndex": 0],
+        ], requestId: requestId)
+    }
+
+    private func performFastComplete(id: String, requestId: String?) {
+        guard let target = store.record(withIdentifier: id), !target.isCompleted else {
+            glassPage = .list
+            Task { @MainActor in await self.refreshOpenListIfShowing(requestId: requestId) }
+            return
+        }
+        let title = target.title.isEmpty ? "Reminder" : target.title
+        do {
+            _ = try store.completeRecord(id: id)
+            dues.removeAll { $0.reminderId == id }
+            saveDues()
+            if lastDueReminderId == id { lastDueReminderId = nil }
+            transientListNotice = "Completed"
+            glassPage = .list
+            finish("Completed Reminder: \(title).")
+            Task { @MainActor in
+                let page = await self.listPage(resetPage: false)
+                self.menu?.sendList(page.list, requestId: requestId)
+                await self.reloadPanel()
+            }
+        } catch {
+            Log.add("fast reminder complete failed: \(error)")
+            tell("Reminders did not complete the reminder.")
+        }
+    }
+
+    private func performFastSnooze(id: String, minutes: Int, requestId: String?) {
+        guard let target = store.record(withIdentifier: id), !target.isCompleted else {
+            glassPage = .list
+            Task { @MainActor in await self.refreshOpenListIfShowing(requestId: requestId) }
+            return
+        }
+        let clamped = max(1, min(minutes, 7 * 24 * 60))
+        let base = max(Date(), target.dueDate ?? Date())
+        let next = base.addingTimeInterval(Double(clamped) * 60)
+        performFastReschedule(id: id, due: next, notice: "Snoozed +\(clamped)m", requestId: requestId)
+    }
+
+    private func performFastReschedule(id: String, due rawDue: Date?, notice: String, requestId: String?) {
+        guard let target = store.record(withIdentifier: id), !target.isCompleted else {
+            glassPage = .list
+            Task { @MainActor in await self.refreshOpenListIfShowing(requestId: requestId) }
+            return
+        }
+        let title = target.title.isEmpty ? "Reminder" : target.title
+        let due = rawDue.map { Date(timeIntervalSince1970: ($0.timeIntervalSince1970 / 60).rounded(.down) * 60) }
+        let dueMs = due.map { Int($0.timeIntervalSince1970 * 1000) }
+        let comps = due.map {
+            Calendar.current.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute], from: $0)
+        }
+        do {
+            _ = try store.updateRecord(id: id, title: nil, due: .some(comps))
+            dues.removeAll { $0.reminderId == id }
+            if let dueMs {
+                arm(DueItem(id: UUID().uuidString.lowercased(), reminderId: id,
+                            title: title, dueMs: dueMs, alerted: false))
+            } else {
+                saveDues()
+            }
+            if lastDueReminderId == id { lastDueReminderId = nil }
+            transientListNotice = notice
+            glassPage = .list
+            finish("\(notice): \(title).")
+            Task { @MainActor in
+                let page = await self.listPage(resetPage: false)
+                self.menu?.sendList(page.list, requestId: requestId)
+                await self.reloadPanel()
+            }
+        } catch {
+            Log.add("fast reminder reschedule failed: \(error)")
+            tell("Reminders did not update the reminder.")
+        }
+    }
+
+    private func performFastDelete(id: String, requestId: String?) {
+        let title = store.record(withIdentifier: id)?.title ?? "Reminder"
+        do {
+            try store.deleteRecord(id: id)
+            dues.removeAll { $0.reminderId == id }
+            saveDues()
+            if lastDueReminderId == id { lastDueReminderId = nil }
+            transientListNotice = "Deleted"
+            glassPage = .list
+            finish("Deleted Reminder: \(title).")
+            Task { @MainActor in
+                let page = await self.listPage(resetPage: false)
+                self.menu?.sendList(page.list, requestId: requestId)
+                await self.reloadPanel()
+            }
+        } catch {
+            Log.add("fast reminder delete failed: \(error)")
+            tell("Reminders did not delete the reminder.")
+        }
     }
 
     private func presentDueActionMenu(for r: ReminderRecord) {
@@ -1455,6 +1727,7 @@ extension Reminders {
         var due: Date
         let origin: String
         var allDay: Bool = false
+        var notes: String? = nil
     }
 
     struct BatchResult {
@@ -1519,7 +1792,13 @@ extension Reminders {
                         ? Calendar.current.dateComponents([.calendar, .year, .month, .day], from: due)
                         : Calendar.current.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute], from: due)
                     do {
-                        let saved = try self.store.createRecord(title: m.title, due: comps, listTitle: nil, notes: nil)
+                        let cleanedNotes = m.notes?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let saved = try self.store.createRecord(
+                            title: m.title,
+                            due: comps,
+                            listTitle: nil,
+                            notes: (cleanedNotes?.isEmpty == false) ? cleanedNotes : nil
+                        )
                         let back = self.store.record(withIdentifier: saved.id)
                         let landed = m.allDay
                             ? back?.dueComponents.map { $0.year == comps.year && $0.month == comps.month && $0.day == comps.day && !back!.hasTime } ?? false

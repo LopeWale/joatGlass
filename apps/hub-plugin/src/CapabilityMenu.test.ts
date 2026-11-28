@@ -2666,4 +2666,93 @@ describe('Phone-first capmenu routing & opt-in prepareMacHandoffPage / openOnMac
     });
     expect(r.menu.isOpen()).toBe(true);
   });
+
+  it('QUICKNOTES · REMINDERS renders as a selectable native firmware checklist, adopts voice requests, and 2x-tap sends quicknotes-back', async () => {
+    const r = rig();
+    const voiceReqId = 'voice-qn-rem-pick';
+    expect(await r.menu.presentList(
+      'QUICKNOTES · REMINDERS',
+      ['[ ] Sun 10:00 AM · Go to clinic', '[ ] Mon 2:00 PM · Call supplier', 'Add all (2)', 'Cancel'],
+      voiceReqId,
+      true,
+      'tap: select · 2x tap: cancel',
+    )).toBe(true);
+    expect(r.listOptions[r.listOptions.length - 1]).toMatchObject({
+      title: 'QUICKNOTES · REMINDERS',
+      nativeFirmwareList: true,
+      selectable: true,
+    });
+    expect(r.listOptions[r.listOptions.length - 1]).not.toHaveProperty('nativeTextPage');
+
+    // Tap row 0 to toggle selection -> reaches brain as capdata selectedIndex 0
+    r.menu.handleList({
+      eventType: OsEventTypeList.CLICK_EVENT,
+      currentSelectItemIndex: 0,
+    } as never);
+    expect(r.sent[r.sent.length - 1]).toMatchObject({
+      kind: 'input',
+      event: {
+        containerName: 'capdata',
+        selectedName: 'QUICKNOTES',
+        selectedIndex: 0,
+        requestId: voiceReqId,
+      },
+    });
+
+    // Brain repaints updated checklist with row 0 = '✓ Add 1 selected'
+    expect(await r.menu.presentList(
+      'QUICKNOTES · REMINDERS',
+      ['✓ Add 1 selected', '[✓] Sun 10:00 AM · Go to clinic', '[ ] Mon 2:00 PM · Call supplier', 'Add all (2)', 'Cancel'],
+      voiceReqId,
+      true,
+      'tap: choose · 2x tap: cancel',
+    )).toBe(true);
+
+    // 2x-tap cancels via quicknotes-back instead of stranding or dropping to an unrelated surface
+    const beforeBack = r.sent.length;
+    await r.menu.toggle();
+    expect(r.sent.slice(beforeBack)).toContainEqual({
+      kind: 'input',
+      event: {
+        containerName: 'capability-lifecycle',
+        selectedName: 'quicknotes-back',
+        requestId: voiceReqId,
+      },
+    });
+  });
+
+  it('REMINDERS · DETAIL renders as a native text page and 2x-tap with planningNavigation sends planning-back', async () => {
+    const r = rig();
+    await r.menu.openFromContextualMenu(CAPABILITIES.indexOf('Reminders'));
+    const reqId = latestRequestId(r.sent);
+    expect(await r.menu.presentList(
+      'REMINDERS · DETAIL',
+      ['Go to Westside Clinic\nDue: Sun Nov 29, 10:00 AM · Work\n\nBring insurance card and lab order'],
+      reqId,
+      false,
+      '2x tap: back',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { canGoBack: true, selectedIndex: 0 },
+    )).toBe(true);
+    expect(r.listOptions[r.listOptions.length - 1]).toMatchObject({
+      title: 'REMINDERS · DETAIL',
+      nativeTextPage: true,
+    });
+
+    const beforeBack = r.sent.length;
+    await r.menu.toggle();
+    expect(r.sent.slice(beforeBack)).toContainEqual({
+      kind: 'input',
+      event: {
+        containerName: 'capability-lifecycle',
+        selectedName: 'planning-back',
+        requestId: reqId,
+      },
+    });
+  });
 });

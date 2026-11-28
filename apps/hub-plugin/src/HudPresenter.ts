@@ -3775,7 +3775,7 @@ export class HudPresenter {
         ready ? this.showConfirmation(prompt, id, diagnosticKind, isCurrent, purpose) : false
       ));
     }
-    if (this.nativeTerminal.isActive() || this.pageOwner === 'terminal-list-native') {
+    if (this.nativeTerminal.isActive() || (!this.visual && this.pageOwner === 'terminal-list-native')) {
       return this.prepareNativeTerminalHandoff().then((ready) => (
         ready ? this.showConfirmation(prompt, id, diagnosticKind, isCurrent, purpose) : false
       ));
