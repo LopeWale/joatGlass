@@ -2541,4 +2541,129 @@ describe('Phone-first capmenu routing & opt-in prepareMacHandoffPage / openOnMac
     expect(await prepared.menu.presentList('MESSAGES', ['Sam · Ready'], msgReqId, true)).toBe(true);
     expect(prepared.lists[1]).toEqual(['Sam · Ready']);
   });
+
+  it('QUICKNOTES · ACTIONS 2x-tap sends quicknotes-back to reopen QUICKNOTES · NOTE and preserves 2x-tap back to QUICKNOTES list', async () => {
+    const r = rig();
+    await r.menu.openQuickNotes();
+    const reqId = latestRequestId(r.sent);
+    expect(await r.menu.presentList(
+      'QUICKNOTES',
+      ['+ Create new note', '[2m] ● Grocery List'],
+      reqId,
+      true,
+      'tap: open · 2x tap: back',
+    )).toBe(true);
+
+    // Select saved note row 1 -> opens QUICKNOTES · NOTE
+    r.menu.handleList({
+      eventType: OsEventTypeList.CLICK_EVENT,
+      currentSelectItemIndex: 1,
+    } as never);
+    expect(await r.menu.presentList(
+      'QUICKNOTES · NOTE',
+      ['Grocery List\n\nMilk and eggs'],
+      reqId,
+      true,
+      'tap: actions · 2x tap: back',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { id: 'note-trace-1', index: 0, count: 1 },
+    )).toBe(true);
+
+    // Tap inside QUICKNOTES · NOTE -> opens QUICKNOTES · ACTIONS
+    r.menu.handleClick();
+    expect(await r.menu.presentList(
+      'QUICKNOTES · ACTIONS',
+      ['Add to note', 'Create reminders', 'Back to note'],
+      reqId,
+      true,
+      'tap: choose · 2x tap: back',
+    )).toBe(true);
+
+    // First 2x-tap on QUICKNOTES · ACTIONS sends quicknotes-back, brain returns QUICKNOTES · NOTE
+    const sentBeforeBack = r.sent.length;
+    await r.menu.toggle();
+    expect(r.sent.slice(sentBeforeBack)).toContainEqual({
+      kind: 'input',
+      event: {
+        containerName: 'capability-lifecycle',
+        selectedName: 'quicknotes-back',
+        requestId: reqId,
+      },
+    });
+    expect(await r.menu.presentList(
+      'QUICKNOTES · NOTE',
+      ['Grocery List\n\nMilk and eggs'],
+      reqId,
+      true,
+      'tap: actions · 2x tap: back',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { id: 'note-trace-1', index: 0, count: 1 },
+    )).toBe(true);
+
+    // Second 2x-tap on QUICKNOTES · NOTE returns to QUICKNOTES list (not Home!)
+    const sentBeforeListReturn = r.sent.length;
+    await r.menu.toggle();
+    expect(r.menu.isOpen()).toBe(true);
+    expect(r.listOptions[r.listOptions.length - 1]?.title).toBe('QUICKNOTES');
+    expect(r.sent.slice(sentBeforeListReturn)).toContainEqual({
+      kind: 'input',
+      event: {
+        containerName: 'capability-lifecycle',
+        selectedName: 'quicknotes-list',
+        requestId: reqId,
+      },
+    });
+  });
+
+  it('REMINDERS · ACTIONS honors planningNavigation so 2x-tap sends planning-back instead of closing to Home', async () => {
+    const r = rig();
+    await r.menu.openFromContextualMenu(CAPABILITIES.indexOf('Reminders'));
+    const reqId = latestRequestId(r.sent);
+    expect(await r.menu.presentList(
+      'REMINDERS · 2 OPEN',
+      ['+ New reminder', '[Late] Pay rent', '[3:00 PM] Call dentist'],
+      reqId,
+      true,
+      'tap: actions · 2x tap: back',
+    )).toBe(true);
+
+    r.menu.handleList({
+      eventType: OsEventTypeList.CLICK_EVENT,
+      currentSelectItemIndex: 1,
+    } as never);
+    expect(await r.menu.presentList(
+      'REMINDERS · ACTIONS',
+      ['✓ Mark complete', 'Snooze · +15 min', 'Snooze · +1 hour', 'Tomorrow · 9:00 AM', 'Delete reminder'],
+      reqId,
+      true,
+      'tap: choose · 2x tap: back',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { canGoBack: true, selectedIndex: 0 },
+    )).toBe(true);
+
+    const sentBeforeBack = r.sent.length;
+    await r.menu.toggle();
+    expect(r.sent.slice(sentBeforeBack)).toContainEqual({
+      kind: 'input',
+      event: {
+        containerName: 'capability-lifecycle',
+        selectedName: 'planning-back',
+        requestId: reqId,
+      },
+    });
+    expect(r.menu.isOpen()).toBe(true);
+  });
 });

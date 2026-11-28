@@ -84,10 +84,11 @@ const LIVE_NOTE_TITLE = QUICKNOTES_NOTE_TITLE;
 /** The rows 2x tap leaves through to the open note: the finish question and
  * the discard confirmation. 2x tap on them returns to the note. */
 const NOTE_QUESTION_TITLES = new Set(['QUICKNOTES · DISCARD?', 'QUICKNOTES · FINISH']);
-/** Pages of an open note the phone brain draws (Even's Conversate): the AI
- * cues & prep list, one cue, the prep notes. 2x tap asks the brain, which
- * goes back to the list or the note: the note is still open. */
-const NOTE_VIEW_TITLES = new Set(['QUICKNOTES · AI CUES', 'QUICKNOTES · CUE', 'QUICKNOTES · PREP']);
+/** Pages of an open or saved note the phone brain draws (Even's Conversate +
+ * saved-note action sheet): the AI cues & prep list, one cue, the prep notes,
+ * and `QUICKNOTES · ACTIONS`. 2x tap asks the brain (`quicknotes-back`), which
+ * returns to the note reader, cues list, or live note. */
+const NOTE_VIEW_TITLES = new Set(['QUICKNOTES · AI CUES', 'QUICKNOTES · CUE', 'QUICKNOTES · PREP', 'QUICKNOTES · ACTIONS']);
 
 /** The QuickNotes reader pages: a note the Mac pages, shown as a text page. */
 function isQuickNotesReaderTitle(title: string): boolean {
@@ -856,7 +857,8 @@ export class CapabilityMenu {
       this.reviewVisit.activeId = readerPage.id;
     }
 
-    const planningOwner = title?.trim().toUpperCase().startsWith('PLANNING')
+    const normalizedUpper = title?.trim().toUpperCase() ?? '';
+    const planningOwner = (normalizedUpper.startsWith('PLANNING') || normalizedUpper.startsWith('REMINDERS'))
       && planningNavigation && typeof planningNavigation.canGoBack === 'boolean'
       && Number.isInteger(planningNavigation.selectedIndex)
       && planningNavigation.selectedIndex >= 0 && planningNavigation.selectedIndex <= 41
@@ -1219,11 +1221,17 @@ export class CapabilityMenu {
       && this.pendingRequestId
     ) {
       if (this.dataSelectionPending) return;
-      // Recording controls are state changes, not read-only detail pages.
-      // The Mac must cancel discard and publish its current action mapping
-      // before a row can be selected again.
-      this.dataReturn = undefined;
-      this.dataGrandparent = undefined;
+      // Recording controls and saved-note actions are state changes, not
+      // read-only detail pages. For `QUICKNOTES · ACTIONS`, promote the
+      // stashed `QUICKNOTES` list (`dataGrandparent`) back into `dataReturn`
+      // so returning to `QUICKNOTES · NOTE` keeps its 2x-tap back to the list.
+      if (this.dataSurface?.title.trim().toUpperCase() === 'QUICKNOTES · ACTIONS') {
+        this.dataReturn = this.dataGrandparent;
+        this.dataGrandparent = undefined;
+      } else {
+        this.dataReturn = undefined;
+        this.dataGrandparent = undefined;
+      }
       this.dataRowsSelectable = false;
       this.dataSelectionPending = true;
       this.link.send({
@@ -2121,6 +2129,13 @@ export class CapabilityMenu {
     ) {
       this.dataReturn = undefined;
       this.dataGrandparent = undefined;
+      return undefined;
+    }
+    if (
+      this.pendingTitle === 'QUICKNOTES'
+      && current === 'QUICKNOTES · ACTIONS'
+      && isQuickNotesReaderTitle(next)
+    ) {
       return undefined;
     }
     if (current === next || next === this.pendingTitle) return undefined;

@@ -194,6 +194,7 @@ final class Brain {
         quickNotes.say = { [voice] text in voice.say(text) }
         quickNotes.macLink = macLink
         quickNotes.reminders = reminders
+        quickNotes.prompts = prompts
         commands.append(quickNotes)
         commands.append(PomodoroCommands(pomodoro: pomodoro, panels: panels))
         panels.register(search)
@@ -213,6 +214,8 @@ final class Brain {
         router.register(glassesTerminal)
         router.register(cards)
         panels.register(reminders)
+        reminders.menu = capabilities
+        reminders.prompts = prompts
         reminders.publishPanel = { [panels] in panels.publish("planner") }
         reminders.say = { [voice] text in voice.say(text) }
         commands.append(reminders)
@@ -888,9 +891,14 @@ final class Brain {
             }
             return "The wearer currently has the Mail inbox list open on the glasses."
         case "QUICKNOTES":
-            return quickNotes.active
-                ? "The wearer currently has an open QuickNote on the glasses."
-                : "The wearer currently has QuickNotes open on the glasses."
+            if quickNotes.active, let open = quickNotes.openVoiceNoteSnapshot {
+                let openTitle = open.title.isEmpty ? "Untitled" : open.title
+                return "The wearer currently has QuickNote '\(openTitle)' open on the glasses."
+            }
+            if let viewed = quickNotes.viewedNoteContext {
+                return "The wearer currently has the \(viewed.kind) '\(viewed.title)' open on the glasses."
+            }
+            return "The wearer currently has QuickNotes open on the glasses."
         case "AGENT TERMINAL":
             return "The wearer currently has Mac Agent Terminal open on the glasses."
         case "TASKS", "PLANNING", "CALENDAR":

@@ -144,6 +144,7 @@ struct HomeView: View {
 
     @State private var keySheetTarget: OnPhoneKeyKind?
     @State private var showingQuickAISheet = false
+    @State private var showRemindersInspector = false
 
     init(
         permissions: Permissions,
@@ -178,6 +179,13 @@ struct HomeView: View {
                         )
                     }
 
+                    if let reminders = JOATRuntime.shared.brain?.reminders {
+                        HomeRemindersCard(
+                            reminders: reminders,
+                            openReminders: { showRemindersInspector = true }
+                        )
+                    }
+
                     if !glassesOK {
                         pairingGuideCard
                     }
@@ -206,6 +214,11 @@ struct HomeView: View {
             }
             .navigationDestination(isPresented: $showDiagnostics) {
                 DiagnosticsView(embedded: true)
+            }
+            .navigationDestination(isPresented: $showRemindersInspector) {
+                if let reminders = JOATRuntime.shared.brain?.reminders {
+                    RemindersInspectorView(reminders: reminders)
+                }
             }
             .navigationDestination(isPresented: $showNavigation) {
                 if let navigation = JOATRuntime.shared.brain?.navigation {
@@ -539,6 +552,160 @@ private struct HomeNavigationVoiceToggleRow: View {
                 .font(.subheadline)
         }
         .padding(.vertical, 10)
+    }
+}
+
+struct HomeRemindersCard: View {
+    @ObservedObject var reminders: Reminders
+    let openReminders: () -> Void
+
+    var body: some View {
+        let open = reminders.openRecordsSnapshot
+        let now = Date()
+        let today = Calendar.current.startOfDay(for: now)
+        let overdueCount = open.filter { r in
+            guard let d = r.dueDate else { return false }
+            return r.hasTime ? d < now : d < today
+        }.count
+        let armedCount = reminders.armedDueCount
+
+        Button(action: openReminders) {
+            HStack(alignment: .center, spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill((overdueCount > 0 ? Color.orange : JoatTheme.accent).opacity(0.16))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: "checklist")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(overdueCount > 0 ? Color.orange : JoatTheme.accent)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("Reminders")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.primary)
+                        if overdueCount > 0 {
+                            JoatStatusPill(label: "\(overdueCount) overdue", color: .orange)
+                        } else if armedCount > 0 {
+                            JoatStatusPill(label: "\(armedCount) G2 alert\(armedCount == 1 ? "" : "s")", color: JoatTheme.accent)
+                        }
+                    }
+                    Text(open.isEmpty ? "No open reminders · tap to add or inspect" : "\(open.count) open reminder\(open.count == 1 ? "" : "s") synced with Even G2")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(15)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(JoatTheme.heroGradient)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(JoatTheme.heroBorder, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct RemindersInspectorView: View {
+    @ObservedObject var reminders: Reminders
+    @State private var newTitle = ""
+    @State private var includeDue = false
+    @State private var newDue = Date().addingTimeInterval(3600)
+    @State private var statusFeedback: String?
+
+    var body: some View {
+        List {
+            Section("Quick Add") {
+                TextField("Reminder title", text: $newTitle)
+                Toggle("Set due date & G2 alert", isOn: $includeDue)
+                if includeDue {
+                    DatePicker("Due", selection: $newDue, displayedComponents: [.date, .hourAndMinute])
+                }
+                Button {
+                    let t = newTitle
+                    let d = includeDue ? newDue : nil
+                    newTitle = ""
+                    Task {
+                        statusFeedback = await reminders.createFromPhone(title: t, due: d)
+                    }
+                } label: {
+                    Label("Add Reminder", systemImage: "plus.circle.fill")
+                }
+                .disabled(newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                if let statusFeedback {
+                    Text(statusFeedback)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("Open Reminders (\(reminders.openRecordsSnapshot.count))") {
+                if reminders.openRecordsSnapshot.isEmpty {
+                    Text("No open reminders.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(reminders.openRecordsSnapshot) { item in
+                        HStack(alignment: .center, spacing: 10) {
+                            Button {
+                                Task { await reminders.completeFromPhone(id: item.id) }
+                            } label: {
+                                Image(systemName: "circle")
+                                    .foregroundStyle(JoatTheme.accent)
+                            }
+                            .buttonStyle(.plain)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                    .font(.body)
+                                HStack(spacing: 6) {
+                                    Text(item.listTitle)
+                                    if let d = item.dueDate {
+                                        Text("·")
+                                        Text(item.hasTime ? Reminders.displayShort(d) : d.formatted(date: .abbreviated, time: .omitted))
+                                    } else {
+                                        Text("· No date")
+                                    }
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                Task { await reminders.deleteFromPhone(id: item.id) }
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                            Button {
+                                Task { await reminders.snoozeFromPhone(id: item.id, minutes: 15) }
+                            } label: {
+                                Label("+15m", systemImage: "clock.arrow.circlepath")
+                            }
+                            .tint(.orange)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Reminders")
+        .task {
+            await reminders.reloadPanel()
+        }
     }
 }
 

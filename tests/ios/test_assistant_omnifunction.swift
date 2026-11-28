@@ -594,15 +594,15 @@ private func testToolBeltSchemas(brain: Brain) {
         return
     }
     let tools = belt.tools
-    expectEqual(tools.count, 30, "PhoneToolBelt exposes all 30 tools (incl. glasses_command)")
+    expectEqual(tools.count, 32, "PhoneToolBelt exposes all 32 tools (incl. append_to_note, update_reminder, glasses_command)")
 
     let expectedNames: Set<String> = [
-        "calendar_agenda", "open_reminders", "create_reminder", "complete_reminder",
+        "calendar_agenda", "open_reminders", "create_reminder", "complete_reminder", "update_reminder",
         "get_recent_emails", "read_email_thread", "prepare_email",
         "get_recent_messages", "read_message_thread", "prepare_message",
         "contacts_lookup", "remember_relationship",
         "start_navigation", "stop_navigation", "find_nearby_places", "where_am_i", "list_saved_places",
-        "read_notes", "create_quicknote", "control_voice_note",
+        "read_notes", "create_quicknote", "append_to_note", "control_voice_note",
         "control_timer", "get_weather", "news_headlines", "read_news_article", "web_search",
         "open_surface", "terminal_status", "notifications_and_voice", "agent_terminal_action",
     ]

@@ -1644,6 +1644,571 @@ private func testNotificationAndMessageReadSyncAcrossGlassesThreadsMailAndMac() 
     expectEqual(markedSeenAccountAndUIDs.first?.1 ?? [], [4242], "Triggered Gmail IMAP \\Seen sync for UID 4242")
 }
 
+// ============================================================================
+// 7. QuickNotes Glasses Append, Resume, Undo/Discard Safety, TextNote Dictation & AI Tool
+// ============================================================================
+
+@MainActor
+private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
+    let server = LoopbackServer(port: 0)
+    let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test-qn-append")
+    let voice = Voice()
+    voice.spokenReplies = false
+    let link = RecordingLink()
+    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+
+    // Clean isolated QuickNotes state for deterministic assertions
+    for existing in brain.quickNotes.savedNotes {
+        brain.quickNotes.deleteNote(existing.id)
+    }
+    for existing in brain.quickNotes.textNotes {
+        brain.quickNotes.deleteNote(existing.id)
+    }
+
+    // 7a. Create & save an initial VoiceNote ("Sprint Retro")
+    _ = brain.quickNotes.handle("start a voice note called Sprint Retro")
+    expect(brain.quickNotes.active, "Started Sprint Retro voice note")
+    brain.quickNotes.heard("Initial sprint velocity notes.", audioEnd: Date())
+    _ = await brain.toolBelt!.execute(name: "control_voice_note", arguments: ["action": "stop"])
+    expect(!brain.quickNotes.active, "Saved Sprint Retro voice note")
+    guard let retroNote = brain.quickNotes.savedNotes.first(where: { $0.title == "Sprint Retro" }) else {
+        expect(false, "Expected saved Sprint Retro note")
+        return
+    }
+    expectEqual(retroNote.paragraphs, ["Initial sprint velocity notes."], "Saved initial paragraph")
+
+    // 7b. Open QUICKNOTES on glasses -> tap row 1 ("Sprint Retro") -> QUICKNOTES · NOTE -> tap -> QUICKNOTES · ACTIONS
+    link.clear()
+    brain.capabilities.open("QuickNotes", requestId: "req-qn-append", anchorMs: nil)
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "QUICKNOTES",
+                "selectedIndex": 1,
+                "requestId": "req-qn-append",
+                "traceId": "trace-qn-retro",
+            ],
+        ]
+    )
+    let readerFrame = link.sent.last { $0.string("title") == "QUICKNOTES · NOTE" }
+    expectEqual(readerFrame?.bool("selectable"), true, "Saved VoiceNote reader is selectable for actions")
+    expect((readerFrame?.string("hint") ?? "").contains("tap: actions"), "Saved VoiceNote hint advertises tap: actions")
+    let qnLensCtx = brain.activeGlassesContextSummary() ?? ""
+    expect(qnLensCtx.contains("Sprint Retro"), "activeGlassesContextSummary names viewed QuickNote (\(qnLensCtx))")
+
+    // Tap inside QUICKNOTES · NOTE -> opens QUICKNOTES · ACTIONS
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "QUICKNOTES",
+                "selectedIndex": 0,
+                "requestId": "req-qn-append",
+                "traceId": "trace-qn-tap-1",
+            ],
+        ]
+    )
+    let actionsFrame = link.sent.last { $0.string("title") == "QUICKNOTES · ACTIONS" }
+    let actionItems = actionsFrame?["items"] as? [String] ?? []
+    expect(actionItems.first == "Add to note", "QUICKNOTES · ACTIONS offers 'Add to note' first (got: \(actionItems))")
+
+    // 2x-tap (`quicknotes-back`) on QUICKNOTES · ACTIONS returns to QUICKNOTES · NOTE
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capability-lifecycle",
+                "selectedName": "quicknotes-back",
+                "requestId": "req-qn-append",
+            ],
+        ]
+    )
+    expect(link.sent.contains { $0.string("title") == "QUICKNOTES · NOTE" }, "quicknotes-back from QUICKNOTES · ACTIONS reopens QUICKNOTES · NOTE")
+
+    // Tap again -> QUICKNOTES · ACTIONS -> tap row 0 ("Add to note") -> reopens note in QUICKNOTES · NEW NOTE!
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "QUICKNOTES",
+                "selectedIndex": 0,
+                "requestId": "req-qn-append",
+                "traceId": "trace-qn-tap-2",
+            ],
+        ]
+    )
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "QUICKNOTES",
+                "selectedIndex": 0,
+                "requestId": "req-qn-append",
+                "traceId": "trace-qn-add",
+            ],
+        ]
+    )
+    expect(brain.quickNotes.active, "Selecting 'Add to note' reopened Sprint Retro for live capture")
+    let liveFrame = link.sent.last { $0.string("title") == "QUICKNOTES · NEW NOTE" }
+    let liveItemsJoined = (liveFrame?["items"] as? [String] ?? []).joined(separator: "\n")
+    expect(liveItemsJoined.contains("Initial sprint velocity notes."), "Reopened live note displays pre-existing paragraphs")
+
+    // 7c. Safety Review Focus #2: `undo()` on resumed note NEVER removes pre-existing paragraphs!
+    expectEqual(brain.quickNotes.undo(), "Nothing to undo.", "Undo immediately after resume refuses to erase saved paragraphs")
+    expect(brain.quickNotes.holdStart(), "Hold-to-talk starts on resumed note")
+    brain.quickNotes.heard("Temporary paragraph to undo.", audioEnd: Date())
+    expect(brain.quickNotes.holdEnd(), "Hold-to-talk ends")
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    // Settle or undo: undo removes only the newly added paragraph!
+    _ = brain.quickNotes.handle("resume voice note")
+    brain.quickNotes.heard("Second temporary paragraph.", audioEnd: Date())
+    _ = brain.quickNotes.handle("pause voice note")
+    expectEqual(brain.quickNotes.undo(), "Removed the last paragraph.", "Undo removes newly recorded session paragraph")
+    expectEqual(brain.quickNotes.undo(), "Removed the last paragraph.", "Second undo removes hold paragraph")
+    expectEqual(brain.quickNotes.undo(), "Nothing to undo.", "Third undo stops at pre-existing paragraphs")
+    expectEqual(brain.quickNotes.openVoiceNoteSnapshot?.paragraphs ?? [], ["Initial sprint velocity notes."], "Pre-existing paragraph untouched by undo")
+
+    // 7d. Safety Review Focus #1: `Discard` on a resumed note restores `resumedSnapshot` instead of deleting the note!
+    _ = brain.quickNotes.handle("resume voice note")
+    brain.quickNotes.heard("Throwaway session words.", audioEnd: Date())
+    _ = brain.quickNotes.handle("pause voice note")
+    let adoptedReqId = link.sent.last { $0.string("kind") == "hud.list" }?.string("requestId") ?? "req-qn-append"
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "capability-lifecycle", "selectedName": "quicknotes-finish", "requestId": adoptedReqId],
+        ]
+    )
+    // Row 1 on FINISH is "Discard"
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "QUICKNOTES",
+                "selectedIndex": 1,
+                "requestId": adoptedReqId,
+                "traceId": "trace-qn-discard",
+            ],
+        ]
+    )
+    expect(!brain.quickNotes.active, "Discard closed active append session")
+    let restoredRetro = brain.quickNotes.savedNotes.first { $0.id == retroNote.id }
+    expect(restoredRetro != nil, "Discarding an append session NEVER deletes the existing saved note")
+    expectEqual(restoredRetro?.paragraphs ?? [], ["Initial sprint velocity notes."], "Discarding restored exact pre-append paragraphs")
+
+    // 7e. Reopen Sprint Retro, append new speech, and Save -> preserves id and combines old + new paragraphs!
+    let resumeMsg = brain.quickNotes.resumeExistingVoiceNote(retroNote.id, hold: false)
+    expect(resumeMsg.contains("Sprint Retro"), "resumeExistingVoiceNote confirms note title (\(resumeMsg))")
+    brain.quickNotes.heard("Finalized Q4 release checklist.", audioEnd: Date())
+    _ = await brain.toolBelt!.execute(name: "control_voice_note", arguments: ["action": "stop"])
+    let updatedRetro = brain.quickNotes.savedNotes.first { $0.id == retroNote.id }
+    expectEqual(
+        updatedRetro?.paragraphs ?? [],
+        ["Initial sprint velocity notes.", "Finalized Q4 release checklist."],
+        "Saving resumed VoiceNote keeps original + newly appended paragraphs on same note ID"
+    )
+
+    // 7f. Appending to an Apple Pencil Notebook Page (`page == true`) updates `typed` AND `paragraphs` + marks `summaryStale`!
+    let pageId = brain.quickNotes.savePage(id: nil, typed: "Buy Oat Milk", inkChanged: false)
+    brain.quickNotes.debugSetInsights(pageId, summary: "Grocery items", keyPoints: ["Oat milk"], todos: [])
+    let pageAppendOut = brain.quickNotes.appendFromTool(text: "Pick up espresso beans", target: pageId)
+    expect(!pageAppendOut.output.hasPrefix("error:"), "appendFromTool succeeded on Notebook Page (\(pageAppendOut.output))")
+    let savedPage = brain.quickNotes.savedNotes.first { $0.id == pageId }
+    expect((savedPage?.typed ?? "").contains("Buy Oat Milk") && (savedPage?.typed ?? "").contains("Pick up espresso beans"),
+           "Notebook Page typed text carries original + appended text")
+    expectEqual(savedPage?.paragraphs ?? [], ["Buy Oat Milk", "Pick up espresso beans"],
+                "Notebook Page paragraphs carry original + appended lines")
+    expectEqual(savedPage?.summaryStale, true, "Appending to summarized Notebook Page marks summaryStale = true")
+
+    // 7g. Saved Quick Text Note (`QUICKNOTES · DETAIL`) -> tap on glasses -> `Prompts` dictation -> appends!
+    _ = brain.quickNotes.handle("take a note gate code 4829")
+    link.clear()
+    brain.capabilities.open("QuickNotes", requestId: "req-qn-text", anchorMs: nil)
+    // Newest item at row 1 is the just-created TextNote "gate code 4829"
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "QUICKNOTES",
+                "selectedIndex": 1,
+                "requestId": "req-qn-text",
+                "traceId": "trace-text-open",
+            ],
+        ]
+    )
+    let textDetail = link.sent.last { $0.string("title") == "QUICKNOTES · DETAIL" }
+    expectEqual(textDetail?.bool("selectable"), true, "Saved TextNote detail page is selectable to add text")
+    expect((textDetail?.string("hint") ?? "").contains("tap: add to note"), "TextNote detail hint advertises tap: add to note")
+
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "QUICKNOTES",
+                "selectedIndex": 0,
+                "requestId": "req-qn-text",
+                "traceId": "trace-text-tap",
+            ],
+        ]
+    )
+    let addPrompt = link.sent.last { $0.string("kind") == "prompt.present" }
+    expectEqual(addPrompt?.string("ownerKind"), "quicknotes", "TextNote append prompt uses ownerKind='quicknotes'")
+    expectEqual(addPrompt?.string("field"), "body", "TextNote append prompt uses multi-clause field='body'")
+    let addPromptId = addPrompt?.string("promptId") ?? ""
+    _ = brain.prompts.heard("back door code 9912", spokeUntil: Date())
+    brain.prompts.handle(
+        kind: "input",
+        message: ["kind": "input", "event": ["containerName": "prompt-commit", "selectedName": addPromptId]]
+    )
+    expectEqual(brain.quickNotes.textNotes.first?.text, "gate code 4829\nback door code 9912",
+                "Dictating via Prompts on glasses appends line onto existing TextNote")
+
+    // 7h. Deterministic voice command ("add to my last note ...") + AI tool `append_to_note`!
+    let voiceAppend = brain.quickNotes.handle("add to my last note garage code 1122")
+    expect(voiceAppend != nil, "Deterministic voice grammar matched 'add to my last note ...'")
+    expectEqual(brain.quickNotes.textNotes.first?.text, "gate code 4829\nback door code 9912\ngarage code 1122",
+                "Voice 'add to my last note ...' appended third line cleanly")
+
+    let toolSchemas = brain.toolBelt!.geminiDeclarations
+    expect(toolSchemas.contains { ($0["name"] as? String) == "append_to_note" }, "PhoneToolBelt exposes append_to_note tool")
+    let toolAppend = await brain.toolBelt!.execute(
+        name: "append_to_note",
+        arguments: ["target": "Sprint Retro", "text": "Confirmed Tuesday 10am sync."]
+    )
+    expect(toolAppend.output.contains("Sprint Retro"), "append_to_note tool targeted Sprint Retro (\(toolAppend.output))")
+    let finalRetro = brain.quickNotes.savedNotes.first { $0.id == retroNote.id }
+    expectEqual(
+        finalRetro?.paragraphs ?? [],
+        ["Initial sprint velocity notes.", "Finalized Q4 release checklist.", "Confirmed Tuesday 10am sync."],
+        "append_to_note appended third paragraph to Sprint Retro"
+    )
+}
+
+// ============================================================================
+// 8. Reminders Overhaul: ReminderTime, External Due Sync, + New Reminder,
+//    Actions/Snooze/Reschedule/Delete, Paging, Recurring & Undated, AI Tool
+// ============================================================================
+
+private final class TestInMemoryReminderBackend: ReminderBackend {
+    var authorized = true
+    var isDeniedOrRestricted = false
+    var lists: [String] = ["Reminders", "Groceries", "Work"]
+    var items: [ReminderRecord] = []
+
+    func requestAccess() async -> Bool { authorized }
+    func defaultListTitle() -> String { lists.first ?? "Reminders" }
+    func availableListTitles() -> [String] { lists }
+
+    func incompleteRecords() async -> [ReminderRecord] {
+        items.filter { !$0.isCompleted }.sorted { a, b in
+            switch (a.dueDate, b.dueDate) {
+            case let (x?, y?): return x < y
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return (a.creationDate ?? .distantPast) < (b.creationDate ?? .distantPast)
+            }
+        }
+    }
+
+    func record(withIdentifier id: String) -> ReminderRecord? {
+        items.first { $0.id == id }
+    }
+
+    func createRecord(title: String, due: DateComponents?, listTitle: String?, notes: String?) throws -> ReminderRecord {
+        let resolvedList = lists.first { $0.caseInsensitiveCompare(listTitle ?? "") == .orderedSame } ?? defaultListTitle()
+        let dueDate = due.flatMap { Calendar.current.date(from: $0) }
+        let rec = ReminderRecord(
+            id: "rem-" + UUID().uuidString.lowercased(),
+            title: title,
+            listTitle: resolvedList,
+            dueDate: dueDate,
+            dueComponents: due,
+            hasTime: due?.hour != nil,
+            isCompleted: false,
+            isRecurring: false,
+            notes: notes,
+            creationDate: Date()
+        )
+        items.append(rec)
+        return rec
+    }
+
+    func completeRecord(id: String) throws -> ReminderRecord? {
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return nil }
+        if items[i].isRecurring, let oldDue = items[i].dueDate {
+            // Simulate iOS EventKit advancing a daily recurring reminder by +1 day!
+            let nextDue = Calendar.current.date(byAdding: .day, value: 1, to: oldDue)!
+            let comps = Calendar.current.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute], from: nextDue)
+            items[i].dueDate = nextDue
+            items[i].dueComponents = comps
+        } else {
+            items[i].isCompleted = true
+        }
+        return items[i]
+    }
+
+    func updateRecord(id: String, title: String?, due: DateComponents??) throws -> ReminderRecord? {
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return nil }
+        if let title { items[i].title = title }
+        if let dueUpdate = due {
+            items[i].dueComponents = dueUpdate
+            items[i].dueDate = dueUpdate.flatMap { Calendar.current.date(from: $0) }
+            items[i].hasTime = dueUpdate?.hour != nil
+        }
+        return items[i]
+    }
+
+    func deleteRecord(id: String) throws {
+        items.removeAll { $0.id == id }
+    }
+}
+
+@MainActor
+private func acceptLatestConfirm(brain: Brain, link: RecordingLink) {
+    guard let req = link.sent.last(where: { $0.string("kind") == "confirm.request" }) else {
+        expect(false, "Expected pending confirm.request on wire")
+        return
+    }
+    brain.confirm.handle(kind: "confirm", message: [
+        "kind": "confirm",
+        "actionId": req.string("actionId") ?? "",
+        "challengeId": req.string("challengeId") ?? "",
+        "sessionId": req.string("sessionId") ?? "",
+        "payloadDigest": req.string("payloadDigest") ?? "",
+        "previewDigest": req.string("previewDigest") ?? "",
+        "accepted": true,
+    ])
+}
+
+@MainActor
+private func testRemindersOverhaulSyncSnoozePagingRecurringUndatedAndTools() async {
+    // 8a. Richer `ReminderTime` parsing (multi-day/week relative, named times of day, explicit no-date)
+    let cal = Calendar.current
+    let refMorning = cal.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 10, minute: 0))!
+    let inThreeDays = ReminderTime.parse("check fermentation in 3 days", now: refMorning, calendar: cal)
+    expectEqual(inThreeDays?.title, "Check fermentation", "Parsed title for 'in 3 days'")
+    expectEqual(cal.component(.day, from: inThreeDays?.due ?? .distantPast), 1, "Nov 28 + 3 days = Dec 1")
+    expectEqual(cal.component(.hour, from: inThreeDays?.due ?? .distantPast), 9, "Default 9:00 AM for day-only relative")
+
+    let inAWeek = ReminderTime.parse("renew passport in a week", now: refMorning, calendar: cal)
+    expectEqual(inAWeek?.title, "Renew passport", "Parsed title for 'in a week'")
+    expectEqual(cal.dateComponents([.day], from: cal.startOfDay(for: refMorning), to: cal.startOfDay(for: inAWeek?.due ?? .distantPast)).day, 7,
+                "'in a week' lands 7 days ahead")
+
+    let thisAfternoon = ReminderTime.parse("send invoice this afternoon", now: refMorning, calendar: cal)
+    expectEqual(thisAfternoon?.title, "Send invoice", "Parsed title for 'this afternoon'")
+    expectEqual(cal.component(.hour, from: thisAfternoon?.due ?? .distantPast), 15, "'this afternoon' resolves to 15:00")
+
+    let endOfDay = ReminderTime.parse("submit report end of day", now: refMorning, calendar: cal)
+    expectEqual(cal.component(.hour, from: endOfDay?.due ?? .distantPast), 17, "'end of day' resolves to 17:00")
+
+    expect(ReminderTime.isExplicitNoDate("no due date"), "Recognizes 'no due date'")
+    expect(ReminderTime.isExplicitNoDate("anytime"), "Recognizes 'anytime'")
+    expectEqual(ReminderTime.parseNoDateTitle("buy AA batteries with no due date"), "Buy AA batteries",
+                "Strips inline 'with no due date'")
+
+    // 8b. Wire `Brain` with `TestInMemoryReminderBackend`
+    let server = LoopbackServer(port: 0)
+    let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test-reminders-overhaul")
+    let voice = Voice()
+    voice.spokenReplies = false
+    let link = RecordingLink()
+    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    let backend = TestInMemoryReminderBackend()
+    brain.reminders.store.backend = backend
+    brain.reminders.pluginConnected()
+
+    // 8c. External Apple Reminders item due now syncs into `Reminders.dues` and fires `phase: "due"`!
+    let now = Date()
+    let nowMinute = Date(timeIntervalSince1970: (now.timeIntervalSince1970 / 60).rounded(.down) * 60)
+    let nowComps = cal.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute], from: nowMinute)
+    let extDueItem = try! backend.createRecord(title: "Take vitamins", due: nowComps, listTitle: "Reminders", notes: nil)
+    await brain.reminders.syncExternalDuesNow()
+    expect(brain.reminders.armedDueCount >= 1, "External timed EventKit reminder armed in JOAT due monitor")
+    brain.reminders.fireDueForTesting(reminderId: extDueItem.id)
+    let dueView = link.sent.last { $0.string("kind") == "productivity.view" }?.object("productivity")
+    expectEqual(dueView?.string("phase"), "due", "External reminder fired phase='due' card on glasses")
+    expectEqual(dueView?.string("title"), "Take vitamins", "Due card carries external reminder title")
+
+    // Tapping the due card (`reminder_due.complete`) opens `REMINDERS · DUE` with Complete + Snooze choices!
+    if let dueId = dueView?.string("reminderDueId"),
+       let attemptId = dueView?.string("reminderDueAttemptId"),
+       let gen = dueView?.int("reminderDueGeneration") {
+        // First acknowledge acceptance
+        brain.reminders.handle(kind: "reminder_due.ack", message: [
+            "kind": "reminder_due.ack",
+            "reminderDueId": dueId,
+            "reminderDueAttemptId": attemptId,
+            "generation": gen,
+            "outcome": "accepted",
+        ])
+        link.clear()
+        brain.reminders.handle(kind: "reminder_due.complete", message: [
+            "kind": "reminder_due.complete",
+            "reminderDueId": dueId,
+            "reminderDueAttemptId": attemptId,
+            "generation": gen,
+        ])
+        let dueMenu = link.sent.last { $0.string("title") == "REMINDERS · DUE" }
+        let dueItems = dueMenu?["items"] as? [String] ?? []
+        expect(dueItems.contains("✓ Mark complete") && dueItems.contains(where: { $0.contains("Snooze") }),
+               "Tapping due card opens REMINDERS · DUE with Complete & Snooze options (got: \(dueItems))")
+
+        // Tap row 1 ("Snooze · 15 minutes") -> confirms and pushes dueDate +15m!
+        let dueReqId = dueMenu?.string("requestId") ?? ""
+        brain.capabilities.handle(
+            kind: "input",
+            message: [
+                "kind": "input",
+                "event": [
+                    "containerName": "capdata",
+                    "selectedName": "REMINDERS",
+                    "selectedIndex": 1,
+                    "requestId": dueReqId,
+                    "traceId": "trace-due-snooze",
+                ],
+            ]
+        )
+        expect(brain.confirm.hasPending, "Snooze from due menu arms ConfirmGate")
+        acceptLatestConfirm(brain: brain, link: link)
+        let snoozed = backend.record(withIdentifier: extDueItem.id)
+        expect((snoozed?.dueDate?.timeIntervalSince(nowMinute) ?? 0) >= 14 * 60,
+               "Snoozing due reminder advanced dueDate by ~15 minutes")
+    }
+
+    // 8d. Recurring reminder completion succeeds cleanly instead of refusing!
+    var recurring = try! backend.createRecord(title: "Water plants", due: nowComps, listTitle: "Reminders", notes: nil)
+    if let idx = backend.items.firstIndex(where: { $0.id == recurring.id }) {
+        backend.items[idx].isRecurring = true
+        recurring = backend.items[idx]
+    }
+    brain.reminders.complete(identifier: recurring.id)
+    expect(brain.confirm.hasPending, "Recurring reminder completion arms ConfirmGate instead of refusing")
+    acceptLatestConfirm(brain: brain, link: link)
+    let advancedRecurring = backend.record(withIdentifier: recurring.id)
+    expect((advancedRecurring?.dueDate ?? .distantPast) > nowMinute,
+           "Completing recurring reminder verified occurrence advancement cleanly")
+
+    // 8e. Undated reminder creation + named list ("Groceries")!
+    _ = brain.reminders.handle("remind me to buy almond milk in my Groceries list with no due date")
+    expect(brain.confirm.hasPending, "Undated reminder in Groceries list armed ConfirmGate")
+    acceptLatestConfirm(brain: brain, link: link)
+    let groceryItem = backend.items.first { $0.title.lowercased().contains("almond milk") }
+    expectEqual(groceryItem?.listTitle, "Groceries", "Created reminder in targeted Groceries list")
+    expect(groceryItem?.dueDate == nil, "Undated reminder saved with nil dueDate")
+
+    // 8f. `+ New reminder` row, `REMINDERS · ACTIONS` (`planning-back`), and Paging (>14 items)!
+    for n in 1...16 {
+        let future = cal.date(byAdding: .hour, value: n + 2, to: nowMinute)!
+        let comps = cal.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute], from: future)
+        _ = try! backend.createRecord(title: "Paged Task \(n)", due: comps, listTitle: "Work", notes: nil)
+    }
+    link.clear()
+    brain.capabilities.open("Reminders", requestId: "req-rem-page", anchorMs: nil)
+    for _ in 0..<20 where !link.sent.contains(where: { ($0.string("title") ?? "").hasPrefix("REMINDERS") }) {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let page1 = link.sent.last { ($0.string("title") ?? "").hasPrefix("REMINDERS") }
+    let page1Items = page1?["items"] as? [String] ?? []
+    expectEqual(page1Items.first, "+ New reminder", "REMINDERS list starts with '+ New reminder' at row 0")
+    expect(page1Items.last == "▼ More reminders", "REMINDERS list with >14 items ends with '▼ More reminders' (got: \(page1Items.last ?? "nil"))")
+
+    // Tap '▼ More reminders' -> advances to page 2 with '▲ Previous reminders'!
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "REMINDERS",
+                "selectedIndex": page1Items.count - 1,
+                "requestId": "req-rem-page",
+                "traceId": "trace-rem-next",
+            ],
+        ]
+    )
+    for _ in 0..<20 where link.sent.isEmpty { try? await Task.sleep(nanoseconds: 15_000_000) }
+    let page2Items = link.sent.last?["items"] as? [String] ?? []
+    expect(page2Items.contains("▲ Previous reminders"), "Page 2 of REMINDERS offers '▲ Previous reminders' (\(page2Items))")
+
+    // Tap row 1 on REMINDERS -> opens `REMINDERS · ACTIONS` with `planningNavigation` -> `planning-back` returns to list!
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "REMINDERS",
+                "selectedIndex": 1,
+                "requestId": "req-rem-page",
+                "traceId": "trace-rem-item",
+            ],
+        ]
+    )
+    let remActions = link.sent.last { $0.string("title") == "REMINDERS · ACTIONS" }
+    expect(remActions != nil, "Tapping a reminder row opens REMINDERS · ACTIONS")
+    expectEqual((remActions?["planningNavigation"] as? [String: Any])?["canGoBack"] as? Bool, true,
+                "REMINDERS · ACTIONS sets planningNavigation.canGoBack = true")
+
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capability-lifecycle",
+                "selectedName": "planning-back",
+                "requestId": "req-rem-page",
+            ],
+        ]
+    )
+    for _ in 0..<20 where link.sent.isEmpty { try? await Task.sleep(nanoseconds: 15_000_000) }
+    expect((link.sent.last?.string("title") ?? "").hasPrefix("REMINDERS · "), "planning-back returns to REMINDERS list")
+
+    // 8g. AI tool `update_reminder` (`rename` & `delete`) + `ConfirmGate` verification!
+    let schemas = brain.toolBelt!.geminiDeclarations
+    expect(schemas.contains { ($0["name"] as? String) == "update_reminder" }, "PhoneToolBelt exposes update_reminder tool")
+    let renameOut = await brain.toolBelt!.execute(
+        name: "update_reminder",
+        arguments: ["action": "rename", "title": "Take vitamins", "new_title": "Take D3 + K2 vitamins"]
+    )
+    expect(renameOut.claimsLens && brain.confirm.hasPending, "update_reminder(rename) arms ConfirmGate (\(renameOut.output))")
+    acceptLatestConfirm(brain: brain, link: link)
+    expectEqual(backend.record(withIdentifier: extDueItem.id)?.title, "Take D3 + K2 vitamins",
+                "Confirmed update_reminder(rename) updated reminder title")
+
+    let deleteOut = await brain.toolBelt!.execute(
+        name: "update_reminder",
+        arguments: ["action": "delete", "title": "Take D3 + K2 vitamins"]
+    )
+    expect(deleteOut.claimsLens && brain.confirm.hasPending, "update_reminder(delete) arms ConfirmGate")
+    acceptLatestConfirm(brain: brain, link: link)
+    expect(backend.record(withIdentifier: extDueItem.id) == nil, "Confirmed update_reminder(delete) removed reminder")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -1653,6 +2218,8 @@ func runEntry() {
         await testNotesCloseOnlySummaryAllNoteTypesAndCuesOff()
         await testReplyListeningSettleEarlyTapRetryAndThinkingState()
         await testNotificationAndMessageReadSyncAcrossGlassesThreadsMailAndMac()
+        await testQuickNotesGlassesAppendResumeDiscardUndoAndTools()
+        await testRemindersOverhaulSyncSnoozePagingRecurringUndatedAndTools()
         print("PASS: all \(passedAssertions) phone-brain surfaces, notifications, and multi-clause prompt assertions succeeded.")
         sema.signal()
     }

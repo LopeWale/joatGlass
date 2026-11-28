@@ -323,7 +323,7 @@ final class PhoneToolBelt {
             // 3. create_reminder
             PhoneTool(
                 name: "create_reminder",
-                description: "Prepare a new reminder on the wearer's iPhone. Opens the touchpad confirmation card on the glasses (or asks when if due is omitted). Never claims the reminder is saved before the wearer taps confirm.",
+                description: "Prepare a new reminder on the wearer's iPhone (timed, undated, or in a named Reminders list). Opens the touchpad confirmation card on the glasses (or asks when if due is omitted and undated is false). Never claims the reminder is saved before the wearer taps confirm.",
                 parameters: [
                     "type": "object",
                     "properties": [
@@ -333,7 +333,15 @@ final class PhoneToolBelt {
                         ],
                         "due": [
                             "type": "string",
-                            "description": "When the reminder is due, e.g. 'tomorrow at 3pm', 'in 20 minutes', or 'YYYY-MM-DD HH:mm'. Omit if the wearer did not give a time.",
+                            "description": "When the reminder is due, e.g. 'tomorrow at 3pm', 'in 20 minutes', 'in 3 days', 'YYYY-MM-DD HH:mm', or 'none' for no due date. Omit if the wearer did not give a time.",
+                        ],
+                        "undated": [
+                            "type": "boolean",
+                            "description": "Set true when the wearer wants a reminder or list item without a due date.",
+                        ],
+                        "list": [
+                            "type": "string",
+                            "description": "Optional Apple Reminders list name (e.g. 'Groceries' or 'Work').",
                         ],
                     ],
                     "required": ["title"],
@@ -348,7 +356,7 @@ final class PhoneToolBelt {
             // 4. complete_reminder
             PhoneTool(
                 name: "complete_reminder",
-                description: "Mark an open reminder done by title. Arms the touchpad confirmation card on the glasses before completing.",
+                description: "Mark an open reminder done by title (including recurring reminders). Arms the touchpad confirmation card on the glasses before completing.",
                 parameters: [
                     "type": "object",
                     "properties": [
@@ -363,6 +371,44 @@ final class PhoneToolBelt {
                 run: { [weak belt] args in
                     guard let belt else { return PhoneToolOutcome("error: assistant unavailable") }
                     return await belt.runCompleteReminder(args)
+                }
+            ),
+
+            // 4b. update_reminder
+            PhoneTool(
+                name: "update_reminder",
+                description: "Snooze, reschedule, rename, or delete an existing open reminder on the wearer's iPhone. Arms the touchpad confirmation card on the glasses before modifying Reminders.",
+                parameters: [
+                    "type": "object",
+                    "properties": [
+                        "action": [
+                            "type": "string",
+                            "enum": ["snooze", "reschedule", "rename", "delete"],
+                            "description": "'snooze' (push forward by minutes or until due), 'reschedule' (move to a new due date/time or 'none'), 'rename', or 'delete'.",
+                        ],
+                        "title": [
+                            "type": "string",
+                            "description": "Title of the open reminder to modify (optional for 'snooze' when a due reminder alert just fired).",
+                        ],
+                        "due": [
+                            "type": "string",
+                            "description": "New due date/time for 'reschedule' or 'snooze' (e.g. 'tomorrow at 9am', 'in 1 hour', '2026-12-01 14:00', or 'none').",
+                        ],
+                        "minutes": [
+                            "type": "integer",
+                            "description": "Minutes to snooze when action is 'snooze' and due is omitted (default 15).",
+                        ],
+                        "new_title": [
+                            "type": "string",
+                            "description": "Replacement title when action is 'rename'.",
+                        ],
+                    ],
+                    "required": ["action"],
+                ],
+                dismissesConversationBeforeRun: true,
+                run: { [weak belt] args in
+                    guard let belt else { return PhoneToolOutcome("error: assistant unavailable") }
+                    return await belt.runUpdateReminder(args)
                 }
             ),
 
@@ -713,21 +759,46 @@ final class PhoneToolBelt {
                 }
             ),
 
+            // 19b. append_to_note
+            PhoneTool(
+                name: "append_to_note",
+                description: "Append verbatim text onto an existing QuickNote, Voice Note, or Apple Pencil Notebook Page on the iPhone without creating a separate note. Omit target (or pass 'this') when a note is open on the glasses, pass 'last' for the newest note, or pass the note's title or search words.",
+                parameters: [
+                    "type": "object",
+                    "properties": [
+                        "text": [
+                            "type": "string",
+                            "description": "Exact words to add onto the existing note, copied verbatim without paraphrasing.",
+                        ],
+                        "target": [
+                            "type": "string",
+                            "description": "Optional note selector: 'this' (currently open on glasses), 'last' (most recent note), or the note's title / search keywords.",
+                        ],
+                    ],
+                    "required": ["text"],
+                ],
+                dismissesConversationBeforeRun: false,
+                run: { [weak belt] args in
+                    guard let belt else { return PhoneToolOutcome("error: assistant unavailable") }
+                    return belt.runAppendToNote(args)
+                }
+            ),
+
             // 20. control_voice_note
             PhoneTool(
                 name: "control_voice_note",
-                description: "Start, pause, resume, stop/save, or summarize the last Voice Note recording on the iPhone and glasses.",
+                description: "Start a new Voice Note, continue/reopen an existing Voice Note, pause, resume, stop/save, or summarize the last Voice Note recording on the iPhone and glasses.",
                 parameters: [
                     "type": "object",
                     "properties": [
                         "action": [
                             "type": "string",
-                            "enum": ["start", "pause", "resume", "stop", "summarize_last"],
-                            "description": "Voice note action to run.",
+                            "enum": ["start", "continue", "pause", "resume", "stop", "summarize_last"],
+                            "description": "Voice note action to run ('continue' reopens an existing saved Voice Note to append more speech).",
                         ],
                         "title": [
                             "type": "string",
-                            "description": "Optional title when starting a new voice note.",
+                            "description": "Optional title when starting a new voice note or selecting which saved voice note to continue.",
                         ],
                     ],
                     "required": ["action"],
@@ -1264,7 +1335,7 @@ final class PhoneToolBelt {
             )
         }
 
-        let allOpen = await brain.reminders.store.incomplete()
+        let allOpen = await brain.reminders.store.incompleteRecords()
         guard !allOpen.isEmpty else {
             return PhoneToolOutcome("You have no open reminders.")
         }
@@ -1285,12 +1356,12 @@ final class PhoneToolBelt {
         var undatedLines: [String] = []
 
         for rem in allOpen {
-            let title = (rem.title ?? "Reminder").trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = rem.title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let due = rem.dueDate else {
-                undatedLines.append("  [Undated] \(title)")
+                undatedLines.append("  [Undated · \(rem.listTitle)] \(title)")
                 continue
             }
-            let timed = rem.dueDateComponents?.hour != nil
+            let timed = rem.hasTime
             let isOverdue = timed ? (due < now) : (due < today)
             if isOverdue {
                 if due >= lookbackStart {
@@ -1390,8 +1461,14 @@ final class PhoneToolBelt {
             return PhoneToolOutcome("error: title is required to create a reminder.")
         }
         let rawDue = Self.stringArg(args, "due")
+        let explicitUndated = (Self.boolArg(args, "undated") ?? false)
+            || rawDue.map(ReminderTime.isExplicitNoDate) == true
+        let listName = Self.stringArg(args, "list")
+        if explicitUndated {
+            return brain.reminders.prepareCreateFromTool(title: rawTitle, due: nil, undated: true, listName: listName)
+        }
         let parsed = Self.parseReminderDue(title: rawTitle, rawDue: rawDue)
-        return brain.reminders.prepareCreateFromTool(title: parsed.title, due: parsed.due)
+        return brain.reminders.prepareCreateFromTool(title: parsed.title, due: parsed.due, undated: false, listName: listName)
     }
 
     private func runCompleteReminder(_ args: [String: Any]) async -> PhoneToolOutcome {
@@ -1400,6 +1477,24 @@ final class PhoneToolBelt {
             return PhoneToolOutcome("error: title is required to complete a reminder.")
         }
         return await brain.reminders.completeFromTool(spokenTitle: title)
+    }
+
+    private func runUpdateReminder(_ args: [String: Any]) async -> PhoneToolOutcome {
+        guard let brain else { return PhoneToolOutcome("error: assistant unavailable") }
+        guard let action = Self.stringArg(args, "action") else {
+            return PhoneToolOutcome("error: action ('snooze', 'reschedule', 'rename', or 'delete') is required.")
+        }
+        let title = Self.stringArg(args, "title")
+        let due = Self.stringArg(args, "due")
+        let minutes = Self.intArg(args, "minutes")
+        let newTitle = Self.stringArg(args, "new_title")
+        return await brain.reminders.updateFromTool(
+            action: action,
+            spokenTitle: title,
+            rawDue: due,
+            minutes: minutes,
+            newTitle: newTitle
+        )
     }
 
     // MARK: - 5, 6, 7: Gmail
@@ -1924,6 +2019,15 @@ final class PhoneToolBelt {
             return PhoneToolOutcome("error: text is required to save a QuickNote.")
         }
         return brain.quickNotes.saveTextFromTool(text)
+    }
+
+    private func runAppendToNote(_ args: [String: Any]) -> PhoneToolOutcome {
+        guard let brain else { return PhoneToolOutcome("error: assistant unavailable") }
+        guard let text = Self.verbatimStringArg(args, "text") else {
+            return PhoneToolOutcome("error: text is required to append to a note.")
+        }
+        let target = Self.stringArg(args, "target") ?? Self.stringArg(args, "title") ?? Self.stringArg(args, "note")
+        return brain.quickNotes.appendFromTool(text: text, target: target)
     }
 
     private func runControlVoiceNote(_ args: [String: Any]) async -> PhoneToolOutcome {

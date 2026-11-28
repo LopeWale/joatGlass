@@ -51,6 +51,7 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
     private(set) var activeRequestId: String?
     var isMessagesConversationOnGlass: Bool { activeCapability == "MESSAGES" && !messagesShowingList }
     var isMailConversationOnGlass: Bool { activeCapability == "MAIL" && !mailShowingList }
+    var isRemindersOnGlass: Bool { planningActive }
 
     init(link: PluginLink, panels: PanelPublisher, reminders: Reminders, cards: Cards, quickNotes: QuickNotes) {
         self.link = link
@@ -69,6 +70,7 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
     private func retire() {
         if activeCapability == "MESSAGES" { messages?.leaveUI() }
         if activeCapability == "MAIL" { mail?.leaveUI() }
+        if planningActive { reminders.leaveUI() }
         if activeCapability == "AGENT TERMINAL" { glassesTerminal?.retireFromMenu() }
         activeCapability = nil
         activeRequestId = nil
@@ -131,7 +133,7 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
                 return
             }
             if planningActive {
-                if reminderIds.indices.contains(index), let id = reminderIds[index] { reminders.complete(identifier: id) }
+                reminders.selectPageRow(index: index, requestId: requestId)
             }
             else if activeCapability == "NOTIFICATIONS" { selectNotification(index, requestId: requestId) }
             else if activeCapability == "QUICKNOTES" {
@@ -194,6 +196,10 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
                 quickNotes.pageList(eventType: event.int("eventType"), selectedIndex: event.int("selectedIndex"))
             }
         case "capability-lifecycle":
+            if selected == "planning-back", planningActive, requestId == activeRequestId {
+                reminders.handleBack(requestId: requestId)
+                return
+            }
             if selected == "messages-list", activeCapability == "MESSAGES", requestId == activeRequestId {
                 messagesShowingList = true
                 messages?.returnedToList()
@@ -261,6 +267,7 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
         }
         if activeCapability == "MESSAGES" { messages?.leaveUI() }
         if activeCapability == "MAIL" { mail?.leaveUI() }
+        if planningActive, !Self.planningNames.contains(Self.canonical(name)) { reminders.leaveUI() }
         if activeCapability == "AGENT TERMINAL", Self.canonical(name) != "AGENT TERMINAL" {
             glassesTerminal?.retireFromMenu()
         }
@@ -271,7 +278,7 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
         switch name {
         case "Planning", "Calendar", "Tasks", "Reminders":
             Task { @MainActor in
-                let page = await self.reminders.listPage()
+                let page = await self.reminders.listPage(resetPage: true)
                 guard self.activeRequestId == requestId else { return }
                 self.reminderIds = page.ids
                 self.sendList(page.list, requestId: requestId)
@@ -351,7 +358,7 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
                 }
             }
             if self.reminders.store.authorized {
-                let openItems = await self.reminders.store.incomplete()
+                let openItems = await self.reminders.store.incompleteRecords()
                 self.cachedOpenRemindersCount = openItems.count
             }
             guard self.activeCapability == "ACTIVITY",
