@@ -302,26 +302,27 @@ describe('CapabilityMenu — the overview tab rail', () => {
     expect(await menu.presentPanelContent('search')).toBe(false);
   });
 
-  it('the pomodoro page leads with a whole-minute countdown row the tap mapping skips, rebuilt on the minute tick', async () => {
-    const { menu, rail, lists, sent, hud } = rig('pomodoro');
+  it('the pomodoro page puts actionable controls at row zero (while TimekeepingCard shows the live clock) and routes tap-and-hold mode switches', async () => {
+    const { menu, rail, lists, sent } = rig('pomodoro');
     rail.accept(pomodoroPush(4));
     await menu.openPanelTab('pomodoro');
     const page = lists[lists.length - 1]!;
-    expect(page.options).toMatchObject({ title: 'POMODORO', nativeFirmwareList: true });
-    expect(page.items[0]).toMatch(/min left$|^Ready/u);
-    expect(page.items.slice(1)).toEqual(['Pause', 'Skip to break', 'Reset']);
+    expect(page.options).toMatchObject({ title: 'POMODORO', nativeFirmwareList: true, railTab: 'pomodoro' });
+    expect(page.items).toEqual(['Pause', 'Skip to break', 'Reset']);
     sent.length = 0;
-    // The countdown row is inert; the Mac's rows keep their own indexes.
+    // Row zero is immediately actionable (1-tap Pause / Lap, no inert countdown row to scroll past).
     menu.handleList({ eventType: OsEventTypeList.CLICK_EVENT, currentSelectItemIndex: undefined } as never);
-    expect(sent.filter((m) => (m.event as { containerName?: string }).containerName === 'capdata')).toEqual([]);
-    menu.handleList({ eventType: OsEventTypeList.CLICK_EVENT, currentSelectItemIndex: 1 } as never);
     const tap = sent.find((m) => (m.event as { containerName?: string }).containerName === 'capdata');
     expect(tap?.event).toMatchObject({ selectedName: 'POMODORO', selectedIndex: 0, requestId: 'panel-pomodoro-4' });
-    // The presenter's minute tick asks the menu for a rebuilt page.
-    const before = lists.length;
-    (hud as unknown as { onNativePanelTick?: () => void }).onNativePanelTick?.();
-    await vi.waitFor(() => expect(lists.length).toBe(before + 1));
-    expect(lists[lists.length - 1]?.options).toMatchObject({ title: 'POMODORO', nativeFirmwareList: true });
+
+    // Tap-and-hold contextual menu switches between Pomodoro, Timer, and Stopwatch modes.
+    sent.length = 0;
+    expect(menu.sendTimekeepingMode('stopwatch')).toBe(true);
+    expect(sent[0]?.event).toMatchObject({
+      containerName: 'capability-lifecycle',
+      selectedName: 'timekeeping-mode-stopwatch',
+      requestId: 'panel-pomodoro-4',
+    });
   });
 
   it('a push that lands while the page paints is painted, not paired with old rows', async () => {

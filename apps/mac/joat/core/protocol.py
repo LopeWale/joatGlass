@@ -936,6 +936,7 @@ class HudList:
     # it out as one document the glasses scroll. Mirror: `body` in
     # apps/hub-plugin/src/types.ts.
     body: str | None = None
+    note_can_create_reminders: bool | None = None
 
     def to_wire(self) -> dict[str, Any]:
         # SDK caps: 20 items, 64 chars each. Truncate here rather than let the
@@ -947,6 +948,8 @@ class HudList:
         }
         if self.body is not None:
             message["body"] = utf16_slice(self.body, READER_BODY_MAX_UNITS)
+        if self.note_can_create_reminders is not None:
+            message["noteCanCreateReminders"] = bool(self.note_can_create_reminders)
         if self.planning_navigation is not None:
             can_go_back, selected_index = self.planning_navigation
             limit = 41 if self.planning_grid is not None else max(0, len(message["items"]) - 1)
@@ -1330,6 +1333,7 @@ class NavigationHudView:
     remaining_distance_m: float | None = None
     eta_minutes: float | None = None
     progress: float | None = None
+    speed_mps: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1566,6 +1570,9 @@ class HudPanelPomodoro:
     ends_at_unix_ms: int | None = None
     #: Focus blocks before the long break; the wearer sets it.
     blocks_per_set: int = 4
+    mode: Literal["pomodoro", "timer", "stopwatch"] | None = None
+    timer: dict[str, Any] | None = None
+    stopwatch: dict[str, Any] | None = None
 
     def to_wire(self) -> dict[str, Any]:
         if self.phase not in POMODORO_PHASES:
@@ -1588,6 +1595,14 @@ class HudPanelPomodoro:
             if self.ends_at_unix_ms < 0:
                 raise ProtocolError("pomodoro end instant is negative")
             wire["endsAtUnixMs"] = self.ends_at_unix_ms
+        if self.mode is not None:
+            if self.mode not in ("pomodoro", "timer", "stopwatch"):
+                raise ProtocolError("pomodoro mode is invalid")
+            wire["mode"] = self.mode
+        if self.timer is not None:
+            wire["timer"] = dict(self.timer)
+        if self.stopwatch is not None:
+            wire["stopwatch"] = dict(self.stopwatch)
         return wire
 
 
@@ -2118,6 +2133,7 @@ def _navigation_hud_to_wire(view: NavigationHudView) -> dict[str, Any]:
         ("remainingDistanceM", view.remaining_distance_m, 10_000_000.0),
         ("etaMinutes", view.eta_minutes, 1_000_000.0),
         ("progress", view.progress, 1.0),
+        ("speedMps", view.speed_mps, 1_000.0),
     ):
         if value is not None:
             message[wire_name] = _navigation_number(
@@ -2240,11 +2256,11 @@ def _trace_shape(
 # the 2026-10-08/09 link drops went unexplained: every hung header or column
 # write the glasses reported was dropped here as "containerId is invalid".
 # Plugin twin: TraceTileContainer in apps/hub-plugin/src/G2DiagnosticTrace.ts.
-TRACE_TILE_CONTAINERS = (4, 8, 9, 10, 16, 17, 18, 19)
+TRACE_TILE_CONTAINERS = (4, 8, 9, 10, 16, 17, 18, 19, 21, 22, 25)
 
 
 def _trace_tile_container(value: Any) -> int:
-    container_id = _trace_int(value, "containerId", minimum=4, maximum=19)
+    container_id = _trace_int(value, "containerId", minimum=4, maximum=25)
     if container_id not in TRACE_TILE_CONTAINERS:
         raise ProtocolError("g2 diagnostic containerId is invalid")
     return container_id

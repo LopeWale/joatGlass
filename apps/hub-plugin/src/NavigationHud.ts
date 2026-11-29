@@ -1,4 +1,4 @@
-import { pxTruncate } from '@evenrealities/pretext';
+import { getTextWidth, pxTruncate } from '@evenrealities/pretext';
 import { layoutLines } from './FirmwareText';
 
 export const NAVIGATION_VISUAL_STATES = [
@@ -62,6 +62,8 @@ export interface NavigationHudModel {
   remainingDistanceM?: number;
   etaMinutes?: number;
   progress?: number;
+  /** Live ground speed in m/s (from GPS fix or displacement fallback), rendered in mph. */
+  speedMps?: number;
   /** The route's own shape, so guidance can draw a map instead of leaving
    * half the lens black. Points are the Mac-authored polyline; `position`
    * is the wearer's latest fix. Absent until a route installs. */
@@ -133,14 +135,40 @@ export function isNavigationVisualState(value: string): value is NavigationVisua
   return (NAVIGATION_VISUAL_STATES as readonly string[]).includes(value);
 }
 
-/** Round for glanceability: 10 m nearby, 50 m farther away, then compact km. */
+const FEET_PER_METER = 3.280839895;
+const METERS_PER_MILE = 1609.344;
+const MPH_PER_MPS = 2.23693629;
+
+/** Round for glanceability in US units: 10 ft very close, 50 ft under ~1000 ft, then mi. */
 export function formatNavigationDistance(distanceM: number): string {
   const meters = Math.max(0, distanceM);
-  if (meters < 5) return 'now';
-  if (meters < 100) return `${Math.round(meters / 10) * 10} m`;
-  if (meters < 975) return `${Math.round(meters / 50) * 50} m`;
-  if (meters < 10_000) return `${(meters / 1_000).toFixed(1)} km`;
-  return `${Math.round(meters / 1_000)} km`;
+  const feet = meters * FEET_PER_METER;
+  if (feet < 20) return 'now';
+  if (feet < 200) return `${Math.round(feet / 10) * 10} ft`;
+  if (feet < 975) return `${Math.round(feet / 50) * 50} ft`;
+  const miles = meters / METERS_PER_MILE;
+  if (miles < 10) return `${miles.toFixed(1)} mi`;
+  return `${Math.round(miles)} mi`;
+}
+
+/** Format ground speed (m/s) in whole mph, clamping sub-walking jitter (< 0.35 m/s) to 0 mph. */
+export function formatNavigationSpeedMph(speedMps: number | undefined): string {
+  if (speedMps === undefined || !Number.isFinite(speedMps) || speedMps < 0.35) return '0 mph';
+  return `${Math.max(0, Math.round(speedMps * MPH_PER_MPS))} mph`;
+}
+
+/** Format arrival clock time (e.g. "8:27 PM") from remaining trip minutes. */
+export function formatNavigationArrivalClock(
+  etaMinutes: number | undefined,
+  nowMs: number = Date.now(),
+): string {
+  if (etaMinutes === undefined || !Number.isFinite(etaMinutes)) return '—';
+  const date = new Date(nowMs + Math.max(0, etaMinutes) * 60_000);
+  const hours24 = date.getHours();
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  const period = hours24 >= 12 ? 'PM' : 'AM';
+  const hours12 = hours24 % 12 || 12;
+  return `${hours12}:${minutes} ${period}`;
 }
 
 /**
@@ -185,8 +213,8 @@ export function navigationVisualFixture(state: NavigationVisualState): Navigatio
         hint: 'swipe: choose · tap: confirm',
         interaction: 'stationary',
         options: [
-          '2301 N Lincoln Ave · 1.2 km',
-          'W Chicago Ave · 4.8 km',
+          '2301 N Lincoln Ave · 0.8 mi',
+          'W Chicago Ave · 3.0 mi',
           'None of these · retry',
         ],
         choiceIds: ['place-lincoln', 'place-chicago', 'retry'],
@@ -196,7 +224,7 @@ export function navigationVisualFixture(state: NavigationVisualState): Navigatio
       return {
         view: 'mode',
         primary: 'Choose travel mode',
-        secondary: 'Corner Bakery · 1.2 km',
+        secondary: 'Corner Bakery · 0.8 mi',
         hint: 'swipe: choose · tap: continue',
         interaction: 'stationary',
         options: ['Walk · 18 min', 'Cycle · 7 min', 'Drive · 4 min'],
@@ -207,7 +235,7 @@ export function navigationVisualFixture(state: NavigationVisualState): Navigatio
       return {
         view: 'preview',
         primary: 'Corner Bakery',
-        secondary: '1.2 km · 18 min · via Lincoln Ave',
+        secondary: '0.8 mi · 18 min · via Lincoln Ave',
         hint: 'tap: start · up: mode · down: place',
         interaction: 'stationary',
         options: [],
@@ -223,7 +251,7 @@ export function navigationVisualFixture(state: NavigationVisualState): Navigatio
         view: 'guidance',
         primary: 'Turn right',
         secondary: 'onto W Fullerton Ave',
-        hint: 'Then continue 350 m',
+        hint: 'Then continue 0.2 mi',
         interaction: 'none',
         options: [],
         selectedIndex: 0,
@@ -233,6 +261,7 @@ export function navigationVisualFixture(state: NavigationVisualState): Navigatio
         remainingDistanceM: 920,
         etaMinutes: 13,
         progress: 0.26,
+        speedMps: 1.34,
         map: VISUAL_ROUTE_MAP,
       };
     case 'nav-uncertain':
@@ -343,8 +372,11 @@ export const NAVIGATION_NATIVE_LINE_BUDGET = 7;
 /** Inner text width of an inset full-width region: 576 − 2·16 (`READER_TEXT_PAGE.textWidth`). */
 export const NAVIGATION_NATIVE_TEXT_WIDTH = 544;
 
-/** Inner text width of the left guidance column beside the schematic (`276 − 2·4`). */
-export const NAVIGATION_GUIDANCE_TEXT_WIDTH = 268;
+/** Inner text width of the top maneuver block beside the 56x56 vector turn badge (`204 − 2·4`). */
+export const NAVIGATION_GUIDANCE_TEXT_WIDTH = 196;
+export const NAVIGATION_GUIDANCE_TOP_TEXT_WIDTH = 196;
+/** Inner text width of the bottom telemetry pod's value column (`188`). */
+export const NAVIGATION_POD_VALUES_TEXT_WIDTH = 188;
 
 /** Firmware-font-verified maneuver arrows (matches `ActivityChips.ts`). */
 const GUIDANCE_MANEUVER_ARROW: Readonly<Record<NavigationManeuver, string>> = {
@@ -445,6 +477,9 @@ function navigationNativeFacts(model: NavigationHudModel): string | undefined {
   if (model.mode) {
     facts.push(model.mode === 'driving' ? 'Driving' : model.mode === 'cycling' ? 'Cycling' : 'Walking');
   }
+  if (model.speedMps !== undefined && Number.isFinite(model.speedMps) && model.speedMps >= 0.35) {
+    facts.push(formatNavigationSpeedMph(model.speedMps));
+  }
   facts.push(`${formatNavigationDistance(model.remainingDistanceM)} left`);
   if (model.etaMinutes !== undefined && Number.isFinite(model.etaMinutes)) {
     facts.push(`${model.etaMinutes} min`);
@@ -485,6 +520,66 @@ function wrapFittedLines(text: string, width: number, maxLines: number): string[
   return [...head, tail];
 }
 
+function navigationProgressBar(fraction: number | undefined, width: number): string {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(fraction) ? (fraction ?? 0) : 0));
+  const cell = Math.max(1, getTextWidth('━'), getTextWidth('─'));
+  const total = Math.max(4, Math.floor(width / cell));
+  const filled = Math.round(total * clamped);
+  return `${'━'.repeat(filled)}${'─'.repeat(Math.max(0, total - filled))}`;
+}
+
+function navigationTopManeuverBody(model: NavigationHudModel, width: number): string {
+  const dist = model.maneuverDistanceM !== undefined && Number.isFinite(model.maneuverDistanceM)
+    ? formatNavigationDistance(model.maneuverDistanceM)
+    : '';
+  const primary = foldWhitespace(model.primary);
+  const lead = [dist, primary].filter(Boolean).join(' · ') || 'Continue';
+  const rows: string[] = [pxTruncate(lead, width)];
+
+  let secondary = foldWhitespace(model.secondary);
+  if (primary && secondary.toLowerCase().startsWith(`${primary.toLowerCase()} `)) {
+    secondary = secondary.slice(primary.length).trim();
+  }
+  const street = navigationStreetLabel(secondary) ?? secondary;
+  const thenSegments = model.hint
+    .split('·')
+    .map((segment) => foldWhitespace(segment))
+    .filter((segment) => segment.length > 0 && !SAY_WORD.test(segment) && !CONTROL_HINT_WORD.test(segment));
+  const thenLine = thenSegments.join(' · ');
+
+  if (street && street.toLowerCase() !== primary.toLowerCase()) {
+    rows.push(pxTruncate(street, width));
+  }
+  if (thenLine && rows.length < 3) {
+    rows.push(pxTruncate(thenLine, width));
+  }
+  return rows.slice(0, 3).join('\n');
+}
+
+function navigationPodTelemetry(
+  model: NavigationHudModel,
+  width: number,
+  nowMs?: number,
+): { podLabels: string; podValues: string } {
+  const modeWord = model.mode === 'driving' ? 'Driving' : model.mode === 'cycling' ? 'Cycling' : 'Walking';
+  const speedRow = pxTruncate(`${formatNavigationSpeedMph(model.speedMps)} · ${modeWord}`, width);
+
+  const leftParts: string[] = [];
+  if (model.remainingDistanceM !== undefined && Number.isFinite(model.remainingDistanceM)) {
+    leftParts.push(formatNavigationDistance(model.remainingDistanceM));
+  }
+  if (model.etaMinutes !== undefined && Number.isFinite(model.etaMinutes)) {
+    leftParts.push(`${Math.max(0, Math.round(model.etaMinutes))} min`);
+  }
+  const leftRow = pxTruncate(leftParts.join(' · ') || '—', width);
+  const etaRow = pxTruncate(formatNavigationArrivalClock(model.etaMinutes, nowMs), width);
+  const barRow = navigationProgressBar(model.progress, width);
+  return {
+    podLabels: 'SPD\nLEFT\nETA',
+    podValues: [speedRow, leftRow, etaRow, barRow].join('\n'),
+  };
+}
+
 function navigationGuidanceBody(model: NavigationHudModel, width: number): string {
   const rows: string[] = [pxTruncate(navigationNativeHeading(model), width)];
   const arrow = GUIDANCE_MANEUVER_ARROW[model.maneuver ?? 'continue'];
@@ -506,7 +601,7 @@ function navigationGuidanceBody(model: NavigationHudModel, width: number): strin
     .filter((segment) => segment.length > 0 && !SAY_WORD.test(segment) && !CONTROL_HINT_WORD.test(segment));
   const thenLine = thenSegments.join(' · ');
 
-  const factsParts: string[] = [];
+  const factsParts: string[] = [formatNavigationSpeedMph(model.speedMps)];
   if (model.remainingDistanceM !== undefined && Number.isFinite(model.remainingDistanceM)) {
     factsParts.push(`${formatNavigationDistance(model.remainingDistanceM)} left`);
   }
@@ -533,26 +628,37 @@ export interface NavigationNativePage {
   body: string;
   hint: string;
   schematic?: boolean;
+  podLabels?: string;
+  podValues?: string;
 }
 
 /**
  * The firmware text page for every navigation frame. Pre-route, warning,
  * arrival, and error views span the full 544 px inset width; active `guidance`
- * narrows its text column to `NAVIGATION_GUIDANCE_TEXT_WIDTH` (268 px) whenever
- * `options.schematic` is true and the model carries a usable route polyline.
+ * with a usable route polyline mounts the 56x56 vector turn badge + 3-line
+ * maneuver callout on top-left, the framed SPD / LEFT / ETA telemetry pod on
+ * bottom-left, and the 264x144 heading-up route schematic on the right half.
  */
 export function navigationNativeBody(
   model: NavigationHudModel,
-  options: { schematic?: boolean } = {},
+  options: { schematic?: boolean; nowMs?: number } = {},
 ): NavigationNativePage {
   if (model.view === 'guidance') {
     const hasGeometry = Boolean(model.map && model.map.geometry.length >= 2);
     const schematic = Boolean(options.schematic && hasGeometry);
-    const width = schematic ? NAVIGATION_GUIDANCE_TEXT_WIDTH : NAVIGATION_NATIVE_TEXT_WIDTH;
+    if (schematic) {
+      const pod = navigationPodTelemetry(model, NAVIGATION_POD_VALUES_TEXT_WIDTH, options.nowMs);
+      return {
+        body: navigationTopManeuverBody(model, NAVIGATION_GUIDANCE_TOP_TEXT_WIDTH),
+        hint: navigationNativeHint(model),
+        schematic: true,
+        podLabels: pod.podLabels,
+        podValues: pod.podValues,
+      };
+    }
     return {
-      body: navigationGuidanceBody(model, width),
+      body: navigationGuidanceBody(model, NAVIGATION_NATIVE_TEXT_WIDTH),
       hint: navigationNativeHint(model),
-      ...(schematic ? { schematic: true } : {}),
     };
   }
   const lines: string[] = [navigationNativeHeading(model)];

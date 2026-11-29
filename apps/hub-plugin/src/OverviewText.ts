@@ -20,10 +20,13 @@ import { parseHudListItem, resolveHudOverview } from './HudCanvasRenderer';
 import type { HudVisualFrame } from './HudVisualSurface';
 import {
   PANEL_TAB_TITLES,
+  formatClockDuration,
   formatMinutesLeft,
   pomodoroBlockLabel,
   pomodoroCycleDots,
   pomodoroRemainingMs,
+  stopwatchElapsedMs,
+  timerRemainingMs,
   type PanelContent,
 } from './PanelRail';
 import { CANVAS, PANEL_TABS, type HudPanelPomodoro } from './types';
@@ -120,6 +123,25 @@ export function pomodoroPaneGrid(
 ): PaneRow[] {
   if (content?.empty) return [['', content.headline ?? 'Timer unavailable'], ['', content.empty]];
   if (!pomodoro) return [['Timer', 'Focus timer'], ['', 'Say “JOAT, start a pomodoro”']];
+  if (pomodoro.mode === 'stopwatch' && pomodoro.stopwatch?.active) {
+    const elapsed = stopwatchElapsedMs(pomodoro.stopwatch, nowMs);
+    const lapCount = pomodoro.stopwatch.lapCount ?? pomodoro.stopwatch.lapsMs?.length ?? 0;
+    return [
+      ['Watch', `${formatClockDuration(elapsed)}${pomodoro.stopwatch.running ? '' : ' · paused'}`],
+      ...(lapCount > 0 ? [['Laps', `${lapCount} recorded`] as PaneRow] : []),
+      ...(content?.rows ?? []).map((row): PaneRow => ['', row]),
+    ];
+  }
+  if (pomodoro.mode === 'timer' && pomodoro.timer?.active) {
+    const remaining = timerRemainingMs(pomodoro.timer, nowMs);
+    const done = pomodoro.timer.lengthMs > 0 ? 1 - remaining / pomodoro.timer.lengthMs : 0;
+    return [
+      ['Timer', 'Countdown'],
+      ['Left', `${formatClockDuration(remaining)}${pomodoro.timer.running ? '' : ' · paused'}`],
+      ['', progressBar(done, PANE_TEXT_WIDTH)],
+      ...(content?.rows ?? []).map((row): PaneRow => ['', row]),
+    ];
+  }
   if (pomodoro.phase === 'idle') {
     return [['Timer', pomodoroBlockLabel(pomodoro)], ['', 'tap: start'], ['Cycle', pomodoroCycleDots(pomodoro.completed, pomodoro.blocksPerSet)]];
   }

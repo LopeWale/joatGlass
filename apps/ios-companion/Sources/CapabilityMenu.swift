@@ -399,25 +399,9 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
             rows.append("Agent Terminal · syncing with Mac…")
         }
 
-        // 2. Pomodoro / Timer status
+        // 2. Pomodoro / Timer / Stopwatch status
         if let pomodoro {
-            let ws = pomodoro.wireState()
-            let isRunning = (ws["running"] as? Bool) ?? false
-            let phase = pomodoro.phase
-            if phase == "idle" && !isRunning {
-                rows.append("Pomodoro · idle")
-            } else {
-                let mins = max(1, (pomodoro.remainingMs() + 59_999) / 60_000)
-                let phaseLabel: String
-                switch phase {
-                case "focus": phaseLabel = "Focus"
-                case "break": phaseLabel = "Break"
-                case "long_break": phaseLabel = "Long break"
-                case "timer": phaseLabel = "Timer"
-                default: phaseLabel = phase.capitalized
-                }
-                rows.append("Pomodoro · \(phaseLabel) \(isRunning ? "running" : "paused") (\(mins)m left)")
-            }
+            rows.append(pomodoro.activitySummaryRow())
         }
 
         // 3. Open Reminders count
@@ -598,7 +582,8 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
         "agent terminal": "Agent Terminal", "agentterminal": "Agent Terminal", "terminal": "Agent Terminal",
         "claude": "Agent Terminal", "claude code": "Agent Terminal", "codex": "Agent Terminal", "antigravity": "Agent Terminal",
         "navigation": "Navigation", "directions": "Navigation", "map": "Navigation",
-        "news": "News", "pomodoro": "Pomodoro", "timer": "Pomodoro", "search": "Search",
+        "news": "News", "pomodoro": "Pomodoro", "timer": "Pomodoro", "timers": "Pomodoro",
+        "stopwatch": "Stopwatch", "search": "Search",
     ]
 
     func handle(_ request: String) -> CommandReply? {
@@ -623,6 +608,12 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
             default: agentShown = "Agent Terminal"
             }
             return CommandReply(text: "Opening \(agentShown).", activated: true, suppressesHudReceipt: true)
+        }
+
+        if name == "Stopwatch" {
+            pomodoro?.setMode("stopwatch")
+            openByVoice("Pomodoro")
+            return CommandReply(text: "Opening Stopwatch.", activated: true)
         }
 
         openByVoice(name)

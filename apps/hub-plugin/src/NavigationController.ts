@@ -91,6 +91,9 @@ interface ActiveRoute {
   lastPaintedFix?: NavigationFix;
   /** The last progress shown, replayed by resumeToGlass. */
   lastProgress?: { state: NavigationProgressState; fix: NavigationFix };
+  /** Previous position + timestamp used to derive ground speed when host omits `fix.speed`. */
+  lastSpeedSample?: { fix: { latitude: number; longitude: number }; atMs: number };
+  lastRawSpeedMps?: number;
   repaintRequested: boolean;
   reportedFixShape: boolean;
 }
@@ -306,12 +309,31 @@ export class NavigationController {
   private ingestFix(route: ActiveRoute, fix: NavigationFix, receivedAt: number): void {
     if (this.route !== route || route.pausedForReroute) return;
     const timestamp = locationTimestampMs(fix.timestamp, receivedAt);
+    const sampleAtMs = timestamp ?? receivedAt;
+    const rawSpeed = Number.isFinite(fix.speed) && (fix.speed as number) >= 0 ? (fix.speed as number) : undefined;
+    let resolvedSpeed = rawSpeed;
+    if (resolvedSpeed === undefined && route.lastSpeedSample) {
+      const dtSec = (sampleAtMs - route.lastSpeedSample.atMs) / 1000;
+      if (dtSec >= 0.4 && dtSec <= 30) {
+        const movedM = distanceM(route.lastSpeedSample.fix, fix);
+        resolvedSpeed = movedM < 1.5 ? 0 : Math.min(65, movedM / dtSec);
+      }
+    }
+    const stoppedFromExplicitSpeed = rawSpeed !== undefined
+      && (route.lastRawSpeedMps ?? 0) >= 0.5
+      && rawSpeed < 0.35;
+    if (rawSpeed !== undefined) route.lastRawSpeedMps = rawSpeed;
+    if (stoppedFromExplicitSpeed) route.repaintRequested = true;
+    route.lastSpeedSample = {
+      fix: { latitude: fix.latitude, longitude: fix.longitude },
+      atMs: sampleAtMs,
+    };
     const safeFix: NavigationFix = {
       latitude: fix.latitude,
       longitude: fix.longitude,
       ...(Number.isFinite(fix.accuracy) ? { accuracy: fix.accuracy } : {}),
       ...(Number.isFinite(fix.heading) ? { heading: fix.heading } : {}),
-      ...(Number.isFinite(fix.speed) ? { speed: fix.speed } : {}),
+      ...(resolvedSpeed !== undefined ? { speed: resolvedSpeed } : {}),
       ...(timestamp !== undefined ? { timestamp } : {}),
     };
     if (!route.reportedFixShape) {
@@ -685,14 +707,18 @@ export class NavigationController {
     const mode = route.message.plan.mode;
     // The schematic marks the maneuver the wearer is heading for, and
     // labels it with the street the instruction names.
-    const nextStep = state.kind === 'guidance'
-      ? route.message.plan.steps.find((step) => step.id === state.stepId)
-      : undefined;
+    const stepIndex = state.kind === 'guidance'
+      ? route.message.plan.steps.findIndex((step) => step.id === state.stepId)
+      : -1;
+    const nextStep = stepIndex >= 0 ? route.message.plan.steps[stepIndex] : undefined;
+    const followingStep = stepIndex >= 0 ? route.message.plan.steps[stepIndex + 1] : undefined;
+    const speedMps = fix && Number.isFinite(fix.speed) && (fix.speed as number) >= 0 ? fix.speed : undefined;
     const base = {
       interaction: 'none' as const,
       options: [] as readonly string[],
       selectedIndex: 0,
       mode,
+      ...(speedMps !== undefined ? { speedMps } : {}),
       // The polyline the Mac already sent is the map. Carrying it into the
       // HUD model costs nothing on the wire and turns the guidance frame
       // from a line of text into an actual picture of the route.
@@ -710,12 +736,21 @@ export class NavigationController {
     };
     if (state.kind === 'guidance') {
       const total = state.progressM + state.remainingDistanceM;
+      let lookahead = '';
+      if (followingStep) {
+        const arrow = maneuverArrow(followingStep.maneuver);
+        const street = navigationStreetLabel(followingStep.instruction) ?? maneuverTitle(followingStep.maneuver);
+        const legM = Math.max(0, followingStep.distanceAlongRouteM - (nextStep?.distanceAlongRouteM ?? 0));
+        lookahead = legM >= 5
+          ? `Then ${arrow} ${street} · ${formatNavigationDistance(legM)}`
+          : `Then ${arrow} ${street}`;
+      }
       return {
         ...base,
         view: 'guidance',
         primary: maneuverTitle(state.maneuver),
         secondary: state.instruction,
-        hint: `Then continue · ${formatNavigationDistance(state.maneuverDistanceM)} · double-left stops`,
+        hint: lookahead ? `${lookahead} · double-left stops` : 'double-left stops',
         maneuver: state.maneuver,
         maneuverDistanceM: state.maneuverDistanceM,
         remainingDistanceM: state.remainingDistanceM,
@@ -790,6 +825,18 @@ export class NavigationController {
           : {}),
       },
     };
+  }
+}
+
+function maneuverArrow(maneuver: NavigationHudModel['maneuver']): string {
+  switch (maneuver) {
+    case 'turn_left': return '←';
+    case 'turn_right': return '→';
+    case 'slight_left': return '↖';
+    case 'slight_right': return '↗';
+    case 'u_turn': return '↓';
+    case 'arrive': return '◆';
+    default: return '↑';
   }
 }
 

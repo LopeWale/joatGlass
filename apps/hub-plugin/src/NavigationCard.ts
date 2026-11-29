@@ -3,39 +3,83 @@ import {
   RebuildPageContainer,
   TextContainerProperty,
 } from '@evenrealities/even_hub_sdk';
-import type { NavigationMapModel, NavigationMapPoint, NavigationMode } from './NavigationHud';
+import { TEXT_CONTAINER_MAX_BYTES, fitUtf8 } from './FirmwareLimits';
+import type {
+  NavigationManeuver,
+  NavigationMapModel,
+  NavigationMapPoint,
+  NavigationMode,
+} from './NavigationHud';
 import { buildRouteSchematic, SCHEMATIC_SNAP_M } from './NavigationSchematic';
-import { ContainerId, NavigationMapId } from './types';
+import {
+  ContainerId,
+  NavigationMapId,
+  NavigationPodFrameId,
+  NavigationPodLabelsId,
+  NavigationPodValuesId,
+  NavigationTurnBadgeId,
+} from './types';
 
 /**
- * Hybrid active Navigation layout (mirrors HomeImages.ts and ReminderCard.ts):
- * - Left pane (`ContainerId.Main`): native firmware text for maneuver arrow,
- *   distance, street instruction, and ETA — updated in ~83 ms via in-place
- *   `textContainerUpgrade` on every GPS fix with zero image tiles sent.
- * - Top spine (`HeaderImage`): uniform borderless 24 px clock/page/mic/battery bar.
- * - Bottom bar (`ContainerId.Hint`): uniform firmware gesture hint.
- * - Right pane (`NavigationMapId`): one compact 264x144 image container holding
- *   the heading-up vector route schematic, quantized along the route so minor
- *   GPS ticks produce identical pixels and cost zero BLE image uploads.
+ * Hybrid active Navigation HUD layout:
+ * - Top-left (`NavigationTurnBadgeId`, `56x56` image + `ContainerId.Main` text):
+ *   corner-bracketed vector maneuver arrow beside immediate turn distance/action,
+ *   street name, and true next-step lookahead.
+ * - Bottom-left (`NavigationPodFrameId` + `NavigationPodLabelsId` + `NavigationPodValuesId`):
+ *   1 px rounded LVGL telemetry pod separating live `SPD` (`mph`), `LEFT` (`mi`/`ft` + `min`),
+ *   and clock `ETA` + measured progress bar — updated in ~83 ms via `textContainerUpgrade`
+ *   with zero image uploads on ordinary GPS fixes.
+ * - Right pane (`NavigationMapId`, `264x144` image): heading-up vector route schematic,
+ *   quantized along the route so minor GPS steps reuse identical pixels.
  */
+
+export const NAVIGATION_TURN_BADGE = {
+  x: 16,
+  y: 38,
+  width: 56,
+  height: 56,
+} as const;
+
+export const NAVIGATION_GUIDANCE_MAIN = {
+  x: 80,
+  y: 35,
+  width: 204,
+  height: 89,
+  textWidth: 196,
+} as const;
+
+export const NAVIGATION_POD_FRAME = {
+  x: 16,
+  y: 132,
+  width: 264,
+  height: 116,
+} as const;
+
+export const NAVIGATION_POD_LABELS = {
+  x: 26,
+  y: 138,
+  width: 56,
+  height: 81,
+} as const;
+
+export const NAVIGATION_POD_VALUES = {
+  x: 84,
+  y: 138,
+  width: 188,
+  height: 108,
+} as const;
 
 export const NAVIGATION_SCHEMATIC_CARD = {
   x: 296,
-  y: 44,
+  y: 56,
   width: 264,
   height: 144,
-} as const;
-
-/** Left firmware text column beside the schematic: 16 px left inset (x=12 + 4 px pad). */
-export const NAVIGATION_GUIDANCE_MAIN = {
-  x: 12,
-  width: 276,
-  textWidth: 268,
 } as const;
 
 export interface NavigationSchematicView {
   map: NavigationMapModel;
   mode: NavigationMode;
+  maneuver?: NavigationManeuver;
   /** Under JOAT's floating conversation card: clip pixels at or below this page y. */
   clipBottom?: number;
   /** Under a popup notification card: clip pixels above this page y. */
@@ -84,6 +128,7 @@ function fromLocal(origin: NavigationMapPoint, xy: LocalXY): NavigationMapPoint 
 export function quantizeNavigationSchematicView(
   map: NavigationMapModel | undefined,
   mode: NavigationMode = 'walking',
+  maneuver?: NavigationManeuver,
 ): NavigationSchematicView | undefined {
   if (!map || map.geometry.length < 2) return undefined;
   const localBounds = {
@@ -168,6 +213,7 @@ export function quantizeNavigationSchematicView(
 
   return {
     mode,
+    ...(maneuver ? { maneuver } : {}),
     map: {
       geometry: map.geometry,
       ...(quantizedPosition ? { position: quantizedPosition } : {}),
@@ -186,10 +232,15 @@ export function hasNavigationSchematic(page: RebuildPageContainer): boolean {
 }
 
 /**
- * Narrow a firmware text page's `Main` container to the left half (`x=12, width=276`)
- * and attach the single `264x144` right-side schematic image container (`NavigationMapId`).
+ * Narrow a firmware text page's `Main` container to the top-left maneuver block
+ * (`x=80, y=35, width=204, height=89`), mount the framed bottom-left telemetry pod
+ * (`SPD` / `LEFT` / `ETA` + progress bar), and attach the `56x56` vector turn badge
+ * (`NavigationTurnBadgeId`) plus the `264x144` right-side route schematic (`NavigationMapId`).
  */
-export function withNavigationSchematic(page: RebuildPageContainer): RebuildPageContainer {
+export function withNavigationSchematic(
+  page: RebuildPageContainer,
+  pod?: { podLabels?: string; podValues?: string },
+): RebuildPageContainer {
   const texts = page.textObject ?? [];
   const main = texts.find((item) => item.containerID === ContainerId.Main);
   const images = page.imageObject ?? [];
@@ -198,18 +249,75 @@ export function withNavigationSchematic(page: RebuildPageContainer): RebuildPage
   const narrowed = new TextContainerProperty({
     ...main,
     xPosition: NAVIGATION_GUIDANCE_MAIN.x,
+    yPosition: NAVIGATION_GUIDANCE_MAIN.y,
     width: NAVIGATION_GUIDANCE_MAIN.width,
+    height: NAVIGATION_GUIDANCE_MAIN.height,
   });
-  const nextTexts = texts.map((item) => (item === main ? narrowed : item));
-  const others = [...nextTexts, ...(page.listObject ?? [])];
+  const baseTexts = texts.map((item) => (item === main ? narrowed : item));
+  const others = [...baseTexts, ...(page.listObject ?? [])];
   const ordered = others.some((item) => item.zOrderIndex !== undefined);
-  const top = Math.max(0, ...others.map((item) => item.zOrderIndex ?? 0));
+  let nextZ = Math.max(0, ...others.map((item) => item.zOrderIndex ?? 0));
+
+  const podFrame = new TextContainerProperty({
+    containerID: NavigationPodFrameId,
+    containerName: 'nav-pod',
+    xPosition: NAVIGATION_POD_FRAME.x,
+    yPosition: NAVIGATION_POD_FRAME.y,
+    width: NAVIGATION_POD_FRAME.width,
+    height: NAVIGATION_POD_FRAME.height,
+    borderWidth: 1,
+    borderColor: 6,
+    borderRadius: 4,
+    paddingLength: 0,
+    content: ' ',
+    textColor: 0,
+    isEventCapture: 0,
+    ...(ordered ? { zOrderIndex: ++nextZ } : {}),
+  });
+  const podLabels = new TextContainerProperty({
+    containerID: NavigationPodLabelsId,
+    containerName: 'nav-lbl',
+    xPosition: NAVIGATION_POD_LABELS.x,
+    yPosition: NAVIGATION_POD_LABELS.y,
+    width: NAVIGATION_POD_LABELS.width,
+    height: NAVIGATION_POD_LABELS.height,
+    borderWidth: 0,
+    paddingLength: 0,
+    content: fitUtf8(pod?.podLabels ?? 'SPD\nLEFT\nETA', TEXT_CONTAINER_MAX_BYTES),
+    textColor: 2,
+    isEventCapture: 0,
+    ...(ordered ? { zOrderIndex: ++nextZ } : {}),
+  });
+  const podValues = new TextContainerProperty({
+    containerID: NavigationPodValuesId,
+    containerName: 'nav-val',
+    xPosition: NAVIGATION_POD_VALUES.x,
+    yPosition: NAVIGATION_POD_VALUES.y,
+    width: NAVIGATION_POD_VALUES.width,
+    height: NAVIGATION_POD_VALUES.height,
+    borderWidth: 0,
+    paddingLength: 0,
+    content: fitUtf8(pod?.podValues ?? '0 mph\n—\n—\n────────', TEXT_CONTAINER_MAX_BYTES),
+    textColor: 4,
+    isEventCapture: 0,
+    ...(ordered ? { zOrderIndex: ++nextZ } : {}),
+  });
+  const nextTexts = [...baseTexts, podFrame, podLabels, podValues];
 
   return new RebuildPageContainer({
     ...page,
-    containerTotalNum: nextTexts.length + (page.listObject?.length ?? 0) + 1,
+    containerTotalNum: nextTexts.length + (page.listObject?.length ?? 0) + 2,
     textObject: nextTexts,
     imageObject: [
+      new ImageContainerProperty({
+        containerID: NavigationTurnBadgeId,
+        containerName: 'nav-turn',
+        xPosition: NAVIGATION_TURN_BADGE.x,
+        yPosition: NAVIGATION_TURN_BADGE.y,
+        width: NAVIGATION_TURN_BADGE.width,
+        height: NAVIGATION_TURN_BADGE.height,
+        ...(ordered ? { zOrderIndex: ++nextZ } : {}),
+      }),
       new ImageContainerProperty({
         containerID: NavigationMapId,
         containerName: 'nav-map',
@@ -217,7 +325,7 @@ export function withNavigationSchematic(page: RebuildPageContainer): RebuildPage
         yPosition: NAVIGATION_SCHEMATIC_CARD.y,
         width: NAVIGATION_SCHEMATIC_CARD.width,
         height: NAVIGATION_SCHEMATIC_CARD.height,
-        ...(ordered ? { zOrderIndex: top + 1 } : {}),
+        ...(ordered ? { zOrderIndex: ++nextZ } : {}),
       }),
     ],
   });

@@ -93,7 +93,7 @@ describe('a route keeps running behind a conversation', () => {
     expect(await r.hud.showAssistantConversation(conversation())).toBe(true);
     const conversationPage = r.rebuilds[r.rebuilds.length - 1];
     // The conversation page has the header line now, with both features.
-    expect(r.headerOf(conversationPage)).toBe('9:41 · JOAT · Focus 12m · → 250 m · ● · ▆');
+    expect(r.headerOf(conversationPage)).toBe('9:41 · JOAT · Focus 12m · → 800 ft · ● · ▆');
     expect(r.hud.isNavigationVisible()).toBe(false);
 
     const rebuildsBefore = r.rebuilds.length;
@@ -104,7 +104,7 @@ describe('a route keeps running behind a conversation', () => {
     expect(r.rebuilds).toHaveLength(rebuildsBefore);
     expect(r.frames).toHaveLength(framesBefore);
     expect(r.hud.hasAssistantConversation()).toBe(true);
-    expect(last(r.statusWrites())).toBe('9:41 · JOAT · Focus 12m · → 80 m · ● · ▆');
+    expect(last(r.statusWrites())).toBe('9:41 · JOAT · Focus 12m · → 250 ft · ● · ▆');
 
     // Leaving the conversation shows the route at the newest frame, not the
     // one that was on the glass when the conversation began.
@@ -112,7 +112,7 @@ describe('a route keeps running behind a conversation', () => {
     expect(await r.hud.requestAssistantConversationExit()).toBe('exited');
     const navPage = last(r.rebuilds);
     const navBody = navPage?.textObject?.find((container) => container.containerName === 'main')?.content ?? '';
-    expect(navBody).toContain('→ 80 m');
+    expect(navBody).toContain('250 ft');
     // On the route page the turn is in main; the spine carries the timer.
     expect(r.headerOf(navPage)).toBe('9:41 · NAVIGATION · Focus 12m · ● · ▆');
     expect(r.hud.isNavigationVisible()).toBe(true);
@@ -123,16 +123,16 @@ describe('a route keeps running behind a feature page', () => {
   it('updates the list header in place and never repaints the map over it', async () => {
     const r = rig();
     await r.hud.setStatusModel(LIVE);
-    expect(await r.hud.showNavigation(guidance(500))).toBe(true);
+    expect(await r.hud.showNavigation(guidance(650))).toBe(true);
     expect(await r.hud.showList(['Rates hold · BBC', 'Rover lands · NPR'], {
       title: 'NEWS', railTab: 'news', selectable: true, nativeFirmwareList: true,
     })).toBe(true);
-    expect(r.headerOf(r.rebuilds[r.rebuilds.length - 1])).toBe('9:41 · NEWS · → 500 m · ● · ▆');
+    expect(r.headerOf(r.rebuilds[r.rebuilds.length - 1])).toBe('9:41 · NEWS · → 0.4 mi · ● · ▆');
 
     const rebuildsBefore = r.rebuilds.length;
     const framesBefore = r.frames.length;
     expect(await r.hud.updateNavigation(guidance(450))).toBe(true);
-    expect(r.statusWrites()).toEqual(['9:41 · NEWS · → 450 m · ● · ▆']);
+    expect(r.statusWrites()).toEqual(['9:41 · NEWS · → 0.3 mi · ● · ▆']);
     // Same rounded distance: nothing to write.
     expect(await r.hud.updateNavigation(guidance(452))).toBe(true);
     expect(r.statusWrites()).toHaveLength(1);
@@ -150,7 +150,7 @@ describe('a route keeps running behind a feature page', () => {
     expect(await r.hud.updateNavigation(guidance(120))).toBe(true);
     const navPage = last(r.rebuilds);
     const navBody = navPage?.textObject?.find((container) => container.containerName === 'main')?.content ?? '';
-    expect(navBody).toContain('→ 100 m');
+    expect(navBody).toContain('400 ft');
     expect(r.headerOf(navPage)).toBe('9:41 · NAVIGATION · ● · ▆');
   });
 });

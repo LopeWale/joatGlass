@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 
 import {
   NAVIGATION_VISUAL_STATES,
+  formatNavigationArrivalClock,
   formatNavigationDistance,
+  formatNavigationSpeedMph,
   navigationVisualFixture,
 } from './NavigationHud';
 
@@ -80,13 +82,24 @@ describe('navigation HUD contract', () => {
     });
   });
 
-  it('renders metric distance without fake precision', () => {
+  it('renders US ft/mi distance, mph speed, and clock ETA without fake precision', () => {
     expect(formatNavigationDistance(0)).toBe('now');
-    expect(formatNavigationDistance(48)).toBe('50 m');
-    expect(formatNavigationDistance(349)).toBe('350 m');
-    expect(formatNavigationDistance(999)).toBe('1.0 km');
-    expect(formatNavigationDistance(1_240)).toBe('1.2 km');
-    expect(formatNavigationDistance(12_800)).toBe('13 km');
+    expect(formatNavigationDistance(48)).toBe('160 ft');
+    expect(formatNavigationDistance(80)).toBe('250 ft');
+    expect(formatNavigationDistance(349)).toBe('0.2 mi');
+    expect(formatNavigationDistance(920)).toBe('0.6 mi');
+    expect(formatNavigationDistance(1_240)).toBe('0.8 mi');
+    expect(formatNavigationDistance(19_312)).toBe('12 mi');
+
+    expect(formatNavigationSpeedMph(undefined)).toBe('0 mph');
+    expect(formatNavigationSpeedMph(0.2)).toBe('0 mph');
+    expect(formatNavigationSpeedMph(1.34)).toBe('3 mph');
+    expect(formatNavigationSpeedMph(12.52)).toBe('28 mph');
+
+    // Local 20:14 + 13 min = 8:27 PM
+    const base = new Date(2026, 10, 28, 20, 14, 0).getTime();
+    expect(formatNavigationArrivalClock(13, base)).toBe('8:27 PM');
+    expect(formatNavigationArrivalClock(undefined, base)).toBe('—');
   });
 });
 
@@ -169,6 +182,6 @@ describe('the guidance pane route schematic', () => {
       progress: 0.3,
     });
     expect(texts).toContain('DRIVING · ACTIVE');
-    expect(texts.some((t) => t.startsWith('Driving · 4.2 km left · 6 min'))).toBe(true);
+    expect(texts.some((t) => t.startsWith('Driving · 2.6 mi left · 6 min'))).toBe(true);
   });
 });

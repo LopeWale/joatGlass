@@ -749,6 +749,38 @@ private func testDirectToolExecutionAndHandoff(brain: Brain, link: RecordingPlug
            "control_timer status reports active 12-minute countdown (\(timerStatusOutcome.output))")
     _ = await belt.execute(name: "control_timer", arguments: ["action": "reset"])
 
+    // 3b-ii. Simultaneous Pomodoro + sub-minute Countdown Timer + Stopwatch & deterministic voice commands!
+    _ = await belt.execute(name: "control_timer", arguments: ["action": "start_pomodoro"])
+    let subMinOutcome = await belt.execute(
+        name: "control_timer",
+        arguments: ["action": "start_timer", "seconds": 45]
+    )
+    expect(subMinOutcome.output.contains("45 second"), "control_timer start_timer supports sub-minute seconds (\(subMinOutcome.output))")
+    let addTimeOutcome = await belt.execute(
+        name: "control_timer",
+        arguments: ["action": "add_timer_time", "minutes": 2]
+    )
+    expect(addTimeOutcome.output.contains("2 minute"), "control_timer add_timer_time extends running timer (\(addTimeOutcome.output))")
+
+    let swStartOutcome = await belt.execute(name: "control_timer", arguments: ["action": "start_stopwatch"])
+    expect(swStartOutcome.output.lowercased().contains("stopwatch"), "control_timer start_stopwatch starts stopwatch (\(swStartOutcome.output))")
+    let swLap1 = await belt.execute(name: "control_timer", arguments: ["action": "lap_stopwatch"])
+    expect(swLap1.output.lowercased().contains("lap 1"), "control_timer lap_stopwatch records Lap 1 (\(swLap1.output))")
+    let swLap2 = await belt.execute(name: "control_timer", arguments: ["action": "lap_stopwatch"])
+    expect(swLap2.output.lowercased().contains("lap 2"), "control_timer lap_stopwatch records Lap 2 (\(swLap2.output))")
+
+    let wire = brain.pomodoro.wireState()
+    expectEqual(wire.string("phase"), "focus", "Starting Timer + Stopwatch never clobbers running Pomodoro focus block")
+    expectEqual(wire.object("timer")?.bool("active"), true, "Countdown Timer stays active alongside Pomodoro")
+    expectEqual(wire.object("stopwatch")?.bool("active"), true, "Stopwatch stays active alongside Pomodoro & Timer")
+    expectEqual((wire.object("stopwatch")?["lapsMs"] as? [Int])?.count, 2, "Stopwatch wireState carries 2 recorded lap splits")
+
+    let pomoCmds = PomodoroCommands(pomodoro: brain.pomodoro, panels: brain.panels)
+    expect(pomoCmds.handle("pause stopwatch")?.text.lowercased().contains("stopwatch") == true, "Voice 'pause stopwatch' pauses stopwatch")
+    expect(pomoCmds.handle("reset stopwatch")?.text.lowercased().contains("stopwatch") == true, "Voice 'reset stopwatch' resets stopwatch")
+    expect(pomoCmds.handle("set a timer for 30 seconds")?.text.contains("30 second") == true, "Voice 'set a timer for 30 seconds' sets sub-minute timer")
+    brain.pomodoro.resetAll()
+
     // 3c. `create_reminder`: arms `ConfirmGate` (`claimsLens == true`) & dismisses `assistant.conversation` first!
     brain.beginStreamingConversationForTesting(user: "Remind me to call Sam in 30 minutes", partialAssistant: "Thinking…")
     link.clear()

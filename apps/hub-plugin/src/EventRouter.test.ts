@@ -8,7 +8,12 @@ import type { AudioStreamer } from './AudioStreamer';
 import type { ImuMonitor } from './ImuMonitor';
 import { CapabilityMenu } from './CapabilityMenu';
 import {
-  QUICKNOTES_CUES_MENU_ID, QUICKNOTES_PREP_MENU_ID, QUICKNOTES_UNDO_MENU_ID,
+  QUICKNOTES_ADD_MENU_ID,
+  QUICKNOTES_CUES_MENU_ID,
+  QUICKNOTES_PREP_MENU_ID,
+  QUICKNOTES_REMINDERS_MENU_ID,
+  QUICKNOTES_UNDO_MENU_ID,
+  NAVIGATION_STOP_MENU_ID,
 } from './types';
 import { Settings } from './Settings';
 import type { HudPresenter } from './HudPresenter';
@@ -1549,6 +1554,22 @@ describe('EventRouter — a long press held on an open QuickNote talks into it (
     r.fire({ menuItemClickEvent: { itemID: QUICKNOTES_PREP_MENU_ID } });
     expect(picked).toEqual(['cues', 'prep']);
     expect(r.undos).toEqual([]);
+  });
+
+  it("the glasses menu's Add to note and Create reminders reach a saved QuickNote reader", () => {
+    const r = make();
+    const picked: string[] = [];
+    Object.assign(r.menu, { sendQuickNotesSavedMenu: vi.fn((item: string) => { picked.push(item); return true; }) });
+    r.fire({ menuItemClickEvent: { itemID: QUICKNOTES_ADD_MENU_ID } });
+    r.fire({ menuItemClickEvent: { itemID: QUICKNOTES_REMINDERS_MENU_ID } });
+    expect(picked).toEqual(['add', 'reminders']);
+  });
+
+  it("the glasses menu's Stop navigation cancels an active navigation session", () => {
+    const r = make(false, undefined, true);
+    r.fire({ menuItemClickEvent: { itemID: NAVIGATION_STOP_MENU_ID } });
+    expect(r.navigation.handleCancel).toHaveBeenCalledTimes(1);
+    expect(r.menu.openFromContextualMenu).not.toHaveBeenCalled();
   });
 
   it('elsewhere a long press does nothing: no hold, and no mic toggle (2026-10-12)', () => {

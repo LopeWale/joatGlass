@@ -1,4 +1,4 @@
-import { pomodoroRemainingMs } from './PanelRail';
+import { pomodoroRemainingMs, stopwatchElapsedMs, timerRemainingMs } from './PanelRail';
 import { formatNavigationDistance, type NavigationHudModel, type NavigationManeuver } from './NavigationHud';
 import type { HudPanelPomodoro } from './types';
 
@@ -22,14 +22,33 @@ const PHASE_WORD: Readonly<Record<Exclude<HudPanelPomodoro['phase'], 'idle'>, st
   timer: 'Timer',
 };
 
-/** "Focus 12m", "Break 4m", "Paused 12m"; nothing while the timer is idle.
- * Minutes round up, so the chip never says 0 while time is left. */
+/** "Focus 12m", "Timer 42s", "SW 3m", "Paused 12m"; nothing while all clocks are idle. */
 export function pomodoroChip(pomodoro: HudPanelPomodoro, nowMs: number): string | undefined {
-  if (pomodoro.phase === 'idle') return undefined;
-  const remaining = pomodoroRemainingMs(pomodoro, nowMs);
-  const minutes = Math.ceil(remaining / 60_000);
-  if (!pomodoro.running) return `Paused ${minutes}m`;
-  return remaining > 0 ? `${PHASE_WORD[pomodoro.phase]} ${minutes}m` : `${PHASE_WORD[pomodoro.phase]} done`;
+  if (pomodoro.timer?.active) {
+    const remaining = timerRemainingMs(pomodoro.timer, nowMs);
+    if (!pomodoro.timer.running) {
+      return remaining < 60_000 && remaining > 0
+        ? `Paused ${Math.max(1, Math.ceil(remaining / 1000))}s`
+        : `Paused ${Math.ceil(remaining / 60_000)}m`;
+    }
+    if (remaining <= 0) return 'Timer done';
+    return remaining < 60_000
+      ? `Timer ${Math.max(1, Math.ceil(remaining / 1000))}s`
+      : `Timer ${Math.ceil(remaining / 60_000)}m`;
+  }
+  if (pomodoro.phase !== 'idle') {
+    const remaining = pomodoroRemainingMs(pomodoro, nowMs);
+    const minutes = Math.ceil(remaining / 60_000);
+    if (!pomodoro.running) return `Paused ${minutes}m`;
+    return remaining > 0 ? `${PHASE_WORD[pomodoro.phase]} ${minutes}m` : `${PHASE_WORD[pomodoro.phase]} done`;
+  }
+  if (pomodoro.stopwatch?.active) {
+    const elapsed = stopwatchElapsedMs(pomodoro.stopwatch, nowMs);
+    if (!pomodoro.stopwatch.running) return 'SW paused';
+    const minutes = Math.floor(elapsed / 60_000);
+    return minutes > 0 ? `SW ${minutes}m` : 'SW <1m';
+  }
+  return undefined;
 }
 
 const MANEUVER_ARROW: Readonly<Record<NavigationManeuver, string>> = {

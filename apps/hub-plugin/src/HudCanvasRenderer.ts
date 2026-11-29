@@ -43,6 +43,7 @@ import {
   HeaderImageId,
   HomeColumnId,
   NavigationMapId,
+  NavigationTurnBadgeId,
   PANEL_TABS,
   ReminderCardId,
   SPINE_LABEL_BOX,
@@ -53,6 +54,7 @@ import {
 } from './types';
 import {
   NAVIGATION_SCHEMATIC_CARD,
+  NAVIGATION_TURN_BADGE,
   type NavigationSchematicView,
 } from './NavigationCard';
 import {
@@ -995,8 +997,44 @@ export class HudCanvasRenderer implements HudFrameRenderer {
     return [{ containerId: ReminderCardId, pixels, width, height }];
   }
 
-  /** Active Navigation's right-side vector route schematic card (`NavigationCard.ts`). */
+  /** Active Navigation's 56x56 vector turn badge + 264x144 route schematic (`NavigationCard.ts`). */
   async renderNavigationSchematic(view: NavigationSchematicView): Promise<readonly HudImageTile[]> {
+    const scale = view.dim ? UNDER_CARD_ALPHA : 1;
+
+    // 1. 56x56 corner-bracketed vector turn badge (`NavigationTurnBadgeId`)
+    const bW = NAVIGATION_TURN_BADGE.width;
+    const bH = NAVIGATION_TURN_BADGE.height;
+    const badgeCanvas = document.createElement('canvas');
+    badgeCanvas.width = bW;
+    badgeCanvas.height = bH;
+    const badgeCtx = badgeCanvas.getContext('2d', { alpha: false });
+    if (!badgeCtx) throw new Error('2D canvas is unavailable');
+    badgeCtx.fillStyle = '#000000';
+    badgeCtx.fillRect(0, 0, bW, bH);
+    badgeCtx.imageSmoothingEnabled = true;
+
+    const badgeClipTop = view.clipTop !== undefined
+      ? Math.max(0, view.clipTop - NAVIGATION_TURN_BADGE.y)
+      : 0;
+    const badgeClipBottom = view.clipBottom !== undefined
+      ? Math.min(bH, view.clipBottom - NAVIGATION_TURN_BADGE.y)
+      : bH;
+    if (badgeClipBottom > badgeClipTop) {
+      badgeCtx.save();
+      badgeCtx.beginPath();
+      badgeCtx.rect(0, badgeClipTop, bW, badgeClipBottom - badgeClipTop);
+      badgeCtx.clip();
+      this.drawNavigationTurnBadge(badgeCtx, view.maneuver ?? 'continue', bW, bH);
+      badgeCtx.restore();
+    }
+    const badgeRgba = badgeCtx.getImageData(0, 0, bW, bH).data;
+    const badgePixels = new Uint8Array(bW * bH);
+    for (let source = 0, target = 0; source < badgeRgba.length; source += 4, target += 1) {
+      const level = Math.max(badgeRgba[source] ?? 0, badgeRgba[source + 1] ?? 0, badgeRgba[source + 2] ?? 0);
+      badgePixels[target] = Math.round(level * scale);
+    }
+
+    // 2. 264x144 heading-up vector route schematic (`NavigationMapId`)
     const width = NAVIGATION_SCHEMATIC_CARD.width;
     const height = NAVIGATION_SCHEMATIC_CARD.height;
     const canvas = document.createElement('canvas');
@@ -1030,12 +1068,100 @@ export class HudCanvasRenderer implements HudFrameRenderer {
 
     const rgba = context.getImageData(0, 0, width, height).data;
     const pixels = new Uint8Array(width * height);
-    const scale = view.dim ? UNDER_CARD_ALPHA : 1;
     for (let source = 0, target = 0; source < rgba.length; source += 4, target += 1) {
       const level = Math.max(rgba[source] ?? 0, rgba[source + 1] ?? 0, rgba[source + 2] ?? 0);
       pixels[target] = Math.round(level * scale);
     }
-    return [{ containerId: NavigationMapId, pixels, width, height }];
+    return [
+      { containerId: NavigationTurnBadgeId, pixels: badgePixels, width: bW, height: bH },
+      { containerId: NavigationMapId, pixels, width, height },
+    ];
+  }
+
+  private drawNavigationTurnBadge(
+    context: CanvasRenderingContext2D,
+    maneuver: NavigationManeuver,
+    width: number,
+    height: number,
+  ): void {
+    // 4-corner HUD targeting brackets (Amap HUD G2 / ApexLine visual language)
+    const pad = 2;
+    const arm = 10;
+    context.save();
+    context.strokeStyle = gray(CHROME);
+    context.lineWidth = 2;
+    context.lineCap = 'square';
+    context.beginPath();
+    // Top-left
+    context.moveTo(pad, pad + arm);
+    context.lineTo(pad, pad);
+    context.lineTo(pad + arm, pad);
+    // Top-right
+    context.moveTo(width - pad - arm, pad);
+    context.lineTo(width - pad, pad);
+    context.lineTo(width - pad, pad + arm);
+    // Bottom-left
+    context.moveTo(pad, height - pad - arm);
+    context.lineTo(pad, height - pad);
+    context.lineTo(pad + arm, height - pad);
+    // Bottom-right
+    context.moveTo(width - pad - arm, height - pad);
+    context.lineTo(width - pad, height - pad);
+    context.lineTo(width - pad, height - pad - arm);
+    context.stroke();
+    context.restore();
+
+    if (maneuver === 'arrive') {
+      const cx = width / 2;
+      const cy = height / 2;
+      context.save();
+      context.strokeStyle = gray(BRIGHT);
+      context.fillStyle = gray(BRIGHT);
+      context.lineWidth = 3.5;
+      context.lineJoin = 'round';
+      context.beginPath();
+      context.moveTo(cx, cy - 14);
+      context.lineTo(cx + 14, cy);
+      context.lineTo(cx, cy + 14);
+      context.lineTo(cx - 14, cy);
+      context.closePath();
+      context.stroke();
+      context.beginPath();
+      context.arc(cx, cy, 3.5, 0, Math.PI * 2);
+      context.fill();
+      context.restore();
+      return;
+    }
+
+    if (maneuver === 'slight_left' || maneuver === 'slight_right') {
+      context.save();
+      context.translate(width / 2, height / 2 + 2);
+      if (maneuver === 'slight_left') context.scale(-1, 1);
+      context.strokeStyle = gray(BRIGHT);
+      context.fillStyle = gray(BRIGHT);
+      context.lineWidth = 4.5;
+      context.lineCap = 'round';
+      context.lineJoin = 'round';
+      context.beginPath();
+      context.moveTo(-6, 17);
+      context.lineTo(-6, 2);
+      context.lineTo(10, -14);
+      context.stroke();
+      context.beginPath();
+      context.moveTo(2, -16);
+      context.lineTo(14, -18);
+      context.lineTo(12, -6);
+      context.closePath();
+      context.fill();
+      context.restore();
+      return;
+    }
+
+    context.save();
+    context.translate(width / 2, height / 2 + 2);
+    context.scale(0.66, 0.66);
+    this.drawManeuver(context, maneuver, 0, 0, BRIGHT);
+    context.restore();
   }
 
   /** The spine alone, as the two 288x24 halves of a firmware page's image

@@ -1677,7 +1677,7 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
     }
     expectEqual(retroNote.paragraphs, ["Initial sprint velocity notes."], "Saved initial paragraph")
 
-    // 7b. Open QUICKNOTES on glasses -> tap row 1 ("Sprint Retro") -> QUICKNOTES · NOTE -> tap -> QUICKNOTES · ACTIONS
+    // 7b. Open QUICKNOTES on glasses -> tap row 1 ("Sprint Retro") -> QUICKNOTES · NOTE (tap is NOT hijacked; actions live in tap-and-hold menu!)
     link.clear()
     brain.capabilities.open("QuickNotes", requestId: "req-qn-append", anchorMs: nil)
     brain.capabilities.handle(
@@ -1694,12 +1694,12 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
         ]
     )
     let readerFrame = link.sent.last { $0.string("title") == "QUICKNOTES · NOTE" }
-    expectEqual(readerFrame?.bool("selectable"), true, "Saved VoiceNote reader is selectable for actions")
-    expect((readerFrame?.string("hint") ?? "").contains("tap: actions"), "Saved VoiceNote hint advertises tap: actions")
+    expectEqual(readerFrame?.bool("selectable"), false, "Saved VoiceNote reader keeps selectable=false so single-tap is never hijacked")
+    expect(!(readerFrame?.string("hint") ?? "").contains("tap: actions"), "Saved VoiceNote hint does not hijack single-tap")
     let qnLensCtx = brain.activeGlassesContextSummary() ?? ""
     expect(qnLensCtx.contains("Sprint Retro"), "activeGlassesContextSummary names viewed QuickNote (\(qnLensCtx))")
 
-    // Tap inside QUICKNOTES · NOTE -> opens QUICKNOTES · ACTIONS
+    // Single tap inside QUICKNOTES · NOTE does NOT jump to QUICKNOTES · ACTIONS
     link.clear()
     brain.capabilities.handle(
         kind: "input",
@@ -1714,11 +1714,9 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
             ],
         ]
     )
-    let actionsFrame = link.sent.last { $0.string("title") == "QUICKNOTES · ACTIONS" }
-    let actionItems = actionsFrame?["items"] as? [String] ?? []
-    expect(actionItems.first == "Add to note", "QUICKNOTES · ACTIONS offers 'Add to note' first (got: \(actionItems))")
+    expect(!link.sent.contains { $0.string("title") == "QUICKNOTES · ACTIONS" }, "Single-tap on saved note never opens QUICKNOTES · ACTIONS")
 
-    // 2x-tap (`quicknotes-back`) on QUICKNOTES · ACTIONS returns to QUICKNOTES · NOTE
+    // Tap-and-hold menu `quicknotes-add` reopens Sprint Retro directly in QUICKNOTES · NEW NOTE with full body & recording live!
     link.clear()
     brain.capabilities.handle(
         kind: "input",
@@ -1726,45 +1724,20 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
             "kind": "input",
             "event": [
                 "containerName": "capability-lifecycle",
-                "selectedName": "quicknotes-back",
+                "selectedName": "quicknotes-add",
                 "requestId": "req-qn-append",
             ],
         ]
     )
-    expect(link.sent.contains { $0.string("title") == "QUICKNOTES · NOTE" }, "quicknotes-back from QUICKNOTES · ACTIONS reopens QUICKNOTES · NOTE")
-
-    // Tap again -> QUICKNOTES · ACTIONS -> tap row 0 ("Add to note") -> reopens note in QUICKNOTES · NEW NOTE!
-    brain.capabilities.handle(
-        kind: "input",
-        message: [
-            "kind": "input",
-            "event": [
-                "containerName": "capdata",
-                "selectedName": "QUICKNOTES",
-                "selectedIndex": 0,
-                "requestId": "req-qn-append",
-                "traceId": "trace-qn-tap-2",
-            ],
-        ]
-    )
-    link.clear()
-    brain.capabilities.handle(
-        kind: "input",
-        message: [
-            "kind": "input",
-            "event": [
-                "containerName": "capdata",
-                "selectedName": "QUICKNOTES",
-                "selectedIndex": 0,
-                "requestId": "req-qn-append",
-                "traceId": "trace-qn-add",
-            ],
-        ]
-    )
-    expect(brain.quickNotes.active, "Selecting 'Add to note' reopened Sprint Retro for live capture")
+    expect(brain.quickNotes.active, "Selecting 'Add to note' from tap-and-hold menu reopened Sprint Retro in live QuickNotes")
+    expect(brain.quickNotes.laneOpen, "Reopened note via 'Add to note' starts actively recording")
     let liveFrame = link.sent.last { $0.string("title") == "QUICKNOTES · NEW NOTE" }
-    let liveItemsJoined = (liveFrame?["items"] as? [String] ?? []).joined(separator: "\n")
-    expect(liveItemsJoined.contains("Initial sprint velocity notes."), "Reopened live note displays pre-existing paragraphs")
+    let liveBody = liveFrame?.string("body") ?? (liveFrame?["items"] as? [String] ?? []).joined(separator: "\n")
+    expect(liveBody.contains("Initial sprint velocity notes."), "Reopened live note displays pre-existing paragraphs in body")
+    expect((liveFrame?.string("hint") ?? "").contains("REC"), "Reopened live note hint shows active ● REC state")
+
+    // Pause first to test Undo & hold-to-talk
+    _ = brain.quickNotes.handle("pause voice note")
 
     // 7c. Safety Review Focus #2: `undo()` on resumed note NEVER removes pre-existing paragraphs!
     expectEqual(brain.quickNotes.undo(), "Nothing to undo.", "Undo immediately after resume refuses to erase saved paragraphs")
@@ -1836,7 +1809,7 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
                 "Notebook Page paragraphs carry original + appended lines")
     expectEqual(savedPage?.summaryStale, true, "Appending to summarized Notebook Page marks summaryStale = true")
 
-    // 7g. Saved Quick Text Note (`QUICKNOTES · DETAIL`) -> tap on glasses -> `Prompts` dictation -> appends!
+    // 7g. Saved Quick Text Note (`QUICKNOTES · DETAIL`) -> tap-and-hold menu `quicknotes-add` reopens directly in `QUICKNOTES · NEW NOTE` (NO Prompts popup!)
     _ = brain.quickNotes.handle("take a note gate code 4829")
     link.clear()
     brain.capabilities.open("QuickNotes", requestId: "req-qn-text", anchorMs: nil)
@@ -1855,8 +1828,7 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
         ]
     )
     let textDetail = link.sent.last { $0.string("title") == "QUICKNOTES · DETAIL" }
-    expectEqual(textDetail?.bool("selectable"), true, "Saved TextNote detail page is selectable to add text")
-    expect((textDetail?.string("hint") ?? "").contains("tap: add to note"), "TextNote detail hint advertises tap: add to note")
+    expectEqual(textDetail?.bool("selectable"), false, "Saved TextNote detail page keeps selectable=false (actions live in tap-and-hold menu)")
 
     link.clear()
     brain.capabilities.handle(
@@ -1864,25 +1836,23 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
         message: [
             "kind": "input",
             "event": [
-                "containerName": "capdata",
-                "selectedName": "QUICKNOTES",
-                "selectedIndex": 0,
+                "containerName": "capability-lifecycle",
+                "selectedName": "quicknotes-add",
                 "requestId": "req-qn-text",
-                "traceId": "trace-text-tap",
             ],
         ]
     )
-    let addPrompt = link.sent.last { $0.string("kind") == "prompt.present" }
-    expectEqual(addPrompt?.string("ownerKind"), "quicknotes", "TextNote append prompt uses ownerKind='quicknotes'")
-    expectEqual(addPrompt?.string("field"), "body", "TextNote append prompt uses multi-clause field='body'")
-    let addPromptId = addPrompt?.string("promptId") ?? ""
-    _ = brain.prompts.heard("back door code 9912", spokeUntil: Date())
-    brain.prompts.handle(
-        kind: "input",
-        message: ["kind": "input", "event": ["containerName": "prompt-commit", "selectedName": addPromptId]]
-    )
+    expect(!link.sent.contains { $0.string("kind") == "prompt.present" }, "TextNote 'Add to note' never opens a separate prompt.present dialog")
+    expect(brain.quickNotes.active && brain.quickNotes.laneOpen, "TextNote 'Add to note' reopens directly in live QuickNotes recording")
+    let textLiveFrame = link.sent.last { $0.string("title") == "QUICKNOTES · NEW NOTE" }
+    let textLiveBody = textLiveFrame?.string("body") ?? ""
+    expect(textLiveBody.contains("gate code 4829"), "Reopened TextNote displays existing text in QUICKNOTES · NEW NOTE body (\(textLiveBody))")
+    expectEqual(brain.quickNotes.undo(), "Nothing to undo.", "Undo on reopened TextNote refuses to erase original text")
+    brain.quickNotes.heard("back door code 9912", audioEnd: Date())
+    _ = await brain.toolBelt!.execute(name: "control_voice_note", arguments: ["action": "stop"])
+    expect(!brain.quickNotes.active, "Saving reopened TextNote closes live QuickNotes session")
     expectEqual(brain.quickNotes.textNotes.first?.text, "gate code 4829\nback door code 9912",
-                "Dictating via Prompts on glasses appends line onto existing TextNote")
+                "Saving reopened TextNote in QUICKNOTES · NEW NOTE updates original TextNote in place")
 
     // 7h. Deterministic voice command ("add to my last note ...") + AI tool `append_to_note`!
     let voiceAppend = brain.quickNotes.handle("add to my last note garage code 1122")

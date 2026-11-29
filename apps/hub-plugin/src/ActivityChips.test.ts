@@ -27,14 +27,27 @@ describe('the Pomodoro chip', () => {
     expect(pomodoroChip(focus(0), 1_000_000)).toBe('Focus done');
     expect(pomodoroChip({ ...focus(0, false), phase: 'idle' }, 1_000_000)).toBeUndefined();
   });
+
+  it('surfaces sub-minute/multi-minute Countdown Timer and running Stopwatch chips', () => {
+    expect(pomodoroChip({
+      ...focus(0, false),
+      phase: 'idle',
+      timer: { active: true, running: true, remainingMs: 42_000, lengthMs: 60_000, endsAtUnixMs: 1_042_000 },
+    }, 1_000_000)).toBe('Timer 42s');
+    expect(pomodoroChip({
+      ...focus(0, false),
+      phase: 'idle',
+      stopwatch: { active: true, running: true, elapsedMs: 185_000, startedAtUnixMs: 1_000_000 },
+    }, 1_000_000)).toBe('SW 3m');
+  });
 });
 
 describe('the navigation chip', () => {
-  it('is the next turn as a firmware arrow and its distance', () => {
-    expect(navigationChip(guidance({ maneuver: 'turn_right', maneuverDistanceM: 80 }))).toBe('→ 80 m');
-    expect(navigationChip(guidance({ maneuver: 'turn_left', maneuverDistanceM: 1_240 }))).toBe('← 1.2 km');
-    expect(navigationChip(guidance({ maneuver: 'slight_right', maneuverDistanceM: 300 }))).toBe('↗ 300 m');
-    expect(navigationChip(guidance({ maneuver: 'arrive', maneuverDistanceM: 30 }))).toBe('◆ 30 m');
+  it('is the next turn as a firmware arrow and its US ft/mi distance', () => {
+    expect(navigationChip(guidance({ maneuver: 'turn_right', maneuverDistanceM: 80 }))).toBe('→ 250 ft');
+    expect(navigationChip(guidance({ maneuver: 'turn_left', maneuverDistanceM: 1_240 }))).toBe('← 0.8 mi');
+    expect(navigationChip(guidance({ maneuver: 'slight_right', maneuverDistanceM: 300 }))).toBe('↗ 0.2 mi');
+    expect(navigationChip(guidance({ maneuver: 'arrive', maneuverDistanceM: 30 }))).toBe('◆ 100 ft');
     expect(navigationChip(guidance({ maneuver: 'continue', maneuverDistanceM: undefined }))).toBe('↑');
   });
 

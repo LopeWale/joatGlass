@@ -2542,7 +2542,7 @@ describe('Phone-first capmenu routing & opt-in prepareMacHandoffPage / openOnMac
     expect(prepared.lists[1]).toEqual(['Sam · Ready']);
   });
 
-  it('QUICKNOTES · ACTIONS 2x-tap sends quicknotes-back to reopen QUICKNOTES · NOTE and preserves 2x-tap back to QUICKNOTES list', async () => {
+  it('saved QuickNote reader routes tap-and-hold menu Add to note / Create reminders and preserves 2x-tap back to QUICKNOTES list', async () => {
     const r = rig();
     await r.menu.openQuickNotes();
     const reqId = latestRequestId(r.sent);
@@ -2554,7 +2554,7 @@ describe('Phone-first capmenu routing & opt-in prepareMacHandoffPage / openOnMac
       'tap: open · 2x tap: back',
     )).toBe(true);
 
-    // Select saved note row 1 -> opens QUICKNOTES · NOTE
+    // Select saved note row 1 -> opens QUICKNOTES · NOTE (read-only, non-selectable so tap does not hijack)
     r.menu.handleList({
       eventType: OsEventTypeList.CLICK_EVENT,
       currentSelectItemIndex: 1,
@@ -2563,27 +2563,51 @@ describe('Phone-first capmenu routing & opt-in prepareMacHandoffPage / openOnMac
       'QUICKNOTES · NOTE',
       ['Grocery List\n\nMilk and eggs'],
       reqId,
-      true,
-      'tap: actions · 2x tap: back',
+      false,
+      '2x tap: back',
       undefined,
       undefined,
       undefined,
       undefined,
       undefined,
       { id: 'note-trace-1', index: 0, count: 1 },
+      undefined,
+      undefined,
+      undefined,
+      true,
     )).toBe(true);
 
-    // Tap inside QUICKNOTES · NOTE -> opens QUICKNOTES · ACTIONS
-    r.menu.handleClick();
+    // Tap-and-hold menu: Add to note sends quicknotes-add; Create reminders sends quicknotes-reminders
+    const beforeMenu = r.sent.length;
+    expect(r.menu.sendQuickNotesSavedMenu('add')).toBe(true);
+    expect(r.menu.sendQuickNotesSavedMenu('reminders')).toBe(true);
+    expect(r.sent.slice(beforeMenu)).toEqual([
+      {
+        kind: 'input',
+        event: {
+          containerName: 'capability-lifecycle',
+          selectedName: 'quicknotes-add',
+          requestId: reqId,
+        },
+      },
+      {
+        kind: 'input',
+        event: {
+          containerName: 'capability-lifecycle',
+          selectedName: 'quicknotes-reminders',
+          requestId: reqId,
+        },
+      },
+    ]);
+
+    // Brain opens QUICKNOTES · REMINDERS checklist -> 2x-tap sends quicknotes-back -> reopens QUICKNOTES · NOTE
     expect(await r.menu.presentList(
-      'QUICKNOTES · ACTIONS',
-      ['Add to note', 'Create reminders', 'Back to note'],
+      'QUICKNOTES · REMINDERS',
+      ['✓ Add reminder', '[✓] Sun 10:00 AM · Buy milk', 'Cancel'],
       reqId,
       true,
       'tap: choose · 2x tap: back',
     )).toBe(true);
-
-    // First 2x-tap on QUICKNOTES · ACTIONS sends quicknotes-back, brain returns QUICKNOTES · NOTE
     const sentBeforeBack = r.sent.length;
     await r.menu.toggle();
     expect(r.sent.slice(sentBeforeBack)).toContainEqual({
@@ -2598,8 +2622,8 @@ describe('Phone-first capmenu routing & opt-in prepareMacHandoffPage / openOnMac
       'QUICKNOTES · NOTE',
       ['Grocery List\n\nMilk and eggs'],
       reqId,
-      true,
-      'tap: actions · 2x tap: back',
+      false,
+      '2x tap: back',
       undefined,
       undefined,
       undefined,

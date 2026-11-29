@@ -22,10 +22,13 @@ import {
   PANEL_TABS,
   panelRequestId,
   type DownlinkMessage,
+  type HudPanelCountdownTimer,
   type HudPanelPomodoro,
+  type HudPanelStopwatch,
   type PanelContentTab,
   type PanelTab,
   type PomodoroPhase,
+  type TimekeepingMode,
 } from './types';
 
 export type HudPanelMessage = Extract<DownlinkMessage, { kind: 'hud.panel' }>;
@@ -91,6 +94,36 @@ export function pomodoroRemainingMs(pomodoro: HudPanelPomodoro, nowMs: number): 
   return Math.max(0, pomodoro.remainingMs);
 }
 
+/** Time left on the independent countdown timer at `nowMs`. */
+export function timerRemainingMs(timer: HudPanelCountdownTimer, nowMs: number): number {
+  if (timer.running && timer.endsAtUnixMs !== undefined) {
+    return Math.max(0, timer.endsAtUnixMs - nowMs);
+  }
+  return Math.max(0, timer.remainingMs);
+}
+
+/** Elapsed time on the independent stopwatch at `nowMs`. */
+export function stopwatchElapsedMs(stopwatch: HudPanelStopwatch, nowMs: number): number {
+  if (stopwatch.running && stopwatch.startedAtUnixMs !== undefined) {
+    return Math.max(0, stopwatch.elapsedMs + Math.max(0, nowMs - stopwatch.startedAtUnixMs));
+  }
+  return Math.max(0, stopwatch.elapsedMs);
+}
+
+/** Format milliseconds as crisp MM:SS (or HH:MM:SS when >= 1 hour). */
+export function formatClockDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.floor((ms + 500) / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${mm}:${ss}`;
+  }
+  return `${mm}:${ss}`;
+}
+
 /** "24 min left" — the overview's minute-granular line. A running timer
  * rounds UP so it never reads "0 min left" while seconds remain. */
 export function formatMinutesLeft(ms: number): string {
@@ -133,18 +166,35 @@ export function pomodoroCycleDots(completed: number, blocksPerSet = 4): string {
     .join(blocksPerSet > 6 ? '' : ' ');
 }
 
-/** Milliseconds until the countdown's next visible change at the given
+/** Milliseconds until any active clock's next visible change at the given
  * granularity, so the local ticker repaints exactly when a digit moves. */
 export function pomodoroTickDelayMs(
   pomodoro: HudPanelPomodoro,
   nowMs: number,
   granularityMs: 1000 | 60_000,
 ): number | undefined {
-  if (!pomodoro.running || pomodoro.endsAtUnixMs === undefined) return undefined;
-  const remaining = pomodoro.endsAtUnixMs - nowMs;
-  if (remaining <= 0) return undefined;
-  const untilBoundary = remaining % granularityMs;
-  return untilBoundary === 0 ? granularityMs : untilBoundary;
+  const delays: number[] = [];
+  if (pomodoro.running && pomodoro.endsAtUnixMs !== undefined) {
+    const remaining = pomodoro.endsAtUnixMs - nowMs;
+    if (remaining > 0) {
+      const until = remaining % granularityMs;
+      delays.push(until === 0 ? granularityMs : until);
+    }
+  }
+  if (pomodoro.timer?.running && pomodoro.timer.endsAtUnixMs !== undefined) {
+    const remaining = pomodoro.timer.endsAtUnixMs - nowMs;
+    if (remaining > 0) {
+      const until = remaining % granularityMs;
+      delays.push(until === 0 ? granularityMs : until);
+    }
+  }
+  if (pomodoro.stopwatch?.running && pomodoro.stopwatch.startedAtUnixMs !== undefined) {
+    const elapsed = stopwatchElapsedMs(pomodoro.stopwatch, nowMs);
+    const until = granularityMs - (elapsed % granularityMs);
+    delays.push(until <= 0 ? granularityMs : until);
+  }
+  if (delays.length === 0) return undefined;
+  return Math.min(...delays);
 }
 
 /** "updated 3m ago" — feed freshness from the plugin's own receipt time. */
@@ -247,11 +297,24 @@ export class PanelRail {
   }
 }
 
+function clonePomodoro(pomodoro: HudPanelPomodoro): HudPanelPomodoro {
+  return {
+    ...pomodoro,
+    ...(pomodoro.timer ? { timer: { ...pomodoro.timer } } : {}),
+    ...(pomodoro.stopwatch ? {
+      stopwatch: {
+        ...pomodoro.stopwatch,
+        ...(pomodoro.stopwatch.lapsMs ? { lapsMs: [...pomodoro.stopwatch.lapsMs] } : {}),
+      },
+    } : {}),
+  };
+}
+
 function cloneContent(content: PanelContent): PanelContent {
   return {
     ...content,
     rows: [...content.rows],
-    ...(content.pomodoro ? { pomodoro: { ...content.pomodoro } } : {}),
+    ...(content.pomodoro ? { pomodoro: clonePomodoro(content.pomodoro) } : {}),
   };
 }
 
@@ -279,6 +342,40 @@ function restoreContent(tab: PanelContentTab, value: unknown): PanelContent | un
       && typeof p.lengthMs === 'number'
       && typeof p.completed === 'number'
     ) {
+      const mode: TimekeepingMode | undefined =
+        p.mode === 'pomodoro' || p.mode === 'timer' || p.mode === 'stopwatch' ? p.mode : undefined;
+      const rawTimer = typeof p.timer === 'object' && p.timer !== null
+        ? (p.timer as Record<string, unknown>) : undefined;
+      const timer: HudPanelCountdownTimer | undefined = rawTimer
+        && typeof rawTimer.active === 'boolean'
+        && typeof rawTimer.running === 'boolean'
+        && typeof rawTimer.remainingMs === 'number'
+        && typeof rawTimer.lengthMs === 'number'
+        ? {
+          active: rawTimer.active,
+          running: rawTimer.running,
+          remainingMs: rawTimer.remainingMs,
+          lengthMs: rawTimer.lengthMs,
+          ...(typeof rawTimer.endsAtUnixMs === 'number' ? { endsAtUnixMs: rawTimer.endsAtUnixMs } : {}),
+          ...(typeof rawTimer.presetSeconds === 'number' ? { presetSeconds: rawTimer.presetSeconds } : {}),
+        }
+        : undefined;
+      const rawSw = typeof p.stopwatch === 'object' && p.stopwatch !== null
+        ? (p.stopwatch as Record<string, unknown>) : undefined;
+      const stopwatch: HudPanelStopwatch | undefined = rawSw
+        && typeof rawSw.active === 'boolean'
+        && typeof rawSw.running === 'boolean'
+        && typeof rawSw.elapsedMs === 'number'
+        ? {
+          active: rawSw.active,
+          running: rawSw.running,
+          elapsedMs: rawSw.elapsedMs,
+          ...(typeof rawSw.startedAtUnixMs === 'number' ? { startedAtUnixMs: rawSw.startedAtUnixMs } : {}),
+          ...(Array.isArray(rawSw.lapsMs)
+            ? { lapsMs: rawSw.lapsMs.filter((n): n is number => typeof n === 'number') } : {}),
+          ...(typeof rawSw.lapCount === 'number' ? { lapCount: rawSw.lapCount } : {}),
+        }
+        : undefined;
       content.pomodoro = {
         phase: p.phase,
         running: p.running,
@@ -287,6 +384,9 @@ function restoreContent(tab: PanelContentTab, value: unknown): PanelContent | un
         completed: p.completed,
         ...(typeof p.blocksPerSet === 'number' ? { blocksPerSet: p.blocksPerSet } : {}),
         ...(typeof p.endsAtUnixMs === 'number' ? { endsAtUnixMs: p.endsAtUnixMs } : {}),
+        ...(mode ? { mode } : {}),
+        ...(timer ? { timer } : {}),
+        ...(stopwatch ? { stopwatch } : {}),
       };
     }
   }

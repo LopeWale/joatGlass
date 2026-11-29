@@ -595,4 +595,36 @@ describe('NavigationController', () => {
     expect(ended).toHaveBeenCalledOnce();
     expect(controller.isActive()).toBe(false);
   });
+
+  it('populates live speedMps (from fix.speed or displacement fallback) and real next-step lookahead', async () => {
+    const { controller, emit, frames } = harness();
+    await controller.installRoute({
+      kind: 'navigation.route',
+      sessionId: 'nav-speed',
+      requestId: 'route-speed',
+      generation: 1,
+      routeId: 'route-1',
+      revision: 1,
+      destinationLabel: 'Corner Bakery',
+      etaMinutes: 14,
+      plan: routePlan,
+    });
+
+    // First fix carries explicit GPS speed (12.52 m/s ≈ 28 mph)
+    const t0 = 1_700_000_000_000;
+    emit({ latitude: 0, longitude: 0.0009, accuracy: 5, speed: 12.52, timestamp: t0 }, t0 + 100);
+    await controller.whenIdle();
+    const first = frames[frames.length - 1] as NavigationHudModel;
+    expect(first.speedMps).toBeCloseTo(12.52, 2);
+    // Real next-step lookahead from plan.steps[1] ('arrive' at Corner Bakery, 611m after step 0 = 0.4 mi), NOT current step distance!
+    expect(first.hint).toContain('Then ◆ Corner Bakery · 0.4 mi');
+
+    // Second fix omits fix.speed -> falls back to displacement / elapsed seconds (~211 m / 20 s ≈ 10.5 m/s)
+    const t1 = t0 + 20_000;
+    emit({ latitude: 0, longitude: 0.0028, accuracy: 5, timestamp: t1 }, t1 + 100);
+    await controller.whenIdle();
+    const second = frames[frames.length - 1] as NavigationHudModel;
+    expect(second.speedMps).toBeGreaterThan(9);
+    expect(second.speedMps).toBeLessThan(12);
+  });
 });

@@ -65,6 +65,7 @@ export const VisualContainerName: Readonly<Record<number, string>> = {
   17: 'hdr-right',
   21: 'rem-card',
   22: 'nav-map',
+  25: 'nav-turn',
 };
 
 /** The one header every firmware page carries: the image spine's two
@@ -79,6 +80,16 @@ export const HomePaneLabelId = 20;
 export const ReminderCardId = 21;
 /** Active Navigation's right-pane vector route schematic image (NavigationCard.ts). Page-local. */
 export const NavigationMapId = 22;
+/** Active Navigation's top-left 56x56 corner-bracketed vector turn badge image (25+ avoids NotificationCardId 21-24). */
+export const NavigationTurnBadgeId = 25;
+/** Active Navigation's bottom-left framed telemetry pod containers (SPD / LEFT / ETA + progress bar). */
+export const NavigationPodFrameId = 26;
+export const NavigationPodLabelsId = 27;
+export const NavigationPodValuesId = 28;
+/** Timekeeping (`POMODORO`) left-half framed live-clock card containers (29-31). */
+export const TimekeepingCardFrameId = 29;
+export const TimekeepingBrightId = 30;
+export const TimekeepingDimId = 31;
 
 /** Canvas constants from the SDK. Never hardcode these elsewhere. */
 export const CANVAS = { width: 576, height: 288, greyLevels: 16 } as const;
@@ -556,6 +567,8 @@ export type DownlinkMessage =
     pageControls?: { newerIndex?: number; olderIndex?: number };
     /** Whether live QuickNotes AI cues are enabled in JOAT Brain settings. */
     cuesEnabled?: boolean;
+    /** Whether a saved QuickNote reader has AI/Reminders available to extract commitments. */
+    noteCanCreateReminders?: boolean;
   }
   | { kind: 'agent_terminal.view'; terminal: AgentTerminalHudModel }
   | { kind: 'productivity.view'; productivity: ProductivityHudModel }
@@ -720,6 +733,21 @@ export const QUICKNOTES_CUES_MENU_ID = 8;
 export const QUICKNOTES_CUES_MENU_LABEL = 'AI cues';
 export const QUICKNOTES_PREP_MENU_ID = 9;
 export const QUICKNOTES_PREP_MENU_LABEL = 'Prep notes';
+/** Saved QuickNote reader (`QUICKNOTES · NOTE` / `QUICKNOTES · DETAIL`) tap-and-hold menu items. */
+export const QUICKNOTES_ADD_MENU_ID = 20;
+export const QUICKNOTES_ADD_MENU_LABEL = 'Add to note';
+export const QUICKNOTES_REMINDERS_MENU_ID = 21;
+export const QUICKNOTES_REMINDERS_MENU_LABEL = 'Create reminders';
+/** Active Navigation tap-and-hold menu item. */
+export const NAVIGATION_STOP_MENU_ID = 22;
+export const NAVIGATION_STOP_MENU_LABEL = 'Stop navigation';
+/** Timekeeping (`POMODORO`) tap-and-hold mode switcher menu items (3 + 7 = 10 max). */
+export const TIMEKEEPING_POMODORO_MENU_ID = 23;
+export const TIMEKEEPING_POMODORO_MENU_LABEL = 'Pomodoro';
+export const TIMEKEEPING_TIMER_MENU_ID = 24;
+export const TIMEKEEPING_TIMER_MENU_LABEL = 'Timer';
+export const TIMEKEEPING_STOPWATCH_MENU_ID = 25;
+export const TIMEKEEPING_STOPWATCH_MENU_LABEL = 'Stopwatch';
 
 /**
  * The overview's right panel is a vertical rail of tabs. Order is the rail
@@ -740,8 +768,29 @@ export type PanelContentTab = (typeof PANEL_CONTENT_TABS)[number];
 /** `timer` is the plain one-shot countdown: no breaks, no sets. */
 export type PomodoroPhase = 'idle' | 'focus' | 'break' | 'long_break' | 'timer';
 
-/** The timer as the Mac last knew it. The plugin counts down from
- * `endsAtUnixMs` on its own clock, so a tick costs no Mac traffic. */
+export type TimekeepingMode = 'pomodoro' | 'timer' | 'stopwatch';
+
+export interface HudPanelCountdownTimer {
+  active: boolean;
+  running: boolean;
+  remainingMs: number;
+  lengthMs: number;
+  endsAtUnixMs?: number;
+  presetSeconds?: number;
+}
+
+export interface HudPanelStopwatch {
+  active: boolean;
+  running: boolean;
+  elapsedMs: number;
+  startedAtUnixMs?: number;
+  /** Recent lap split durations in ms, newest first. */
+  lapsMs?: number[];
+  lapCount?: number;
+}
+
+/** The timer as the Mac/phone last knew it. The plugin counts down from
+ * `endsAtUnixMs` (and up from `startedAtUnixMs`) on its own clock, so a tick costs no Mac traffic. */
 export interface HudPanelPomodoro {
   phase: PomodoroPhase;
   running: boolean;
@@ -755,6 +804,12 @@ export interface HudPanelPomodoro {
   completed: number;
   /** Focus blocks before the long break; the wearer sets it. Absent = 4. */
   blocksPerSet?: number;
+  /** Active view mode on the Timekeeping surface (`pomodoro` | `timer` | `stopwatch`). */
+  mode?: TimekeepingMode;
+  /** Independent countdown timer state (can run simultaneously with Pomodoro & Stopwatch). */
+  timer?: HudPanelCountdownTimer;
+  /** Independent count-up stopwatch + lap splits (can run simultaneously with Pomodoro & Timer). */
+  stopwatch?: HudPanelStopwatch;
 }
 
 /** The request id a panel row tap echoes: the tab and the content revision

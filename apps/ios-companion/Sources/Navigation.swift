@@ -1604,7 +1604,7 @@ final class NavigationSession {
             etaMinutes: Self.minutes(r.etaMinutes)
         )
         sendView(Self.view("preview", destination?.label ?? "Destination",
-                           "\(travel.capitalized) · \(Int(Self.minutes(r.etaMinutes))) min",
+                           "\(travel.capitalized) · \(NavigationMaps.formatDistance(r.totalM)) · \(Int(Self.minutes(r.etaMinutes))) min",
                            hint: "tap/say start · swipe up/down to edit", mode: travel, maneuver: "depart",
                            remaining: r.totalM, eta: Self.minutes(r.etaMinutes), progress: 0), "preview")
     }

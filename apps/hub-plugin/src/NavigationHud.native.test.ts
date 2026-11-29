@@ -4,6 +4,7 @@ import { getTextWidth, measureTextWrap } from '@evenrealities/pretext';
 import { HudPageBuilder, ASSISTANT_ANSWER_PAGE, READER_TEXT_PAGE } from './HudPageBuilder';
 import {
   NAVIGATION_GUIDANCE_TEXT_WIDTH,
+  NAVIGATION_GUIDANCE_TOP_TEXT_WIDTH,
   NAVIGATION_NATIVE_DEFAULT_HINTS,
   NAVIGATION_NATIVE_LINE_BUDGET,
   NAVIGATION_NATIVE_OPTION_ROWS,
@@ -20,11 +21,20 @@ import {
 import {
   hasNavigationSchematic,
   NAVIGATION_GUIDANCE_MAIN,
+  NAVIGATION_POD_VALUES,
   NAVIGATION_SCHEMATIC_CARD,
+  NAVIGATION_TURN_BADGE,
   quantizeNavigationSchematicView,
   withNavigationSchematic,
 } from './NavigationCard';
-import { ContainerId, NavigationMapId } from './types';
+import {
+  ContainerId,
+  NavigationMapId,
+  NavigationPodFrameId,
+  NavigationPodLabelsId,
+  NavigationPodValuesId,
+  NavigationTurnBadgeId,
+} from './types';
 
 /**
  * Every navigation frame but live guidance is a text card Even's firmware
@@ -80,15 +90,32 @@ describe('navigationNativeBody', () => {
     expect(NAVIGATION_NATIVE_OPTION_ROWS).toBe(4);
   });
 
-  it('builds a hybrid firmware + schematic guidance page when route geometry is present', () => {
-    const withMap = navigationNativeBody(fixture('guidance'), { schematic: true });
+  it('builds a hybrid turn-badge + framed telemetry pod + schematic guidance page when route geometry is present', () => {
+    const fixedNow = new Date(2026, 10, 28, 20, 14, 0).getTime();
+    const withMap = navigationNativeBody(
+      { ...fixture('guidance'), speedMps: 1.34 },
+      { schematic: true, nowMs: fixedNow },
+    );
     expect(withMap.schematic).toBe(true);
-    expectWithinBudget(withMap.body, NAVIGATION_GUIDANCE_TEXT_WIDTH);
-    expect(withMap.body).toContain('WALKING · ACTIVE');
-    expect(withMap.body).toContain('→ 50 m');
-    expect(withMap.body).toContain('onto W Fullerton Ave');
-    expect(withMap.body).toContain('Then continue 350 m');
-    expect(withMap.body).toContain('900 m left · 13 min');
+    expectWithinBudget(withMap.body, NAVIGATION_GUIDANCE_TOP_TEXT_WIDTH);
+    // Top maneuver block carries ONLY immediate turn distance/action, street, and lookahead (no clustered ETA/miles!).
+    expect(withMap.body).toContain('160 ft · Turn right');
+    expect(withMap.body).toContain('W Fullerton Ave');
+    expect(withMap.body).toContain('Then continue 0.2 mi');
+    expect(withMap.body).not.toContain('left');
+    expect(withMap.body).not.toContain('mph');
+
+    // Bottom framed telemetry pod separates SPD (mph + mode), LEFT (mi/ft + min), and clock ETA + progress bar.
+    expect(withMap.podLabels).toBe('SPD\nLEFT\nETA');
+    const valLines = lines(withMap.podValues ?? '');
+    expect(valLines).toHaveLength(4);
+    expect(valLines[0]).toBe('3 mph · Walking');
+    expect(valLines[1]).toBe('0.6 mi · 13 min');
+    expect(valLines[2]).toBe('8:27 PM');
+    expect(valLines[3]).toMatch(/^[━─]+$/u);
+    for (const row of valLines) {
+      expect(getTextWidth(row)).toBeLessThanOrEqual(NAVIGATION_POD_VALUES.width);
+    }
     expect(withMap.hint).toBe('2x tap: menu');
 
     const withoutMap = navigationNativeBody({ ...fixture('guidance'), map: undefined }, { schematic: true });
@@ -97,14 +124,32 @@ describe('navigationNativeBody', () => {
 
     const builder = new HudPageBuilder();
     const basePage = builder.textPageLayout(withMap.body, { status: '', hint: withMap.hint }, { inset: true });
-    const hybridPage = withNavigationSchematic(basePage);
+    const hybridPage = withNavigationSchematic(basePage, {
+      podLabels: withMap.podLabels,
+      podValues: withMap.podValues,
+    });
     expect(hasNavigationSchematic(hybridPage)).toBe(true);
     const main = hybridPage.textObject?.find((item) => item.containerID === ContainerId.Main);
     expect(main?.xPosition).toBe(NAVIGATION_GUIDANCE_MAIN.x);
     expect(main?.width).toBe(NAVIGATION_GUIDANCE_MAIN.width);
+    const podFrame = hybridPage.textObject?.find((item) => item.containerID === NavigationPodFrameId);
+    expect(podFrame?.borderWidth).toBe(1);
+    expect(podFrame?.borderRadius).toBe(4);
+    const podLbl = hybridPage.textObject?.find((item) => item.containerID === NavigationPodLabelsId);
+    expect(podLbl?.content).toBe('SPD\nLEFT\nETA');
+    expect(podLbl?.textColor).toBe(2);
+    const podVal = hybridPage.textObject?.find((item) => item.containerID === NavigationPodValuesId);
+    expect(podVal?.content).toBe(withMap.podValues);
+    expect(podVal?.textColor).toBe(4);
+
+    const badgeContainer = hybridPage.imageObject?.find((item) => item.containerID === NavigationTurnBadgeId);
+    expect(badgeContainer?.width).toBe(NAVIGATION_TURN_BADGE.width);
+    expect(badgeContainer?.height).toBe(NAVIGATION_TURN_BADGE.height);
     const mapContainer = hybridPage.imageObject?.find((item) => item.containerID === NavigationMapId);
     expect(mapContainer?.width).toBe(NAVIGATION_SCHEMATIC_CARD.width);
     expect(mapContainer?.height).toBe(NAVIGATION_SCHEMATIC_CARD.height);
+    expect((hybridPage.imageObject?.length ?? 0)).toBe(2);
+    expect((hybridPage.textObject?.length ?? 0)).toBeLessThanOrEqual(8);
   });
 
   it('quantizes minor walking GPS steps so schematic pixels remain identical across sub-12m ticks', () => {
@@ -119,7 +164,7 @@ describe('navigationNativeBody', () => {
     for (const view of VIEWS) {
       const page = navigationNativeBody(fixture(view), { schematic: true });
       expect(page, view).toBeDefined();
-      const width = page.schematic ? NAVIGATION_GUIDANCE_TEXT_WIDTH : NAVIGATION_NATIVE_TEXT_WIDTH;
+      const width = page.schematic ? NAVIGATION_GUIDANCE_TOP_TEXT_WIDTH : NAVIGATION_NATIVE_TEXT_WIDTH;
       expectWithinBudget(page.body, width);
       expect(page.hint).not.toMatch(/\bsay\b/iu);
     }
@@ -146,8 +191,8 @@ describe('navigationNativeBody', () => {
       'REPAIR DESTINATION',
       'Which Corner Bakery?',
       'We heard “Corner Bakery.”',
-      '▶ 2301 N Lincoln Ave · 1.2 km',
-      '  W Chicago Ave · 4.8 km',
+      '▶ 2301 N Lincoln Ave · 0.8 mi',
+      '  W Chicago Ave · 3.0 mi',
       '  None of these · retry',
     ]);
     expect(page.hint).toBe('swipe: choose · tap: confirm');
@@ -158,7 +203,7 @@ describe('navigationNativeBody', () => {
     expect(lines(page.body)).toEqual([
       'TRAVEL MODE',
       'Choose travel mode',
-      'Corner Bakery · 1.2 km',
+      'Corner Bakery · 0.8 mi',
       '▶ Walk · 18 min',
       '  Cycle · 7 min',
       '  Drive · 4 min',
@@ -211,15 +256,15 @@ describe('navigationNativeBody', () => {
     expect(lines(walking.body)).toEqual([
       'WALK · ROUTE PREVIEW',
       'Corner Bakery',
-      '1.2 km · 18 min · via Lincoln Ave',
+      '0.8 mi · 18 min · via Lincoln Ave',
     ]);
     expect(walking.hint).toBe('tap: start · up: mode · down: place');
     const cycling = navigationNativeBody({ ...fixture('preview'), mode: 'cycling' })!;
     expect(lines(cycling.body)[0]).toBe('CYCLE · ROUTE PREVIEW');
     const driving = navigationNativeBody({ ...fixture('preview'), mode: 'driving' })!;
     expect(lines(driving.body)[0]).toBe('DRIVE · ROUTE PREVIEW');
-    const drivingWarning = navigationNativeBody({ ...fixture('uncertain'), mode: 'driving' })!;
-    expect(lines(drivingWarning.body)[3]).toBe('Driving · 900 m left · 13 min');
+    const drivingWarning = navigationNativeBody({ ...fixture('uncertain'), mode: 'driving', speedMps: 11.2 })!;
+    expect(lines(drivingWarning.body)[3]).toBe('Driving · 25 mph · 0.5 mi left · 13 min');
   });
 
   it('uncertain: the warning with the live facts in the renderer\'s words', () => {
@@ -228,7 +273,7 @@ describe('navigationNativeBody', () => {
       'UNCERTAIN',
       'Finding your position',
       'GPS accuracy is low',
-      'Walking · 900 m left · 13 min',
+      'Walking · 0.5 mi left · 13 min',
     ]);
     expect(page.hint).toBe('Pause safely · route held');
   });
@@ -250,7 +295,7 @@ describe('navigationNativeBody', () => {
       'WRONG WAY',
       'Wrong direction',
       'Turn around when safe',
-      'Cycling · 1.1 km left · 8 min',
+      'Cycling · 0.7 mi left · 8 min',
     ]);
     expect(page.hint).toBe('Route resumes automatically');
     const held = navigationNativeBody({
@@ -265,7 +310,7 @@ describe('navigationNativeBody', () => {
       'OFF ROUTE',
       'Off route',
       'Stop when safe',
-      'Cycling · 1.2 km left · 9 min',
+      'Cycling · 0.7 mi left · 9 min',
     ]);
     expect(off.hint).toBe('Checking a new route…');
     const rerouting = navigationNativeBody(fixture('rerouting'))!;
@@ -273,7 +318,7 @@ describe('navigationNativeBody', () => {
       'REROUTING',
       'Rerouting',
       'Finding a safer path',
-      'Cycling · 1.2 km left · 9 min',
+      'Cycling · 0.7 mi left · 9 min',
     ]);
     expect(rerouting.hint).toBe('Old directions paused');
   });

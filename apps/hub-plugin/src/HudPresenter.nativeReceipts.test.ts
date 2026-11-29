@@ -5,7 +5,12 @@ import { HudPageBuilder, READER_TEXT_PAGE } from './HudPageBuilder';
 import { HudPresenter, setNativeOverviewForTest } from './HudPresenter';
 import type { HudVisualFrame } from './HudVisualSurface';
 import {
-  QUICKNOTES_CUES_MENU_ID, QUICKNOTES_PREP_MENU_ID, QUICKNOTES_UNDO_MENU_ID, type ProductivityHudModel,
+  QUICKNOTES_ADD_MENU_ID,
+  QUICKNOTES_CUES_MENU_ID,
+  QUICKNOTES_PREP_MENU_ID,
+  QUICKNOTES_REMINDERS_MENU_ID,
+  QUICKNOTES_UNDO_MENU_ID,
+  type ProductivityHudModel,
 } from './types';
 
 // These tests pin the IMAGE overview (VITE_NATIVE_OVERVIEW=0). The text
@@ -224,15 +229,22 @@ describe('navigation frames before the live map', () => {
       remainingDistanceM: 350, etaMinutes: 5, map: routeMap,
     };
     expect(await r.hud.showNavigation(guidance1)).toBe(true);
-    // Rebuilds once with 1 right-side schematic image + 3 text regions; zero 4-tile visual frames!
-    expect(r.writes()).toEqual(['rebuild:1:3:0']);
+    // Rebuilds once with 2 vector images (turn badge + right schematic) + 6 native text regions; zero 4-tile visual frames!
+    expect(r.writes()).toEqual(['rebuild:2:6:0']);
     expect(r.frames).toEqual([]);
 
     r.reset();
-    // Next GPS tick: distance updates in-place via firmware textContainerUpgrade (zero page rebuilds!)
+    // Next GPS tick: maneuver distance updates in-place via firmware textContainerUpgrade; unchanged 0.2 mi pod is deduplicated!
     const guidance2 = { ...guidance1, maneuverDistanceM: 80, remainingDistanceM: 340 };
     expect(await r.hud.updateNavigation(guidance2)).toBe(true);
     expect(r.writes()).toEqual(['upgrade:main']);
+    expect(r.frames).toEqual([]);
+
+    r.reset();
+    // Speed tick: live mph updates only the telemetry pod value container in-place!
+    const guidance3 = { ...guidance2, speedMps: 5.36448 };
+    expect(await r.hud.updateNavigation(guidance3)).toBe(true);
+    expect(r.writes()).toEqual(['upgrade:nav-val']);
     expect(r.frames).toEqual([]);
   });
 });
@@ -339,12 +351,30 @@ describe('the page of an open QuickNote — Even\'s "New note" (FEAT-002)', () =
     expect(items[2]).toMatchObject({ itemID: QUICKNOTES_PREP_MENU_ID, itemName: 'Prep notes' });
     expect(items.map((item: { itemName?: string }) => item.itemName)).toContain('Search');
 
-    // Any other page keeps the plain capability menu.
+    // Saved QuickNote readers carry Add to note & Create reminders, never Undo last input.
     expect(await r.hud.showList(['A short note'], {
       title: 'QUICKNOTES · DETAIL', hint: '2x tap: back', nativeTextPage: true,
     })).toBe(true);
     const other = r.rebuilds[r.rebuilds.length - 1]?.menuObject?.menuItems ?? [];
     expect(other.some((item: { itemID?: number }) => item.itemID === QUICKNOTES_UNDO_MENU_ID)).toBe(false);
+    expect(other[0]).toMatchObject({ itemID: QUICKNOTES_ADD_MENU_ID, itemName: 'Add to note' });
+    expect(other[1]).toMatchObject({ itemID: QUICKNOTES_REMINDERS_MENU_ID, itemName: 'Create reminders' });
+    expect(other.length).toBeLessThanOrEqual(10);
+
+    // When noteCanCreateReminders is false, only Add to note leads.
+    expect(await r.hud.showList(['A short note'], {
+      title: 'QUICKNOTES · NOTE', hint: '2x tap: back', nativeTextPage: true, noteCanCreateReminders: false,
+    })).toBe(true);
+    const noteMenuNoRem = r.rebuilds[r.rebuilds.length - 1]?.menuObject?.menuItems ?? [];
+    expect(noteMenuNoRem[0]).toMatchObject({ itemID: QUICKNOTES_ADD_MENU_ID, itemName: 'Add to note' });
+    expect(noteMenuNoRem.some((item: { itemID?: number }) => item.itemID === QUICKNOTES_REMINDERS_MENU_ID)).toBe(false);
+
+    // A selectable spoken reminder review on QUICKNOTES · DETAIL keeps plain capabilities only.
+    expect(await r.hud.showList(['Add 2 reminders'], {
+      title: 'QUICKNOTES · DETAIL', hint: 'tap: add 2 · 2x tap: back', selectable: true, nativeTextPage: true,
+    })).toBe(true);
+    const reviewMenu = r.rebuilds[r.rebuilds.length - 1]?.menuObject?.menuItems ?? [];
+    expect(reviewMenu.some((item: { itemID?: number }) => item.itemID === QUICKNOTES_ADD_MENU_ID)).toBe(false);
   });
 
   it('hides AI cues in the glasses menu when cuesEnabled is false and forces rebuild when toggled', async () => {

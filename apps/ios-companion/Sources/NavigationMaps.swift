@@ -165,9 +165,15 @@ enum NavigationMaps {
         return (atan2(y, x) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
     }
 
-    /// navigation.py _format_distance (candidate distances, not guidance).
+    /// Candidate and preview distances in US ft / mi, matching Hub formatNavigationDistance.
     static func formatDistance(_ m: Double) -> String {
-        m < 1000 ? "\(Int((m / 10).rounded()) * 10) m" : String(format: "%.1f km", m / 1000)
+        let meters = max(0, m)
+        let feet = meters * 3.280839895
+        if feet < 20 { return "now" }
+        if feet < 200 { return "\(Int((feet / 10).rounded()) * 10) ft" }
+        if feet < 975 { return "\(Int((feet / 50).rounded()) * 50) ft" }
+        let miles = meters / 1609.344
+        return miles < 10 ? String(format: "%.1f mi", miles) : "\(Int(miles.rounded())) mi"
     }
 
     static func digest(_ text: String) -> String {

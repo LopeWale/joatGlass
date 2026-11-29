@@ -60,9 +60,16 @@ import {
 import {
   PanelRail,
   pomodoroTickDelayMs,
+  timerRemainingMs,
   type HudPanelMessage,
   type PanelContent,
 } from './PanelRail';
+import {
+  composeTimekeepingCard,
+  hasTimekeepingCard,
+  withTimekeepingCard,
+  type TimekeepingCardText,
+} from './TimekeepingCard';
 import {
   CONFIRM_PROMPT_MAX_UNITS,
   MESSAGE_REVIEW_PROMPT_MAX_UNITS,
@@ -84,6 +91,22 @@ import {
   QUICKNOTES_PREP_MENU_LABEL,
   QUICKNOTES_UNDO_MENU_ID,
   QUICKNOTES_UNDO_MENU_LABEL,
+  QUICKNOTES_ADD_MENU_ID,
+  QUICKNOTES_ADD_MENU_LABEL,
+  QUICKNOTES_REMINDERS_MENU_ID,
+  QUICKNOTES_REMINDERS_MENU_LABEL,
+  NAVIGATION_STOP_MENU_ID,
+  NAVIGATION_STOP_MENU_LABEL,
+  NavigationPodLabelsId,
+  NavigationPodValuesId,
+  TIMEKEEPING_POMODORO_MENU_ID,
+  TIMEKEEPING_POMODORO_MENU_LABEL,
+  TIMEKEEPING_STOPWATCH_MENU_ID,
+  TIMEKEEPING_STOPWATCH_MENU_LABEL,
+  TIMEKEEPING_TIMER_MENU_ID,
+  TIMEKEEPING_TIMER_MENU_LABEL,
+  TimekeepingBrightId,
+  TimekeepingDimId,
 } from './types';
 
 // A text container holds at most 999 UTF-8 bytes (FirmwareLimits); an
@@ -166,6 +189,8 @@ export interface ListSurfaceOptions {
   reviewTapOnLastPage?: boolean;
   /** Whether QuickNotes AI cues are enabled (false hides AI cues in the glasses menu). */
   cuesEnabled?: boolean;
+  /** Whether a saved QuickNote reader offers Create reminders in the glasses menu. */
+  noteCanCreateReminders?: boolean;
 }
 
 interface ResolvedListSurfaceOptions {
@@ -184,6 +209,7 @@ interface ResolvedListSurfaceOptions {
   nativeTextPageFromEnd?: boolean;
   reviewTapOnLastPage?: boolean;
   cuesEnabled?: boolean;
+  noteCanCreateReminders?: boolean;
 }
 
 interface HudContentState {
@@ -273,6 +299,34 @@ const QUICKNOTES_NOTE_MENU_NO_CUES = [
 
 function quickNotesMenuLead(cuesEnabled?: boolean) {
   return cuesEnabled === false ? QUICKNOTES_NOTE_MENU_NO_CUES : QUICKNOTES_NOTE_MENU;
+}
+
+const QUICKNOTES_SAVED_NOTE_MENU = [
+  { id: QUICKNOTES_ADD_MENU_ID, name: QUICKNOTES_ADD_MENU_LABEL },
+  { id: QUICKNOTES_REMINDERS_MENU_ID, name: QUICKNOTES_REMINDERS_MENU_LABEL },
+] as const;
+
+const QUICKNOTES_SAVED_NOTE_MENU_ADD_ONLY = [
+  { id: QUICKNOTES_ADD_MENU_ID, name: QUICKNOTES_ADD_MENU_LABEL },
+] as const;
+
+const TIMEKEEPING_MENU = [
+  { id: TIMEKEEPING_POMODORO_MENU_ID, name: TIMEKEEPING_POMODORO_MENU_LABEL },
+  { id: TIMEKEEPING_TIMER_MENU_ID, name: TIMEKEEPING_TIMER_MENU_LABEL },
+  { id: TIMEKEEPING_STOPWATCH_MENU_ID, name: TIMEKEEPING_STOPWATCH_MENU_LABEL },
+] as const;
+
+function isSavedQuickNoteReader(title: string, selectable: boolean): boolean {
+  const normalized = title.trim().toUpperCase();
+  if (normalized === 'QUICKNOTES · NOTE') return true;
+  if (normalized === 'QUICKNOTES · DETAIL' && !selectable) return true;
+  return false;
+}
+
+function savedQuickNoteMenuLead(noteCanCreateReminders?: boolean) {
+  return noteCanCreateReminders === false
+    ? QUICKNOTES_SAVED_NOTE_MENU_ADD_ONLY
+    : QUICKNOTES_SAVED_NOTE_MENU;
 }
 /**
  * A Messages or Mail page scrolls on the glass instead of turning seven-line pages
@@ -584,6 +638,7 @@ export class HudPresenter {
   private promptQuestion?: PromptQuestionState;
   private promptQuestionPaint?: Promise<boolean>;
   private nativeTextPage?: NativeTextPageState;
+  private timekeepingText?: TimekeepingCardText;
   private actionOverlay?: ActionOverlayState;
   private nativeReplyPage = false;
   private assistantOverlayPaint?: Promise<boolean>;
@@ -1048,6 +1103,7 @@ export class HudPresenter {
     return quantizeNavigationSchematicView(
       this.surface.navigation.map,
       this.surface.navigation.mode ?? 'walking',
+      this.surface.navigation.maneuver ?? 'continue',
     );
   }
 
@@ -1787,10 +1843,19 @@ export class HudPresenter {
   /** The firmware list page for a native list surface, carrying the live
    * status line: `paint()` is a no-op while the firmware owns the page. */
   private nativeListLayout(surface: Extract<HudSurface, { kind: 'list' }>): RebuildPageContainer {
+    const isTimekeeping = surface.options.railTab === 'pomodoro';
     const layout = this.layouts.listLayout(surface.items, {
       ...surface.options,
       status: this.nativeHeader(surface.options.title),
+      ...(isTimekeeping ? { menuLead: TIMEKEEPING_MENU } : {}),
     });
+    if (isTimekeeping) {
+      const content = this.rail.content('pomodoro');
+      if (content && !content.empty && content.pomodoro) {
+        return withTimekeepingCard(layout, content.pomodoro, Date.now());
+      }
+      return layout;
+    }
     // The Reminders page: the list on the right, the next-up card on the
     // left, where the painter can draw it.
     return surface.options.reminderCard && this.visual?.paintReminderCard && this.visual.canPaintReminderCard?.()
@@ -2702,6 +2767,7 @@ export class HudPresenter {
     // An open QuickNote pages from its newest words, and its glasses menu
     // leads with Undo last input (Even's QuickNote menu).
     const note = isQuickNotesNote(surface.options.title);
+    const savedNote = !note && isSavedQuickNoteReader(surface.options.title, surface.options.selectable);
     const shown = note
       ? paginateFromEnd(text, READER_TEXT_PAGE.textWidth, READER_TEXT_PAGE.lineCapacity)
       : pages;
@@ -2714,9 +2780,14 @@ export class HudPresenter {
       : note
         ? liveNoteHint(page, shown.length, surface.options.hint)
         : textPageHint(page, shown.length, surface.options.hint, surface.options.reviewTapOnLastPage);
+    const menuLead = note
+      ? quickNotesMenuLead(surface.options.cuesEnabled)
+      : savedNote
+        ? savedQuickNoteMenuLead(surface.options.noteCanCreateReminders)
+        : undefined;
     const ok = await this.replaceNativePage(
       this.layouts.textPageLayout(body, { status: this.nativeHeader(surface.options.title), hint }, {
-        inset: true, ...(note ? { menuLead: quickNotesMenuLead(surface.options.cuesEnabled) } : {}),
+        inset: true, ...(menuLead ? { menuLead } : {}),
         ...(box ? { scrollLines: SCROLL_BOX_LINES } : {}),
       }),
       'text-page-native',
@@ -3032,7 +3103,11 @@ export class HudPresenter {
     this.clearActivityTicker();
     const pomodoro = this.rail.content('pomodoro')?.pomodoro;
     if (!pomodoro || !this.displayActive) return;
-    const delay = pomodoroTickDelayMs(pomodoro, Date.now(), 60_000);
+    const now = Date.now();
+    const subMinuteTimer = Boolean(
+      pomodoro.timer?.running && timerRemainingMs(pomodoro.timer, now) <= 60_000,
+    );
+    const delay = pomodoroTickDelayMs(pomodoro, now, subMinuteTimer ? 1000 : 60_000);
     if (delay === undefined) return;
     this.activityTicker = setTimeout(() => {
       this.activityTicker = undefined;
@@ -3103,9 +3178,17 @@ export class HudPresenter {
       const baseLayout = this.layouts.textPageLayout(
         native.body,
         { status: this.nativeHeader('NAVIGATION'), hint: native.hint },
-        { inset: true },
+        {
+          inset: true,
+          menuLead: [{ id: NAVIGATION_STOP_MENU_ID, name: NAVIGATION_STOP_MENU_LABEL }],
+        },
       );
-      const pageLayout = native.schematic ? withNavigationSchematic(baseLayout) : baseLayout;
+      const pageLayout = native.schematic
+        ? withNavigationSchematic(baseLayout, {
+          podLabels: native.podLabels,
+          podValues: native.podValues,
+        })
+        : baseLayout;
       const ok = await this.replaceNativePage(pageLayout, 'navigation-native');
       if (!ok || !displayCurrent()) {
         this.recordPageTransition(from, 'navigation', 'show_navigation', 'failed');
@@ -3115,6 +3198,24 @@ export class HudPresenter {
       let ok = true;
       if (previous.body !== native.body) {
         ok = await this.upgradeNativeText(ContainerId.Main, 'main', native.body, previous.body) && ok;
+        if (!displayCurrent()) return false;
+      }
+      if (native.schematic && previous.podLabels !== native.podLabels && native.podLabels !== undefined) {
+        ok = await this.upgradeNativeText(
+          NavigationPodLabelsId,
+          'nav-lbl',
+          native.podLabels,
+          previous.podLabels ?? '',
+        ) && ok;
+        if (!displayCurrent()) return false;
+      }
+      if (native.schematic && previous.podValues !== native.podValues && native.podValues !== undefined) {
+        ok = await this.upgradeNativeText(
+          NavigationPodValuesId,
+          'nav-val',
+          native.podValues,
+          previous.podValues ?? '',
+        ) && ok;
         if (!displayCurrent()) return false;
       }
       if (previous.hint !== native.hint) {
@@ -3479,8 +3580,9 @@ export class HudPresenter {
     // Back, or page through message rows, cannot live on one.
     const firmwareList = surface.options.nativeFirmwareList === true;
     const nativeReplyPage = !this.visual && !!this.assistantOverlay && !this.confirmation;
-    const ok = firmwareList
-      ? await this.replaceWithNativeTerminalList(this.nativeListLayout(surface))
+    const builtNativeList = firmwareList ? this.nativeListLayout(surface) : undefined;
+    const ok = firmwareList && builtNativeList
+      ? await this.replaceWithNativeTerminalList(builtNativeList)
       : this.visual
       ? true
       : await this.rebuildPage(nativeReplyPage
@@ -3495,6 +3597,9 @@ export class HudPresenter {
     this.resetAll();
     this.surface = surface;
     this.nativeReplyPage = nativeReplyPage;
+    if (builtNativeList && hasTimekeepingCard(builtNativeList)) {
+      this.timekeepingText = composeTimekeepingCard(this.rail.content('pomodoro')?.pomodoro, Date.now());
+    }
     // Mirror payload content in presenter state so confirmation restoration
     // and a same-layout self-heal retain the named focus page.
     this.streams.set(ContainerId.Main, surface.options.title);
@@ -3619,11 +3724,34 @@ export class HudPresenter {
       this.panelTicker = undefined;
       if (this.panelTickDelay() === undefined) return;
       if (this.surface.kind === 'list' && this.surface.options.nativeFirmwareList) {
+        if (this.surface.options.railTab === 'pomodoro' && this.timekeepingText) {
+          void this.refreshTimekeepingCard();
+          return;
+        }
         this.onNativePanelTick?.();
         return;
       }
       void this.paintVisual();
     }, delay);
+  }
+
+  private async refreshTimekeepingCard(): Promise<void> {
+    if (!this.displayActive || this.surface.kind !== 'list' || this.surface.options.railTab !== 'pomodoro') {
+      return;
+    }
+    const previous = this.timekeepingText;
+    if (!previous) return;
+    const pomodoro = this.rail.content('pomodoro')?.pomodoro;
+    if (!pomodoro) return;
+    const next = composeTimekeepingCard(pomodoro, Date.now());
+    this.timekeepingText = next;
+    if (next.bright !== previous.bright) {
+      await this.upgradeNativeText(TimekeepingBrightId, 'tk-bright', next.bright, previous.bright);
+    }
+    if (next.dim !== previous.dim) {
+      await this.upgradeNativeText(TimekeepingDimId, 'tk-dim', next.dim, previous.dim);
+    }
+    this.armPanelTicker();
   }
 
   private panelTickDelay(): number | undefined {
@@ -3634,9 +3762,8 @@ export class HudPresenter {
       return pomodoroTickDelayMs(pomodoro, now, 60_000);
     }
     if (this.surface.kind === 'list' && this.surface.options.railTab === 'pomodoro') {
-      // A firmware list is rebuilt per minute; the raster page repainted
-      // one tile per second.
-      return pomodoroTickDelayMs(pomodoro, now, 60_000);
+      // TimekeepingCard upgrades MM:SS in place once per second without rebuilding the list.
+      return pomodoroTickDelayMs(pomodoro, now, this.timekeepingText ? 1000 : 60_000);
     }
     return undefined;
   }
@@ -4329,6 +4456,8 @@ export class HudPresenter {
       ...(options.nativeTextPage && options.nativeTextPageFromEnd ? { nativeTextPageFromEnd: true } : {}),
       ...(options.nativeTextPage && options.reviewTapOnLastPage ? { reviewTapOnLastPage: true } : {}),
       ...(typeof options.cuesEnabled === 'boolean' ? { cuesEnabled: options.cuesEnabled } : {}),
+      ...(typeof options.noteCanCreateReminders === 'boolean'
+        ? { noteCanCreateReminders: options.noteCanCreateReminders } : {}),
       ...(options.railTab ? { railTab: options.railTab } : {}),
       ...(reminderCard ? { reminderCard } : {}),
       ...(planningEntries ? { planningEntries } : {}),
@@ -4855,6 +4984,7 @@ export class HudPresenter {
 
   private resetAll(): void {
     this.nativeReplyPage = false;
+    this.timekeepingText = undefined;
     for (const id of this.pendingPaint.keys()) this.cancelPending(id);
     this.clearPanelTicker();
     this.lastLength.clear();

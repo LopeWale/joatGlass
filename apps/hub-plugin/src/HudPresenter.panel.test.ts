@@ -17,10 +17,13 @@ setNativeOverviewForTest(false);
  * on the plugin clock — one repaint per digit, none while it is off-glass.
  */
 
-function fakeClient(): BridgeClient {
+function fakeClient(upgrades: TextContainerUpgrade[]): BridgeClient {
   return {
     require: () => ({
-      textContainerUpgrade: async (_u: TextContainerUpgrade) => true,
+      textContainerUpgrade: async (u: TextContainerUpgrade) => {
+        upgrades.push(u);
+        return true;
+      },
       rebuildPageContainer: async () => true,
     }),
   } as unknown as BridgeClient;
@@ -28,6 +31,7 @@ function fakeClient(): BridgeClient {
 
 function presenter() {
   const frames: HudVisualFrame[] = [];
+  const upgrades: TextContainerUpgrade[] = [];
   const visual = {
     paint: async (frame: HudVisualFrame) => {
       frames.push(frame);
@@ -35,8 +39,8 @@ function presenter() {
     },
     withPageTransition: async (replace: () => Promise<boolean>) => replace(),
   } as unknown as HudVisualSurface;
-  const hud = new HudPresenter(fakeClient(), new HudPageBuilder(), visual);
-  return { hud, frames };
+  const hud = new HudPresenter(fakeClient(upgrades), new HudPageBuilder(), visual);
+  return { hud, frames, upgrades };
 }
 
 beforeEach(() => {
@@ -90,8 +94,8 @@ describe('HudPresenter — the tab rail', () => {
   });
 
 
-  it('a running pomodoro ticks by the minute on the overview and asks the expanded list to rebuild', async () => {
-    const { hud, frames } = presenter();
+  it('a running pomodoro ticks by the minute on the overview and ticks its expanded card in-place without rebuilding the list', async () => {
+    const { hud, frames, upgrades } = presenter();
     const endsAtUnixMs = Date.now() + 90_500; // 1:30.5 left
     await hud.acceptPanel({
       kind: 'hud.panel', tab: 'pomodoro', revision: 1, rows: ['Pause', 'Reset'],
@@ -107,8 +111,9 @@ describe('HudPresenter — the tab rail', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(frames).toHaveLength(painted + 1); // 0:59.5 → "1 min left" still, but the boundary crossed
 
-    // Expanded, the timer is a firmware list: its owner rebuilds it on the
-    // minute, and no image frame is painted for it.
+    // Expanded, Timekeeping mounts a left clock card + right firmware list:
+    // its MM:SS clock upgrades in-place via textContainerUpgrade without
+    // rebuilding the list or painting any image frame.
     const ticks: number[] = [];
     hud.onNativePanelTick = () => { ticks.push(Date.now()); };
     await hud.acceptPanel({
@@ -122,15 +127,18 @@ describe('HudPresenter — the tab rail', () => {
       title: 'POMODORO', railTab: 'pomodoro', selectable: true, nativeFirmwareList: true,
     });
     const expanded = frames.length;
-    await vi.advanceTimersByTimeAsync(61_000);
-    expect(ticks.length).toBeGreaterThanOrEqual(1);
+    upgrades.length = 0;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(upgrades.some((u) => u.containerName === 'tk-bright')).toBe(true);
+    expect(ticks).toEqual([]);
     expect(frames).toHaveLength(expanded);
 
-    // Off the glass, the ticker stops.
+    // Off the glass, the 1s card ticker stops completely.
     await hud.showList(['x'], { title: 'MESSAGES', nativeFirmwareList: true });
-    const after = ticks.length;
+    const afterUpgrades = upgrades.length;
     await vi.advanceTimersByTimeAsync(120_000);
-    expect(ticks).toHaveLength(after);
+    expect(upgrades).toHaveLength(afterUpgrades);
+    expect(ticks).toEqual([]);
   });
 
   it('the rail survives the host background migration', async () => {

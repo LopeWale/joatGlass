@@ -150,6 +150,7 @@ interface DataSurfaceSnapshot {
    * list Back restores; without this the rail vanished on return. */
   railTab?: PanelPageTab;
   cuesEnabled?: boolean;
+  noteCanCreateReminders?: boolean;
 }
 
 interface TerminalOpeningBinding {
@@ -770,6 +771,7 @@ export class CapabilityMenu {
     planningNavigation?: { canGoBack: boolean; selectedIndex: number },
     pageControls?: { newerIndex?: number; olderIndex?: number },
     cuesEnabled?: boolean,
+    noteCanCreateReminders?: boolean,
   ): Promise<boolean> {
     // Read-only Planning details answer a row tap. Once Back retires that
     // tap, a delayed detail cannot replace its restored agenda.
@@ -969,6 +971,7 @@ export class CapabilityMenu {
       ...(textPageFromEnd ? { nativeTextPageFromEnd: true } : {}),
       ...(nativeTextPage && REVIEW_READER_TITLES.has(normalized) ? { reviewTapOnLastPage: true } : {}),
       ...(normalized === LIVE_NOTE_TITLE && typeof cuesEnabled === 'boolean' ? { cuesEnabled } : {}),
+      ...(typeof noteCanCreateReminders === 'boolean' ? { noteCanCreateReminders } : {}),
     });
     if (
       !this.isCurrentTransition(transition)
@@ -1008,6 +1011,7 @@ export class CapabilityMenu {
       messagesScreen: this.messagesScreen,
       ...(railTab ? { railTab } : {}),
       ...(normalized === LIVE_NOTE_TITLE && typeof cuesEnabled === 'boolean' ? { cuesEnabled } : {}),
+      ...(typeof noteCanCreateReminders === 'boolean' ? { noteCanCreateReminders } : {}),
     };
     if (this.pendingTitle === 'AGENT TERMINAL') {
       if (normalized === 'AGENT TERMINAL' && effectiveSelectable) {
@@ -1229,7 +1233,9 @@ export class CapabilityMenu {
       // read-only detail pages. For `QUICKNOTES · ACTIONS`, promote the
       // stashed `QUICKNOTES` list (`dataGrandparent`) back into `dataReturn`
       // so returning to `QUICKNOTES · NOTE` keeps its 2x-tap back to the list.
-      if (this.dataSurface?.title.trim().toUpperCase() === 'QUICKNOTES · ACTIONS') {
+      const currentQuestion = this.dataSurface?.title.trim().toUpperCase();
+      if ((currentQuestion === 'QUICKNOTES · ACTIONS' || currentQuestion === 'QUICKNOTES · REMINDERS')
+        && this.dataGrandparent) {
         this.dataReturn = this.dataGrandparent;
         this.dataGrandparent = undefined;
       } else {
@@ -1654,11 +1660,11 @@ export class CapabilityMenu {
       : [content?.empty ?? PANEL_EMPTY_COPY[tab]];
     const selectable = rows.length > 0;
     const hint = tab === 'pomodoro' ? POMODORO_EXPANDED_HINT : PANEL_EXPANDED_HINT;
-    // The tabs are firmware lists: the title row names the tab (the rail
-    // stays on the overview), and the Pomodoro carries its countdown as a
-    // first row the tap mapping skips.
-    const countdown = tab === 'pomodoro' && !content?.empty
-      ? [pomodoroCountdownRow(content?.pomodoro, Date.now())] : [];
+    // When Pomodoro state is loaded, TimekeepingCard.ts renders the live MM:SS
+    // clock on the left half, so row 0 on the right half is immediately actionable
+    // (1-tap Pause / Lap / Start). Only an unloaded empty cache keeps a fallback header row.
+    const countdown = tab === 'pomodoro' && !content?.empty && !content?.pomodoro
+      ? [pomodoroCountdownRow(undefined, Date.now())] : [];
     const shownItems = [...countdown, ...items];
     const shown = await this.hud.showList(shownItems, {
       title, hint, selectable, railTab: tab, nativeFirmwareList: true,
@@ -1806,6 +1812,39 @@ export class CapabilityMenu {
       event: {
         containerName: 'capability-lifecycle',
         selectedName: `quicknotes-${item}`,
+        requestId: this.pendingRequestId,
+      },
+    });
+    return true;
+  }
+
+  /** "Add to note" or "Create reminders", chosen in the glasses' tap-and-hold
+   * menu on a saved QuickNote reader (`QUICKNOTES · NOTE` / `QUICKNOTES · DETAIL`). */
+  sendQuickNotesSavedMenu(item: 'add' | 'reminders'): boolean {
+    if (!this.isQuickNotesReader() || !this.pendingRequestId) return false;
+    if (this.dataSurface?.selectable) return false;
+    if (item === 'reminders' && this.dataSurface?.noteCanCreateReminders === false) return false;
+    this.link.send({
+      kind: 'input',
+      event: {
+        containerName: 'capability-lifecycle',
+        selectedName: `quicknotes-${item}`,
+        requestId: this.pendingRequestId,
+      },
+    });
+    return true;
+  }
+
+  /** "Pomodoro", "Timer", or "Stopwatch" chosen in the tap-and-hold menu on `POMODORO`. */
+  sendTimekeepingMode(mode: 'pomodoro' | 'timer' | 'stopwatch'): boolean {
+    if (this.view !== 'data' || panelTabForTitle(this.pendingTitle) !== 'pomodoro' || !this.pendingRequestId) {
+      return false;
+    }
+    this.link.send({
+      kind: 'input',
+      event: {
+        containerName: 'capability-lifecycle',
+        selectedName: `timekeeping-mode-${mode}`,
         requestId: this.pendingRequestId,
       },
     });
@@ -2214,6 +2253,8 @@ export class CapabilityMenu {
       ...(parent.reminderCard ? { reminderCard: parent.reminderCard } : {}),
       ...(parent.railTab ? { railTab: parent.railTab } : {}),
       ...(typeof parent.cuesEnabled === 'boolean' ? { cuesEnabled: parent.cuesEnabled } : {}),
+      ...(typeof parent.noteCanCreateReminders === 'boolean'
+        ? { noteCanCreateReminders: parent.noteCanCreateReminders } : {}),
     });
     if (!this.isCurrentTransition(transition)) return;
     if (!shown) {

@@ -20,6 +20,12 @@ protocol PanelProvider: AnyObject {
     /// A row tap. `true` when it opened a reader the provider sent itself;
     /// `false` when the row was an action whose effect shows in the next push.
     func open(index: Int, completion: @escaping (Bool) -> Void)
+    /// Optional contextual-menu lifecycle hook (e.g. `timekeeping-mode-*`).
+    func handleLifecycle(_ action: String)
+}
+
+extension PanelProvider {
+    func handleLifecycle(_ action: String) {}
 }
 
 /// The right-panel tabs, pushed proactively: a port of
@@ -58,6 +64,12 @@ final class PanelPublisher: BrainFeature {
     func handle(kind: String, message: [String: Any]) {
         guard kind == "input", let event = message.object("event"),
               let container = event.string("containerName") else { return }
+        if container == "capability-lifecycle",
+           let action = event.string("selectedName"),
+           action.hasPrefix("timekeeping-mode-") {
+            providers["pomodoro"]?.handleLifecycle(action)
+            return
+        }
         let title = event.string("selectedName")
         guard let tab = Self.tab(forTitle: title), providers[tab] != nil else { return }
         switch container {

@@ -715,7 +715,7 @@ export class HudPageBuilder {
    */
   listLayout(
     items: string[],
-    chrome: { title?: string; hint?: string; status?: string } = {},
+    chrome: { title?: string; hint?: string; status?: string; menuLead?: readonly MenuLeadItem[] } = {},
   ): RebuildPageContainer {
     const capped = items.slice(0, 20).map((row) => fitListRow(row));
     // The presenter composes the header with the page's name in it; a bare
@@ -727,7 +727,7 @@ export class HudPageBuilder {
     const hint = pxTruncate(GesturePolicy.formatHint(chrome.hint?.trim() || '2x tap: overview').slice(0, 96), REGION_TEXT_WIDTH);
     return new RebuildPageContainer({
       containerTotalNum: 3,
-      ...this.menuConfig(),
+      ...this.menuConfig(chrome.menuLead),
       // Capture is ON the list — see main()'s note.
       textObject: [
         this.statusBar(header),

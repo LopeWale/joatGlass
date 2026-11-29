@@ -8,10 +8,17 @@ import type { ImuMonitor } from './ImuMonitor';
 import type { CapabilityMenu } from './CapabilityMenu';
 import type { G2DiagnosticTrace, G2TraceEvent } from './G2DiagnosticTrace';
 import {
+  CAPABILITIES,
   CAPABILITY_MENU_ID_BASE,
+  NAVIGATION_STOP_MENU_ID,
+  QUICKNOTES_ADD_MENU_ID,
   QUICKNOTES_CUES_MENU_ID,
   QUICKNOTES_PREP_MENU_ID,
+  QUICKNOTES_REMINDERS_MENU_ID,
   QUICKNOTES_UNDO_MENU_ID,
+  TIMEKEEPING_POMODORO_MENU_ID,
+  TIMEKEEPING_STOPWATCH_MENU_ID,
+  TIMEKEEPING_TIMER_MENU_ID,
   type TerminalAction,
 } from './types';
 
@@ -818,8 +825,27 @@ export class EventRouter {
   private handleMenu(itemID: number): void {
     // The capability rows ARE the menu now; ids 1-5 below are the retired
     // internal controls, still routed because a host may show a cached menu.
-    if (itemID >= CAPABILITY_MENU_ID_BASE) {
+    if (itemID >= CAPABILITY_MENU_ID_BASE && itemID < CAPABILITY_MENU_ID_BASE + CAPABILITIES.length) {
       void this.menu.openFromContextualMenu(itemID - CAPABILITY_MENU_ID_BASE);
+      return;
+    }
+    if (itemID === NAVIGATION_STOP_MENU_ID) {
+      this.navigation?.handleCancel();
+      return;
+    }
+    if (
+      itemID === TIMEKEEPING_POMODORO_MENU_ID
+      || itemID === TIMEKEEPING_TIMER_MENU_ID
+      || itemID === TIMEKEEPING_STOPWATCH_MENU_ID
+    ) {
+      const mode = itemID === TIMEKEEPING_POMODORO_MENU_ID
+        ? 'pomodoro'
+        : itemID === TIMEKEEPING_TIMER_MENU_ID ? 'timer' : 'stopwatch';
+      this.menu.sendTimekeepingMode?.(mode);
+      return;
+    }
+    if (itemID === QUICKNOTES_ADD_MENU_ID || itemID === QUICKNOTES_REMINDERS_MENU_ID) {
+      this.menu.sendQuickNotesSavedMenu?.(itemID === QUICKNOTES_ADD_MENU_ID ? 'add' : 'reminders');
       return;
     }
     if (itemID === QUICKNOTES_UNDO_MENU_ID) {

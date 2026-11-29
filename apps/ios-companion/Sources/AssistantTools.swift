@@ -813,7 +813,7 @@ final class PhoneToolBelt {
             // 21. control_timer
             PhoneTool(
                 name: "control_timer",
-                description: "Control or check the Pomodoro focus timer and countdown timer: start a countdown timer (1 to 1440 minutes), start a Pomodoro focus block, pause, resume, skip, reset, check status, or configure focus/break lengths and session counts.",
+                description: "Control or check Timekeeping on the glasses: Pomodoro focus timer, countdown timer (5 seconds to 24 hours, plus add_timer_time), and stopwatch with lap splits.",
                 parameters: [
                     "type": "object",
                     "properties": [
@@ -821,7 +821,13 @@ final class PhoneToolBelt {
                             "type": "string",
                             "enum": [
                                 "start_timer",
+                                "add_timer_time",
                                 "start_pomodoro",
+                                "start_stopwatch",
+                                "pause_stopwatch",
+                                "resume_stopwatch",
+                                "lap_stopwatch",
+                                "reset_stopwatch",
                                 "pause",
                                 "resume",
                                 "skip",
@@ -832,11 +838,15 @@ final class PhoneToolBelt {
                                 "set_long_break_minutes",
                                 "set_sessions",
                             ],
-                            "description": "Timer or Pomodoro operation to perform.",
+                            "description": "Timekeeping operation to perform across Pomodoro, Countdown Timer, or Stopwatch.",
                         ],
                         "minutes": [
                             "type": "integer",
-                            "description": "Duration in minutes (1 to 1440) for start_timer or set_*_minutes.",
+                            "description": "Duration in minutes (1 to 1440) for start_timer, add_timer_time, or set_*_minutes.",
+                        ],
+                        "seconds": [
+                            "type": "integer",
+                            "description": "Duration in seconds (5 to 86400) for sub-minute or exact start_timer or add_timer_time.",
                         ],
                         "setting": [
                             "type": "string",
@@ -945,7 +955,7 @@ final class PhoneToolBelt {
             // 26. open_surface
             PhoneTool(
                 name: "open_surface",
-                description: "Open a JOAT surface on the glasses: home, messages, mail, reminders, navigation, quicknotes, news, pomodoro, search, notifications, activity, or agent_terminal (also accepts claude, codex, antigravity aliases).",
+                description: "Open a JOAT surface on the glasses: home, messages, mail, reminders, navigation, quicknotes, news, pomodoro (or timer / stopwatch), search, notifications, activity, or agent_terminal (also accepts claude, codex, antigravity aliases).",
                 parameters: [
                     "type": "object",
                     "properties": [
@@ -960,6 +970,8 @@ final class PhoneToolBelt {
                                 "quicknotes",
                                 "news",
                                 "pomodoro",
+                                "timer",
+                                "stopwatch",
                                 "search",
                                 "notifications",
                                 "activity",
@@ -2056,23 +2068,55 @@ final class PhoneToolBelt {
         }
 
         let minutes = Self.intArg(args, "minutes") ?? Self.intArg(args, "value")
+        let secondsArg = Self.intArg(args, "seconds")
         let sessions = Self.intArg(args, "sessions") ?? Self.intArg(args, "value") ?? Self.intArg(args, "minutes")
         let setting = Self.stringArg(args, "setting")?.lowercased()
 
         let reply: String
         switch rawAction {
         case "start_timer":
-            guard let minutes, (1...1440).contains(minutes) else {
-                return PhoneToolOutcome("error: minutes must be a whole number from 1 to 1440 for start_timer.", claimsLens: false)
+            let totalSec: Int? = {
+                if let minutes, let secondsArg { return minutes * 60 + secondsArg }
+                if let secondsArg { return secondsArg }
+                if let minutes { return minutes * 60 }
+                return nil
+            }()
+            guard let totalSec, (5...86_400).contains(totalSec) else {
+                return PhoneToolOutcome("error: duration must be between 5 seconds and 24 hours for start_timer.", claimsLens: false)
             }
-            reply = brain.pomodoro.startTimer(minutes: minutes)
+            reply = brain.pomodoro.startTimer(seconds: totalSec)
+
+        case "add_timer_time":
+            let rawAddSec = (Self.intArg(args, "minutes") ?? 0) * 60 + (secondsArg ?? 0)
+            let addSec = rawAddSec > 0 ? rawAddSec : (Self.intArg(args, "value").map { $0 * 60 } ?? 60)
+            guard (1...86_400).contains(addSec) else {
+                return PhoneToolOutcome("error: add_timer_time requires a positive duration.", claimsLens: false)
+            }
+            reply = brain.pomodoro.addTimer(seconds: addSec)
 
         case "start_pomodoro", "start":
-            if let minutes, rawAction == "start", setting == "timer" {
+            if let secondsArg, rawAction == "start", setting == "timer" {
+                reply = brain.pomodoro.startTimer(seconds: (minutes ?? 0) * 60 + secondsArg)
+            } else if let minutes, rawAction == "start", setting == "timer" {
                 reply = brain.pomodoro.startTimer(minutes: minutes)
             } else {
                 reply = brain.pomodoro.start()
             }
+
+        case "start_stopwatch":
+            reply = brain.pomodoro.startStopwatch()
+
+        case "pause_stopwatch":
+            reply = brain.pomodoro.pauseStopwatch()
+
+        case "resume_stopwatch":
+            reply = brain.pomodoro.resumeStopwatch()
+
+        case "lap_stopwatch", "lap":
+            reply = brain.pomodoro.lapStopwatch()
+
+        case "reset_stopwatch":
+            reply = brain.pomodoro.resetStopwatch()
 
         case "pause":
             reply = brain.pomodoro.pause()
@@ -2526,9 +2570,17 @@ final class PhoneToolBelt {
             brain.hud.receipt(receipt)
             return PhoneToolOutcome(receipt, claimsLens: true, spokenReceipt: receipt)
 
-        case "pomodoro", "timer":
+        case "pomodoro", "timer", "timers":
+            _ = brain.pomodoro.setMode(normalized == "pomodoro" ? "pomodoro" : "timer")
             brain.capabilities.openByVoice("Pomodoro")
-            let receipt = "Opening Pomodoro."
+            let receipt = normalized == "pomodoro" ? "Opening Pomodoro." : "Opening Timer."
+            brain.hud.receipt(receipt)
+            return PhoneToolOutcome(receipt, claimsLens: true, spokenReceipt: receipt)
+
+        case "stopwatch":
+            _ = brain.pomodoro.setMode("stopwatch")
+            brain.capabilities.openByVoice("Pomodoro")
+            let receipt = "Opening Stopwatch."
             brain.hud.receipt(receipt)
             return PhoneToolOutcome(receipt, claimsLens: true, spokenReceipt: receipt)
 

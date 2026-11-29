@@ -1169,6 +1169,7 @@ async function boot(): Promise<void> {
           msg.planningNavigation,
           msg.pageControls,
           msg.cuesEnabled,
+          msg.noteCanCreateReminders,
         ))) {
           break;
         }
