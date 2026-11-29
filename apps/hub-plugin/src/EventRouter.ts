@@ -153,6 +153,8 @@ export class EventRouter {
   onRingTouch?: (eventType: number) => void;
   /** Optional resting-overview hold hook for R1-safe push-to-talk & mic recovery. */
   onOverviewHold?: (phase: 'start' | 'end' | 'cancel') => boolean;
+  /** Optional QuickNotes hold hook so Hub opens/re-arms the mic immediately on hold press. */
+  onQuickNotesHold?: (phase: 'start' | 'end' | 'cancel') => void;
 
   constructor(
     private readonly client: BridgeClient,
@@ -251,6 +253,7 @@ export class EventRouter {
       this.pendingMicLongPress = true;
       this.longPressStartedAt = Date.now();
       console.info('[EventRouter] long-press on a live note — listening');
+      this.onQuickNotesHold?.('start');
       this.menu.sendQuickNotesHold?.('start');
       return true;
     }
@@ -322,6 +325,7 @@ export class EventRouter {
     if (!this.pendingNoteHold) return;
     this.pendingNoteHold = false;
     console.info(`[EventRouter] long-press ${phase === 'end' ? 'released' : 'cancelled'} via ${via} — note paragraph ${phase === 'end' ? 'done' : 'dropped'}`);
+    this.onQuickNotesHold?.(phase);
     this.menu.sendQuickNotesHold?.(phase);
   }
 

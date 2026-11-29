@@ -136,7 +136,7 @@ function make(
     }),
   };
   const transcriptScroll = vi.fn(() => true);
-  new EventRouter(
+  const router = new EventRouter(
     client as unknown as BridgeClient,
     link as unknown as MacLink,
     audio as unknown as AudioStreamer,
@@ -150,8 +150,10 @@ function make(
     transcriptScroll,
     promptedInput,
     confirmationRetry,
-  ).attach();
+  );
+  router.attach();
   return {
+    router,
     fire: (e: unknown) => dispatch(e as EvenHubEvent),
     sent,
     transcriptScroll,
@@ -1537,6 +1539,24 @@ describe('EventRouter — a long press held on an open QuickNote talks into it (
     // The overlay's own release is not a second end.
     r.fire({ sysEvent: { eventType: OsEventTypeList.LONG_PRESS_RELEASE_EVENT } });
     expect(r.holds).toEqual(['start', 'cancel']);
+  });
+
+  it('notifies onQuickNotesHold on start, release, and menu cancel without touching onOverviewHold', () => {
+    const r = liveNote();
+    const noteHoldPhases: string[] = [];
+    const overviewPhases: string[] = [];
+    r.router.onQuickNotesHold = (phase) => { noteHoldPhases.push(phase); };
+    r.router.onOverviewHold = (phase) => { overviewPhases.push(phase); return true; };
+
+    r.fire({ textEvent: { eventType: OsEventTypeList.LONG_PRESS_EVENT } });
+    r.fire({ textEvent: { eventType: OsEventTypeList.LONG_PRESS_RELEASE_EVENT } });
+    expect(noteHoldPhases).toEqual(['start', 'end']);
+    expect(overviewPhases).toEqual([]);
+
+    r.fire({ sysEvent: { eventType: OsEventTypeList.LONG_PRESS_EVENT } });
+    r.fire({ sysEvent: { eventType: OsEventTypeList.FOREGROUND_ENTER_EVENT } });
+    expect(noteHoldPhases).toEqual(['start', 'end', 'start', 'cancel']);
+    expect(overviewPhases).toEqual([]);
   });
 
   it("the glasses menu's Undo last input reaches the open note (Even's QuickNote menu)", () => {

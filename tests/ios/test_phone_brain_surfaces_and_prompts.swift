@@ -1873,6 +1873,191 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
         ["Initial sprint velocity notes.", "Finalized Q4 release checklist.", "Confirmed Tuesday 10am sync."],
         "append_to_note appended third paragraph to Sprint Retro"
     )
+
+    // 7i. Live QuickNotes tap-to-record & long-tap hold-to-talk transcription regressions:
+    //  1) Opening a recording lane immediately requests `audio.control { open: true, reason: "quicknotes" }`
+    //     (works in `on_demand` R1-safe mode AND re-arms stale streams without a 1.5 s deaf window).
+    //  2) Opening a recording lane clears any residual JOAT wake/follow-up window so speech is NEVER stolen by JOAT Assistant.
+    //  3) Long live sentences wrap continuously (no hard 62-col `\n` inserted mid-sentence).
+    //  4) Pausing (tap) or releasing hold (long tap) before `DictationTranscriber` finalizes NEVER erases live `partial`
+    //     words off the glasses and commits them safely instead of dropping the utterance!
+    let prevMicMode = UserDefaults.standard.string(forKey: BleDiagnostics.micModeKey)
+    UserDefaults.standard.set("on_demand", forKey: BleDiagnostics.micModeKey)
+    defer {
+        if let prevMicMode { UserDefaults.standard.set(prevMicMode, forKey: BleDiagnostics.micModeKey) }
+        else { UserDefaults.standard.removeObject(forKey: BleDiagnostics.micModeKey) }
+    }
+
+    // Arm a residual JOAT nameOnly window ("JOAT" -> "Yes?") right before creating a QuickNote!
+    brain.handle(.final("JOAT", latencyMs: 10))
+    link.clear()
+    brain.capabilities.open("QuickNotes", requestId: "req-qn-live-reg", anchorMs: nil)
+    // Row 0 is "+ Create new note" -> opens QUICKNOTES · NEW NOTE (paused)
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "QUICKNOTES",
+                "selectedIndex": 0,
+                "requestId": "req-qn-live-reg",
+                "traceId": "trace-qn-create-live",
+            ],
+        ]
+    )
+    expect(brain.quickNotes.active && !brain.quickNotes.laneOpen, "+ Create new note opens live page ready for tap or long tap")
+
+    // (a) TAP to record (`toggle`): immediately sends audio.control open with reason="quicknotes"
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "QUICKNOTES",
+                "selectedIndex": 0,
+                "requestId": "req-qn-live-reg",
+                "traceId": "trace-qn-tap-rec",
+            ],
+        ]
+    )
+    expect(
+        link.sent.contains {
+            $0.string("kind") == "audio.control"
+                && $0.bool("open") == true
+                && $0.string("reason") == "quicknotes"
+        },
+        "QuickNote tap-to-record immediately requests audio.control open (reason=quicknotes) even in on_demand mode"
+    )
+    // Feed audio frame & volatile long sentence (>62 chars): must go straight to QuickNotes, NOT stolen by residual JOAT window!
+    brain.quickNotes.audioFrame([1200, -1100, 900])
+    link.clear()
+    let longTapSentence = "Remember to verify both tap and long tap live transcription across all sixty-two column boundaries on the glasses"
+    brain.handle(.volatile(longTapSentence))
+    try? await Task.sleep(nanoseconds: 320_000_000)
+    let tapVolatileFrame = link.sent.last { $0.string("title") == "QUICKNOTES · NEW NOTE" }
+    let tapVolatileBody = tapVolatileFrame?.string("body") ?? ""
+    expect(tapVolatileBody.contains(longTapSentence),
+           "QuickNote tap live transcript streams unclipped continuous text to glasses even after prior JOAT wake (\(tapVolatileBody))")
+    expect(!link.sent.contains { $0.string("kind") == "assistant.conversation" },
+           "Residual JOAT window never steals QuickNote dictation into assistant.conversation")
+
+    // Tap again to pause BEFORE `.final` arrives: live unfinalized words must STAY visible on screen (never erased to blank)!
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "QUICKNOTES",
+                "selectedIndex": 0,
+                "requestId": "req-qn-live-reg",
+                "traceId": "trace-qn-tap-pause",
+            ],
+        ]
+    )
+    let tapPausedBody = link.sent.last { $0.string("title") == "QUICKNOTES · NEW NOTE" }?.string("body") ?? ""
+    expect(tapPausedBody.contains(longTapSentence),
+           "Pausing QuickNote before finalization preserves unfinalized live words on the glasses (\(tapPausedBody))")
+
+    // (b) LONG TAP (hold-to-talk): start hold -> immediately requests mic + commits previous unfinalized tap partial cleanly!
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capability-lifecycle",
+                "selectedName": "quicknotes-hold-start",
+                "requestId": "req-qn-live-reg",
+            ],
+        ]
+    )
+    expect(
+        link.sent.contains {
+            $0.string("kind") == "audio.control"
+                && $0.bool("open") == true
+                && $0.string("reason") == "quicknotes"
+        },
+        "QuickNote long-tap holdStart immediately requests audio.control open (reason=quicknotes)"
+    )
+    expectEqual(
+        brain.quickNotes.openVoiceNoteSnapshot?.paragraphs.first,
+        longTapSentence,
+        "Starting a new hold commits prior unfinalized tap words cleanly instead of dropping them"
+    )
+    brain.quickNotes.audioFrame([1400, -1300, 1100])
+    link.clear()
+    brain.handle(.volatile("Second paragraph spoken while holding touchpad"))
+    try? await Task.sleep(nanoseconds: 320_000_000)
+    let holdVolatileBody = link.sent.last { $0.string("title") == "QUICKNOTES · NEW NOTE" }?.string("body") ?? ""
+    expect(holdVolatileBody.contains("Second paragraph spoken while holding touchpad"),
+           "QuickNote long-tap displays volatile live transcript while touchpad is held (\(holdVolatileBody))")
+
+    // Release hold BEFORE `.final` arrives: volatile text MUST stay on glasses, accept late volatile refinement,
+    // and commit cleanly on Save even if `.final` never arrives!
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capability-lifecycle",
+                "selectedName": "quicknotes-hold-end",
+                "requestId": "req-qn-live-reg",
+            ],
+        ]
+    )
+    let holdEndedBody = link.sent.last { $0.string("title") == "QUICKNOTES · NEW NOTE" }?.string("body") ?? ""
+    expect(holdEndedBody.contains("Second paragraph spoken while holding touchpad"),
+           "Releasing long-tap before finalization keeps live words visible on glasses (\(holdEndedBody))")
+
+    // Late volatile refinement right after release (within grace window) still updates live screen!
+    link.clear()
+    brain.handle(.volatile("Second paragraph spoken while holding touchpad cleanly."))
+    try? await Task.sleep(nanoseconds: 320_000_000)
+    let refinedHoldBody = link.sent.last { $0.string("title") == "QUICKNOTES · NEW NOTE" }?.string("body") ?? ""
+    expect(refinedHoldBody.contains("Second paragraph spoken while holding touchpad cleanly."),
+           "Late volatile refinement right after long-tap release still updates live QuickNote (\(refinedHoldBody))")
+
+    // Menu cancel (`quicknotes-hold-cancel`) on a fresh hold MUST still discard that aborted hold's partial!
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capability-lifecycle",
+                "selectedName": "quicknotes-hold-start",
+                "requestId": "req-qn-live-reg",
+            ],
+        ]
+    )
+    brain.handle(.volatile("Aborted menu hold words"))
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capability-lifecycle",
+                "selectedName": "quicknotes-hold-cancel",
+                "requestId": "req-qn-live-reg",
+            ],
+        ]
+    )
+    expect(!(brain.quickNotes.openVoiceNoteSnapshot?.paragraphs.joined(separator: "\n").contains("Aborted menu hold words") ?? false),
+           "quicknotes-hold-cancel still discards aborted menu-press partial cleanly")
+
+    // Save note via tool and verify BOTH tap paragraph and long-tap paragraph were saved intact!
+    _ = await brain.toolBelt!.execute(name: "control_voice_note", arguments: ["action": "stop"])
+    let savedLiveNote = brain.quickNotes.savedNotes.first
+    expectEqual(
+        savedLiveNote?.paragraphs ?? [],
+        [longTapSentence, "Second paragraph spoken while holding touchpad cleanly."],
+        "Saved QuickNote retains both tap-recorded and long-tap-recorded unfinalized paragraphs intact"
+    )
 }
 
 // ============================================================================
@@ -2189,7 +2374,14 @@ private func testGlassesRemindersNativeSpeedConfigSelectiveQuickNotePickerAndCon
     let cal = Calendar.current
 
     // 9a. Direct unit checks for context-rich commitment extraction & accurate "at 10:00" due resolution!
-    let recAfternoon = cal.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 16, minute: 30))! // Sat Nov 28, 4:30 PM
+    let recAfternoon = cal.date(bySettingHour: 16, minute: 30, second: 0, of: Date())! // Today at 4:30 PM
+    let nextDay = cal.date(byAdding: .day, value: 1, to: recAfternoon)!
+    let isoDayFmt = DateFormatter()
+    isoDayFmt.locale = Locale(identifier: "en_US_POSIX")
+    isoDayFmt.dateFormat = "yyyy-MM-dd"
+    let todayISO = isoDayFmt.string(from: recAfternoon)
+    let nextDayISO = isoDayFmt.string(from: nextDay)
+    let expectedNextDay = cal.component(.day, from: nextDay)
     let multiSentenceTranscript = """
     Tomorrow morning is packed. Dr. Patel's office on Oak Street called about my bloodwork paperwork. I need to go there at 10:00 and bring my insurance card.
     """
@@ -2197,7 +2389,7 @@ private func testGlassesRemindersNativeSpeedConfigSelectiveQuickNotePickerAndCon
     TASK: Go to Dr. Patel's office on Oak Street
     DETAILS: Bring insurance card for bloodwork paperwork
     QUOTE: I need to go there at 10:00 and bring my insurance card.
-    WHEN: 2026-11-29 10:00
+    WHEN: \(nextDayISO) 10:00
     """
     let parsedBlocks = QuickNotes.parseBlocks(rawBlocks)
     let kept = QuickNotes.keepBacked(parsedBlocks, transcript: multiSentenceTranscript, page: false)
@@ -2207,7 +2399,7 @@ private func testGlassesRemindersNativeSpeedConfigSelectiveQuickNotePickerAndCon
     expect((kept.first?.context ?? "").contains("Dr. Patel's office"), "Context window includes preceding sentence")
 
     // Verify all "at 10:00" variations resolve to 10:00 (NEVER 09:00 AM next day!):
-    for whenVariant in [Optional("2026-11-29 10:00"), Optional("2026-11-29 10:00 AM"), Optional("2026-11-28 10:00"), Optional("10:00"), Optional("NONE"), nil] {
+    for whenVariant in [Optional("\(nextDayISO) 10:00"), Optional("\(nextDayISO) 10:00 AM"), Optional("\(todayISO) 10:00"), Optional("10:00"), Optional("NONE"), nil] {
         let c = QuickNotes.Commitment(
             task: "Go to Westside Clinic",
             quote: "I need to go to Westside Clinic at 10:00",
@@ -2220,7 +2412,7 @@ private func testGlassesRemindersNativeSpeedConfigSelectiveQuickNotePickerAndCon
         expectEqual(resolved.allDay, false, "'at 10:00' is timed (when=\(whenVariant ?? "nil"))")
         expectEqual(cal.component(.hour, from: resolved.date), 10, "'at 10:00' resolves to hour 10, never 9 (when=\(whenVariant ?? "nil"))")
         expectEqual(cal.component(.minute, from: resolved.date), 0, "'at 10:00' resolves to minute 0 (when=\(whenVariant ?? "nil"))")
-        expectEqual(cal.component(.day, from: resolved.date), 29, "'at 10:00' recorded at 16:30 rolls to Nov 29 at 10:00 (when=\(whenVariant ?? "nil"))")
+        expectEqual(cal.component(.day, from: resolved.date), expectedNextDay, "'at 10:00' recorded at 16:30 rolls to next day at 10:00 (when=\(whenVariant ?? "nil"))")
     }
 
     // Spoken / preposition variants ("by 10", "at ten thirty") that previously failed timeWords and fell back to 09:00:
@@ -2228,7 +2420,7 @@ private func testGlassesRemindersNativeSpeedConfigSelectiveQuickNotePickerAndCon
         task: "Drop off lab sample",
         quote: "I need to drop off the lab sample by 10",
         day: nil,
-        when: "2026-11-29 10:00",
+        when: "\(nextDayISO) 10:00",
         context: "I need to drop off the lab sample by 10."
     )
     let byTenDue = QuickNotes.due(for: byTen, recorded: recAfternoon, now: recAfternoon)
@@ -2238,7 +2430,7 @@ private func testGlassesRemindersNativeSpeedConfigSelectiveQuickNotePickerAndCon
         task: "Call clinic",
         quote: "I need to call the clinic at ten thirty",
         day: nil,
-        when: "2026-11-29 10:30",
+        when: "\(nextDayISO) 10:30",
         context: "I need to call the clinic at ten thirty."
     )
     let tenThirtyDue = QuickNotes.due(for: spokenTenThirty, recorded: recAfternoon, now: recAfternoon)

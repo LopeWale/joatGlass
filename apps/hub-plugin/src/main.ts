@@ -582,6 +582,31 @@ async function boot(): Promise<void> {
       onDemandReleaseTimer = undefined;
     }
   };
+  const openQuickNotesMic = async (
+    preferredSource?: 'glasses' | 'phone',
+    signal?: AbortSignal,
+  ): Promise<boolean> => {
+    clearOnDemandTimer();
+    if (exiting || displayYielded || signal?.aborted) return false;
+    const targetSource = settings.micMode === 'phone'
+      ? AudioInputSource.Phone
+      : (preferredSource === 'phone'
+        ? AudioInputSource.Phone
+        : (preferredSource === 'glasses'
+          ? AudioInputSource.Glasses
+          : (audio.isOpen ? audio.lastSource : AudioInputSource.Glasses)));
+    let ok = await audio.start(targetSource, signal);
+    if (!ok && !signal?.aborted && !exiting && !displayYielded
+      && settings.micMode !== 'phone'
+      && targetSource === AudioInputSource.Glasses
+      && !audio.isOpen) {
+      ok = await audio.start(AudioInputSource.Phone, signal);
+    }
+    setPanel('p-mic', ok
+      ? 'streaming'
+      : (settings.micMode === 'on_demand' ? 'on-demand (R1-safe)' : 'unavailable'));
+    return ok;
+  };
   const applyLiveMicMode = (mode: Settings['micMode']): void => {
     clearOnDemandTimer();
     if (exiting || displayYielded) return;
@@ -596,7 +621,10 @@ async function boot(): Promise<void> {
     const label = targetSource === AudioInputSource.Phone
       ? 'JOAT · listening (phone mic)'
       : 'JOAT · listening';
-    void audio.stop().then(() => audio.start(targetSource)).then((ok) => {
+    const ensure = audio.isOpen && audio.lastSource === targetSource
+      ? (audio.isStale() ? audio.rearm('mode') : Promise.resolve(true))
+      : audio.stop().then(() => audio.start(targetSource));
+    void ensure.then((ok) => {
       setPanel('p-mic', ok ? 'streaming' : 'unavailable');
       if (!exiting) void hud.setStatus(ok ? label : 'JOAT · mic unavailable');
     });
@@ -752,7 +780,7 @@ async function boot(): Promise<void> {
       // Even Hub's Background & Lifecycle page: capture stops while the app
       // is backgrounded; re-enable it on foreground (or recover from a
       // background host refusal) with the same source.
-      const recovery = settings.micMode === 'on_demand'
+      const recovery = (settings.micMode === 'on_demand' && !menu.isQuickNotesLive())
         ? Promise.resolve(false)
         : audio.resumeIfWanted('foreground');
       void recovery.then(() => {
@@ -831,7 +859,7 @@ async function boot(): Promise<void> {
         clearOnDemandTimer();
         onDemandReleaseTimer = setTimeout(() => {
           onDemandReleaseTimer = undefined;
-          if (settings.micMode === 'on_demand' && !promptedInput.isActive()) {
+          if (settings.micMode === 'on_demand' && !promptedInput.isActive() && !menu.isQuickNotesLive()) {
             void audio.stop().then(() => {
               if (!exiting) void hud.setStatus('JOAT · hold to talk');
             });
@@ -857,6 +885,15 @@ async function boot(): Promise<void> {
       return true;
     }
     return false;
+  };
+  router.onQuickNotesHold = (phase) => {
+    if (exiting || displayYielded) return;
+    if (phase === 'start') {
+      clearOnDemandTimer();
+      if (!audio.isOpen || audio.isStale()) {
+        void openQuickNotesMic();
+      }
+    }
   };
   router.attach();
 
@@ -913,7 +950,8 @@ async function boot(): Promise<void> {
       && (msg.messageUIActionId === undefined || menu.isMessageActionCurrent(msg.messageUIActionId));
     if (currentConfirmation || msg.kind === 'shutdown'
       || msg.kind === 'hud.rebuild'
-      || (msg.kind === 'audio.control' && (!msg.open
+      || (msg.kind === 'audio.control' && (
+        (!msg.open && !(msg.reason === 'quicknotes' && settings.micMode !== 'on_demand'))
         || (msg.source !== undefined && (
           msg.source === 'phone' ? AudioInputSource.Phone : AudioInputSource.Glasses
         ) !== audio.lastSource)))) {
@@ -1188,16 +1226,31 @@ async function boot(): Promise<void> {
         break;
       case 'audio.control':
         if (msg.open) {
-          if (settings.micMode === 'on_demand') {
+          if (settings.micMode === 'on_demand'
+            && msg.reason !== 'quicknotes'
+            && !menu.isQuickNotesLive()) {
             setPanel('p-mic', 'on-demand (R1-safe)');
             break;
           }
+          if (msg.reason === 'quicknotes') {
+            await awaitCurrent(openQuickNotesMic(msg.source, context.signal));
+            break;
+          }
+          clearOnDemandTimer();
           const targetSource = settings.micMode === 'phone'
             ? AudioInputSource.Phone
-            : (msg.source === 'phone' ? AudioInputSource.Phone : AudioInputSource.Glasses);
+            : (msg.source === 'phone'
+              ? AudioInputSource.Phone
+              : (msg.source === 'glasses'
+                ? AudioInputSource.Glasses
+                : (audio.isOpen ? audio.lastSource : AudioInputSource.Glasses)));
           const ok = await awaitCurrent(audio.start(targetSource, context.signal));
           setPanel('p-mic', ok ? 'streaming' : 'unavailable');
         } else {
+          if (msg.reason === 'quicknotes'
+            && (settings.micMode !== 'on_demand' || promptedInput.isActive())) {
+            break;
+          }
           clearOnDemandTimer();
           await awaitCurrent(audio.stop());
           setPanel('p-mic', settings.micMode === 'on_demand' ? 'on-demand (R1-safe)' : 'off');

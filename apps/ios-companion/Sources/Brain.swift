@@ -222,6 +222,9 @@ final class Brain {
         self.stt = stt
         self.shadow = shadow
         self.voice = voice
+        quickNotes.onLaneOpened = { [weak self] in
+            self?.clearResidualAssistantWindowsForNote()
+        }
         server.onPluginConnected = { [weak self, router, pomodoro] in
             router.pluginConnected()
             DispatchQueue.main.async {
@@ -434,12 +437,9 @@ final class Brain {
                 || now < nameOnlyUntil || now < nameOnlyLatchedUntil
                 || (now < followUpUntil && followUp != nil)
             let addressedVolatile = !trimmed.isEmpty && WakeGate.strip(trimmed) != nil
-            if !inJoatWindow && !addressedVolatile && quickNotes.wantsSpeech(audioEnd: now) {
+            if !inJoatWindow && !addressedVolatile && quickNotes.wantsVolatile(at: now) {
                 quickNotes.hearing(words)
                 return
-            }
-            if !inJoatWindow && !addressedVolatile {
-                quickNotes.hearing(words)
             }
             // Latch active listening windows as soon as non-filler speech begins so
             // sentences that finish after the countdown still complete cleanly,
@@ -980,8 +980,10 @@ final class Brain {
         if action == "exit" {
             conversationUntil = .distantPast
             speechLatchedUntil = .distantPast
+            nameOnlyUntil = .distantPast
+            nameOnlyLatchedUntil = .distantPast
             rotateCardConversation()
-            if BleDiagnostics.currentMicModeRaw() == "on_demand" {
+            if BleDiagnostics.currentMicModeRaw() == "on_demand", !quickNotes.laneOpen, !prompts.active {
                 link.send(["kind": "audio.control", "open": false])
             }
         } else if action == "continue" {
@@ -991,6 +993,21 @@ final class Brain {
             }
         }
         Log.add("conversation \(action)")
+    }
+
+    /// Retires residual assistant listening windows (`"Yes?"`, follow-up, or Home PTT)
+    /// when the wearer explicitly starts dictating into a QuickNote lane, so live note
+    /// words are never stolen by an earlier assistant prompt while explicit `"Hey JOAT"`
+    /// commands still escape via `WakeGate.strip`.
+    private func clearResidualAssistantWindowsForNote() {
+        conversationUntil = .distantPast
+        speechLatchedUntil = .distantPast
+        nameOnlyUntil = .distantPast
+        nameOnlyLatchedUntil = .distantPast
+        followUp = nil
+        followUpUntil = .distantPast
+        cueExpiry?.cancel()
+        cueExpiry = nil
     }
 
     // MARK: - Conversation Wire Publishing
@@ -1056,7 +1073,7 @@ final class Brain {
                   !self.turns.isEmpty,
                   !self.followUpWindowOpen else { return }
             self.sendSnapshot(state: "ready", listening: false)
-            if BleDiagnostics.currentMicModeRaw() == "on_demand" {
+            if BleDiagnostics.currentMicModeRaw() == "on_demand", !self.quickNotes.laneOpen, !self.prompts.active {
                 self.link.send(["kind": "audio.control", "open": false])
             }
             Log.add("follow-up window closed")

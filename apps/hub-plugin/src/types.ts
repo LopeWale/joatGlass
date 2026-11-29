@@ -572,7 +572,7 @@ export type DownlinkMessage =
   }
   | { kind: 'agent_terminal.view'; terminal: AgentTerminalHudModel }
   | { kind: 'productivity.view'; productivity: ProductivityHudModel }
-  | { kind: 'audio.control'; open: boolean; source?: 'glasses' | 'phone' }
+  | { kind: 'audio.control'; open: boolean; source?: 'glasses' | 'phone'; reason?: 'quicknotes' }
   | { kind: 'imu.control'; open: boolean; paceMs?: number }
   /** Calibration only: relay every raw IMU sample uplink (~10/s at P100). */
   | { kind: 'imu.trace'; enabled: boolean }

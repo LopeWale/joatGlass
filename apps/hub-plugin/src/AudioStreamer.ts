@@ -179,8 +179,13 @@ export class AudioStreamer {
     this.desiredOpen = true;
     this.wantedCapture = true;
     this.backgroundPaused = false;
-    // An existing stream cannot attest to a different requested source.
-    if (this.open) return this.lastSource === source;
+    // An existing stream cannot attest to a different requested source; when
+    // the same source is already believed open but has gone silent, re-arm it
+    // just as openPromptMicrophone does so explicit starts never silently no-op.
+    if (this.open) {
+      if (this.lastSource !== source) return false;
+      return this.isStale() ? this.rearm('start') : true;
+    }
     return this.control(async () => {
       if (signal?.aborted || epoch !== this.controlEpoch || !this.desiredOpen) return false;
       let call: Promise<boolean>;

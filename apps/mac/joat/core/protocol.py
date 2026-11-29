@@ -1248,11 +1248,14 @@ class ProductivityHudView:
 class AudioControl:
     open: bool
     source: AudioSource | None = None
+    reason: str | None = None
 
     def to_wire(self) -> dict[str, Any]:
         msg: dict[str, Any] = {"kind": "audio.control", "open": self.open}
         if self.source is not None:
             msg["source"] = self.source
+        if self.reason is not None:
+            msg["reason"] = self.reason
         return msg
 
 

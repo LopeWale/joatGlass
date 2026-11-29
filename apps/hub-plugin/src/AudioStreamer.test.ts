@@ -700,4 +700,28 @@ describe('AudioStreamer bounded mic calls (2026-10-13)', () => {
     hangStop = false;
     await expect(audio.start(AudioInputSource.Glasses)).resolves.toBe(true);
   });
+
+  it('re-arms an already-open stream when start() is called while PCM is stale', async () => {
+    const audioControl = vi.fn(async () => true);
+    const client = {
+      assertStarted: () => ({ audioControl }),
+      require: () => ({ audioControl }),
+    } as unknown as BridgeClient;
+    const audio = new AudioStreamer(client, { send: () => undefined } as unknown as MacLink);
+    let now = 1_000;
+    audio.now = () => now;
+    await expect(audio.start(AudioInputSource.Glasses)).resolves.toBe(true);
+    expect(audioControl).toHaveBeenCalledTimes(1);
+
+    // Fresh stream: start() returns true without touching the bridge again.
+    now += 500;
+    await expect(audio.start(AudioInputSource.Glasses)).resolves.toBe(true);
+    expect(audioControl).toHaveBeenCalledTimes(1);
+
+    // Stale stream (> STREAM_STALE_MS without frames): start() MUST re-arm the host mic!
+    now += 2_000;
+    await expect(audio.start(AudioInputSource.Glasses)).resolves.toBe(true);
+    expect(audioControl).toHaveBeenCalledTimes(2);
+    expect(audioControl).toHaveBeenLastCalledWith(true, AudioInputSource.Glasses);
+  });
 });
