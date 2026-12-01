@@ -1,6 +1,7 @@
 export type MessagesScreen =
   | 'conversations'
   | 'conversation'
+  | 'recipients'
   | 'review'
   | 'compose'
   | 'access'
@@ -49,6 +50,13 @@ export function resolveMessagesViewState(
     return {
       screen: 'conversation',
       rowAction: wireSelectable ? 'reply' : 'none',
+      selectable: wireSelectable,
+    };
+  }
+  if (suffix === 'PICK CONTACT' || suffix === 'RECIPIENTS') {
+    return {
+      screen: 'recipients',
+      rowAction: wireSelectable ? 'select_conversation' : 'none',
       selectable: wireSelectable,
     };
   }

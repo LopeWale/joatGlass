@@ -493,3 +493,99 @@ def test_thread_message_pages_include_metadata_and_attachment_only_rows(
         ("Sent", "sent", False),
         ("First", None, True),
     ]
+
+
+def test_unnamed_group_chat_uses_participant_names_distinct_from_direct_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "joat.channels.contacts.ContactResolver._load",
+        lambda _self: {
+            "3125550101": ("Alex Rivera", "+13125550101"),
+            "3125550102": ("Sam Lee", "+13125550102"),
+            "3125550103": ("Jordan Kim", "+13125550103"),
+        },
+    )
+    db = tmp_path / "chat.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript("""
+            CREATE TABLE message (handle_id INTEGER, text TEXT, date INTEGER, is_from_me INTEGER);
+            CREATE TABLE handle (id TEXT);
+            CREATE TABLE chat (display_name TEXT, guid TEXT);
+            CREATE TABLE chat_message_join (message_id INTEGER, chat_id INTEGER);
+            CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+            INSERT INTO handle VALUES ('+13125550101');
+            INSERT INTO handle VALUES ('+13125550102');
+            INSERT INTO handle VALUES ('+13125550103');
+            -- Chat 1: 1-1 with Alex (no display_name)
+            INSERT INTO chat VALUES ('', 'iMessage;-;+13125550101');
+            INSERT INTO chat_handle_join VALUES (1, 1);
+            -- Chat 2: unnamed group with Alex, Sam, Jordan (empty display_name!)
+            INSERT INTO chat VALUES ('', 'iMessage;+;chat999');
+            INSERT INTO chat_handle_join VALUES (2, 1);
+            INSERT INTO chat_handle_join VALUES (2, 2);
+            INSERT INTO chat_handle_join VALUES (2, 3);
+            -- Alex sends a 1-1 message, then Alex also sends a message in the unnamed group
+            INSERT INTO message VALUES (1, 'Hey quick 1-1 question', 1, 0);
+            INSERT INTO chat_message_join VALUES (1, 1);
+            INSERT INTO message VALUES (1, 'Hey everyone in group', 2, 0);
+            INSERT INTO chat_message_join VALUES (2, 2);
+        """)
+
+    store = IMessageStore(db)
+    threads = store.recent_threads(limit=10)
+    assert len(threads) == 2
+    group_thread, direct_thread = threads
+    assert group_thread.is_group is True
+    assert direct_thread.is_group is False
+    assert direct_thread.sender == "Alex Rivera"
+    assert group_thread.sender != direct_thread.sender
+    assert "Alex" in group_thread.sender and "Sam" in group_thread.sender
+
+    incoming, _, _ = store.read_new_texts(0, limit=10)
+    assert len(incoming) == 2
+    assert incoming[0].is_group is False and incoming[0].label == "Alex Rivera"
+    assert incoming[1].is_group is True and incoming[1].person == "Alex Rivera"
+    assert incoming[1].label != "Alex Rivera"
+    assert "Sam" in incoming[1].label
+
+
+def test_recent_threads_does_not_starve_direct_chat_behind_chatty_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "joat.channels.contacts.ContactResolver._load",
+        lambda _self: {
+            "3125550101": ("Alex Rivera", "+13125550101"),
+            "3125550102": ("Sam Lee", "+13125550102"),
+        },
+    )
+    db = tmp_path / "chat.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript("""
+            CREATE TABLE message (handle_id INTEGER, text TEXT, date INTEGER, is_from_me INTEGER);
+            CREATE TABLE handle (id TEXT);
+            CREATE TABLE chat (display_name TEXT, guid TEXT);
+            CREATE TABLE chat_message_join (message_id INTEGER, chat_id INTEGER);
+            CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+            INSERT INTO handle VALUES ('+13125550101');
+            INSERT INTO handle VALUES ('+13125550102');
+            INSERT INTO chat VALUES ('', 'iMessage;-;+13125550101');
+            INSERT INTO chat_handle_join VALUES (1, 1);
+            INSERT INTO chat VALUES ('Weekend Crew', 'iMessage;+;chat888');
+            INSERT INTO chat_handle_join VALUES (2, 1);
+            INSERT INTO chat_handle_join VALUES (2, 2);
+            -- 1-1 message from Alex first
+            INSERT INTO message VALUES (1, 'Did you get my 1-1 text?', 1, 0);
+            INSERT INTO chat_message_join VALUES (1, 1);
+        """)
+        # Followed by 300 messages in the group chat (exceeds old limit * 8 = 80 / 240 scan cap!)
+        for idx in range(2, 302):
+            conn.execute("INSERT INTO message VALUES (2, ?, ?, 0)", (f"Group spam {idx}", idx))
+            conn.execute("INSERT INTO chat_message_join VALUES (?, 2)", (idx,))
+
+    threads = IMessageStore(db).recent_threads(limit=10)
+    assert len(threads) == 2
+    assert threads[0].sender == "Weekend Crew" and threads[0].is_group is True
+    assert threads[1].sender == "Alex Rivera" and threads[1].is_group is False
+    assert threads[1].text == "Did you get my 1-1 text?"

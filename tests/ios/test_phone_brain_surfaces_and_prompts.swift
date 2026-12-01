@@ -2714,6 +2714,314 @@ private func testGlassesRemindersNativeSpeedConfigSelectiveQuickNotePickerAndCon
     expect(!openAfterPick.contains { $0.title.lowercased().contains("supplier") }, "Unselected supplier task was NOT auto-created")
 }
 
+// ============================================================================
+// 10. Messaging Fixes: (1) Group vs 1-1 Thread Isolation by threadId,
+//     (2) Ambiguous First-Name Contact Picker (`MESSAGES · PICK CONTACT`)
+// ============================================================================
+
+@MainActor
+private func testMessagesGroupVsDirectIsolationAndAmbiguousContactPicker() async {
+    UserDefaults.standard.removeObject(forKey: Messages.storeKey)
+    UserDefaults.standard.removeObject(forKey: "joat.messages.macthreads.v1")
+    UserDefaults.standard.removeObject(forKey: "joat.messages.readthrough.v1")
+    UserDefaults.standard.removeObject(forKey: "joat.messages.readthrough.thread.v1")
+    UserDefaults.standard.removeObject(forKey: Cards.storeKey)
+    UserDefaults.standard.removeObject(forKey: Recipients.relationshipsKey)
+
+    let urlCfg = URLSessionConfiguration.ephemeral
+    urlCfg.protocolClasses = [MockRelayURLProtocol.self]
+    let mockSession = URLSession(configuration: urlCfg)
+
+    let groupThreadId = "aaaaaaaaaaaaaaaaaaaa"
+    let directThreadId = "bbbbbbbbbbbbbbbbbbbb"
+    let now = Date().timeIntervalSince1970
+
+    var sentPayloads: [[String: Any]] = []
+    MockRelayURLProtocol.clearRequests()
+    MockRelayURLProtocol.install { req, body in
+        let path = req.url?.path ?? ""
+        if path.hasSuffix("/v1/threads") {
+            // Even when an older Mac relay emits the SAME bare label `"Alex"` for an unnamed group
+            // AND for Alex's 1-1 chat, the iPhone brain MUST preserve BOTH threads distinctly by threadId!
+            let payload: [String: Any] = [
+                "threads": [
+                    [
+                        "id": groupThreadId,
+                        "label": "Alex",
+                        "group": true,
+                        "replyable": true,
+                        "preview": "See everyone at dinner!",
+                        "at": now - 10,
+                        "unread": true,
+                    ],
+                    [
+                        "id": directThreadId,
+                        "label": "Alex",
+                        "group": false,
+                        "replyable": true,
+                        "preview": "Hey quick private 1-1 question",
+                        "at": now - 25,
+                        "unread": true,
+                    ],
+                ]
+            ]
+            return .init(statusCode: 200, body: try! JSONSerialization.data(withJSONObject: payload))
+        }
+        if path.hasSuffix("/v1/threads/\(groupThreadId)/messages") {
+            let payload: [String: Any] = [
+                "messages": [
+                    ["id": 101, "text": "See everyone at dinner!", "at": now - 10, "from_me": false, "person": "Alex", "unread": true],
+                ],
+                "older": false,
+            ]
+            return .init(statusCode: 200, body: try! JSONSerialization.data(withJSONObject: payload))
+        }
+        if path.hasSuffix("/v1/threads/\(directThreadId)/messages") {
+            let payload: [String: Any] = [
+                "messages": [
+                    ["id": 202, "text": "Hey quick private 1-1 question", "at": now - 25, "from_me": false, "person": "Alex", "unread": true],
+                ],
+                "older": false,
+            ]
+            return .init(statusCode: 200, body: try! JSONSerialization.data(withJSONObject: payload))
+        }
+        if path.hasSuffix("/v1/send") {
+            if let obj = body {
+                sentPayloads.append(obj)
+            }
+            return .init(statusCode: 200, body: Data("{\"ok\":true}".utf8))
+        }
+        if path.hasSuffix("/v1/read") {
+            return .init(statusCode: 200, body: Data("{\"ok\":true}".utf8))
+        }
+        return .init(statusCode: 200, body: Data("{}".utf8))
+    }
+
+    let server = LoopbackServer(port: 0)
+    let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test-msg-group-direct")
+    let voice = Voice()
+    voice.spokenReplies = false
+    let link = RecordingLink()
+    let macMessages = MacMessages(
+        config: .init(url: "https://mac-mini.example.ts.net/messages", token: "tok-msg-bug1"),
+        session: mockSession
+    )
+    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    brain.messages.mac = macMessages
+
+    // 10a. Bug #1: Opening Messages MUST list BOTH the group thread AND the 1-1 thread!
+    link.clear()
+    brain.capabilities.open("Messages", requestId: "req-msg-gd", anchorMs: nil)
+    for _ in 0..<25 where !(link.sent.last { $0.string("title") == "MESSAGES" }?["items"] as? [String] ?? []).contains(where: { $0.contains("private 1-1") }) {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let msgListItems = link.sent.last { $0.string("title") == "MESSAGES" }?["items"] as? [String] ?? []
+    expectEqual(msgListItems.count, 3, "MESSAGES list shows New message + BOTH group and 1-1 threads (\(msgListItems))")
+    expect(msgListItems[1].contains("Alex (Group)") && msgListItems[1].contains("See everyone at dinner!"),
+           "Group row is clearly distinguished as Alex (Group) (\(msgListItems[1]))")
+    expect(msgListItems[2].contains("Alex") && !msgListItems[2].contains("(Group)") && msgListItems[2].contains("Hey quick private 1-1 question"),
+           "1-1 row for Alex stays visible and distinct from the group (\(msgListItems[2]))")
+
+    // Tapping row 1 (Group) opens ONLY group history and MUST NOT mark row 2 (1-1) as read!
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "capdata", "selectedName": "MESSAGES", "selectedIndex": 1, "requestId": "req-msg-gd", "traceId": "t-open-grp"],
+        ]
+    )
+    for _ in 0..<25 where !(link.sent.last { $0.string("title") == "MESSAGES · CONVERSATION" }?.string("body") ?? "").contains("See everyone at dinner!") {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let grpBody = link.sent.last { $0.string("title") == "MESSAGES · CONVERSATION" }?.string("body") ?? ""
+    expect(grpBody.contains("See everyone at dinner!") && !grpBody.contains("private 1-1"),
+           "Opening group row loads ONLY the group chat history (\(grpBody))")
+
+    // Go back to MESSAGES list -> 1-1 row MUST STILL show unread bullet `•`, while group row is read!
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: ["kind": "input", "event": ["containerName": "capability-lifecycle", "selectedName": "messages-list", "requestId": "req-msg-gd"]]
+    )
+    let pageAfterGrpRead = brain.messages.pageList().list["items"] as? [String] ?? []
+    expect(pageAfterGrpRead.count >= 3 && !pageAfterGrpRead[1].contains("•") && pageAfterGrpRead[2].contains("•"),
+           "Reading Alex's group chat marks ONLY the group read, keeping Alex's 1-1 unread (\(pageAfterGrpRead))")
+
+    // Tapping row 2 (1-1 Alex) opens ONLY the 1-1 history (NOT the group!) and replying sends to directThreadId!
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "capdata", "selectedName": "MESSAGES", "selectedIndex": 2, "requestId": "req-msg-gd", "traceId": "t-open-dm"],
+        ]
+    )
+    for _ in 0..<25 where !(link.sent.last { $0.string("title") == "MESSAGES · CONVERSATION" }?.string("body") ?? "").contains("Hey quick private 1-1 question") {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let dmBody = link.sent.last { $0.string("title") == "MESSAGES · CONVERSATION" }?.string("body") ?? ""
+    expect(dmBody.contains("Hey quick private 1-1 question") && !dmBody.contains("See everyone at dinner!"),
+           "Opening 1-1 row loads Alex's 1-1 history instead of the group (\(dmBody))")
+
+    // Reply inside 1-1 thread -> MUST send to `directThreadId`, NEVER `groupThreadId`!
+    sentPayloads.removeAll()
+    _ = brain.messages.handle("reply Yes got your private text!")
+    expect(brain.confirm.hasPending, "Reply to 1-1 armed ConfirmGate")
+    acceptLatestConfirm(brain: brain, link: link)
+    for _ in 0..<25 where sentPayloads.isEmpty {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    expectEqual(sentPayloads.last?["thread"] as? String, directThreadId,
+                "Replying to Alex's 1-1 routes strictly to Alex's 1-1 threadId, NEVER the group threadId")
+
+    // AI tools `get_recent_messages` and `read_message_thread` MUST expose BOTH and let `"Alex"` open the 1-1!
+    let recentOut = await brain.toolBelt!.execute(name: "get_recent_messages", arguments: ["limit": 10])
+    expect(recentOut.output.contains("See everyone at dinner!")
+           && recentOut.output.contains("Yes got your private text!")
+           && recentOut.output.contains("] Alex:")
+           && recentOut.output.contains("] Alex (Group):"),
+           "get_recent_messages lists BOTH the group and 1-1 without label-collision erasure (\(recentOut.output))")
+    let readAlexOut = await brain.toolBelt!.execute(name: "read_message_thread", arguments: ["sender": "Alex"])
+    expect(readAlexOut.output.contains("Hey quick private 1-1 question") && !readAlexOut.output.contains("See everyone at dinner!"),
+           "read_message_thread('Alex') opens Alex's 1-1 conversation instead of only showing the group (\(readAlexOut.output))")
+
+    // Live arrival via `arrivedFromMac` of a group message followed immediately by a 1-1 from Alex keeps BOTH distinct!
+    let grpArrived = MacMessages.Incoming(
+        id: 5001, thread: groupThreadId, label: "Alex", person: "Alex",
+        group: true, replyable: true, text: "Group ping", at: Date(), attachment: false
+    )
+    let dmArrived = MacMessages.Incoming(
+        id: 5002, thread: directThreadId, label: "Alex", person: "Alex",
+        group: false, replyable: true, text: "Group ping", at: Date(), attachment: false
+    )
+    await withCheckedContinuation { cont in brain.messages.arrivedFromMac(grpArrived) { cont.resume() } }
+    await withCheckedContinuation { cont in brain.messages.arrivedFromMac(dmArrived) { cont.resume() } }
+    expect(brain.messages.texts.contains { $0.id == "mac-5001" && $0.speaker == "Alex" },
+           "Unnamed group arrival retains group speaker instead of stripping group=nil")
+    expect(brain.messages.texts.contains { $0.id == "mac-5002" && $0.speaker == nil },
+           "1-1 arrival right after group arrival with identical text is NOT dropped by 10s dedupe")
+
+    // 10b. Bug #2: Multiple contacts sharing a first name MUST NEVER auto-pick the first one!
+    Recipients.testContactsOverride = [
+        .init(label: "Alex Chen", givenName: "Alex", familyName: "Chen", nickname: "", organization: "", handle: "+13125550111"),
+        .init(label: "Alex Kim", givenName: "Alex", familyName: "Kim", nickname: "", organization: "Acme", handle: "+13125550222"),
+        .init(label: "Alex Rivera", givenName: "Alex", familyName: "Rivera", nickname: "", organization: "", handle: "+13125550333"),
+        .init(label: "Sam Patel", givenName: "Sam", familyName: "Patel", nickname: "", organization: "", handle: "+13125550444"),
+    ]
+    defer { Recipients.testContactsOverride = nil }
+
+    let uniqueSam: Recipients.LookupResult = await withCheckedContinuation { cont in
+        Recipients.resolveAll("Sam") { cont.resume(returning: $0) }
+    }
+    if case .exact(let sam) = uniqueSam {
+        expectEqual(sam.label, "Sam Patel", "Unique first name still resolves immediately without extra prompt")
+    } else {
+        expect(false, "Expected unique 'Sam' to resolve to Sam Patel, got \(uniqueSam)")
+    }
+
+    let multiAlex: Recipients.LookupResult = await withCheckedContinuation { cont in
+        Recipients.resolveAll("Alex") { cont.resume(returning: $0) }
+    }
+    if case .ambiguous(let cands) = multiAlex {
+        expectEqual(cands.map(\.label), ["Alex Chen", "Alex Kim", "Alex Rivera"],
+                    "Shared first name 'Alex' returns all 3 candidates instead of auto-picking Alex Chen")
+    } else {
+        expect(false, "Expected shared first name 'Alex' to return .ambiguous, got \(multiAlex)")
+    }
+
+    // Flow A: Glasses `MESSAGES` -> Row 0 (`New message`) -> say `"Alex"` -> shows `MESSAGES · PICK CONTACT`!
+    link.clear()
+    brain.capabilities.open("Messages", requestId: "req-msg-pick", anchorMs: nil)
+    try? await Task.sleep(nanoseconds: 60_000_000)
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "capdata", "selectedName": "MESSAGES", "selectedIndex": 0, "requestId": "req-msg-pick", "traceId": "t-new-0"],
+        ]
+    )
+    let whoPromptId = link.sent.last { $0.string("kind") == "prompt.present" }?.string("promptId") ?? ""
+    expect(!whoPromptId.isEmpty, "New message asked 'Who should I text?'")
+    link.clear()
+    _ = brain.prompts.heard("Alex", spokeUntil: Date())
+    brain.prompts.handle(
+        kind: "input",
+        message: ["kind": "input", "event": ["containerName": "prompt-commit", "selectedName": whoPromptId]]
+    )
+    for _ in 0..<30 where !link.sent.contains(where: { $0.string("title") == "MESSAGES · PICK CONTACT" }) {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let pickFrame = link.sent.last { $0.string("title") == "MESSAGES · PICK CONTACT" }
+    expect(pickFrame != nil, "Ambiguous 'Alex' in New message mounts selectable MESSAGES · PICK CONTACT list instead of auto-picking #1")
+    let pickItems = pickFrame?["items"] as? [String] ?? []
+    expectEqual(pickItems.count, 3, "Picker lists all 3 matching Alex contacts (\(pickItems))")
+    expect(pickItems[1].contains("Alex Kim") && pickItems[1].contains("Acme") && pickItems[1].contains("0222"),
+           "Picker row distinguishes Alex Kim with org and phone tail (\(pickItems[1]))")
+    expect(!link.sent.contains { $0.string("kind") == "prompt.present" && ($0.string("question") ?? "").contains("Alex Chen") },
+           "NEVER auto-selected Alex Chen without asking")
+
+    // Tap row 1 (`Alex Kim`) on `MESSAGES · PICK CONTACT` -> immediately asks `"What should I say to Alex Kim?"`!
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "capdata", "selectedName": "MESSAGES", "selectedIndex": 1, "requestId": "req-msg-pick", "traceId": "t-pick-1"],
+        ]
+    )
+    let bodyPrompt = link.sent.last { $0.string("kind") == "prompt.present" }
+    expectEqual(bodyPrompt?.string("question"), "What should I say to Alex Kim?",
+                "Tapping Alex Kim on MESSAGES · PICK CONTACT advances directly to asking body for Alex Kim")
+    brain.prompts.cancel("test cleanup")
+
+    // Flow B: Voice `"text Alex saying Running late"` -> does NOT auto-confirm Alex Chen; mounts picker & accepts voice `"the second one"`!
+    brain.capabilities.openHome()
+    link.clear()
+    _ = brain.messages.handle("text Alex saying Running late")
+    for _ in 0..<30 where !link.sent.contains(where: { $0.string("title") == "MESSAGES · PICK CONTACT" }) {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    expect(!brain.confirm.hasPending, "Voice 'text Alex saying Running late' MUST NOT auto-arm ConfirmGate for Alex Chen")
+    expect(link.sent.contains { $0.string("title") == "MESSAGES · PICK CONTACT" },
+           "Voice 'text Alex saying ...' opens MESSAGES · PICK CONTACT on glasses")
+    link.clear()
+    brain.handle(.final("the second one", latencyMs: 10))
+    expect(brain.confirm.hasPending, "Saying 'the second one' while picker is active picks Alex Kim and arms ConfirmGate")
+    let pickedConfirmPrompt = link.sent.last { $0.string("kind") == "confirm.request" }?.string("prompt") ?? ""
+    expect(pickedConfirmPrompt.contains("Alex Kim") && pickedConfirmPrompt.contains("0222") && pickedConfirmPrompt.contains("Running late"),
+           "ConfirmGate targets Alex Kim (…0222) with preserved body 'Running late' (\(pickedConfirmPrompt))")
+    brain.confirm.declineActive(reason: "test cleanup")
+
+    // Flow C: AI tool `prepare_message(mode: "new", recipient: "Alex", body: "On my way")` -> MUST NOT auto-pick Alex Chen!
+    brain.capabilities.openHome()
+    link.clear()
+    let prepAmb = await brain.toolBelt!.execute(
+        name: "prepare_message",
+        arguments: ["mode": "new", "recipient": "Alex", "body": "On my way"]
+    )
+    expect(!brain.confirm.hasPending, "prepare_message with ambiguous first name 'Alex' MUST NOT auto-arm ConfirmGate for Alex Chen")
+    expectEqual(prepAmb.claimsLens, true, "prepare_message claims lens to show MESSAGES · PICK CONTACT")
+    expect(prepAmb.output.contains("Alex Chen") && prepAmb.output.contains("Alex Kim") && prepAmb.output.contains("Alex Rivera"),
+           "prepare_message tells assistant about all 3 matching contacts (\(prepAmb.output))")
+    let toolPickReq = link.sent.last { $0.string("title") == "MESSAGES · PICK CONTACT" }?.string("requestId") ?? ""
+    expect(!toolPickReq.isEmpty, "prepare_message mounted MESSAGES · PICK CONTACT on glasses")
+    // Tapping row 2 (`Alex Rivera`) immediately arms ConfirmGate for Alex Rivera with preserved body `"On my way"`!
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "capdata", "selectedName": "MESSAGES", "selectedIndex": 2, "requestId": toolPickReq, "traceId": "t-tool-pick-2"],
+        ]
+    )
+    let toolConfirm = link.sent.last { $0.string("kind") == "confirm.request" }?.string("prompt") ?? ""
+    expect(toolConfirm.contains("Alex Rivera") && toolConfirm.contains("0333") && toolConfirm.contains("On my way"),
+           "Tapping Alex Rivera after tool picker arms ConfirmGate for Alex Rivera (…0333) with 'On my way' (\(toolConfirm))")
+    brain.confirm.declineActive(reason: "test cleanup")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -2726,6 +3034,7 @@ func runEntry() {
         await testQuickNotesGlassesAppendResumeDiscardUndoAndTools()
         await testRemindersOverhaulSyncSnoozePagingRecurringUndatedAndTools()
         await testGlassesRemindersNativeSpeedConfigSelectiveQuickNotePickerAndContextTime()
+        await testMessagesGroupVsDirectIsolationAndAmbiguousContactPicker()
         print("PASS: all \(passedAssertions) phone-brain surfaces, notifications, and multi-clause prompt assertions succeeded.")
         sema.signal()
     }

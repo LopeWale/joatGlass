@@ -83,6 +83,7 @@ final class Brain {
     /// sentence answers it, no name needed.
     private var followUp: ((String) -> Void)?
     private var followUpUntil = Date.distantPast
+    private var followUpIsSilent = false
     /// The request a command is answering, for the turn its question shows.
     private var currentRequest: String?
     /// The deterministic command chain, ahead of any model (commands.py).
@@ -133,9 +134,12 @@ final class Brain {
         capabilities.pomodoro = pomodoro
         messages.onChange = { [capabilities] in capabilities.refreshMessages() }
         messages.onThreadChange = { [capabilities] in capabilities.refreshThread() }
-        messages.isThreadOpenOnGlass = { [capabilities, messages] sender in
+        messages.onPresentRecipientPicker = { [capabilities] list, claim in
+            capabilities.presentMessagesRecipientPicker(list: list, claimVoiceSurface: claim)
+        }
+        messages.isThreadOpenOnGlass = { [capabilities, messages] idOrLabel in
             capabilities.isMessagesConversationOnGlass
-                && messages.threadOnGlass?.caseInsensitiveCompare(sender) == .orderedSame
+                && messages.isOpenThread(idOrLabel)
         }
         messages.link = activeLink
         messages.prompts = prompts
@@ -244,6 +248,8 @@ final class Brain {
         search.askFollowUp = { [weak self] question, answer in self?.ask(question, answer: answer) }
         navigation.askFollowUp = { [weak self] question, answer in self?.ask(question, answer: answer) }
         messages.askFollowUp = { [weak self] question, answer in self?.ask(question, answer: answer) }
+        messages.armVoiceFollowUp = { [weak self] spoken, answer in self?.armSilentFollowUp(spoken: spoken, answer: answer) }
+        messages.clearVoiceFollowUp = { [weak self] in self?.clearFollowUp() }
         mail.askFollowUp = { [weak self] question, answer in self?.ask(question, answer: answer) }
         router.register(ConversationInput { [weak self] action in self?.conversationChoice(action) })
         macLink.claude.area = { [navigation] in await navigation.area() }
@@ -328,12 +334,30 @@ final class Brain {
         prepareConversationSession(now: Date())
         followUp = answer
         followUpUntil = Date().addingTimeInterval(15)
+        followUpIsSilent = false
         nameOnlyUntil = .distantPast
         nameOnlyLatchedUntil = .distantPast
         lastAddressedAt = Date()
         publish(user: currentRequest, assistant: question, state: "ready")
         currentRequest = nil
         voice.say(question)
+    }
+
+    /// Arms a 20 s voice follow-up without mounting `assistant.conversation`
+    /// over an active glasses picker (e.g., `MESSAGES · PICK CONTACT`).
+    private func armSilentFollowUp(spoken: String, answer: @escaping (String) -> Void) {
+        followUp = answer
+        followUpUntil = Date().addingTimeInterval(20)
+        followUpIsSilent = true
+        nameOnlyUntil = .distantPast
+        nameOnlyLatchedUntil = .distantPast
+        voice.say(spoken)
+    }
+
+    private func clearFollowUp() {
+        followUp = nil
+        followUpUntil = .distantPast
+        followUpIsSilent = false
     }
 
     private static let confirmCancelPhrases: Set<String> = [
@@ -518,13 +542,17 @@ final class Brain {
                 return
             }
             if Self.isFiller(text) { return }
+            let silent = followUpIsSilent
             followUp = nil
             followUpUntil = .distantPast
+            followUpIsSilent = false
             let reply = WakeGate.strip(text).flatMap { $0.isEmpty ? nil : $0 } ?? text
-            prepareConversationSession(now: now)
-            lastAddressedAt = now
-            appendModelHistory(role: "user", text: reply)
-            publish(user: reply, assistant: nil, state: "thinking")
+            if !silent {
+                prepareConversationSession(now: now)
+                lastAddressedAt = now
+                appendModelHistory(role: "user", text: reply)
+                publish(user: reply, assistant: nil, state: "thinking")
+            }
             Log.add("follow-up answered: \(reply.prefix(100))")
             answer(reply)
             return
@@ -1006,6 +1034,7 @@ final class Brain {
         nameOnlyLatchedUntil = .distantPast
         followUp = nil
         followUpUntil = .distantPast
+        followUpIsSilent = false
         cueExpiry?.cancel()
         cueExpiry = nil
     }

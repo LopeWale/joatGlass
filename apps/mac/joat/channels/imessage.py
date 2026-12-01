@@ -201,6 +201,12 @@ class IMessageStore:
                        COALESCE(h.id, ''),
                        m.date,
                        COALESCE(c.display_name, ''),
+                       COALESCE(c.ROWID, 0),
+                       COALESCE((
+                           SELECT COUNT(*)
+                           FROM chat_handle_join chj
+                           WHERE chj.chat_id = c.ROWID
+                       ), 1),
                        {body_expr},
                        {body_size_expr},
                        {attachment_expr}
@@ -216,27 +222,33 @@ class IMessageStore:
                 """,
                 (last, _READ_PAGE_SIZE + 1),
             ).fetchall()
-
-        out: list[Notification] = []
-        for rowid, plain, sender, date, chat_name, body, body_size, attachments in rows[:_READ_PAGE_SIZE]:
-            # A blank archive still consumes its candidate ROWID. Otherwise a
-            # page of blank bodies can strand later deliveries forever.
-            last = max(last, int(rowid))
-            text = decode_message_body(plain, body, attributed_size=int(body_size)).text
-            if not text and int(attachments) > 0:
-                text = "Attachment"
-            if not text:
-                continue
-            who = chat_name or self._contacts.name_for(sender) or "unknown"
-            out.append(Notification(
-                rec_id=int(rowid),
-                app="Messages",
-                title=who,
-                subtitle="",
-                body=text,
-                delivered_unix=_unix_time(date),
-                native_id=str(rowid),
-            ))
+            group_labels: dict[int, str] = {}
+            out: list[Notification] = []
+            for rowid, plain, sender, date, chat_name, chat_id, participants, body, body_size, attachments in rows[:_READ_PAGE_SIZE]:
+                # A blank archive still consumes its candidate ROWID. Otherwise a
+                # page of blank bodies can strand later deliveries forever.
+                last = max(last, int(rowid))
+                text = decode_message_body(plain, body, attributed_size=int(body_size)).text
+                if not text and int(attachments) > 0:
+                    text = "Attachment"
+                if not text:
+                    continue
+                person = self._contacts.name_for(sender) or "unknown"
+                if chat_name:
+                    who = chat_name
+                elif int(participants) > 1 and int(chat_id) > 0:
+                    who = self._cached_group_label(conn, int(chat_id), person, group_labels)
+                else:
+                    who = person
+                out.append(Notification(
+                    rec_id=int(rowid),
+                    app="Messages",
+                    title=who,
+                    subtitle="",
+                    body=text,
+                    delivered_unix=_unix_time(date),
+                    native_id=str(rowid),
+                ))
         self._drain_after = last if len(rows) > _READ_PAGE_SIZE else None
         return out, last
 
@@ -296,31 +308,39 @@ class IMessageStore:
                 (after, limit + 1),
             ).fetchall()
 
-        out: list[IncomingText] = []
-        last = after
-        for (
-            row_id, plain, handle, date, display, chat_id, participants,
-            guid, attachments, body, body_size,
-        ) in rows[:limit]:
-            last = max(last, int(row_id))
-            text = decode_message_body(plain, body, attributed_size=int(body_size)).text
-            if not text and int(attachments) > 0:
-                text = "Attachment"
-            if not text:
-                continue
-            person = self._contacts.name_for(str(handle)) or "unknown"
-            out.append(IncomingText(
-                row_id=int(row_id),
-                label=str(display) or person,
-                person=person,
-                text=text,
-                at=_unix_time(date),
-                is_group=int(participants) > 1,
-                handle=str(handle),
-                chat_id=int(chat_id) if int(chat_id) > 0 else None,
-                chat_guid=str(guid) if str(guid).strip() else None,
-                attachment_count=1 if int(attachments) > 0 else 0,
-            ))
+            group_labels: dict[int, str] = {}
+            out: list[IncomingText] = []
+            last = after
+            for (
+                row_id, plain, handle, date, display, chat_id, participants,
+                guid, attachments, body, body_size,
+            ) in rows[:limit]:
+                last = max(last, int(row_id))
+                text = decode_message_body(plain, body, attributed_size=int(body_size)).text
+                if not text and int(attachments) > 0:
+                    text = "Attachment"
+                if not text:
+                    continue
+                person = self._contacts.name_for(str(handle)) or "unknown"
+                is_group = int(participants) > 1
+                if str(display).strip():
+                    label = str(display)
+                elif is_group and int(chat_id) > 0:
+                    label = self._cached_group_label(conn, int(chat_id), person, group_labels)
+                else:
+                    label = person
+                out.append(IncomingText(
+                    row_id=int(row_id),
+                    label=label,
+                    person=person,
+                    text=text,
+                    at=_unix_time(date),
+                    is_group=is_group,
+                    handle=str(handle),
+                    chat_id=int(chat_id) if int(chat_id) > 0 else None,
+                    chat_guid=str(guid) if str(guid).strip() else None,
+                    attachment_count=1 if int(attachments) > 0 else 0,
+                ))
         return out, last, len(rows) > limit
 
     # A banner usually appears within seconds of the chat.db row, so the
@@ -452,7 +472,7 @@ class IMessageStore:
         so a forged plugin row cannot redirect a reply to a different address.
         """
         limit = max(1, min(int(limit), 250))
-        row_scan_limit = max(60, min(limit * 8, 2_000))
+        row_scan_limit = max(200, min(limit * 40, 4_000))
         with self._connect() as conn:
             columns = self._columns(conn, "message")
             chat_columns = self._columns(conn, "chat")
@@ -472,8 +492,7 @@ class IMessageStore:
                 visible_clause = (
                     f"(({visible_clause}) OR COALESCE(m.cache_has_attachments, 0) != 0)"
                 )
-            rows = conn.execute(
-                f"""
+            base_select = f"""
                 SELECT COALESCE(h.id, ''),
                        COALESCE(m.text, ''),
                        m.date,
@@ -493,6 +512,10 @@ class IMessageStore:
                 LEFT JOIN handle h ON m.handle_id = h.ROWID
                 LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
                 LEFT JOIN chat c ON c.ROWID = cmj.chat_id
+            """
+            rows = conn.execute(
+                f"""
+                {base_select}
                 WHERE m.is_from_me = 0
                   AND {visible_clause}
                 ORDER BY m.ROWID DESC
@@ -500,34 +523,139 @@ class IMessageStore:
                 """,
                 (row_scan_limit,),
             ).fetchall()
-        out: list[MessageThread] = []
-        seen: set[tuple[str, str | int]] = set()
-        for (
-            handle, plain, raw_date, display, chat_id, participant_count,
-            unread, attachment_count, chat_guid, body, body_size,
-        ) in rows:
-            sender = display or self._contacts.name_for(handle)
-            identity: tuple[str, str | int] = (
-                ("chat", int(chat_id)) if int(chat_id) > 0 else ("handle", str(handle))
-            )
-            if identity in seen:
-                continue  # newest preview per stable conversation
-            seen.add(identity)
-            out.append(MessageThread(
-                sender=sender,
-                handle=str(handle),
-                text=decode_message_body(plain, body, attributed_size=int(body_size)).text,
-                at=_unix_time(raw_date),
-                replyable=bool(str(chat_guid).strip()) or int(participant_count) <= 1,
-                chat_id=int(chat_id) if int(chat_id) > 0 else None,
-                unread=bool(unread),
-                attachment_count=1 if int(attachment_count) > 0 else 0,
-                chat_guid=str(chat_guid) if str(chat_guid).strip() else None,
-                is_group=int(participant_count) > 1,
-            ))
-            if len(out) >= limit:
-                break
+            group_labels: dict[int, str] = {}
+            out: list[MessageThread] = []
+            seen: set[tuple[str, str | int]] = set()
+
+            def consume_rows(batch: list[tuple[Any, ...]]) -> None:
+                for (
+                    handle, plain, raw_date, display, chat_id, participant_count,
+                    unread, attachment_count, chat_guid, body, body_size,
+                ) in batch:
+                    identity: tuple[str, str | int] = (
+                        ("chat", int(chat_id)) if int(chat_id) > 0 else ("handle", str(handle))
+                    )
+                    if identity in seen:
+                        continue  # newest preview per stable conversation
+                    seen.add(identity)
+                    is_group = int(participant_count) > 1
+                    person = self._contacts.name_for(handle)
+                    if str(display).strip():
+                        sender = str(display)
+                    elif is_group and int(chat_id) > 0:
+                        sender = self._cached_group_label(conn, int(chat_id), person, group_labels)
+                    else:
+                        sender = person
+                    out.append(MessageThread(
+                        sender=sender,
+                        handle=str(handle),
+                        text=decode_message_body(plain, body, attributed_size=int(body_size)).text,
+                        at=_unix_time(raw_date),
+                        replyable=bool(str(chat_guid).strip()) or not is_group,
+                        chat_id=int(chat_id) if int(chat_id) > 0 else None,
+                        unread=bool(unread),
+                        attachment_count=1 if int(attachment_count) > 0 else 0,
+                        chat_guid=str(chat_guid) if str(chat_guid).strip() else None,
+                        is_group=is_group,
+                    ))
+                    if len(out) >= limit:
+                        break
+
+            consume_rows(rows)
+            # If a single chatty group filled the fast recent-row window, fall
+            # back to per-conversation MAX(ROWID) so 1-1 threads are never starved.
+            if len(out) < limit and len(rows) == row_scan_limit:
+                latest_rows = conn.execute(
+                    f"""
+                    SELECT MAX(m.ROWID) AS latest_id
+                    FROM message m
+                    LEFT JOIN handle h ON m.handle_id = h.ROWID
+                    LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+                    WHERE m.is_from_me = 0
+                      AND {visible_clause}
+                    GROUP BY CASE
+                        WHEN COALESCE(cmj.chat_id, 0) > 0 THEN 'c:' || cmj.chat_id
+                        ELSE 'h:' || COALESCE(h.id, '')
+                    END
+                    ORDER BY latest_id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                row_ids = [int(r[0]) for r in latest_rows if r and r[0] is not None]
+                if row_ids:
+                    placeholders = ",".join("?" for _ in row_ids)
+                    fallback_rows = conn.execute(
+                        f"""
+                        {base_select}
+                        WHERE m.ROWID IN ({placeholders})
+                        ORDER BY m.ROWID DESC
+                        """,
+                        tuple(row_ids),
+                    ).fetchall()
+                    consume_rows(fallback_rows)
         return out
+
+    def _cached_group_label(
+        self,
+        conn: sqlite3.Connection,
+        chat_id: int,
+        fallback_person: str,
+        cache: dict[int, str],
+    ) -> str:
+        cached = cache.get(chat_id)
+        if cached is not None:
+            return cached
+        label = self._group_label(conn, chat_id, fallback_person)
+        cache[chat_id] = label
+        return label
+
+    def _group_label(
+        self,
+        conn: sqlite3.Connection,
+        chat_id: int,
+        fallback_person: str,
+    ) -> str:
+        """Build a distinct display label for an unnamed group chat from its
+        participants so it never collides with a member's 1-1 thread."""
+        try:
+            rows = conn.execute(
+                """
+                SELECT COALESCE(h.id, '')
+                FROM chat_handle_join chj
+                JOIN handle h ON h.ROWID = chj.handle_id
+                WHERE chj.chat_id = ?
+                ORDER BY chj.handle_id
+                """,
+                (chat_id,),
+            ).fetchall()
+        except sqlite3.Error:
+            rows = []
+        names: list[str] = []
+        seen_names: set[str] = set()
+        for (raw_handle,) in rows:
+            resolved = (self._contacts.name_for(str(raw_handle)) or "").strip()
+            if not resolved:
+                continue
+            key = resolved.casefold()
+            if key in seen_names:
+                continue
+            seen_names.add(key)
+            names.append(resolved)
+        if len(names) >= 2:
+            if len(names) == 2:
+                joined_full = f"{names[0]}, {names[1]}"
+                if len(joined_full) <= 28:
+                    return joined_full
+            firsts = [n.split()[0] if n.split() else n for n in names]
+            if len(firsts) == 2:
+                return f"{firsts[0]}, {firsts[1]}"
+            if len(firsts) == 3:
+                joined_three = f"{firsts[0]}, {firsts[1]}, {firsts[2]}"
+                return joined_three if len(joined_three) <= 28 else f"{firsts[0]}, {firsts[1]} +1"
+            return f"{firsts[0]}, {firsts[1]} +{len(firsts) - 2}"
+        base = names[0] if names else (fallback_person.strip() or "Group")
+        return f"{base} (Group)"
 
     def thread_messages(
         self,

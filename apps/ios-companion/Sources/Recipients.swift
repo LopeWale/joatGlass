@@ -12,10 +12,30 @@ import FoundationModels
 ///   4. Apple's on-device model picks from the contact list, else cloud AI.
 /// Nothing is sent before the glasses show the match and the wearer taps yes.
 enum Recipients {
-    struct Match {
+    struct Match: Equatable {
         let label: String
         let handle: String
+        var detail: String? = nil
     }
+
+    enum LookupResult: Equatable {
+        case exact(Match)
+        case ambiguous([Match])
+        case notFound
+    }
+
+    struct TestContact: Sendable {
+        let label: String
+        let givenName: String
+        let familyName: String
+        let nickname: String
+        let organization: String
+        let handle: String
+    }
+
+    /// Test-only contact fixture hook so unit tests can exercise multi-contact
+    /// disambiguation without requiring live iOS Contacts permissions.
+    static var testContactsOverride: [TestContact]?
 
     struct SavedRelationship: Codable, Equatable {
         let relationship: String
@@ -219,6 +239,8 @@ enum Recipients {
 
     private struct Entry {
         let label: String
+        let givenName: String
+        let organization: String
         let names: [String]
         let handle: String
     }
@@ -251,6 +273,19 @@ enum Recipients {
 
     /// Every contact that can be texted, as the wearer saved them.
     private static func everyone() -> [Entry] {
+        if let override = testContactsOverride {
+            return override.compactMap { c in
+                guard !c.label.isEmpty, !c.handle.isEmpty else { return nil }
+                let names = [c.label, c.nickname, c.organization].filter { !$0.isEmpty }
+                return Entry(
+                    label: c.label,
+                    givenName: c.givenName,
+                    organization: c.organization,
+                    names: names,
+                    handle: c.handle
+                )
+            }
+        }
         guard contactsAllowed else { return [] }
         var out: [Entry] = []
         let request = CNContactFetchRequest(keysToFetch: keys)
@@ -259,7 +294,42 @@ enum Recipients {
             let name = label(c)
             guard !name.isEmpty else { return }
             let names = [name, c.nickname, c.organizationName].filter { !$0.isEmpty }
-            out.append(Entry(label: name, names: names, handle: h))
+            out.append(Entry(
+                label: name,
+                givenName: c.givenName.trimmingCharacters(in: .whitespaces),
+                organization: c.organizationName.trimmingCharacters(in: .whitespaces),
+                names: names,
+                handle: h
+            ))
+        }
+        return out
+    }
+
+    private static func candidateDetail(for e: Entry) -> String? {
+        var parts: [String] = []
+        let org = e.organization.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !org.isEmpty, org.caseInsensitiveCompare(e.label) != .orderedSame {
+            parts.append(org)
+        }
+        let short = Messages.shortHandle(e.handle)
+        if !short.isEmpty, short != "…" {
+            parts.append(short)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private static func dedupedMatches(_ entries: [Entry]) -> [Match] {
+        var seen = Set<String>()
+        var out: [Match] = []
+        for e in entries {
+            let key = "\(e.label.lowercased())|\(Messages.handleKey(e.handle))"
+            guard seen.insert(key).inserted else { continue }
+            out.append(Match(label: e.label, handle: e.handle, detail: candidateDetail(for: e)))
+        }
+        out.sort {
+            let cmp = $0.label.localizedCaseInsensitiveCompare($1.label)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return $0.handle < $1.handle
         }
         return out
     }
@@ -304,6 +374,14 @@ enum Recipients {
             return false
         }
         if matchesSavedRel { return true }
+
+        if let override = testContactsOverride {
+            let valueKey = Messages.handleKey(value)
+            return override.contains { c in
+                guard Messages.handleKey(c.handle) == valueKey else { return false }
+                return [c.label, c.nickname, c.givenName].contains { !$0.isEmpty && $0.lowercased() == wanted }
+            }
+        }
 
         guard contactsAllowed else { return nil }
         let predicate: NSPredicate
@@ -491,74 +569,116 @@ enum Recipients {
 
     static func find(_ said: String, claude: ClaudeLink? = nil, seconds: Double = 12,
                      completion: @escaping @MainActor (Match?) -> Void) {
+        resolveAll(said, claude: claude, seconds: seconds) { result in
+            switch result {
+            case .exact(let match): completion(match)
+            case .ambiguous, .notFound: completion(nil)
+            }
+        }
+    }
+
+    /// Resolves a spoken contact query while NEVER auto-picking when multiple
+    /// contacts match (for example, several contacts sharing a first name).
+    static func resolveAll(_ said: String, claude: ClaudeLink? = nil, seconds: Double = 12,
+                           completion: @escaping @MainActor (LookupResult) -> Void) {
         let words = said.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: ".,!?"))
-        guard !words.isEmpty else { Task { @MainActor in completion(nil) }; return }
+        guard !words.isEmpty else { Task { @MainActor in completion(.notFound) }; return }
         if let number = spokenNumber(words) {
             let resolvedLabel = savedLabel(forHandle: number) ?? number
             Log.add("recipient: a number (\(number.count) digits, named=\(resolvedLabel != number))")
-            Task { @MainActor in completion(Match(label: resolvedLabel, handle: number)) }
+            Task { @MainActor in completion(.exact(Match(label: resolvedLabel, handle: number))) }
             return
         }
         if words.contains("@"), !words.contains(" ") {
             let resolvedLabel = savedLabel(forHandle: words) ?? words
-            Task { @MainActor in completion(Match(label: resolvedLabel, handle: words)) }
+            Task { @MainActor in completion(.exact(Match(label: resolvedLabel, handle: words))) }
             return
         }
         if let rel = savedRelationship(for: words), let handle = rel.phone ?? rel.email, !handle.isEmpty {
             Log.add("recipient: saved relationship (\(rel.relationship))")
-            Task { @MainActor in completion(Match(label: rel.label, handle: handle)) }
+            Task { @MainActor in completion(.exact(Match(label: rel.label, handle: handle))) }
             return
         }
-        let once = Once(completion)
+        let once = LookupOnce(completion)
         let started = Date()
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-            once.fire(nil, why: "no match in \(Int(seconds)) s")
+            once.fire(.notFound, why: "no match in \(Int(seconds)) s")
         }
         Task.detached(priority: .userInitiated) {
             let all = everyone()
             let lower = words.lowercased()
             let exact = all.filter { e in e.names.contains { $0.lowercased() == lower } }
-            if exact.count == 1 {
+            let exactMatches = dedupedMatches(exact)
+            if exactMatches.count == 1 {
                 Log.add("recipient: exact name")
-                await once.fire(Match(label: exact[0].label, handle: exact[0].handle))
+                await once.fire(.exact(exactMatches[0]))
                 return
             }
-            // One contact has every word said: a first or a last name
-            // ("Liam" for Liam Johnson), with no model to wait for.
+            if exactMatches.count > 1 {
+                Log.add("recipient: ambiguous exact name (\(exactMatches.count) matches)")
+                await once.fire(.ambiguous(exactMatches))
+                return
+            }
+            // All contacts that contain every spoken word (e.g., first name "Alex"
+            // matching Alex Chen, Alex Kim, Alex Rivera). When more than one
+            // matches, return `.ambiguous` so the wearer chooses instead of
+            // silently auto-picking the first contact.
             let spoken = nameWords(lower)
             if !spoken.isEmpty {
-                let byWords = all.filter { e in e.names.contains { spoken.isSubset(of: nameWords($0.lowercased())) } }
-                if byWords.count == 1 {
+                let byWords = all.filter { e in
+                    e.givenName.lowercased() == lower
+                        || e.names.contains { spoken.isSubset(of: nameWords($0.lowercased())) }
+                }
+                let wordMatches = dedupedMatches(byWords)
+                if wordMatches.count == 1 {
                     Log.add("recipient: name words")
-                    await once.fire(Match(label: byWords[0].label, handle: byWords[0].handle))
+                    await once.fire(.exact(wordMatches[0]))
+                    return
+                }
+                if wordMatches.count > 1 {
+                    Log.add("recipient: ambiguous name words (\(wordMatches.count) matches)")
+                    await once.fire(.ambiguous(wordMatches))
+                    return
+                }
+            }
+            if spoken.count == 1, lower.count >= 2 {
+                let byPrefix = all.filter { e in e.givenName.lowercased().hasPrefix(lower) }
+                let prefixMatches = dedupedMatches(byPrefix)
+                if prefixMatches.count == 1 {
+                    Log.add("recipient: given-name prefix")
+                    await once.fire(.exact(prefixMatches[0]))
+                    return
+                }
+                if prefixMatches.count > 1 {
+                    Log.add("recipient: ambiguous given-name prefix (\(prefixMatches.count) matches)")
+                    await once.fire(.ambiguous(prefixMatches))
                     return
                 }
             }
             guard !all.isEmpty else {
                 Log.add("recipient: no contacts to choose from (allowed: \(contactsAllowed))")
-                await once.fire(nil)
+                await once.fire(.notFound)
                 return
             }
-            // A model picks: on device first (rate limited for an app in the
-            // background on battery, Apple DTS forums 793787), Claude when it
-            // cannot.
+            // A model picks only when no deterministic match exists (e.g., a
+            // phonetic STT typo or an unremembered relationship/nickname).
             let shortlist = Array(ranked(all, for: lower).prefix(300))
             if let i = await within(4, { await onDevicePick(words, shortlist) }), shortlist.indices.contains(i) {
                 Log.add("recipient: on-device pick")
-                await once.fire(Match(label: shortlist[i].label, handle: shortlist[i].handle))
+                await once.fire(.exact(Match(label: shortlist[i].label, handle: shortlist[i].handle, detail: candidateDetail(for: shortlist[i]))))
                 return
             }
             let wide = Array(ranked(all, for: lower).prefix(1500))
             if (OnPhoneAI.shared.anyConfigured || claude?.configured == true),
                let i = await aiPick(words, wide, claude: claude), wide.indices.contains(i) {
                 Log.add("recipient: AI pick (\(Int(Date().timeIntervalSince(started))) s)")
-                await once.fire(Match(label: wide[i].label, handle: wide[i].handle))
+                await once.fire(.exact(Match(label: wide[i].label, handle: wide[i].handle, detail: candidateDetail(for: wide[i]))))
                 return
             }
             Log.add("recipient: no match for \(words.count) chars")
-            await once.fire(nil)
+            await once.fire(.notFound)
         }
     }
 
@@ -595,15 +715,15 @@ enum Recipients {
     }
 
     /// The first answer wins; one after the time limit is dropped.
-    private final class Once: @unchecked Sendable {
-        private var completion: (@MainActor (Match?) -> Void)?
-        init(_ completion: @escaping @MainActor (Match?) -> Void) { self.completion = completion }
+    private final class LookupOnce: @unchecked Sendable {
+        private var completion: (@MainActor (LookupResult) -> Void)?
+        init(_ completion: @escaping @MainActor (LookupResult) -> Void) { self.completion = completion }
 
-        @MainActor func fire(_ match: Match?, why: String? = nil) {
+        @MainActor func fire(_ result: LookupResult, why: String? = nil) {
             guard let c = completion else { return }
             completion = nil
             if let why { Log.add("recipient: \(why)") }
-            c(match)
+            c(result)
         }
     }
 
@@ -631,10 +751,10 @@ enum Recipients {
 
     private static let instructions = """
     You pick which saved contact a person means when they say who to text. \
-    They may say a nickname, part of a name, a misheard name, or how they \
-    know the person (my partner, mom, my boss); contacts may also be saved \
-    under nicknames or terms of endearment. Reply with only the \
-    number of the one contact they mean, or 0 when none fits.
+    They may say a nickname, a misheard name, or how they know the person \
+    (my partner, mom, my boss); contacts may also be saved under nicknames \
+    or terms of endearment. Reply with only the number of the one clear contact \
+    they mean, or 0 when none fits or when multiple contacts match equally.
     """
 
     private static func prompt(_ said: String, _ list: [Entry]) -> String {

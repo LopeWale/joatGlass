@@ -71,4 +71,13 @@ describe('MessagesViewState', () => {
       screen: 'invalid', rowAction: 'none', selectable: false,
     });
   });
+
+  it('allows row selection on MESSAGES · PICK CONTACT for ambiguous recipient disambiguation', () => {
+    expect(resolveMessagesViewState('MESSAGES · PICK CONTACT', true)).toEqual({
+      screen: 'recipients', rowAction: 'select_conversation', selectable: true,
+    });
+    expect(resolveMessagesViewState('MESSAGES · PICK CONTACT', false)).toEqual({
+      screen: 'recipients', rowAction: 'none', selectable: false,
+    });
+  });
 });

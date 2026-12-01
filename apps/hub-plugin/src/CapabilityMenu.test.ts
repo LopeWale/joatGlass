@@ -2779,4 +2779,44 @@ describe('Phone-first capmenu routing & opt-in prepareMacHandoffPage / openOnMac
       },
     });
   });
+
+  it('MESSAGES · PICK CONTACT renders as a selectable firmware list, routes tapped candidate via capdata, and returns cleanly on 2x-tap', async () => {
+    const r = rig();
+    await r.menu.openFromContextualMenu(CAPABILITIES.indexOf('Messages'));
+    const reqId = latestRequestId(r.sent);
+    expect(await r.menu.presentList(
+      'MESSAGES',
+      ['New message · voice recipient + text', '[1m] Alex · Hey'],
+      reqId,
+      true,
+      'tap: select · left x2: back',
+    )).toBe(true);
+
+    expect(await r.menu.presentList(
+      'MESSAGES · PICK CONTACT',
+      ['Alex Chen · …0111', 'Alex Kim · Acme · …0222', 'Alex Rivera · …0333'],
+      reqId,
+      true,
+      '3 match Alex · tap: pick · left x2: back',
+    )).toBe(true);
+    expect(r.listOptions[r.listOptions.length - 1]).toMatchObject({
+      title: 'MESSAGES · PICK CONTACT',
+      nativeFirmwareList: true,
+      selectable: true,
+    });
+
+    r.menu.handleList({
+      eventType: OsEventTypeList.CLICK_EVENT,
+      currentSelectItemIndex: 1,
+    } as never);
+    expect(r.sent[r.sent.length - 1]).toMatchObject({
+      kind: 'input',
+      event: {
+        containerName: 'capdata',
+        selectedName: 'MESSAGES',
+        selectedIndex: 1,
+        requestId: reqId,
+      },
+    });
+  });
 });

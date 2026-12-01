@@ -31,8 +31,8 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
     var navigation: Navigation?
     /// The Messages page's conversations (Brain sets it).
     var messages: Messages?
-    /// The Messages page's rows, bound to senders; empty on a thread.
-    private var messageSenders: [String] = []
+    /// The Messages page's rows, bound to exact `(id, label, group)` thread targets; empty on a thread.
+    private var messageTargets: [Messages.ThreadTarget] = []
     private var messagesShowingList = false
     /// The Mail page's unified Gmail threads (Brain sets it).
     var mail: Mail?
@@ -141,16 +141,18 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
             }
             else if activeCapability == "NAVIGATION" { navigation?.selectPageRow(index) }
             else if activeCapability == "MESSAGES", let messages {
-                // Row 0 is New message; the senders follow (capabilities.py).
-                if index == 0 {
+                if messages.hasPendingRecipientPicker {
+                    messages.selectRecipientCandidate(index: index, requestId: requestId, traceId: event.string("traceId"))
+                } else if index == 0 {
+                    // Row 0 is New message; the conversations follow (capabilities.py).
                     messages.beginNew(requestId: requestId, traceId: event.string("traceId"))
-                } else if messageSenders.indices.contains(index - 1) {
-                    let sender = messageSenders[index - 1]
+                } else if messageTargets.indices.contains(index - 1) {
+                    let target = messageTargets[index - 1]
                     messagesShowingList = false
-                    sendList(messages.thread(sender, requestId: requestId, traceId: event.string("traceId")),
+                    sendList(messages.thread(target, requestId: requestId, traceId: event.string("traceId")),
                              requestId: requestId)
                 } else {
-                    Log.add("messages: row \(index) is not on the list this side sent (\(messageSenders.count) senders); sending the list again")
+                    Log.add("messages: row \(index) is not on the list this side sent (\(messageTargets.count) threads); sending the list again")
                     showMessages(requestId: requestId)
                 }
             }
@@ -433,17 +435,28 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
         // Opening the page asks the Mac for its conversations; the list
         // repaints when they arrive (refreshMessages).
         if requestId != activeRequestId || !messagesShowingList { messages.refreshFromMac() }
-        let page = messages.pageList()
-        messageSenders = page.senders
+        let page = messages.pageListWithTargets()
+        messageTargets = page.targets
         messagesShowingList = true
         sendList(page.list, requestId: requestId)
+    }
+
+    /// Presents `MESSAGES · PICK CONTACT` on the glasses when multiple contacts
+    /// share a spoken first name, keeping `messagesShowingList = false` so
+    /// background Mac thread refreshes cannot overwrite the picker.
+    func presentMessagesRecipientPicker(list: [String: Any], claimVoiceSurface: Bool) {
+        if claimVoiceSurface || activeCapability != "MESSAGES" {
+            claim("MESSAGES")
+        }
+        messagesShowingList = false
+        sendList(list, requestId: activeRequestId)
     }
 
     /// A reply went out from the open conversation: show it as its newest row.
     func refreshThread() {
         guard activeCapability == "MESSAGES", !messagesShowingList, let messages,
-              let sender = messages.threadOnGlass else { return }
-        sendList(messages.thread(sender, requestId: nil, traceId: nil), requestId: activeRequestId)
+              let target = messages.activeThread else { return }
+        sendList(messages.thread(target, requestId: nil, traceId: nil), requestId: activeRequestId)
     }
 
     /// A text arrived or went out: repaint the conversation list if it is
