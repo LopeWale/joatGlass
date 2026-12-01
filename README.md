@@ -2,7 +2,7 @@
 
 A phone-first AI assistant, coding terminal, route-schematic navigator, and Apple Pencil notebook for the **Even Realities G2** smart glasses (`576×288` monochrome green waveguide), powered by **JOAT Brain** on the iPhone paired with an optional home **Mac** (`JOAT.app`) over private Tailscale relays.
 
-Voice in, waveguide HUD out: when paired to **This iPhone · JOAT Brain** (`ws://127.0.0.1:8787/glasses`), the Even Hub plugin keeps its WebSocket pinned locally on the iPhone (`0` mid-session brain switches) so on-device speech recognition (`SpeechAnalyzer`) and the 30-tool **JOAT Assistant** (user-selectable `Gemini 3.5 Flash Lite`, `Gemini 4 Hydrogen / Argon / Neon / Carbon`, `Gemini 3.8 Flash`, or `Claude` + `<50 ms` local fast handlers) respond with minimal latency — while reaching your home Mac in the background over Tailscale HTTPS for full iMessage history (`/messages`), **Claude Code / Codex / Antigravity** coding sessions (`/terminal`), and optional subscription CLI reasoning (`/agent`). At a desk or without `JOAT Brain`, the glasses can also connect directly to `JOAT.app` on the Mac over Tailscale (`wss://`) or direct BLE.
+Voice in, waveguide HUD out: when paired to **This iPhone · JOAT Brain** (`ws://127.0.0.1:8787/glasses`), the Even Hub plugin keeps its WebSocket pinned locally on the iPhone (`0` mid-session brain switches) so on-device speech recognition (`SpeechAnalyzer`) and the **32-tool JOAT Assistant** (user-selectable `Gemini 3.5 Flash Lite`, `Gemini 4 Hydrogen / Argon / Neon / Carbon`, `Gemini 3.8 Flash`, or `Claude` + `<50 ms` local fast handlers) respond with minimal latency — while reaching your home Mac in the background over Tailscale HTTPS for full iMessage history & read sync (`/messages`), **Claude Code / Codex / Antigravity** coding sessions (`/terminal`), and optional subscription CLI reasoning (`/agent`). At a desk or without `JOAT Brain`, the glasses can also connect directly to `JOAT.app` on the Mac over Tailscale (`wss://`) or direct BLE.
 
 > **Demo Video (`1080p`):** [docs/demo/joat-hackathon-demo.mp4](docs/demo/joat-hackathon-demo.mp4) — end-to-end walkthrough of `evenhub-simulator` + `JOAT Brain` iPhone Simulator (`Gemini 3.5 Flash Lite` voice assistant, R1-safe BLE coexistence, heading-up vector navigation schematic, Apple Pencil post-close note insights, standalone Gmail, and `Agent Terminal`), narrated with `gemini-3.8-flash-tts`, scored with `lyria-3.5`, and framed with `gemini-omni-1.2-flash`.
 
@@ -14,19 +14,23 @@ Captured in `evenhub-simulator` (`576×288` monochrome green waveguide) with syn
 
 | | |
 |---|---|
-| ![Home](docs/images/hud-home.png)<br>**Home**: next event, unread count, rail tabs | ![JOAT Assistant](docs/images/hud-assistant-card.png)<br>**JOAT Assistant**: floating multi-turn card, `JOAT · LISTENING` spine, 30 tools |
-| ![Navigation](docs/images/hud-navigation-schematic.png)<br>**Navigation**: heading-up route schematic, Walk / Cycle / Drive, next-turn street callout | ![Agent Terminal](docs/images/hud-agent-terminal.png)<br>**Agent Terminal**: framed dual-brightness session for Claude, Codex & Antigravity |
-| ![Mail](docs/images/hud-mail.png)<br>**Mail**: multi-account Gmail inbox, thread reader & voice reply | ![Notifications](docs/images/hud-notification-card.png)<br>**Notifications**: true arrival age (`15m ago · 1/3`), persistent `tap` / `2x tap` dismissal sync |
-| ![Messages](docs/images/hud-messages.png)<br>**Messages**: Mac `/messages` relay threads, multi-clause voice dictation | ![Planning](docs/images/hud-planning.png)<br>**Planning**: calendar & EventKit reminders on one month |
-| ![QuickNotes](docs/images/hud-quicknotes.png)<br>**QuickNotes**: voice & Apple Pencil notes, optional AI cues from Prep folders | ![QuickNote Summary](docs/images/hud-quicknote-summary.png)<br>**QuickNote Summary**: post-close AI overview, key points & one-tap reminders |
+| ![Home](docs/images/hud-home.png)<br>**Home**: 5-tab rail (`Notifications`, `Reminders`, `News`, `Pomodoro`, `QuickNotes`), weather & unread previews | ![JOAT Assistant](docs/images/hud-assistant-card.png)<br>**JOAT Assistant**: floating multi-turn card, `JOAT · LISTENING` spine, auto-scroll, 32 tools |
+| ![Navigation](docs/images/hud-navigation-schematic.png)<br>**Navigation**: corner-bracketed turn badge, live `mph` & framed `SPD`/`LEFT`/`ETA` pod, heading-up schematic | ![Timekeeping](docs/images/hud-timekeeping.png)<br>**Timekeeping**: 3-mode **Pomodoro**, **Timer** & **Stopwatch** with framed live `1 s` clock card & cross-clock chips |
+| ![Reminders](docs/images/hud-reminders.png)<br>**Reminders**: pure full-width native EventKit HUD, `+ New reminder`, instant inspect/snooze/delete | ![Planning](docs/images/hud-planning.png)<br>**Planning**: calendar & EventKit reminders on one month |
+| ![Messages](docs/images/hud-messages.png)<br>**Messages**: Mac `/messages` relay with `threadId` 1-1 vs. group isolation & unnamed-group participant labels | ![Messages Contact Picker](docs/images/hud-messages-pick-contact.png)<br>**Contact Picker**: `MESSAGES · PICK CONTACT` ambiguous first-name disambiguation by glasses tap or voice |
+| ![Messages Conversation](docs/images/hud-messages-conversation.png)<br>**Messages Thread**: full scrollable history, multi-clause voice reply & Mac/iCloud read sync | ![Agent Terminal](docs/images/hud-agent-terminal.png)<br>**Agent Terminal**: framed dual-brightness session for Claude, Codex & Antigravity |
+| ![Mail](docs/images/hud-mail.png)<br>**Mail**: multi-account Gmail inbox, thread reader, voice reply & upstream IMAP `\Seen` read sync | ![Notifications](docs/images/hud-notification-card.png)<br>**Notifications**: true arrival age, persistent `client.storage` read state & open-thread suppression |
+| ![QuickNotes](docs/images/hud-quicknotes.png)<br>**QuickNotes**: voice & Apple Pencil notes with tap/hold live transcription across all mic modes | ![QuickNote Summary](docs/images/hud-quicknote-summary.png)<br>**QuickNote Summary**: post-close AI overview, tap-and-hold `Add to note` live reopen & selective reminder checklist |
 
 ### Glasses HUD highlights
 
-- **Hybrid native-text + vector-schematic Navigation (`NavigationCard.ts`, `NavigationHud.ts`, `NavigationSchematic.ts`)** — Uniform borderless `24 px` header spine across every glasses view, paired on active guidance with a native firmware text column (`~83 ms` in-place `textContainerUpgrade` for maneuver arrow, distance, street instruction & ETA with `0` BLE image uploads on 1-second ticks) on the left and a single `264×144` route-quantized heading-up vector schematic (`NavigationMapId`) on the right, plus 1-tap **Saved Places**, live `"Where to?"` speech-in-text, and **Walk / Cycle / Drive** modes.
-- **Multi-turn JOAT Assistant (`AssistantConversationSurface.ts` + `Brain.swift`)** — Floating conversation card with `JOAT · LISTENING` spine indicator, 1st-try standalone & split phonetic wake + polite lead-in normalization, speech-start follow-up latching across countdown boundaries, automatic `conversationId` rotation on close/handoff, Turn-2 viewport scroll reset, `<50 ms` local fast handlers (time, date, calendar, reminders, notes), `thinkingLevel: "MINIMAL"` SSE tool calling, and hardware **`ConfirmGate`** touchpad consent before sending any email/text or mutating reminders.
+- **Structured Split Navigation with Live `mph` Telemetry (`NavigationCard.ts`, `NavigationHud.ts`, `NavigationSchematic.ts`)** — Pairs a `56×56` corner-bracketed vector maneuver arrow badge (uploaded only when the maneuver changes), US `ft`/`mi` turn distances, street name, and real next-step lookahead (`Then ← …`) above a framed bottom-left telemetry pod (`SPD` live **`mph`**, `LEFT` distance + trip minutes, clock `ETA`, and measured progress bar) upgraded in place via `textContainerUpgrade` (`~83 ms`, `0` image uploads on ordinary GPS ticks) beside a `264×144` route-quantized heading-up vector schematic, plus 1-tap **Saved Places**, **Walk / Cycle / Drive** modes, and tap-and-hold `Stop navigation`.
+- **3-Mode Timekeeping HUD (`TimekeepingCard.ts`, `Pomodoro.swift`)** — Runs **Pomodoro**, sub-minute **Countdown Timer** (`5 s`–`24 h`, `+1m`, `+5m`, preset cycling), and **Stopwatch** (with laps) independently and simultaneously, mounting a framed left-half live `MM:SS` / `HH:MM:SS` clock card that ticks every `1 s` via in-place `textContainerUpgrade` beside right-hand firmware controls, tap-and-hold mode switching, and live header spine chips (`Timer 4m`, `Focus 12m`, `SW 3m`).
+- **Pure Native Reminders & Selective QuickNote Reminders (`Reminders.swift`, `QuickNotes.swift`, `ReminderTime.swift`)** — Full-width native G2 `REMINDERS · N OPEN · K LATE` list (`0` PNG tile uploads) with `+ New reminder` voice creation, 14-item pagination, recurring & undated reminders, live EventKit `.EKEventStoreChanged` due alerts, and instant single-frame `REMINDERS · ACTIONS` inspection, snooze, reschedule, and `REMINDERS · DELETE?`. Saved QuickNotes expose `Add to note` (reopening any Voice Note, Apple Pencil Notebook Page, or Quick Text Note directly in the live `QUICKNOTES · NEW NOTE` editor with non-destructive `Undo last input` / `Discard`) and `Create reminders` (interactive `QUICKNOTES · REMINDERS` selective checklist with context-aware time and detail extraction) in Even G2's tap-and-hold contextual menu, with live tap and long-tap transcription working across `glasses`, `phone`, and `on_demand` (R1-safe) mic modes.
+- **Isolated 1-1 vs. Group Messages & Ambiguous Contact Picker (`Messages.swift`, `Recipients.swift`, `MessagesViewState.ts`, `imessage.py`)** — Keyed strictly by opaque `threadId` across Mac `chat.db` and iPhone `Messages` so a person's 1-1 chat is never hidden behind a shared group chat; unnamed groups auto-label from `chat_handle_join` participants (`Alex, Sam, Jordan`) with a `GROUP BY` fallback against busy-group starvation. Starting a new message with an ambiguous first name never auto-picks contact #1: it mounts **`MESSAGES · PICK CONTACT`** (showing organization and last 4 digits) and arms a silent 20 s voice follow-up so you can tap on the glasses or say `"Alex Kim"`, `"the second one"`, `"number 2"`, or `"the Acme one"` while preserving any already-dictated message body for `ConfirmGate`.
+- **Multi-turn JOAT Assistant (`AssistantConversationSurface.ts` + `Brain.swift`)** — Floating conversation card with `JOAT · LISTENING` spine indicator, LVGL 1-line wrap guarantee and auto-scroll on long exchanges, 1st-try standalone & split phonetic wake + polite lead-in normalization, speech-start follow-up latching, automatic `conversationId` rotation on close/handoff, `<50 ms` local fast handlers, `thinkingLevel: "MINIMAL"` SSE tool calling across **32 tools**, and hardware **`ConfirmGate`** touchpad consent before sending or mutating data.
 - **3-level Framed `Agent Terminal` (`NativeTerminalSurface.ts` + `GlassesTerminal.swift`)** — Pick **Claude**, **Codex**, or **Antigravity** → resume a past session or `+ New session` → speak instructions into a 5-container dual-brightness card (dim `> ` user / `>> ` tool rows, full-width bright assistant prose, boxed touchpad approvals, and `0 ms` tap-to-commit dictation).
-- **Even R1 Ring & Bluetooth Coexistence (`DeviceMonitor.ts`, `AudioStreamer.ts`, `BleDiagnostics`)** — Filters `onDeviceStatusChanged` by G2 serial number so Even R1 ring flaps never mute the G2 mic, automatically recovers listening across app switches, and offers **Always On (Glasses Mic)**, **Hold to Talk (R1-Safe — `0 pkt/s` idle BLE audio)**, and **Phone Mic (R1-Safe)** modes alongside live Bluetooth route diagnostics.
-- **Multi-clause dictation & persistent notifications (`Prompts.swift`, `Cards.swift`, `NotificationCard.ts`)** — Spoken message/email/terminal bodies accumulate across mid-sentence pauses (`1.5 s` settle window + sliding volatile extensions), while incoming `Messages` and `Mail` cards preserve true arrival timestamps and sync 200-ID FIFO dismissal tombstones across reconnects.
+- **Even R1 Ring Coexistence, Persistent Read Sync & Resilient Dictation (`DeviceMonitor.ts`, `AudioStreamer.ts`, `Prompts.swift`, `Cards.swift`)** — Filters `onDeviceStatusChanged` by G2 serial number so Even R1 flaps never mute the G2 mic; offers **Always On**, **Hold to Talk (R1-Safe — `0 pkt/s` idle BLE audio)**, and **Phone Mic (R1-Safe)** modes; settles multi-clause dictation over `2.4 s` pauses with clean `2x tap: retry` handoff; mirrors notification read state to Even Hub `client.storage` across disconnects; and syncs read status upstream via Gmail IMAP `\Seen` and Mac Mini / iCloud `Messages.app` (`POST /v1/read` + `Mark Message Read from JOAT.shortcut`).
 
 ---
 
@@ -41,9 +45,9 @@ Captured in `evenhub-simulator` (`576×288` monochrome green waveguide) with syn
 
 ### `JOAT Brain` highlights
 
-- **Home, Selectable Gemini Models, R1-Safe Voice & Navigation Hub** — Live Even G2 connection status, 2×2 subsystem tiles (**On-Phone AI**, **Gmail**, **Mac Messages**, **Agent Terminal**), user-selectable **Gemini Model** picker (`Gemini 3.5 Flash Lite`, `Gemini 4 Hydrogen / Argon / Neon / Carbon`, `Gemini 3.8 Flash`, live Google AI model refresh, or custom model ID), **Glasses Mic Mode** (**Always On**, **Hold to Talk · R1-Safe**, **Phone Mic · R1-Safe**), **Navigation & Places** with Apple Maps autocomplete, custom emerald `Home` / `Work` pins, side-by-side MapKit route preview on unfolded Duo, route-only `CLBackgroundActivitySession` lock-screen GPS, and optional spoken turn-by-turn cues in headphones.
-- **Apple Pencil Notebook & Post-Close AI Insights (`Notebook.swift`, `NotesInsights.swift`)** — Warm `#FAF8F4` US Letter stationery (`Ruled`, `Dot Grid`, `Grid`, `Blank`) with lag-free background auto-save, `Write | Type` toggle, **pinch zoom out to `0.5×` width-fit (centred) and in to `4×+`**, **post-close handwriting OCR & AI summarization** (`Gemini 3.5 Flash Lite` / `Claude`) across handwritten pages, Voice QuickNotes, and Quick Text Notes, and full `AI cues during QuickNotes` toggle parity across glasses and app.
-- **Standalone Multi-Account Gmail (`MailView.swift`, `GmailTransport.swift`)** — Direct TLS IMAP (`imap.gmail.com:993`) and SMTP (`smtp.gmail.com:465`) with Keychain App Passwords, `All | Work | Personal` filtering, threaded conversations, and full glasses parity.
+- **Home, Selectable Gemini Models, R1-Safe Voice, Reminders Inspector & Navigation Hub** — Live Even G2 connection status, 2×2 subsystem tiles (**On-Phone AI**, **Gmail**, **Mac Messages**, **Agent Terminal**), synced G2 **Reminders** status card (`RemindersInspectorView`), user-selectable **Gemini Model** picker (`Gemini 3.5 Flash Lite`, `Gemini 4 Hydrogen / Argon / Neon / Carbon`, `Gemini 3.8 Flash`, live Google AI model refresh, or custom model ID), **Glasses Mic Mode** (**Always On**, **Hold to Talk · R1-Safe**, **Phone Mic · R1-Safe**), **Navigation & Places** with Apple Maps autocomplete, custom emerald `Home` / `Work` pins, side-by-side MapKit route preview on unfolded Duo, route-only `CLBackgroundActivitySession` lock-screen GPS, and optional spoken turn-by-turn cues in headphones.
+- **Apple Pencil Notebook & Post-Close AI Insights (`Notebook.swift`, `NotesInsights.swift`)** — Warm `#FAF8F4` US Letter stationery (`Ruled`, `Dot Grid`, `Grid`, `Blank`) with lag-free background auto-save, `Write | Type` toggle, **pinch zoom out to `0.5×` width-fit (centred) and in to `4×+`**, **post-close handwriting OCR & AI summarization** (`Gemini 3.5 Flash Lite` / `Claude`) across handwritten pages, Voice QuickNotes, and Quick Text Notes, live glasses-to-note appending, selective context-aware reminder extraction, and full `AI cues during QuickNotes` toggle parity across glasses and app.
+- **Standalone Multi-Account Gmail (`MailView.swift`, `GmailTransport.swift`)** — Direct TLS IMAP (`imap.gmail.com:993`) and SMTP (`smtp.gmail.com:465`) with Keychain App Passwords, `All | Work | Personal` filtering, threaded conversations, upstream `\Seen` read sync, and full glasses parity.
 - **Agents Control Plane (`MacTerminal.swift`)** — Configure models, workspaces, accounts, and new sessions for **Claude**, **Codex**, and **Antigravity** on the phone so raw model IDs never clutter the glasses HUD.
 
 ---
@@ -58,16 +62,18 @@ Even Realities G2 (576×288 green waveguide, dual-BLE lenses, LC3 mic, temple to
    │      ▼
    │   JOAT Brain on iPhone (apps/ios-companion, Swift + Background Audio Keep-Alive)
    │      ├── LoopbackServer (127.0.0.1:8787) + Transcriber (SpeechAnalyzer STT) + WakeGate
-   │      ├── Prompts (1.5 s multi-clause dictation + pre-prompt speech fence + 0 ms tap commit)
-   │      ├── Brain + OnPhoneAI (Gemini 3.5 Flash Lite / Claude + <50 ms local fast handlers)
-   │      ├── PhoneToolBelt (30 tools) + ConfirmGate (hardware touchpad consent on writes/sends)
+   │      ├── Prompts (2.4 s multi-clause dictation + pre-prompt speech fence + 0 ms tap commit)
+   │      ├── Brain + OnPhoneAI (Gemini 3.5 Flash Lite / Gemini 4 / Claude + <50 ms local fast handlers)
+   │      ├── PhoneToolBelt (32 tools) + ConfirmGate (hardware touchpad consent on writes/sends)
    │      ├── Native iOS features:
-   │      │     ├── Navigation (MapKit Directions + PhoneLocation GPS + headphone Voice cues)
-   │      │     ├── Mail (direct TLS IMAP/SMTP Gmail + MIMEParser + Keychain)
-   │      │     ├── Notes (PencilKit Notebook + post-close OCR & NotesInsights + optional Prep cues)
-   │      │     └── EventKit Calendar & Reminders + persistent Cards (200-ID FIFO tombstones)
+   │      │     ├── Navigation (MapKit Directions + PhoneLocation GPS + live mph + headphone Voice cues)
+   │      │     ├── Timekeeping (simultaneous Pomodoro + sub-minute Countdown Timer + Stopwatch w/ laps)
+   │      │     ├── Mail (direct TLS IMAP/SMTP Gmail + MIMEParser + Keychain + IMAP \Seen read sync)
+   │      │     ├── Notes (PencilKit Notebook + post-close OCR & NotesInsights + selective reminders)
+   │      │     ├── Messages & Recipients (threadId 1-1/group isolation + MESSAGES · PICK CONTACT picker)
+   │      │     └── EventKit Calendar & Reminders (live due sync) + persistent Cards (client.storage sync)
    │      └── Private Tailscale HTTPS relays to Home Mac (optional, background):
-   │            ├── /messages ──► MessagesEndpoint (macOS chat.db threads, ?q= search, send)
+   │            ├── /messages ──► MessagesEndpoint (macOS chat.db threads, unnamed-group labels, ?q=, /v1/read)
    │            ├── /terminal ──► TerminalEndpoint (Claude / Codex / Antigravity sessions & approvals)
    │            └── /agent    ──► AgentEndpoint (subscription CLI mind fallback)
    │
@@ -89,13 +95,15 @@ joatGlass/
 ├── apps/
 │   ├── hub-plugin/               # Even Hub SDK plugin (TypeScript + Vite + joat.ehpk package)
 │   │   ├── joat.ehpk             # Packaged Even Hub plugin build
-│   │   └── src/                  # HUD surfaces, NavigationSchematic, AssistantConversationSurface,
-│   │                             # NativeTerminalSurface, NotificationCard, EventRouter, HudPresenter
+│   │   └── src/                  # HUD surfaces: NavigationCard, NavigationSchematic, TimekeepingCard,
+│   │                             # AssistantConversationSurface, NativeTerminalSurface, MessagesViewState,
+│   │                             # NotificationCard, DeviceMonitor, EventRouter, HudPresenter
 │   ├── ios-companion/            # JOAT Brain iPhone & Duo app (SwiftUI + XcodeGen)
-│   │   ├── Sources/              # Brain, WakeGate, OnPhoneAI, AssistantTools (30 tools), Prompts,
-│   │   │                         # GlassesTerminal, MacTerminal, MacMessages, Mail, Navigation,
-│   │   │                         # Notebook, NotesInsights, QuickNotes, Reminders, Cards, AppScreens
-│   │   └── Shortcuts/            # Optional iOS Shortcuts fallback when running without a home Mac
+│   │   ├── Sources/              # Brain, WakeGate, OnPhoneAI, AssistantTools (32 tools), Prompts,
+│   │   │                         # GlassesTerminal, MacTerminal, MacMessages, Messages, Recipients, Mail,
+│   │   │                         # Navigation, Pomodoro, Notebook, NotesInsights, QuickNotes,
+│   │   │                         # Reminders, RemindersStore, ReminderTime, Cards, AppScreens
+│   │   └── Shortcuts/            # Optional iOS Shortcuts & Mac/iCloud read-sync shortcut
 │   └── mac/joat/                 # Home Mac engine & background Tailscale relays (Python, layered OOP)
 │       ├── core/                 # Domain models, protocol contracts, abstract interfaces
 │       ├── ble/                  # Direct-BLE & Hub gateway transports
@@ -119,7 +127,7 @@ joatGlass/
 | Doc | Contents |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layered architecture, interfaces, data flow, Mac CLI adapters + Verifier Gate |
-| [docs/IOS_APP.md](docs/IOS_APP.md) | `JOAT Brain` on iPhone & Duo — screens, Apple Pencil notebook, 30-tool assistant, Navigation, setup |
+| [docs/IOS_APP.md](docs/IOS_APP.md) | `JOAT Brain` on iPhone & Duo — screens, Apple Pencil notebook, 32-tool assistant, Navigation, Timekeeping, Reminders & Messages |
 | [docs/MAC_APP.md](docs/MAC_APP.md) | `JOAT.app` on Mac — direct brain, Tailscale `/messages` & `/terminal` relays, pairing |
 | [docs/HUB_PLUGIN.md](docs/HUB_PLUGIN.md) | Even Hub SDK plugin — container geometry, BLE budget, audio/IMU/location & native surfaces |
 | [docs/TESTING.md](docs/TESTING.md) | Vitest, Swift Simulator suites, `evenhub-simulator` E2E flows, and hardware verification |
@@ -175,6 +183,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift tests/ios/t
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift tests/ios/test_phone_brain_surfaces_and_prompts.swift
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift tests/ios/test_notes_insights.swift
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift tests/ios/test_navigation_tiles_and_grammar.swift
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swiftc apps/ios-companion/Sources/{GmailKeychain,MIMEParser,GmailTransport}.swift tests/ios/test_gmail_mime_and_imap.swift -o /tmp/test_gmail && /tmp/test_gmail && rm -f /tmp/test_gmail
 
 # 3. Mac Python unit suites & real evenhub-simulator E2E flows
 PYTHONPATH=.:apps/mac .venv/bin/pytest tests/unit

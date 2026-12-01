@@ -8,23 +8,25 @@ From the repo root (not this directory — `pyproject.toml` sets `pythonpath`):
 
 ```bash
 pip install -e ".[dev]"
-pytest tests/ -q
+PYTHONPATH=.:apps/mac pytest tests/unit -q
 ```
 
-51 tests today: protocol parsing/serialization, VAD segmentation, orchestrator flow, plus integration tests that stand up a real WebSocket server and round-trip against it.
+Covers protocol parsing/serialization, VAD segmentation, orchestrator & wake flows, iMessage `chat.db` unnamed-group labeling and thread scan, `/messages` + `/terminal` + `/agent` endpoints, Verifier Gate, and WebSocket integration round-trips.
 
 ## What exists
 
 | Module | Status |
 |---|---|
-| `joat/core/protocol.py` | Done — mirror of `types.ts`, with `parse_uplink` and `to_wire` |
-| `joat/core/interfaces.py` | Done — `GlassesTransport`, `SttEngine`, `Confirmer` ABCs |
-| `joat/ble/hub_gateway.py` | Done — `HubGatewayTransport`, the WebSocket server the plugin dials |
-| `joat/audio/whisperkit.py` | Done — shells out to `whisperkit-cli`, verified against the real binary |
-| `joat/audio/vad.py` | Done — RMS utterance segmentation (thresholds uncalibrated) |
-| `joat/audio/whisper_serve.py` | Done — resident STT via `whisperkit-cli serve` (~0.85 s/utterance; default `--stt-mode serve`) |
-| `joat/services/orchestrator.py` | Done — Phase-0 voice loop: mic → VAD → STT → HUD transcript |
-| `joat/agents/`, `verifier/`, `channels/`, `computeruse/` | Empty — Phases 2–4 |
+| `joat/core/protocol.py` | Mirror of `types.ts`, with explicit `parse_uplink` and `to_wire` |
+| `joat/core/interfaces.py` | `GlassesTransport`, `SttEngine`, `Confirmer`, and channel/agent ABCs |
+| `joat/ble/hub_gateway.py` | `HubGatewayTransport`, WebSocket server for Even Hub (`ws://` / Tailscale `wss://`) |
+| `joat/audio/` | `whisperkit.py`, `whisper_serve.py` (resident STT), adaptive `vad.py`, `lc3` decode |
+| `joat/channels/imessage.py` | macOS `chat.db` reader with `chat_handle_join` unnamed-group labels, `GROUP BY` thread fallback, and read-sync markers |
+| `joat/services/messages_endpoint.py` | Private `/messages` HTTPS relay (`/v1/threads`, `?q=` search, `/v1/send`, `/v1/read` watermark + Mac/iCloud read sync) |
+| `joat/services/terminal_endpoint.py` | Private `/terminal` HTTPS relay for **Claude**, **Codex**, and **Antigravity** sessions & approvals |
+| `joat/services/agent_endpoint.py` | Private `/agent` HTTPS relay for subscription CLI mind fallback & MCP tool belt |
+| `joat/services/orchestrator.py` | Voice orchestration, HUD surfaces, navigation, productivity, and capability routing |
+| `joat/agents/`, `verifier/`, `display/`, `computeruse/` | CLI agent adapters, live-web Verifier Gate, 576×288 canvas renderer, sandboxed drivers |
 
 ## Protocol drift is the main hazard
 

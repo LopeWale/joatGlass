@@ -11,13 +11,17 @@ See [../../docs/HUB_PLUGIN.md](../../docs/HUB_PLUGIN.md) for the SDK reference a
 | `src/types.ts` | Container IDs, canvas constants, uplink/downlink message protocol |
 | `src/BridgeClient.ts` | SDK lifecycle; enforces `waitForEvenAppBridge` → `createStartUpPageContainer` → serialized writes |
 | `src/HudPageBuilder.ts` | Layout declarations; guarantees single `isEventCapture` and unique `zOrderIndex` |
-| `src/HudPresenter.ts` | Surface coordinator across Home, readers, lists, image spine, and overlays |
-| `src/AssistantConversationSurface.ts` | Floating multi-turn JOAT conversation card, `JOAT · LISTENING` spine, Turn-2 scroll reset |
+| `src/HudPresenter.ts` | Surface coordinator across Home, readers, lists, image spine, contextual menus, and overlays |
+| `src/CapabilityMenu.ts` | Native firmware list/reader navigation, QuickNotes/Reminders/Messages menus, and panel tab expansion |
+| `src/AssistantConversationSurface.ts` | Floating multi-turn JOAT conversation card, `JOAT · LISTENING` spine, LVGL 1-line wrap & auto-scroll |
 | `src/NativeTerminalSurface.ts` | 5-container framed `Agent Terminal` (`Claude`, `Codex`, `Antigravity`) + inline speech & approvals |
-| `src/NavigationSchematic.ts` | Heading-up vector route schematic (`Walk`, `Cycle`, `Drive`) |
-| `src/NotificationCard.ts` | Popup notification cards, arrival-age labels & persistent 200-ID dismissal tombstones |
-| `src/PhoneControlPanel.ts` | Even Hub WebView connection sheet (`This iPhone · JOAT Brain` vs Mac brain) |
-| `src/AudioStreamer.ts` | `audioControl` + PCM batching (~200 ms chunks) |
+| `src/NavigationCard.ts` / `NavigationHud.ts` / `NavigationSchematic.ts` | Split active Navigation HUD (`56×56` turn badge, framed `SPD`/`LEFT`/`ETA` pod, heading-up vector schematic) |
+| `src/TimekeepingCard.ts` / `PanelRail.ts` / `ActivityChips.ts` | 3-mode Timekeeping HUD (`Pomodoro`, `Timer`, `Stopwatch`) live `1 s` clock card & cross-surface header chips |
+| `src/MessagesViewState.ts` | Messages list, thread reader, and `MESSAGES · PICK CONTACT` disambiguation state machine |
+| `src/NotificationCard.ts` | Popup notification cards, arrival-age labels & persistent `client.storage` read-state sync |
+| `src/DeviceMonitor.ts` | G2 serial-isolated BLE status tracking (Even R1 ring coexistence) & doff/resume policy |
+| `src/PhoneControlPanel.ts` | Even Hub WebView connection sheet (`This iPhone · JOAT Brain` vs Mac brain) & mic mode controls |
+| `src/AudioStreamer.ts` | `audioControl` (`glasses` / `phone` / `on_demand` R1-safe), stale-stream recovery & PCM batching |
 | `src/ImuMonitor.ts` | Nod detection + R1-ring / touchpad `ConfirmGate` |
 | `src/EventRouter.ts` | Single `onEvenHubEvent` subscription, typed gesture fan-out |
 | `src/MacLink.ts` | WebSocket client with backoff reconnect and bounded audio queue |
