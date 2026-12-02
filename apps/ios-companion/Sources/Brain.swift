@@ -161,6 +161,7 @@ final class Brain {
                 }
             }
         }
+        prompts.onPromptOpened = { [weak stt] in stt?.ensureRunningNow() }
         router.register(prompts)
         server.onUplink = { [router] kind, obj, raw in router.route(kind: kind, message: obj, raw: raw) }
         panels.register(pomodoro)

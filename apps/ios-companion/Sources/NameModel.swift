@@ -12,6 +12,10 @@ import Speech
 /// Every pronunciation ends in /t/. None ends in /k/, so "joke" stays
 /// "joke" and "that's a joke" cannot wake JOAT.
 enum NameModel {
+    static let usesPersistentCache = true
+    private static let cacheLock = NSLock()
+    private static var cachedConfiguration: SFSpeechLanguageModel.Configuration?
+
     /// X-SAMPA spellings of "JOAT" in Apple's en-US inventory
     /// (`supportedPhonemes`, logged at startup): there "o" is the GOAT vowel,
     /// the "oh" glide as in "go", and "O" the open o; a leading `"` marks
@@ -27,11 +31,21 @@ enum NameModel {
         ("Hey JOAT what time is it", 60), ("JOAT what time is it", 60),
         ("Hey JOAT what is my location", 60), ("JOAT what is my current location", 60),
         ("Hey JOAT remind me to", 60), ("JOAT remind me to", 100), ("JOAT remind me to call", 60),
+        ("Hey JOAT text", 80), ("JOAT text", 80),
+        ("Hey JOAT send a message to", 60), ("JOAT send a message to", 60),
+        ("Hey JOAT reply", 60), ("JOAT reply", 60),
         ("Hey JOAT open quick notes", 10), ("JOAT open agent terminal", 10),
         ("JOAT what's on my calendar today", 10), ("Hey JOAT read my messages", 10),
     ]
 
     static func prepare() async -> SFSpeechLanguageModel.Configuration? {
+        cacheLock.lock()
+        if let existing = cachedConfiguration {
+            cacheLock.unlock()
+            return existing
+        }
+        cacheLock.unlock()
+
         let locale = Locale(identifier: "en-US")
         let supported = Set(SFCustomLanguageModelData.supportedPhonemes(locale: locale))
         Log.add("name model: \(supported.count) supported X-SAMPA symbols: \(supported.sorted().joined(separator: " "))")
@@ -40,7 +54,7 @@ enum NameModel {
         }
         Log.add("name model: JOAT pronunciations used \(usable), dropped \(pronunciations.filter { !usable.contains($0) })")
 
-        let data = SFCustomLanguageModelData(locale: locale, identifier: "com.joat.brain.name", version: "3")
+        let data = SFCustomLanguageModelData(locale: locale, identifier: "com.joat.brain.name", version: "4")
         if !usable.isEmpty {
             data.insert(term: SFCustomLanguageModelData.CustomPronunciation(grapheme: "JOAT", phonemes: usable))
         }
@@ -49,22 +63,26 @@ enum NameModel {
         }
 
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("joat-name-model", isDirectory: true)
+            .appendingPathComponent("joat-name-model-v4", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let dataURL = dir.appendingPathComponent("training.bin")
+        let lmURL = dir.appendingPathComponent("model.lm")
+        let vocabURL = dir.appendingPathComponent("model.vocab")
         let config = SFSpeechLanguageModel.Configuration(
-            languageModel: dir.appendingPathComponent("model.lm"),
-            vocabulary: dir.appendingPathComponent("model.vocab"))
+            languageModel: lmURL,
+            vocabulary: vocabURL)
         let started = Date()
         do {
-            try await data.export(to: dataURL)
+            if !FileManager.default.fileExists(atPath: dataURL.path) {
+                try await data.export(to: dataURL)
+            }
             let prepared = await withTaskGroup(of: Result<Void, Error>?.self) { group -> Bool in
                 group.addTask {
                     do {
                         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
                             SFSpeechLanguageModel.prepareCustomLanguageModel(
                                 for: dataURL, clientIdentifier: "com.joat.brain",
-                                configuration: config, ignoresCache: true
+                                configuration: config, ignoresCache: false
                             ) { error in
                                 if let error { c.resume(throwing: error) } else { c.resume() }
                             }
@@ -92,6 +110,9 @@ enum NameModel {
                 }
             }
             guard prepared else { return nil }
+            cacheLock.lock()
+            cachedConfiguration = config
+            cacheLock.unlock()
             Log.add("name model ready in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
             return config
         } catch {

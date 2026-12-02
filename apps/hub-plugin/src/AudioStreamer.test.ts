@@ -616,6 +616,42 @@ describe('AudioStreamer stream liveness (Even Hub Background & Lifecycle)', () =
     expect(audio.wantsCapture).toBe(false);
     await expect(audio.resumeIfWanted('foreground')).resolves.toBe(false);
   });
+
+  it('self-heals automatically after a transient foreground host refusal without needing FOREGROUND_ENTER', async () => {
+    const { audio, calls } = rig([true, false, true]);
+    const states: boolean[] = [];
+    audio.onState = (open) => states.push(open);
+
+    await audio.start(AudioInputSource.Glasses);
+    expect(audio.isOpen).toBe(true);
+
+    // Transient BLE/host refusal while Even App stays in foreground (`backgroundPaused === false`):
+    vi.setSystemTime(Date.now() + 5_000);
+    await expect(audio.rearm('silent stream')).resolves.toBe(false);
+    expect(audio.isOpen).toBe(false);
+    expect(audio.wantsCapture).toBe(true);
+
+    // Without any FOREGROUND_ENTER event, the recovery timer re-opens G2 capture within 4.5s:
+    await vi.advanceTimersByTimeAsync(4_500);
+    expect(audio.isOpen).toBe(true);
+    expect(states).toEqual([true, false, true]);
+    expect(calls[calls.length - 1]).toEqual([true, AudioInputSource.Glasses]);
+
+    await audio.stop();
+  });
+
+  it('openPromptMicrophone falls back to Phone when Glasses refuses capture on an un-opened stream', async () => {
+    const { audio, calls } = rig([false, true]);
+    const mic = audio.openPromptMicrophone(AudioInputSource.Glasses, 'msg-dictation-1');
+    await expect(mic.ready).resolves.toBe(true);
+    expect(calls).toEqual([
+      [true, AudioInputSource.Glasses],
+      [true, AudioInputSource.Phone],
+    ]);
+    expect(audio.lastSource).toBe(AudioInputSource.Phone);
+    mic.release();
+    await vi.runOnlyPendingTimersAsync();
+  });
 });
 
 describe('AudioStreamer bounded mic calls (2026-10-13)', () => {

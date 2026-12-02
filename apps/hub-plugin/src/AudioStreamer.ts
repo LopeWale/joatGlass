@@ -10,6 +10,9 @@ const SAMPLE_RATE = 16_000;
 export const STREAM_STALE_MS = 1_500;
 /** A silent stream re-arms itself at most this often. */
 export const REARM_MIN_INTERVAL_MS = 10_000;
+/** Delay before self-healing a wanted foreground stream after a transient host refusal. */
+export const FOREGROUND_RECOVERY_MS = 4_000;
+const MAX_AUTO_RECOVERY_ATTEMPTS = 4;
 
 export interface PromptAudioEpoch {
   readonly promptId: string;
@@ -59,6 +62,8 @@ export class AudioStreamer {
   private seq = 0;
   private buffer: AudioSegment[] = [];
   private flushTimer?: ReturnType<typeof setInterval>;
+  private recoveryTimer?: ReturnType<typeof setTimeout>;
+  private recoveryAttempts = 0;
   private open = false;
   private controlEpoch = 0;
   private desiredOpen = false;
@@ -112,6 +117,14 @@ export class AudioStreamer {
   /** Suppresses background shadow-timer re-arms until `FOREGROUND_ENTER`. */
   setBackgroundPaused(paused: boolean): void {
     this.backgroundPaused = paused;
+    if (paused) this.clearRecoveryTimer();
+  }
+
+  private clearRecoveryTimer(): void {
+    if (this.recoveryTimer !== undefined) {
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = undefined;
+    }
   }
 
   activatePromptEpoch(epoch: PromptAudioEpoch, acknowledge: () => boolean): boolean {
@@ -230,6 +243,8 @@ export class AudioStreamer {
 
   /** The native mic is on for this page: stream it. */
   private opened(source: AudioInputSource): void {
+    this.clearRecoveryTimer();
+    this.recoveryAttempts = 0;
     this.open = true;
     this.lastSource = source;
     // A stream just opened has had no chance to deliver yet.
@@ -280,13 +295,23 @@ export class AudioStreamer {
         release: () => undefined,
       };
     }
-    const ready = this.start(source);
-    const epoch = this.controlEpoch;
     let released = false;
+    let ownedEpoch = 0;
+    const ready = (async () => {
+      const ok = await this.start(source);
+      ownedEpoch = this.controlEpoch;
+      if (ok || released || source !== AudioInputSource.Glasses || this.open) return ok;
+      // If Glasses capture is transiently refused on an un-opened stream, fall
+      // back to Phone mic so message/reply dictation still listens reliably.
+      const fallbackOk = await this.start(AudioInputSource.Phone);
+      ownedEpoch = this.controlEpoch;
+      return fallbackOk;
+    })();
     return { ready, release: () => {
       if (released) return;
       released = true;
-      if (epoch === this.controlEpoch) void this.stop(promptId);
+      if (ownedEpoch > 0 && ownedEpoch === this.controlEpoch) void this.stop(promptId);
+      else if (ownedEpoch === 0) void this.stop(promptId);
     } };
   }
 
@@ -329,7 +354,10 @@ export class AudioStreamer {
       return false;
     });
       if (ok === false && epoch === this.controlEpoch && this.open) {
-        await this.suspendForHostRefusal();
+        const allowAutoHeal = (reason === 'silent stream' || reason === 'recovery')
+          && !this.backgroundPaused
+          && this.wantedCapture;
+        await this.suspendForHostRefusal(allowAutoHeal);
       }
       if (ok !== undefined) this.onRearm?.(reason, ok === true && this.open);
       return ok === true && this.open;
@@ -338,6 +366,8 @@ export class AudioStreamer {
     /** Re-arms an open stream or re-opens a wanted stream suspended while backgrounded. */
     async resumeIfWanted(reason: string): Promise<boolean> {
       this.backgroundPaused = false;
+      this.clearRecoveryTimer();
+      if (reason === 'foreground') this.recoveryAttempts = 0;
       if (this.open) return this.rearm(reason);
       if (!this.wantedCapture) return false;
       return this.start(this.lastSource);
@@ -360,10 +390,12 @@ export class AudioStreamer {
       return result;
     }
 
-    /** Host refused re-arm (e.g. Even App suspended in background): mark mic
-     * honestly off, but keep `wantedCapture = true` so `resumeIfWanted('foreground')`
-     * restores listening automatically when Even App returns to foreground. */
-    private async suspendForHostRefusal(): Promise<void> {
+    /** Host refused re-arm (e.g. Even App suspended in background or transient BLE
+     * hiccup): mark mic honestly off, keep `wantedCapture = true`, and if still
+     * in the foreground (`allowAutoHeal`), schedule a bounded self-heal retry so
+     * continuous G2 listening never stays dead without a `FOREGROUND_ENTER` event. */
+    private async suspendForHostRefusal(allowAutoHeal = false): Promise<void> {
+      this.clearRecoveryTimer();
       this.controlEpoch += 1;
       this.desiredOpen = false;
       if (this.open && this.promptEpoch === undefined) this.seq += 1;
@@ -375,9 +407,21 @@ export class AudioStreamer {
       this.buffer = [];
       this.carry = null;
       await this.control(() => this.closeNative());
+      if (allowAutoHeal && !this.open && this.wantedCapture && !this.backgroundPaused
+        && this.recoveryAttempts < MAX_AUTO_RECOVERY_ATTEMPTS) {
+        this.recoveryAttempts += 1;
+        this.recoveryTimer = setTimeout(() => {
+          this.recoveryTimer = undefined;
+          if (!this.open && this.wantedCapture && !this.backgroundPaused) {
+            void this.resumeIfWanted('recovery');
+          }
+        }, FOREGROUND_RECOVERY_MS);
+      }
     }
 
     async stop(micPromptId?: string): Promise<void> {
+      this.clearRecoveryTimer();
+      this.recoveryAttempts = 0;
       this.controlEpoch += 1;
       this.desiredOpen = false;
       this.wantedCapture = false;

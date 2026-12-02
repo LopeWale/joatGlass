@@ -10,7 +10,9 @@ interface PromptedInputOptions {
     HudPresenter,
     'showPromptQuestion' | 'dismissPromptQuestion' | 'showPromptPartial' | 'showPromptTranscribing'
   >>;
-  audio: Pick<AudioStreamer, 'openPromptMicrophone' | 'activatePromptEpoch' | 'clearPromptEpoch'>;
+  audio: Pick<AudioStreamer, 'openPromptMicrophone' | 'activatePromptEpoch' | 'clearPromptEpoch'> & {
+    readonly lastSource?: AudioInputSource;
+  };
   link: Pick<MacLink, 'sendForGeneration'>;
   monotonicMs?: () => number;
   isOwnerCurrent?: (message: Readonly<PromptPresentMessage>) => boolean;
@@ -207,9 +209,14 @@ export class PromptedInputController {
         return;
       }
       this.stage(message, 'mic_ready');
+      const requestedSource = message.source === 'glasses' ? AudioInputSource.Glasses : AudioInputSource.Phone;
+      const activeSource = this.options.audio.lastSource === AudioInputSource.Glasses
+        || this.options.audio.lastSource === AudioInputSource.Phone
+        ? this.options.audio.lastSource
+        : requestedSource;
       const activated = this.options.audio.activatePromptEpoch({
         promptId: message.promptId, generation: publication.context.generation,
-        source: message.source === 'glasses' ? AudioInputSource.Glasses : AudioInputSource.Phone,
+        source: activeSource,
       }, () => {
         if (!this.isCurrent(publication)) return false;
         ackAttempted = true;

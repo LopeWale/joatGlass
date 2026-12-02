@@ -291,6 +291,19 @@ struct HomeView: View {
             return "\(readyAgentsCount) \(readyAgentsCount == 1 ? "agent" : "agents") ready"
         }()
 
+        let onPhoneDetail: String = {
+            if onPhoneAI.engineChoice == .mac {
+                return "Relayed to Mac (/agent)"
+            }
+            if onPhoneAI.activeProviderSummary.hasPrefix("Apple Intelligence"), onPhoneAI.appleAvailable {
+                return "Built-in iPhone model · On-device"
+            }
+            if onPhoneAI.anyConfigured {
+                return "Runs directly on this iPhone"
+            }
+            return "Enable Apple Intelligence or add key"
+        }()
+
         return LazyVGrid(
             columns: [
                 GridItem(.flexible(), spacing: 12),
@@ -301,9 +314,9 @@ struct HomeView: View {
             JoatMetricTile(
                 title: "On-Phone AI",
                 value: onPhoneAI.activeProviderSummary,
-                detail: onPhoneAI.anyConfigured ? "Streaming SSE ready" : "Tap to add API key",
+                detail: onPhoneDetail,
                 icon: "sparkles",
-                tint: onPhoneAI.anyConfigured ? JoatTheme.accent : JoatTheme.amber
+                tint: (onPhoneAI.anyConfigured || onPhoneAI.engineChoice == .mac) ? JoatTheme.accent : JoatTheme.amber
             ) {
                 showingQuickAISheet = true
             }
@@ -324,7 +337,7 @@ struct HomeView: View {
                 JoatMetricTile(
                     title: "Mac Messages",
                     value: "Not linked",
-                    detail: "Always on Mac · Pair via build_ios.sh",
+                    detail: "iMessage relay only · Pair via build_ios.sh",
                     icon: "message.fill",
                     tint: .secondary
                 )
@@ -333,8 +346,8 @@ struct HomeView: View {
             JoatMetricTile(
                 title: "Agent Terminal",
                 value: agentSummary,
-                detail: macTerminal.hostLabel.map { "Pinned to \($0)" }
-                    ?? (macTerminal.configured ? "Pinned to Mac" : "Claude · Codex · Antigravity"),
+                detail: macTerminal.hostLabel.map { "Coding CLI only · \($0)" }
+                    ?? (macTerminal.configured ? "Coding CLI only · Mac" : "Claude · Codex · Antigravity"),
                 icon: "terminal.fill",
                 tint: readyAgentsCount > 0 ? JoatTheme.accent : (macTerminal.configured ? JoatTheme.amber : .secondary)
             ) {
@@ -898,10 +911,10 @@ private struct MacMessagesMetricTile: View {
 
     var body: some View {
         let statusValue = macMessages.reachable
-            ? "Always on Mac · Live"
-            : (macMessages.configured ? "Always on Mac · Standby" : "Not linked")
-        let detailText = macMessages.hostLabel.map { "Pinned to \($0)" }
-            ?? (macMessages.configured ? "Pinned to Mac" : "Pair via build_ios.sh")
+            ? "iMessage Relay · Live"
+            : (macMessages.configured ? "iMessage Relay · Standby" : "Not linked")
+        let detailText = macMessages.hostLabel.map { "Texts only · \($0)" }
+            ?? (macMessages.configured ? "Texts only · Mac relay" : "Pair via build_ios.sh")
         let tintColor: Color = macMessages.reachable
             ? JoatTheme.accent
             : (macMessages.configured ? JoatTheme.amber : .secondary)
@@ -1041,10 +1054,11 @@ private struct OnPhoneAISettingsSheet: View {
                         }
                     }
                     LabeledContent("Active Provider", value: onPhoneAI.activeProviderSummary)
+                    LabeledContent("Apple Intelligence", value: onPhoneAI.appleStatusSummary)
                 } header: {
                     Text("Assistant Routing")
                 } footer: {
-                    Text("Auto prefers an on-phone key for sub-second streaming replies, falling back to your Mac over Tailscale when needed.")
+                    Text("Auto runs directly on this iPhone using Apple's built-in on-device model first (falling back to an on-phone Gemini or Claude key if set). JOAT never routes assistant turns to your Mac unless you explicitly choose Mac (/agent Relay).")
                 }
 
                 Section {

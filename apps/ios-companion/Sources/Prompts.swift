@@ -48,6 +48,10 @@ final class Prompts: BrainFeature {
     /// the Mac's hub_gateway prompt_audio_source).
     private var micSource = "glasses"
 
+    /// Optional hook fired whenever a prompt opens so `Transcriber` cancels any
+    /// retry sleep and listens immediately with zero startup delay.
+    var onPromptOpened: (() -> Void)?
+
     var active: Bool { open != nil }
 
     init(link: PluginLink) { self.link = link }
@@ -88,6 +92,7 @@ final class Prompts: BrainFeature {
             settleWorkItem: nil,
             hold: hold
         )
+        onPromptOpened?()
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(seconds), execute: timeout)
         link.send([
             "kind": "prompt.present", "promptId": id, "question": String(question.prefix(1000)),
@@ -128,12 +133,15 @@ final class Prompts: BrainFeature {
     @discardableResult
     func heard(_ text: String, spokeUntil: Date? = nil) -> Bool {
         guard var o = open else { return false }
-        let fence = o.listeningSince ?? o.askedAt
-        if let spokeUntil, spokeUntil < fence {
-            if o.segments.isEmpty && !o.heardAfterAck {
-                o.partial = ""
-                open = o
-            }
+        // Cap the pre-prompt speech fence at `askedAt + 0.25s` so a slow BLE paint
+        // (`prompt.ack` arriving 400–1,500ms after the wearer already saw/heard the
+        // question and started speaking) never discards their dictated answer, and
+        // never discard when live partials (`heardAfterAck`) already arrived on this prompt.
+        let maxFence = o.askedAt.addingTimeInterval(0.25)
+        let fence = min(o.listeningSince ?? o.askedAt, maxFence)
+        if let spokeUntil, spokeUntil < fence, !o.heardAfterAck, o.segments.isEmpty {
+            o.partial = ""
+            open = o
             Log.add("prompt ignored stale pre-prompt speech: \(text.prefix(80))")
             return true
         }

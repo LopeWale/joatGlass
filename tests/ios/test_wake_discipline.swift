@@ -595,6 +595,128 @@ private func testJoatModalOverActiveFeatures(brain: Brain, link: RecordingPlugin
     link.clear()
 }
 
+// MARK: - 9. Zero-Gap Transcriber Rollover, Early-Speech Prompt Acceptance, & Apple On-Device Intelligence
+
+@MainActor
+private func testZeroGapTranscriberPromptFenceAndAppleOnDeviceAI(brain: Brain, link: RecordingPluginLink) async {
+    // 9a. Transcriber MUST NOT use `.shortForm` and MUST restart in <= 0.1s on normal `results ended`
+    // (never escalating to 5s..60s `Mic Standby` blackouts across quiet sessions!):
+    expect(Transcriber.dictationOmitsShortForm, "DictationTranscriber omits .shortForm so continuous G2 mic sessions do not auto-terminate")
+    expect(NameModel.usesPersistentCache, "NameModel caches compiled custom pronunciation model instead of recompiling for 3.5s on every rollover")
+    expect(Transcriber.restartDelaySeconds(isNormalRollover: true, retries: 0) <= 0.1,
+           "Normal 'results ended' rollover restarts immediately (<= 0.1s), never 5s")
+    expect(Transcriber.restartDelaySeconds(isNormalRollover: true, retries: 6) <= 0.1,
+           "Repeated quiet normal rollovers stay <= 0.1s instead of escalating to 60s Mic Standby")
+    expect(Transcriber.restartDelaySeconds(isNormalRollover: false, retries: 6) <= 5.0,
+           "Even real error retries cap at <= 5.0s, never 60s")
+
+    // Rolling PCM pre-buffer preserves G2 4-mic samples arriving while `builder == nil` (during boot/rollover):
+    let sttProbe = Transcriber(kind: .dictation(words: ["JOAT"]), label: "probe")
+    sttProbe.bufferSamplesForTesting(Array(repeating: 1200, count: 16_000)) // 1.0s
+    sttProbe.bufferSamplesForTesting(Array(repeating: 1500, count: 40_000)) // +2.5s -> capped at 3.0s (48,000 samples)
+    expectEqual(sttProbe.bufferedSampleCountForTesting, 48_000,
+                "Transcriber ring-buffers the newest 3.0s of G2 audio while builder == nil instead of dropping words")
+    let drained = sttProbe.drainBufferedSamplesForTesting()
+    expectEqual(drained.count, 48_000, "Draining pre-buffer yields all 48,000 recent samples")
+    expectEqual(sttProbe.bufferedSampleCountForTesting, 0, "Pre-buffer clears after draining into new analyzer stream")
+
+    // Far-field G2 4-mic phonetic wake variants:
+    expectEqual(WakeGate.strip("Hey Jotes, what time is it?"), "what time is it?", "Far-field 'Hey Jotes' wakes JOAT")
+    expectEqual(WakeGate.strip("Yo JOAT, check my reminders"), "check my reminders", "Far-field 'Yo JOAT' wakes JOAT")
+    expectEqual(WakeGate.strip("Joad, open my messages"), "open my messages", "Far-field 'Joad' wakes JOAT")
+
+    // 9b. Prompts MUST accept speech spoken immediately after prompt presentation (even before `prompt.ack`
+    // round-trips from BLE paint, or when `range.end` latency estimate slightly precedes `listeningSince`):
+    var dictatedBody: String?
+    let askedBefore = Date()
+    brain.prompts.ask("What should I say to Casey?", ownerKind: "messages", ownerId: "msg-early", field: "body") { ans in
+        dictatedBody = ans
+    }
+    guard let pMsg = link.sent.last(where: { ($0["kind"] as? String) == "prompt.present" }),
+          let pId = pMsg["promptId"] as? String else {
+        expect(false, "Expected prompt.present on link")
+        return
+    }
+    // Simulate slow BLE `prompt.ack` arriving 360 ms after ask, while the wearer started speaking at +280 ms:
+    settle(0.36)
+    brain.prompts.handle(kind: "prompt.ack", message: ["kind": "prompt.ack", "promptId": pId, "success": true])
+    // `spokeUntil` is +280 ms after `askedAt` (before the slow +360 ms BLE `listeningSince`) -> MUST NOT be dropped!
+    _ = brain.prompts.heard("Running five minutes late", spokeUntil: askedBefore.addingTimeInterval(0.28))
+    brain.prompts.handle(
+        kind: "input",
+        message: ["kind": "input", "event": ["containerName": "prompt-commit", "selectedName": pId]]
+    )
+    expectEqual(dictatedBody, "Running five minutes late",
+                "Dictation spoken right as prompt card paints (before prompt.ack round-trip) is accepted on 1st try")
+
+    // True pre-prompt tail speech (`spokeUntil` > 250 ms BEFORE `askedAt`) is still fenced out:
+    var fencedBody: String? = "UNSET"
+    let secondAskAt = Date()
+    brain.prompts.ask("Who should I text?", ownerKind: "messages", ownerId: "msg-fence", field: "recipient") { ans in
+        fencedBody = ans
+    }
+    _ = brain.prompts.heard("text Mom", spokeUntil: secondAskAt.addingTimeInterval(-0.5))
+    expectEqual(fencedBody, "UNSET", "True pre-prompt utterance ending 500ms before ask is still ignored")
+    brain.prompts.cancel("test cleanup")
+
+    // 9c. OnPhoneAI offers Apple On-Device Intelligence (`.apple`) AND `.auto` NEVER silently routes to Mac Mini!
+    expect(AssistantEngineChoice.allCases.contains(.apple), "AssistantEngineChoice includes .apple (Apple Intelligence On-Device)")
+    let toolsSubset = AppleOnDeviceLink.selectTools(for: "text Alex that I am outside", from: brain.toolBelt.tools)
+    let subsetNames = Set(toolsSubset.map(\.name))
+    expect(subsetNames.contains("prepare_message") && subsetNames.contains("contacts_lookup") && toolsSubset.count <= 8,
+           "AppleOnDeviceLink selects compact relevant PhoneToolBelt subset within 4K on-device context (\(subsetNames))")
+    expect(AppleOnDeviceLink.canBuildSchemas(for: brain.toolBelt.tools),
+           "Every PhoneTool converts cleanly to FoundationModels GenerationSchema via DynamicGenerationSchema")
+    expect(!OnPhoneAI.autoAllowsMacFallback,
+           "OnPhoneAI .auto stays strictly on-iPhone and never silently routes assistant turns to Mac mini")
+
+    let prevChoice = OnPhoneAI.shared.engineChoice
+    defer {
+        AppleOnDeviceLink.testingOverrideAvailable = nil
+        OnPhoneAI.shared.engineChoice = prevChoice
+    }
+    OnPhoneAI.shared.engineChoice = .auto
+    AppleOnDeviceLink.testingOverrideAvailable = true
+    expectEqual(OnPhoneAI.shared.activeProviderSummary, "Apple Intelligence (On-Device)",
+                "Auto selects Apple Intelligence (On-Device) first when available on iPhone")
+
+    AppleOnDeviceLink.testingOverrideAvailable = false
+    if !OnPhoneAI.shared.geminiConfigured && !OnPhoneAI.shared.claudeConfigured {
+        var macAgentHit = false
+        final class FailIfMacHitProtocol: URLProtocol {
+            nonisolated(unsafe) static var onHit: (() -> Void)?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                Self.onHit?()
+                client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            }
+            override func stopLoading() {}
+        }
+        FailIfMacHitProtocol.onHit = { macAgentHit = true }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [FailIfMacHitProtocol.self]
+        let trapMacLink = MacLink(
+            config: .init(url: "https://trap-mac.example.invalid/agent", token: "trap-token"),
+            session: URLSession(configuration: cfg)
+        )
+        var autoResult: Result<AssistantTurnResult, MacLink.Failure>?
+        OnPhoneAI.shared.streamChat(
+            turns: [["role": "user", "text": "hello"]],
+            area: nil,
+            macLink: trapMacLink,
+            search: nil,
+            toolBelt: nil,
+            onDelta: { _ in },
+            completion: { autoResult = $0 }
+        )
+        for _ in 0..<20 where autoResult == nil {
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        expect(!macAgentHit, "OnPhoneAI .auto NEVER hits MacLink /agent even when MacLink is configured")
+    }
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -607,6 +729,7 @@ func runEntry() {
         await testReplyArbitrationAndTools(brain: brain, link: link)
         testSplitCallAndBleIsolation(brain: brain, link: link)
         testJoatModalOverActiveFeatures(brain: brain, link: link)
+        await testZeroGapTranscriberPromptFenceAndAppleOnDeviceAI(brain: brain, link: link)
         brain.pomodoro.reset()
         print("PASS: all \(passedAssertions) wake & multi-turn reliability assertions succeeded.")
         sema.signal()

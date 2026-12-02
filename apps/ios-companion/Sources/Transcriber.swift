@@ -10,6 +10,18 @@ import Speech
 /// `isAvailable` at runtime, so DictationTranscriber (the system dictation
 /// model, "compatible with older devices") is the fallback.
 final class Transcriber: ObservableObject {
+    /// Continuous G2 mic capture must NEVER pass `.shortForm` (which instructs Apple's
+    /// recognizer to close `results` after a single short phrase).
+    static let dictationOmitsShortForm = true
+    /// 3.0 seconds of 16 kHz mono PCM kept while `builder == nil` (boot / 50 ms session rollover)
+    /// so zero spoken words from the G2 4-mic array are dropped across transitions.
+    static let maxPrebufferSamples = 48_000
+
+    static func restartDelaySeconds(isNormalRollover: Bool, retries: Int) -> Double {
+        if isNormalRollover { return 0.05 }
+        return min(5.0, max(1.0, pow(2.0, Double(min(max(0, retries), 3)))))
+    }
+
     /// Which Apple engine. `dictation` is the one Apple documents custom words
     /// for (AnalysisContext.contextualStrings, DictationTranscriber docs);
     /// `speech` is the newer long-form model, which documents no such option.
@@ -44,6 +56,8 @@ final class Transcriber: ObservableObject {
     private var startedAt: Date = Date()
     private var lastVolatileLogged = ""
     private var mediaResetObserver: NSObjectProtocol?
+    private var retryWorkItem: DispatchWorkItem?
+    private var pendingSamples: [Int16] = []
     private let lock = NSLock()
     private(set) var running = false
     /// Restarts since the last sentence came through (the backoff), and the
@@ -73,10 +87,23 @@ final class Transcriber: ObservableObject {
         }
     }
 
-    /// Ensures speech recognition is running when `JOAT Brain` comes forward.
+    /// Ensures speech recognition is running when `JOAT Brain` comes forward,
+    /// when a voice prompt opens, or when fresh G2 audio arrives during retry backoff.
     func check() {
-        if !running {
-            start()
+        ensureRunningNow()
+    }
+
+    func ensureRunningNow() {
+        if Thread.isMainThread {
+            retryWorkItem?.cancel()
+            retryWorkItem = nil
+            if !running {
+                start()
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.ensureRunningNow()
+            }
         }
     }
 
@@ -87,6 +114,8 @@ final class Transcriber: ObservableObject {
             return
         }
         #endif
+        retryWorkItem?.cancel()
+        retryWorkItem = nil
         guard !running else { return }
         running = true
         generation += 1
@@ -94,17 +123,27 @@ final class Transcriber: ObservableObject {
         Task { await self.boot(generation: g) }
     }
 
-    /// Speech recognition stopped: it failed to start (no model and no
-    /// network at launch) or its results ended. Start again after a pause,
-    /// longer each time (5 s up to 60 s), so the voice features never stay
-    /// dead for the rest of a process that runs for days (review, 2026-10-30).
-    private func restart(_ why: String, generation g: Int) {
+    /// Speech recognition stopped:
+    /// - When Apple's dictation stream ends cleanly (`isNormalRollover == true`),
+    ///   roll over in `50 ms` without resetting UI status to `Mic Standby` and
+    ///   without incrementing error backoff (`retries = 0`), flushing buffered PCM
+    ///   into the new stream so no words are lost.
+    /// - On actual startup/runtime errors (`isNormalRollover == false`), retry in
+    ///   `1s -> 2s -> 4s -> 5s` (capped at `5s`, never `60s`).
+    private func restart(_ why: String, generation g: Int, isNormalRollover: Bool = false) {
         DispatchQueue.main.async { [self] in
             guard g == generation else { return }
             generation += 1
-            let delay = min(60.0, 5.0 * pow(2.0, Double(retries)))
-            retries += 1
-            Log.add("[\(label)] speech recognition stopped (\(why)); restarting in \(Int(delay)) s")
+            retryWorkItem?.cancel()
+            retryWorkItem = nil
+            let delay = Self.restartDelaySeconds(isNormalRollover: isNormalRollover, retries: retries)
+            if isNormalRollover {
+                retries = 0
+                Log.add("[\(label)] speech session rolling over (\(why)); seamlessly re-arming")
+            } else {
+                retries += 1
+                Log.add("[\(label)] speech recognition stopped (\(why)); restarting in \(String(format: "%.1f", delay)) s")
+            }
             lock.lock(); builder?.finish(); builder = nil; lock.unlock()
             let old = analyzer
             analyzer = nil
@@ -112,8 +151,15 @@ final class Transcriber: ObservableObject {
             resultsTask = nil
             Task { await old?.cancelAndFinishNow() }
             running = false
-            engine = "restarting in \(Int(delay)) s"
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.start() }
+            if !isNormalRollover {
+                engine = "restarting in \(max(1, Int(delay.rounded()))) s"
+            }
+            let work = DispatchWorkItem { [weak self] in
+                self?.retryWorkItem = nil
+                self?.start()
+            }
+            retryWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 
@@ -121,7 +167,9 @@ final class Transcriber: ObservableObject {
         let auth = await withCheckedContinuation { c in
             SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) }
         }
-        Log.add("speech authorization: \(auth.rawValue) (3 = authorized)")
+        if retries > 0 {
+            Log.add("speech authorization: \(auth.rawValue) (3 = authorized)")
+        }
 
         let locale = Locale(identifier: "en-US")
         let module: any SpeechModule
@@ -129,13 +177,13 @@ final class Transcriber: ObservableObject {
         var context: AnalysisContext?
         switch kind {
         case .dictation(let words):
-            // Apple's `progressiveShortDictation` preset (short form, volatile
-            // results, frequent finalization, punctuation) plus audio time
-            // ranges for the latency measurement. Without frequentFinalization
-            // and the short-form hint, dictation held every sentence open and
-            // finalised none (first run, 2026-10-22).
+            // Keep punctuation, volatile results, and frequent finalization from
+            // `progressiveShortDictation`, EXCEPT `.shortForm` — `.shortForm` tells
+            // iOS to close `results` after a single brief utterance, which caused
+            // constant session terminations on continuous smart-glasses audio.
             let preset = DictationTranscriber.Preset.progressiveShortDictation
             var hints = preset.contentHints
+            hints.remove(.shortForm)
             if let model = await NameModel.prepare() {
                 hints.insert(.customizedLanguage(modelConfiguration: model))
             }
@@ -150,7 +198,7 @@ final class Transcriber: ObservableObject {
                 context = ctx
                 name += " + custom words \(words)"
             }
-            if hints.count > preset.contentHints.count {
+            if hints.contains(where: { "\($0)".contains("customizedLanguage") }) {
                 name += " + pronunciation model"
             }
             resultsTask = Task { [weak self] in
@@ -158,10 +206,10 @@ final class Transcriber: ObservableObject {
                     for try await r in t.results {
                         self?.handle(text: String(r.text.characters), isFinal: r.isFinal, range: r.range)
                     }
-                    self?.restart("results ended", generation: g)
+                    self?.restart("results ended", generation: g, isNormalRollover: true)
                 } catch {
                     Log.add("[\(self?.label ?? "?")] dictation results ended: \(error)")
-                    self?.restart("results failed", generation: g)
+                    self?.restart("results failed", generation: g, isNormalRollover: false)
                 }
             }
         case .speech:
@@ -181,58 +229,128 @@ final class Transcriber: ObservableObject {
                     for try await r in t.results {
                         self?.handle(text: String(r.text.characters), isFinal: r.isFinal, range: r.range)
                     }
-                    self?.restart("results ended", generation: g)
+                    self?.restart("results ended", generation: g, isNormalRollover: true)
                 } catch {
                     Log.add("[\(self?.label ?? "?")] transcriber results ended: \(error)")
-                    self?.restart("results failed", generation: g)
+                    self?.restart("results failed", generation: g, isNormalRollover: false)
                 }
             }
         }
-        Log.add("[\(label)] STT engine: \(name)")
-        await MainActor.run { self.engine = name }
+        await MainActor.run {
+            if !self.engine.hasSuffix("listening") {
+                self.engine = name
+            }
+        }
 
         do {
             if let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
                 Log.add("downloading speech model for en-US…")
                 try await request.downloadAndInstall()
                 Log.add("speech model installed")
-            } else {
-                Log.add("speech model already installed")
             }
             let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module])
             analyzerFormat = format
             if let format, format != inputFormat {
                 converter = AVAudioConverter(from: inputFormat, to: format)
+            } else {
+                converter = nil
             }
-            Log.add("analyzer format: \(format.map { "\($0)" } ?? "nil (feeding 16 kHz Int16)")")
             let (stream, builder) = AsyncStream<AnalyzerInput>.makeStream()
-            lock.lock(); self.builder = builder; lock.unlock()
             let analyzer = SpeechAnalyzer(modules: [module])
             self.analyzer = analyzer
             if let context {
                 try await analyzer.setContext(context)
-                Log.add("[\(label)] custom words set")
             }
             try await analyzer.start(inputSequence: stream)
+
+            var queued: [Int16] = []
             lock.lock()
+            self.builder = builder
             samplesFed = 0
             arrivals.removeAll()
             startedAt = Date()
             lastResultAt = Date()
             lastSpeechAudioAt = nil
+            queued = pendingSamples
+            pendingSamples.removeAll(keepingCapacity: true)
             lock.unlock()
-            Log.add("analyzer started")
-            await MainActor.run { self.engine = name + " — listening" }
+
+            if !queued.isEmpty {
+                var idx = 0
+                let chunkSize = 3_200 // 200 ms @ 16 kHz
+                while idx < queued.count {
+                    let end = min(idx + chunkSize, queued.count)
+                    yieldSamples(Array(queued[idx..<end]), to: builder, arrivalTime: Date())
+                    idx = end
+                }
+            }
+
+            await MainActor.run {
+                self.retries = 0
+                self.engine = name + " — listening"
+            }
+            Log.add("[\(label)] analyzer listening (\(queued.isEmpty ? "live" : "flushed \(queued.count) buffered samples"))")
         } catch {
             Log.add("[\(label)] STT start failed: \(error)")
-            restart("start failed: \(error.localizedDescription)", generation: g)
+            restart("start failed: \(error.localizedDescription)", generation: g, isNormalRollover: false)
         }
+    }
+
+    // MARK: - Rolling Pre-Buffer & Audio Feed
+
+    private func appendToPrebufferLocked(_ samples: [Int16]) {
+        guard !samples.isEmpty else { return }
+        if samples.count >= Self.maxPrebufferSamples {
+            pendingSamples = Array(samples.suffix(Self.maxPrebufferSamples))
+            return
+        }
+        pendingSamples.append(contentsOf: samples)
+        if pendingSamples.count > Self.maxPrebufferSamples {
+            pendingSamples.removeFirst(pendingSamples.count - Self.maxPrebufferSamples)
+        }
+    }
+
+    func bufferSamplesForTesting(_ samples: [Int16]) {
+        lock.lock()
+        appendToPrebufferLocked(samples)
+        lock.unlock()
+    }
+
+    var bufferedSampleCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingSamples.count
+    }
+
+    func drainBufferedSamplesForTesting() -> [Int16] {
+        lock.lock()
+        defer { lock.unlock() }
+        let out = pendingSamples
+        pendingSamples.removeAll()
+        return out
     }
 
     /// One plugin `audio` frame: signed 16-bit samples.
     func feed(_ samples: [Int16]) {
-        lock.lock(); let builder = self.builder; lock.unlock()
-        guard let builder, !samples.isEmpty else { return }
+        guard !samples.isEmpty else { return }
+        lock.lock()
+        let builder = self.builder
+        if builder == nil {
+            appendToPrebufferLocked(samples)
+            let needsWake = !running && retryWorkItem != nil
+            lock.unlock()
+            if needsWake {
+                ensureRunningNow()
+            }
+            return
+        }
+        lock.unlock()
+        if let builder {
+            yieldSamples(samples, to: builder, arrivalTime: Date())
+        }
+    }
+
+    private func yieldSamples(_ samples: [Int16], to builder: AsyncStream<AnalyzerInput>.Continuation, arrivalTime now: Date) {
         let count = AVAudioFrameCount(samples.count)
         guard let buf = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: count) else { return }
         buf.frameLength = count
@@ -258,7 +376,6 @@ final class Transcriber: ObservableObject {
             let mag = abs(Int32(s))
             if mag > peak { peak = mag }
         }
-        let now = Date()
         var shouldRestartStalled = false
         var stalledGen = 0
         lock.lock()
@@ -268,9 +385,9 @@ final class Transcriber: ObservableObject {
         if peak >= 1_400 {
             if lastSpeechAudioAt == nil { lastSpeechAudioAt = now }
             if let speechStart = lastSpeechAudioAt,
-               now.timeIntervalSince(speechStart) > 25,
-               now.timeIntervalSince(lastResultAt) > 25,
-               now.timeIntervalSince(startedAt) > 25 {
+               now.timeIntervalSince(speechStart) > 15,
+               now.timeIntervalSince(lastResultAt) > 15,
+               now.timeIntervalSince(startedAt) > 15 {
                 lastSpeechAudioAt = nil
                 shouldRestartStalled = true
                 stalledGen = generation
@@ -282,7 +399,7 @@ final class Transcriber: ObservableObject {
         lock.unlock()
         builder.yield(AnalyzerInput(buffer: out))
         if shouldRestartStalled {
-            restart("analyzer produced no results across 25s of speech audio", generation: stalledGen)
+            restart("analyzer produced no results across 15s of speech audio", generation: stalledGen, isNormalRollover: false)
         }
     }
 

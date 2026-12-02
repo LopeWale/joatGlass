@@ -10,21 +10,22 @@ import Foundation
 enum WakeGate {
     /// Longest first, so "hey joat" strips before "joat" matches.
     static let words: [[String]] = [
-        "hey joat", "hey jote", "hey joats", "hey jode",
+        "hey joat", "hey jote", "hey joats", "hey jotes", "hey jode", "hey joad", "hey choat",
         "hey joke", "hey jokes", "hey choke", "hey jot", "hey jolt",
-        "joat", "jote", "joats", "jode",
+        "yo joat", "yo jote", "yo joats", "yo jotes",
+        "joat", "jote", "joats", "jotes", "jode", "joad", "choat",
     ].sorted { $0.count > $1.count }.map { $0.split(separator: " ").map(String.init) }
 
     /// Sentence-opening phonetic variants written by Apple's `DictationTranscriber`
     /// when the wearer says "Hey JOAT" or "JOAT, …".
     static let anchored: [[String]] = [
-        "hey joe", "hey jo", "jot", "jolt",
+        "hey joe", "hey jo", "yo joe", "yo jo", "jot", "jolt",
     ].sorted { $0.count > $1.count }.map { $0.split(separator: " ").map(String.init) }
 
     /// Standalone 1-word phonetic renderings when the wearer calls "JOAT" / "JOAT?"
     /// alone (or when `progressiveShortDictation` finalizes the name before a brief pause).
     private static let standaloneCallTokens: Set<String> = [
-        "joat", "jote", "joats", "jode", "joe", "jo", "jot", "jolt", "joke", "jokes",
+        "joat", "jote", "joats", "jotes", "jode", "joad", "choat", "joe", "jo", "jot", "jolt", "joke", "jokes",
     ]
 
     /// Brief spoken hesitation or polite interjections that may precede a wake phrase.
