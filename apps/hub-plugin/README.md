@@ -14,7 +14,7 @@ See [../../docs/HUB_PLUGIN.md](../../docs/HUB_PLUGIN.md) for the SDK reference a
 | `src/HudPresenter.ts` | Surface coordinator across Home, readers, lists, image spine, contextual menus, and overlays |
 | `src/CapabilityMenu.ts` | Native firmware list/reader navigation, QuickNotes/Reminders/Messages menus, and panel tab expansion |
 | `src/AssistantConversationSurface.ts` | Floating multi-turn JOAT conversation card, `JOAT · LISTENING` spine, LVGL 1-line wrap & auto-scroll |
-| `src/NativeTerminalSurface.ts` | 5-container framed `Agent Terminal` (`Claude`, `Codex`, `Antigravity`) + inline speech & approvals |
+| `src/NativeTerminalSurface.ts` / `src/TerminalPickerCard.ts` | 8-container Command Deck `Agent Terminal` (`Claude`, `Codex`, `Antigravity`), split fleet/session picker card, `1 s` working telemetry pod & 4-sided LVGL approvals/speech |
 | `src/NavigationCard.ts` / `NavigationHud.ts` / `NavigationSchematic.ts` | Split active Navigation HUD (`56×56` turn badge, framed `SPD`/`LEFT`/`ETA` pod, heading-up vector schematic) |
 | `src/TimekeepingCard.ts` / `PanelRail.ts` / `ActivityChips.ts` | 3-mode Timekeeping HUD (`Pomodoro`, `Timer`, `Stopwatch`) live `1 s` clock card & cross-surface header chips |
 | `src/MessagesViewState.ts` | Messages list, thread reader, and `MESSAGES · PICK CONTACT` disambiguation state machine |

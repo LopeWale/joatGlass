@@ -1312,7 +1312,7 @@ final class GlassesTerminal: BrainFeature {
         } else {
             headline = "● Fleet ready"
         }
-        let wsLine = firstWorkspace.map { "[\($0)]" } ?? "» Tap right to open"
+        let wsLine = firstWorkspace.map { "[\($0)]" } ?? "Mac CLI fleet"
         return [
             "mode": "fleet",
             "bright": ["MAC FLEET · \(agents.count) LIVE", " ", headline, " ", " ", " "].joined(separator: "\n"),
@@ -1320,8 +1320,8 @@ final class GlassesTerminal: BrainFeature {
                 " ",
                 "● \(working) Working · ○ \(ready) Ready",
                 " ",
-                "◆ \(approvals) Approval\(approvals == 1 ? "" : "s")",
                 wsLine,
+                " ",
                 "» Tap right to open",
             ].joined(separator: "\n"),
         ]
