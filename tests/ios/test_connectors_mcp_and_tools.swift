@@ -874,6 +874,73 @@ private func testMacTerminalConnectorsSync() async throws {
     expectEqual(terminal.state.connectors.first?.hasAuth, true, "Decoded connector summary hasAuth")
 }
 
+// MARK: - 5. JOAT Brain UI (`ConnectorsView`, `HomeConnectorsCard`) & OAuth Deep-Link Hook
+
+@MainActor
+private func testConnectorsUIAndRuntimeHooks() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("joat_connectors_ui_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = ConnectorsStore(directory: dir)
+
+    expectEqual(
+        store.homeSummaryLine(macSyncedCount: 0),
+        "Connect MCP & REST APIs — JOATLABS Publisher ready",
+        "Empty store renders preset callout on HomeView"
+    )
+
+    var joatlabs = ConnectorPreset.joatlabsPublisher()
+    joatlabs.id = "ui-joatlabs"
+    joatlabs.discoveredTools = (1...11).map { idx in
+        ConnectorToolSpec(
+            name: "tool_\(idx)",
+            title: "Tool \(idx)",
+            description: "Tool \(idx)",
+            inputSchemaJSON: "{\"type\":\"object\"}",
+            readOnlyHint: idx <= 5,
+            destructiveHint: idx > 5,
+            enabled: true,
+            approvalOverride: nil
+        )
+    }
+    try store.upsert(
+        joatlabs,
+        secret: ConnectorSecretPayload(bearerToken: "ui_tok_123", customHeaders: nil, oauth: nil)
+    )
+    defer { ConnectorsKeychain.delete(connectorId: joatlabs.id) }
+
+    expectEqual(
+        store.homeSummaryLine(macSyncedCount: 1),
+        "1 MCP active · 11 tools · Synced to Mac",
+        "Active JOATLABS connector with 11 tools + Mac sync renders concise Home summary"
+    )
+
+    // Verify SwiftUI views instantiate cleanly on MainActor
+    let connectorsScreen = ConnectorsView(store: store)
+    let homeCard = HomeConnectorsCard(
+        store: store,
+        macSyncedCount: 1,
+        openConnectors: {}
+    )
+    expect(String(describing: type(of: connectorsScreen)).contains("ConnectorsView"), "ConnectorsView instantiates cleanly")
+    expect(String(describing: type(of: homeCard)).contains("HomeConnectorsCard"), "HomeConnectorsCard instantiates cleanly")
+
+    // Verify `JOATRuntime.handleIncomingURL` intercepts `joatbrain://oauth/callback` and leaves PDF/text shares untouched
+    let oauthURL = URL(string: "joatbrain://oauth/callback?code=xyz&state=s1")!
+    let pdfURL = URL(fileURLWithPath: "/tmp/research-draft.pdf")
+    expectEqual(
+        JOATRuntime.handleIncomingURL(oauthURL),
+        true,
+        "joatbrain://oauth/callback is intercepted by MCPOAuthCoordinator"
+    )
+    expectEqual(
+        JOATRuntime.handleIncomingURL(pdfURL),
+        false,
+        "File share URLs pass through to PrepTargetPicker"
+    )
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -882,6 +949,7 @@ func runEntry() {
             try await testStreamableHTTPMCPAndREST()
             try await testDynamicPhoneToolBeltConfirmGateAndOnDeviceSelection()
             try await testMacTerminalConnectorsSync()
+            try testConnectorsUIAndRuntimeHooks()
             print("PASS: all \(passedAssertions) connector store & Streamable HTTP MCP assertions succeeded.")
         } catch {
             fputs("FAIL: unexpected error \(error)\n", stderr)

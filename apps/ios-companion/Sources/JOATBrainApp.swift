@@ -47,6 +47,8 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func start(reason: String) {
+        macTerminal.autoSyncLocalConnectors = true
+        ConnectorsStore.shared.macTerminal = macTerminal
         guard brain == nil else {
             // Already running: ensure background audio, STT, and loopback listener are healthy.
             keepAlive.check()
@@ -91,6 +93,14 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    static func handleIncomingURL(_ url: URL) -> Bool {
+        if url.scheme?.lowercased() == MCPOAuthCoordinator.callbackScheme {
+            MCPOAuthCoordinator.shared.handleCallbackURL(url)
+            return true
+        }
+        return false
+    }
+
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
@@ -111,6 +121,7 @@ private struct LaunchRoute {
     let notesFilter: NotesFilter
     let showDiagnostics: Bool
     let showNavigation: Bool
+    let showConnectors: Bool
 
     static func resolve() -> LaunchRoute {
         let rawArg = Self.commandLineValue(for: "-JOATTab")
@@ -119,23 +130,25 @@ private struct LaunchRoute {
             ?? "home"
         switch rawArg.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "mail":
-            return LaunchRoute(tab: "mail", notesFilter: .all, showDiagnostics: false, showNavigation: false)
+            return LaunchRoute(tab: "mail", notesFilter: .all, showDiagnostics: false, showNavigation: false, showConnectors: false)
         case "notes":
-            return LaunchRoute(tab: "notes", notesFilter: .all, showDiagnostics: false, showNavigation: false)
+            return LaunchRoute(tab: "notes", notesFilter: .all, showDiagnostics: false, showNavigation: false, showConnectors: false)
         case "pages", "notebook":
-            return LaunchRoute(tab: "notes", notesFilter: .pages, showDiagnostics: false, showNavigation: false)
+            return LaunchRoute(tab: "notes", notesFilter: .pages, showDiagnostics: false, showNavigation: false, showConnectors: false)
         case "voice":
-            return LaunchRoute(tab: "notes", notesFilter: .voice, showDiagnostics: false, showNavigation: false)
+            return LaunchRoute(tab: "notes", notesFilter: .voice, showDiagnostics: false, showNavigation: false, showConnectors: false)
         case "prep":
-            return LaunchRoute(tab: "notes", notesFilter: .prep, showDiagnostics: false, showNavigation: false)
+            return LaunchRoute(tab: "notes", notesFilter: .prep, showDiagnostics: false, showNavigation: false, showConnectors: false)
         case "agents", "terminal":
-            return LaunchRoute(tab: "agents", notesFilter: .all, showDiagnostics: false, showNavigation: false)
+            return LaunchRoute(tab: "agents", notesFilter: .all, showDiagnostics: false, showNavigation: false, showConnectors: false)
         case "diagnostics":
-            return LaunchRoute(tab: "home", notesFilter: .all, showDiagnostics: true, showNavigation: false)
+            return LaunchRoute(tab: "home", notesFilter: .all, showDiagnostics: true, showNavigation: false, showConnectors: false)
         case "navigation", "nav", "places":
-            return LaunchRoute(tab: "home", notesFilter: .all, showDiagnostics: false, showNavigation: true)
+            return LaunchRoute(tab: "home", notesFilter: .all, showDiagnostics: false, showNavigation: true, showConnectors: false)
+        case "connectors", "mcp":
+            return LaunchRoute(tab: "home", notesFilter: .all, showDiagnostics: false, showNavigation: false, showConnectors: true)
         default:
-            return LaunchRoute(tab: "home", notesFilter: .all, showDiagnostics: false, showNavigation: false)
+            return LaunchRoute(tab: "home", notesFilter: .all, showDiagnostics: false, showNavigation: false, showConnectors: false)
         }
     }
 
@@ -160,6 +173,7 @@ struct ContentView: View {
     @State private var notesFilter: NotesFilter
     @State private var showDiagnostics: Bool
     @State private var showNavigation: Bool
+    @State private var showConnectors: Bool
     @State private var shared: SharedFile?
 
     init() {
@@ -168,6 +182,7 @@ struct ContentView: View {
         _notesFilter = State(initialValue: route.notesFilter)
         _showDiagnostics = State(initialValue: route.showDiagnostics)
         _showNavigation = State(initialValue: route.showNavigation)
+        _showConnectors = State(initialValue: route.showConnectors)
     }
 
     var body: some View {
@@ -181,7 +196,8 @@ struct ContentView: View {
                 permissions: permissions,
                 selectedTab: $tab,
                 showDiagnostics: $showDiagnostics,
-                showNavigation: $showNavigation
+                showNavigation: $showNavigation,
+                showConnectors: $showConnectors
             )
             .tabItem { Label("Home", systemImage: "eyeglasses") }
             .tag("home")
@@ -201,7 +217,11 @@ struct ContentView: View {
         .tint(JoatTheme.accent)
         // Share › JOAT Brain on a PDF or text file (CFBundleDocumentTypes):
         // choose its prep folder and jump straight to Notes › Prep.
-        .onOpenURL { url in shared = SharedFile(url: url) }
+        // OAuth 2.1 callbacks (`joatbrain://oauth/callback`) route to MCPOAuthCoordinator.
+        .onOpenURL { url in
+            if JOATRuntime.handleIncomingURL(url) { return }
+            shared = SharedFile(url: url)
+        }
         .sheet(item: $shared) { file in
             PrepTargetPicker(what: "“\(file.url.lastPathComponent)”", cancelled: { Prep.dropInboxCopy(file.url) }) { target in
                 JOATRuntime.shared.prep.addFile(file.url, to: target)

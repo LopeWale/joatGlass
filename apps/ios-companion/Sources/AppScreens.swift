@@ -138,6 +138,7 @@ struct HomeView: View {
     @Binding var selectedTab: String
     @Binding var showDiagnostics: Bool
     @Binding var showNavigation: Bool
+    @Binding var showConnectors: Bool
 
     @AppStorage(Brain.followUpKey) private var followUpSeconds: Double = 8
     @AppStorage(Cues.enabledKey) private var cuesOn = true
@@ -145,17 +146,20 @@ struct HomeView: View {
     @State private var keySheetTarget: OnPhoneKeyKind?
     @State private var showingQuickAISheet = false
     @State private var showRemindersInspector = false
+    @ObservedObject private var connectorsStore = ConnectorsStore.shared
 
     init(
         permissions: Permissions,
         selectedTab: Binding<String> = .constant("home"),
         showDiagnostics: Binding<Bool> = .constant(false),
-        showNavigation: Binding<Bool> = .constant(false)
+        showNavigation: Binding<Bool> = .constant(false),
+        showConnectors: Binding<Bool> = .constant(false)
     ) {
         self.permissions = permissions
         self._selectedTab = selectedTab
         self._showDiagnostics = showDiagnostics
         self._showNavigation = showNavigation
+        self._showConnectors = showConnectors
     }
 
     private var glassesOK: Bool { server.authenticated && server.clients > 0 }
@@ -185,6 +189,12 @@ struct HomeView: View {
                             openReminders: { showRemindersInspector = true }
                         )
                     }
+
+                    HomeConnectorsCard(
+                        store: connectorsStore,
+                        macSyncedCount: macTerminal.state.connectors.filter(\.enabled).count,
+                        openConnectors: { showConnectors = true }
+                    )
 
                     if !glassesOK {
                         pairingGuideCard
@@ -219,6 +229,9 @@ struct HomeView: View {
                 if let reminders = JOATRuntime.shared.brain?.reminders {
                     RemindersInspectorView(reminders: reminders)
                 }
+            }
+            .navigationDestination(isPresented: $showConnectors) {
+                ConnectorsView()
             }
             .navigationDestination(isPresented: $showNavigation) {
                 if let navigation = JOATRuntime.shared.brain?.navigation {
@@ -2728,6 +2741,7 @@ struct AgentsView: View {
         NavigationStack {
             List {
                 connectionSection
+                sharedConnectorsSection
                 if let login = model.state.login {
                     loginSection(login)
                 }
@@ -2929,6 +2943,40 @@ struct AgentsView: View {
         }
         let names = readyAgents.map(\.displayTitle).joined(separator: ", ")
         return "\(names) ready for the glasses."
+    }
+
+    @ViewBuilder
+    private var sharedConnectorsSection: some View {
+        let synced = model.state.connectors.filter(\.enabled)
+        Section {
+            NavigationLink {
+                ConnectorsView()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                        .foregroundStyle(JoatTheme.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("MCP & REST Connectors")
+                            .font(.subheadline.weight(.semibold))
+                        Text(
+                            synced.isEmpty
+                                ? "Connect JOATLABS Publisher or remote MCPs to share with Mac agents"
+                                : "Synced MCPs: \(synced.map(\.title).joined(separator: ", "))"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    }
+                    Spacer()
+                    if !synced.isEmpty {
+                        JoatStatusPill(label: "\(synced.count) synced", color: JoatTheme.accent)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        } header: {
+            Text("Shared Connectors")
+        }
     }
 
     @ViewBuilder
