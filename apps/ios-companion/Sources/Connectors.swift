@@ -719,6 +719,12 @@ final class ConnectorsStore: ObservableObject {
 
     private func triggerMacSyncIfNeeded() {
         onSyncRequested?(connectors)
+        if let terminal = macTerminal, terminal.configured {
+            let snapshot = connectors
+            Task { @MainActor in
+                _ = await terminal.syncConnectors(snapshot, quiet: true)
+            }
+        }
     }
 
     private func loadFromDisk() {

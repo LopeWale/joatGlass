@@ -284,11 +284,54 @@ final class MacTerminal: ObservableObject {
         }
     }
 
+    struct SyncedConnectorSummary: Identifiable, Equatable, Decodable {
+        let slug: String
+        let title: String
+        let url: String
+        let enabled: Bool
+        let hasAuth: Bool
+        let disabledToolsCount: Int
+
+        var id: String { slug }
+
+        init(
+            slug: String,
+            title: String,
+            url: String,
+            enabled: Bool = true,
+            hasAuth: Bool = false,
+            disabledToolsCount: Int = 0
+        ) {
+            self.slug = slug
+            self.title = title
+            self.url = url
+            self.enabled = enabled
+            self.hasAuth = hasAuth
+            self.disabledToolsCount = disabledToolsCount
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: FlexKey.self)
+            guard let s = c.nonEmptyString(["slug", "name", "id"]) else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: decoder.codingPath, debugDescription: "Missing connector slug")
+                )
+            }
+            self.slug = s
+            self.title = c.nonEmptyString(["title", "displayTitle", "label"]) ?? s
+            self.url = c.string(["url"]) ?? ""
+            self.enabled = c.bool(["enabled"], default: true)
+            self.hasAuth = c.bool(["hasAuth", "has_auth"], default: false)
+            self.disabledToolsCount = c.int(["disabledToolsCount", "disabled_tools_count"], default: 0)
+        }
+    }
+
     struct StateSnapshot: Equatable, Decodable {
         var agents: [AgentItem]
         var assistantSeat: String?
         var assistantOptions: [String]?
         var accounts: [ProviderAccountGroup]?
+        var connectors: [SyncedConnectorSummary]
         var login: LoginProgress?
         var notice: String?
 
@@ -297,6 +340,7 @@ final class MacTerminal: ObservableObject {
             assistantSeat: String? = nil,
             assistantOptions: [String]? = nil,
             accounts: [ProviderAccountGroup]? = nil,
+            connectors: [SyncedConnectorSummary] = [],
             login: LoginProgress? = nil,
             notice: String? = nil
         ) {
@@ -304,6 +348,7 @@ final class MacTerminal: ObservableObject {
             self.assistantSeat = assistantSeat
             self.assistantOptions = assistantOptions
             self.accounts = accounts
+            self.connectors = connectors
             self.login = login
             self.notice = notice
         }
@@ -314,6 +359,7 @@ final class MacTerminal: ObservableObject {
             self.assistantSeat = c.nonEmptyString(["assistantSeat", "assistant_seat"])
             let opts = c.stringList(["assistantOptions", "assistant_options"])
             self.assistantOptions = opts.isEmpty ? nil : opts
+            self.connectors = c.LossyArray(SyncedConnectorSummary.self, forKeys: ["connectors", "mcpConnectors"])
 
             if let accountList = c.optionalLossyArray(ProviderAccountGroup.self, forKeys: ["accounts"]) {
                 self.accounts = accountList
@@ -374,6 +420,8 @@ final class MacTerminal: ObservableObject {
 
     private var viewVisible = false
     private var loginPoller: Task<Void, Never>?
+    var autoSyncLocalConnectors = false
+    private var didReconcileConnectorsOnConnect = false
 
     private static func makeDefaultSession() -> URLSession {
         let c = URLSessionConfiguration.default
@@ -474,6 +522,15 @@ final class MacTerminal: ObservableObject {
             let decoded = try JSONDecoder().decode(StateSnapshot.self, from: data)
             applySnapshot(decoded)
             if !quiet { actionError = nil }
+            if autoSyncLocalConnectors && !didReconcileConnectorsOnConnect {
+                let localShared = ConnectorsStore.shared.connectors.filter { $0.canShareWithAgentTerminal && $0.shareWithAgentTerminal }
+                let localSlugs = Set(localShared.map(\.slug))
+                let remoteSlugs = Set(decoded.connectors.map(\.slug))
+                didReconcileConnectorsOnConnect = true
+                if !localShared.isEmpty && localSlugs != remoteSlugs {
+                    _ = await syncConnectors(ConnectorsStore.shared.connectors, quiet: true)
+                }
+            }
         } catch {
             let msg = Self.describe(error)
             Log.add("mac terminal state failed: \(msg)")
@@ -630,6 +687,64 @@ final class MacTerminal: ObservableObject {
     @discardableResult
     func cancelLogin() async -> Bool {
         await sendConfig(["action": "login.cancel"], logLabel: "login.cancel")
+    }
+
+    /// Pushes shared Streamable HTTP MCP connectors (excluding `.oauthPKCE` and `.rest`)
+    /// to Mac `/terminal/v1/config` (`action: "connectors.sync"`). Never logs secret values.
+    @discardableResult
+    func syncConnectors(_ connectors: [ConnectorConfig], quiet: Bool = false) async -> Bool {
+        let shared = connectors.filter { $0.canShareWithAgentTerminal && $0.shareWithAgentTerminal }
+        let items: [[String: Any]] = shared.map { c in
+            let secret = ConnectorsKeychain.load(connectorId: c.id)
+            var autoAllow: [String] = []
+            var confirm: [String] = []
+            var disabled: [String] = []
+            for tool in c.discoveredTools {
+                if !tool.enabled {
+                    disabled.append(tool.name)
+                } else if ConnectorsStore.toolRequiresConfirmation(connector: c, tool: tool) {
+                    confirm.append(tool.name)
+                } else {
+                    autoAllow.append(tool.name)
+                }
+            }
+            var entry: [String: Any] = [
+                "slug": c.slug,
+                "title": c.displayTitle,
+                "url": c.url,
+                "enabled": c.enabled,
+                "approvalPolicy": c.approvalPolicy.rawValue,
+                "autoAllowTools": autoAllow,
+                "confirmTools": confirm,
+                "disabledTools": disabled,
+            ]
+            if c.authMode == .bearer || c.authMode == .customHeaders {
+                if let rawBearer = secret?.bearerToken {
+                    let cleanBearer = ConnectorsKeychain.normalizeToken(rawBearer)
+                    if !cleanBearer.isEmpty {
+                        entry["bearerToken"] = cleanBearer
+                    }
+                }
+            }
+            if c.authMode == .customHeaders, let custom = secret?.customHeaders, !custom.isEmpty {
+                var cleanHeaders: [String: String] = [:]
+                for (k, v) in custom {
+                    if let validName = try? ConnectorsKeychain.validateHeaderName(k) {
+                        let val = ConnectorsKeychain.sanitizeHeaderValue(v)
+                        if !val.isEmpty { cleanHeaders[validName] = val }
+                    }
+                }
+                if !cleanHeaders.isEmpty {
+                    entry["headers"] = cleanHeaders
+                }
+            }
+            return entry
+        }
+        return await sendConfig(
+            ["action": "connectors.sync", "connectors": items],
+            logLabel: "connectors.sync(\(items.count))",
+            quiet: quiet
+        )
     }
 
     func dismissFinishedLogin() {

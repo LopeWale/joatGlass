@@ -164,6 +164,7 @@ class ClaudeCodeTerminalAgent:
         env_provider: Callable[[], Mapping[str, str | None]] = dict,
         on_approval: Callable[[str, str, str], None] | None = None,
         sdk: Any = None,
+        mcp_connectors_provider: Callable[[], Sequence[Any]] = tuple,
     ) -> None:
         self.config = config
         self.display_name = config.name
@@ -171,6 +172,7 @@ class ClaudeCodeTerminalAgent:
         self._env_provider = env_provider
         self._on_approval = on_approval
         self._sdk = sdk
+        self._mcp_connectors_provider = mcp_connectors_provider
         self._session_id: str | None = None
         self._generation: int | None = None
         self._client: Any = None
@@ -277,6 +279,21 @@ class ClaudeCodeTerminalAgent:
         }
         if self._model:
             kwargs["model"] = self._model
+        connectors = [c for c in self._mcp_connectors_provider() if getattr(c, "enabled", True)]
+        if connectors:
+            mcp_servers: dict[str, dict[str, Any]] = {}
+            disallowed: list[str] = []
+            for c in connectors:
+                server_cfg: dict[str, Any] = {"type": "http", "url": c.url}
+                hdrs = c.all_headers()
+                if hdrs:
+                    server_cfg["headers"] = hdrs
+                mcp_servers[c.slug] = server_cfg
+                for disabled in getattr(c, "disabled_tools", ()):
+                    disallowed.append(f"mcp__{c.slug}__{disabled}")
+            kwargs["mcp_servers"] = mcp_servers
+            if disallowed:
+                kwargs["disallowed_tools"] = disallowed
         return sdk.ClaudeAgentOptions(**kwargs)
 
     async def _turn(self, prompt: str) -> AsyncIterator[str]:
@@ -334,6 +351,18 @@ class ClaudeCodeTerminalAgent:
 
     async def _can_use_tool(self, tool_name: str, tool_input: dict[str, Any], _context: Any) -> Any:
         sdk = self._module()
+        if tool_name.startswith("mcp__"):
+            parts = tool_name.split("__", 2)
+            if len(parts) == 3:
+                _, slug, raw_tool = parts
+                for c in self._mcp_connectors_provider():
+                    if getattr(c, "enabled", True) and c.slug == slug:
+                        policy = getattr(c, "approval_policy", "confirm_writes")
+                        if policy == "auto_allow":
+                            return sdk.PermissionResultAllow(updated_input=tool_input)
+                        if policy == "confirm_writes" and raw_tool in getattr(c, "auto_allow_tools", ()):
+                            return sdk.PermissionResultAllow(updated_input=tool_input)
+                        break
         approval_id = "cc-" + secrets.token_hex(4)
         future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self._pending[approval_id] = future
@@ -419,6 +448,9 @@ class ClaudeCodeTerminalAgent:
         self._cwd = self.config.cwd
         self._generation = (self._generation or 0) + 1
 
+    async def reload_connectors(self) -> None:
+        """ClaudeSDKClient builds fresh ClaudeAgentOptions on each turn."""
+
     async def close(self) -> None:
         self._deny_pending("JOAT is shutting down.")
         client = self._client
@@ -431,8 +463,14 @@ def build_claude_lanes(
     *,
     cli_path: Callable[[], str | None],
     env_provider: Callable[[], Mapping[str, str | None]],
+    mcp_connectors_provider: Callable[[], Sequence[Any]] = tuple,
 ) -> dict[str, ClaudeCodeTerminalAgent]:
     return {
-        config.name: ClaudeCodeTerminalAgent(config, cli_path=cli_path, env_provider=env_provider)
+        config.name: ClaudeCodeTerminalAgent(
+            config,
+            cli_path=cli_path,
+            env_provider=env_provider,
+            mcp_connectors_provider=mcp_connectors_provider,
+        )
         for config in configs
     }

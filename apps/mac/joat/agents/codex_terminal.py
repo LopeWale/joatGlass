@@ -117,6 +117,7 @@ class CodexTerminalAgent:
         env_provider: Callable[[], Mapping[str, str | None]] = dict,
         on_approval: Callable[[str, str, str], None] | None = None,
         spawn: Callable[..., Any] | None = None,
+        mcp_connectors_provider: Callable[[], Sequence[Any]] = tuple,
     ) -> None:
         self.config = config
         self.display_name = config.name
@@ -124,12 +125,14 @@ class CodexTerminalAgent:
         self._env_provider = env_provider
         self._on_approval = on_approval
         self._spawn = spawn or asyncio.create_subprocess_exec
+        self._mcp_connectors_provider = mcp_connectors_provider
+        self._reload_after_turn = False
         self._proc: Any = None
         self._reader: asyncio.Task[None] | None = None
         self._next_id = 1
         self._waiting: dict[int, asyncio.Future[Any]] = {}
         self._events: asyncio.Queue[dict[str, Any]] | None = None
-        self._approvals: dict[str, tuple[Any, asyncio.Future[str]]] = {}
+        self._approvals: dict[str, tuple[Any, asyncio.Future[str], str]] = {}
         self._thread_id: str | None = None
         self._turn_id: str | None = None
         self._cwd = config.cwd
@@ -193,10 +196,36 @@ class CodexTerminalAgent:
         binary = self._binary()
         if binary is None:
             raise ClaudeTerminalUnavailable(_NOT_INSTALLED)
+        cli_flags: list[str] = []
+        extra_env: dict[str, str | None] = dict(self._env_provider())
+        for c in self._mcp_connectors_provider():
+            if not getattr(c, "enabled", True):
+                continue
+            slug = c.slug
+            env_slug = c.env_slug()
+            cli_flags.extend(["-c", f"mcp_servers.{slug}.url={json.dumps(c.url)}"])
+            if getattr(c, "bearer_token", None):
+                bearer_env = f"JOAT_MCP_BEARER_{env_slug}"
+                cli_flags.extend(["-c", f"mcp_servers.{slug}.bearer_token_env_var={json.dumps(bearer_env)}"])
+                extra_env[bearer_env] = str(c.bearer_token)
+            custom_headers = getattr(c, "headers", None) or {}
+            if custom_headers:
+                toml_pairs: list[str] = []
+                for idx, (hdr_name, hdr_val) in enumerate(sorted(custom_headers.items())):
+                    hdr_env = f"JOAT_MCP_HDR_{env_slug}_{idx}"
+                    key_toml = hdr_name if all(ch.isalnum() or ch in "-_" for ch in hdr_name) else json.dumps(hdr_name)
+                    toml_pairs.append(f"{key_toml} = {json.dumps(hdr_env)}")
+                    extra_env[hdr_env] = str(hdr_val)
+                cli_flags.extend(["-c", f"mcp_servers.{slug}.env_http_headers={{{', '.join(toml_pairs)}}}"])
+            disabled = list(getattr(c, "disabled_tools", ()) or ())
+            if disabled:
+                disabled_toml = "[" + ", ".join(json.dumps(t) for t in disabled) + "]"
+                cli_flags.extend(["-c", f"mcp_servers.{slug}.disabled_tools={disabled_toml}"])
+
         self._proc = await self._spawn(
-            binary, "app-server",
+            binary, *cli_flags, "app-server",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env=_clean_env(self._env_provider()),
+            stderr=asyncio.subprocess.DEVNULL, env=_clean_env(extra_env),
             limit=LINE_LIMIT,
         )
         self._waiting = {}
@@ -254,17 +283,26 @@ class CodexTerminalAgent:
     def _server_request(self, message: dict[str, Any]) -> None:
         method = str(message.get("method"))
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
-        if method not in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+        if method not in (
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+            "mcpServer/elicitation/request",
+        ):
             # Anything JOAT does not answer is declined, never left hanging.
             asyncio.get_running_loop().create_task(
                 self._send({"id": message["id"], "error": {"code": -32601, "message": "not supported by JOAT"}}))
             return
         approval_id = "cx-" + secrets.token_hex(4)
         future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-        self._approvals[approval_id] = (message["id"], future)
+        self._approvals[approval_id] = (message["id"], future, method)
         if method.startswith("item/commandExecution"):
             kind = "command"
             summary = summarize_tool("Run", {"command": params.get("command") or params.get("reason") or ""})
+        elif method == "mcpServer/elicitation/request":
+            server_name = str(params.get("serverName") or "MCP")
+            msg_text = str(params.get("message") or params.get("reason") or "Confirm MCP action")
+            kind = f"mcp:{server_name}"
+            summary = " ".join(msg_text.split())[:160]
         else:
             kind = "file change"
             summary = summarize_tool("Edit", {"description": params.get("reason") or params.get("grantRoot") or "files"})
@@ -273,18 +311,22 @@ class CodexTerminalAgent:
             self._on_approval(approval_id, kind, summary)
 
     async def _answer_when_decided(self, approval_id: str) -> None:
-        request_id, future = self._approvals[approval_id]
+        request_id, future, method = self._approvals[approval_id]
         try:
             decision = await future
         finally:
             self._approvals.pop(approval_id, None)
         try:
-            await self._send({"id": request_id, "result": {"decision": "accept" if decision == "approve" else "decline"}})
+            verdict = "accept" if decision == "approve" else "decline"
+            if method == "mcpServer/elicitation/request":
+                await self._send({"id": request_id, "result": {"action": verdict}})
+            else:
+                await self._send({"id": request_id, "result": {"decision": verdict}})
         except Exception:
             log.warning("codex approval answer failed", exc_info=True)
 
     def _deny_pending(self) -> None:
-        for _request_id, future in list(self._approvals.values()):
+        for _request_id, future, _method in list(self._approvals.values()):
             if not future.done():
                 future.set_result("deny")
 
@@ -352,6 +394,9 @@ class CodexTerminalAgent:
                 self._turn_id = None
                 self._events = None
                 self._deny_pending()
+                if self._reload_after_turn:
+                    self._reload_after_turn = False
+                    await self.close()
 
     @staticmethod
     def _render(method: str | None, params: dict[str, Any]) -> list[str]:
@@ -417,6 +462,13 @@ class CodexTerminalAgent:
         self._cwd = self.config.cwd
         self._generation = (self._generation or 0) + 1
 
+    async def reload_connectors(self) -> None:
+        """Recycle idle app-server so updated MCP flags apply on the next turn (keeping thread_id)."""
+        if self._lock.locked():
+            self._reload_after_turn = True
+            return
+        await self.close()
+
     async def close(self) -> None:
         self._deny_pending()
         proc, self._proc = self._proc, None
@@ -435,5 +487,14 @@ def build_codex_lanes(
     *,
     binary: Callable[[], str | None],
     env_provider: Callable[[], Mapping[str, str | None]],
+    mcp_connectors_provider: Callable[[], Sequence[Any]] = tuple,
 ) -> dict[str, CodexTerminalAgent]:
-    return {c.name: CodexTerminalAgent(c, binary=binary, env_provider=env_provider) for c in configs}
+    return {
+        c.name: CodexTerminalAgent(
+            c,
+            binary=binary,
+            env_provider=env_provider,
+            mcp_connectors_provider=mcp_connectors_provider,
+        )
+        for c in configs
+    }

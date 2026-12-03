@@ -50,6 +50,7 @@ from ..agents.cli_accounts import (
     Provider,
 )
 from ..agents.cli_signin import AccountStatus, CliSignIn, LoginSnapshot
+from ..agents.mcp_connectors import McpConnectorStore
 from .agent_endpoint import BadRequest, HttpRequest, read_http_request
 from .agent_terminal import MAX_TERMINAL_INSTRUCTION_CHARS, AgentTerminalRoster
 from .models import ModelRegistry
@@ -158,6 +159,7 @@ class TerminalEndpoint:
         config_dir: Path = JOAT_DIR,
         gemini_key_path: Path = DEFAULT_GEMINI_KEY_PATH,
         antigravity_installed: Callable[[], bool] = _default_antigravity_installed,
+        connectors: McpConnectorStore | None = None,
     ) -> None:
         self._roster = roster
         self._models = models
@@ -169,6 +171,7 @@ class TerminalEndpoint:
         self._config_dir = config_dir
         self._gemini_key_path = gemini_key_path
         self._antigravity_installed = antigravity_installed
+        self._connectors = connectors if connectors is not None else McpConnectorStore(config_dir / "mcp-connectors.json")
         self._server: asyncio.Server | None = None
         self._statuses: dict[tuple[Provider, str], AccountStatus] = {}
         self._probe_tasks: set[asyncio.Task[Any]] = set()
@@ -402,6 +405,7 @@ class TerminalEndpoint:
             "assistantSeat": assistant_seat,
             "assistantOptions": assistant_options,
             "accounts": accounts,
+            "connectors": self._connectors.state_payload(),
             "login": login_payload,
             "notice": effective_notice,
         }
@@ -624,6 +628,21 @@ class TerminalEndpoint:
                 self._signin.dismiss()
             await self.probe_all()
             return "Refreshed."
+
+        if action == "connectors.sync":
+            raw_connectors = body.get("connectors")
+            try:
+                synced = self._connectors.sync(raw_connectors)
+            except ValueError as exc:
+                raise BadRequest(400, str(exc)) from exc
+            for lane_name in self._roster.names():
+                lane = self._roster.lane(lane_name)
+                reloader = getattr(getattr(lane, "agent", None), "reload_connectors", None)
+                if callable(reloader):
+                    with contextlib.suppress(Exception):
+                        await reloader()
+            enabled_count = sum(1 for c in synced if c.enabled)
+            return f"Synced {enabled_count} MCP connector{'s' if enabled_count != 1 else ''} across Mac agents."
 
         if action == "set_model":
             provider = _normalize_provider(body.get("provider") or body.get("lane"))

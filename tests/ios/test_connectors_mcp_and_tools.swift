@@ -807,6 +807,73 @@ private func testDynamicPhoneToolBeltConfirmGateAndOnDeviceSelection() async thr
     expectEqual(rpcCalls, ["create_draft", "publish"], "Multi-step create_draft -> publish executed in order")
 }
 
+// MARK: - 4. MacTerminal `connectors.sync` & Sanitized `/v1/state` Decoding
+
+@MainActor
+private func testMacTerminalConnectorsSync() async throws {
+    let ephem = URLSessionConfiguration.ephemeral
+    ephem.protocolClasses = [MockConnectorHTTPProtocol.self]
+    let terminal = MacTerminal(
+        config: MacTerminal.Config(url: "https://mac-test.example.com/terminal", token: "term-tok-1"),
+        session: URLSession(configuration: ephem)
+    )
+
+    var cfg = ConnectorPreset.joatlabsPublisher()
+    cfg.id = "sync-joatlabs"
+    cfg.discoveredTools = [
+        ConnectorToolSpec(
+            name: "list_content", title: "List", description: "", inputSchemaJSON: "{\"type\":\"object\"}",
+            readOnlyHint: true, destructiveHint: false, enabled: true, approvalOverride: nil
+        ),
+        ConnectorToolSpec(
+            name: "publish", title: "Publish", description: "", inputSchemaJSON: "{\"type\":\"object\"}",
+            readOnlyHint: false, destructiveHint: true, enabled: true, approvalOverride: nil
+        ),
+        ConnectorToolSpec(
+            name: "withdraw_content", title: "Withdraw", description: "", inputSchemaJSON: "{\"type\":\"object\"}",
+            readOnlyHint: false, destructiveHint: true, enabled: false, approvalOverride: nil
+        ),
+    ]
+    _ = ConnectorsKeychain.save(
+        ConnectorSecretPayload(bearerToken: "mac_sync_bearer_9988", customHeaders: nil, oauth: nil),
+        connectorId: cfg.id
+    )
+    defer { ConnectorsKeychain.delete(connectorId: cfg.id) }
+
+    // Non-shared REST & PKCE connectors must NOT be sent in `connectors.sync`
+    var restCfg = cfg
+    restCfg.id = "rest-local-only"
+    restCfg.slug = "rest_local"
+    restCfg.kind = .rest
+    restCfg.shareWithAgentTerminal = false
+
+    MockConnectorHTTPProtocol.install { req in
+        if req.url.hasSuffix("/v1/config") {
+            let reply = """
+            {"ok":true,"agents":[],"connectors":[{"slug":"joatlabs","title":"JOATLABS Publisher","url":"https://publish.joatlabs.dev/mcp","enabled":true,"hasAuth":true,"disabledToolsCount":1}],"notice":"Synced 1 MCP connector across Mac agents."}
+            """
+            return .init(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data(reply.utf8))
+        }
+        return .init(statusCode: 404, headers: [:], body: Data())
+    }
+
+    let ok = await terminal.syncConnectors([cfg, restCfg])
+    expectEqual(ok, true, "MacTerminal.syncConnectors succeeded")
+    let posted = MockConnectorHTTPProtocol.requests().last(where: { $0.url.hasSuffix("/v1/config") })
+    expectEqual(posted?.jsonBody?["action"] as? String, "connectors.sync", "Posted action == connectors.sync")
+    let syncedArr = posted?.jsonBody?["connectors"] as? [[String: Any]] ?? []
+    expectEqual(syncedArr.count, 1, "Only shared non-PKCE MCP connector sent to Mac")
+    expectEqual(syncedArr.first?["slug"] as? String, "joatlabs", "Synced slug == joatlabs")
+    expectEqual(syncedArr.first?["bearerToken"] as? String, "mac_sync_bearer_9988", "Synced Bearer token over authenticated TLS")
+    expectEqual(syncedArr.first?["autoAllowTools"] as? [String], ["list_content"], "Read-only tools marked autoAllowTools")
+    expectEqual(syncedArr.first?["confirmTools"] as? [String], ["publish"], "Write tools marked confirmTools")
+    expectEqual(syncedArr.first?["disabledTools"] as? [String], ["withdraw_content"], "Disabled tools forwarded")
+
+    expectEqual(terminal.state.connectors.count, 1, "Decoded state.connectors from Mac response")
+    expectEqual(terminal.state.connectors.first?.slug, "joatlabs", "Decoded connector summary slug")
+    expectEqual(terminal.state.connectors.first?.hasAuth, true, "Decoded connector summary hasAuth")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -814,6 +881,7 @@ func runEntry() {
             try testStoreKeychainAndValidation()
             try await testStreamableHTTPMCPAndREST()
             try await testDynamicPhoneToolBeltConfirmGateAndOnDeviceSelection()
+            try await testMacTerminalConnectorsSync()
             print("PASS: all \(passedAssertions) connector store & Streamable HTTP MCP assertions succeeded.")
         } catch {
             fputs("FAIL: unexpected error \(error)\n", stderr)

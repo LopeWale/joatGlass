@@ -32,6 +32,7 @@ from .agents.codex_terminal import build_codex_lanes, load_codex_lane_configs
 from .agents.antigravity_terminal import (
     AntigravityTerminalAgent, load_antigravity_lane, load_antigravity_model,
 )
+from .agents.mcp_connectors import McpConnectorStore
 from .agents.grounding import (
     Grounding,
     device_facts,
@@ -1505,8 +1506,12 @@ async def main() -> None:
     except ValueError as exc:
         claude_lane_configs = []
         log.warning("Claude Code terminal settings invalid: %s", exc)
+    mcp_connector_store = McpConnectorStore()
     claude_terminals: dict[str, object] = dict(build_claude_lanes(
-        claude_lane_configs, cli_path=find_claude_binary, env_provider=claude_env,
+        claude_lane_configs,
+        cli_path=find_claude_binary,
+        env_provider=claude_env,
+        mcp_connectors_provider=mcp_connector_store.enabled,
     ))
     # Codex the same way, through `codex app-server` (JOAT drives the thread).
     try:
@@ -1515,7 +1520,10 @@ async def main() -> None:
         codex_lane_configs = []
         log.warning("Codex terminal settings invalid: %s", exc)
     for codex_name, codex_agent in build_codex_lanes(
-        codex_lane_configs, binary=find_codex_binary, env_provider=codex_env,
+        codex_lane_configs,
+        binary=find_codex_binary,
+        env_provider=codex_env,
+        mcp_connectors_provider=mcp_connector_store.enabled,
     ).items():
         if codex_name in claude_terminals:
             log.warning("Codex terminal lane %r shares a Claude Code lane's name; skipped", codex_name)
@@ -1529,7 +1537,10 @@ async def main() -> None:
         log.warning("Antigravity terminal settings invalid: %s", exc)
     if antigravity_name and antigravity_name not in claude_terminals:
         claude_terminals[antigravity_name] = AntigravityTerminalAgent(
-            antigravity_name, antigravity_cwd, model=load_antigravity_model(),
+            antigravity_name,
+            antigravity_cwd,
+            model=load_antigravity_model(),
+            mcp_connectors_provider=mcp_connector_store.enabled,
         )
     if claude_terminals:
         # The wearer's ruling (2026-11-18): Claude Code, Codex and Antigravity
@@ -2185,6 +2196,7 @@ async def main() -> None:
             registry=account_registry,
             token=terminal_token(),
             port=args.terminal_port,
+            connectors=mcp_connector_store,
         )
         try:
             await terminal_endpoint.probe_all()

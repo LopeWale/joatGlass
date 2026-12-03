@@ -38,7 +38,7 @@ import re
 import secrets
 import stat
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -239,6 +239,7 @@ class AntigravityTerminalAgent:
         sdk: Any = None,
         state_dir: Path | None = None,
         model: str | None = None,
+        mcp_connectors_provider: Callable[[], Sequence[Any]] = tuple,
     ) -> None:
         self.display_name = name
         self._default_cwd = cwd
@@ -247,6 +248,8 @@ class AntigravityTerminalAgent:
         self._api_key = api_key
         self._on_approval = on_approval
         self._sdk = sdk
+        self._mcp_connectors_provider = mcp_connectors_provider
+        self._reload_after_turn = False
         self._state_dir = state_dir if state_dir is not None else STATE_ROOT / "-".join(name.split())
         self._agent: Any = None
         self._stack: contextlib.AsyncExitStack | None = None
@@ -396,14 +399,50 @@ class AntigravityTerminalAgent:
         self._state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         (self._state_dir / "conversations").mkdir(exist_ok=True, mode=0o700)
         (self._state_dir / "app-data").mkdir(exist_ok=True, mode=0o700)
+        policies: list[Any] = []
+        mcp_servers: list[Any] = []
+        mcp_server_cls = getattr(sdk.ag.types, "McpStreamableHttpServer", None)
+        ask_user_fn = getattr(sdk.policy, "ask_user", None)
+        if mcp_server_cls is not None:
+            for c in self._mcp_connectors_provider():
+                if not getattr(c, "enabled", True):
+                    continue
+                server_kwargs: dict[str, Any] = {
+                    "name": c.slug,
+                    "type": "http",
+                    "url": c.url,
+                }
+                hdrs = c.all_headers()
+                if hdrs:
+                    server_kwargs["headers"] = hdrs
+                disabled = list(getattr(c, "disabled_tools", ()) or ())
+                if disabled:
+                    server_kwargs["disabled_tools"] = disabled
+                srv_obj = mcp_server_cls(**server_kwargs)
+                mcp_servers.append(srv_obj)
+                policy_mode = getattr(c, "approval_policy", "confirm_writes")
+                if ask_user_fn is not None and policy_mode != "auto_allow":
+                    confirm_list = list(getattr(c, "confirm_tools", ()) or ())
+                    target_tools: list[str] | None = (
+                        None if (policy_mode == "always_confirm" or not confirm_list) else confirm_list
+                    )
+                    built = ask_user_fn(srv_obj, mcp_tools=target_tools, handler=self._ask)
+                    if isinstance(built, list):
+                        policies.extend(built)
+                    else:
+                        policies.append(built)
+
+        policies.append(sdk.policy.confirm_run_command(handler=self._ask))
         options: dict[str, Any] = {
             "workspaces": [self._cwd],
-            "policies": [sdk.policy.confirm_run_command(handler=self._ask)],
+            "policies": policies,
             "api_key": key,
             "system_instructions": SYSTEM_INSTRUCTIONS,
             "save_dir": str(self._state_dir / "conversations"),
             "app_data_dir": str(self._state_dir / "app-data"),
         }
+        if mcp_servers:
+            options["mcp_servers"] = mcp_servers
         if self._model:
             options["model"] = self._model
         retry = getattr(sdk.ag.types, "RetryConfig", None)
@@ -597,6 +636,9 @@ class AntigravityTerminalAgent:
                 self._response = None
                 self._deny_pending()
             self._remember_conversation(agent, prompt)
+            if self._reload_after_turn:
+                self._reload_after_turn = False
+                await self.close()
 
     @staticmethod
     def _steps(agent: Any) -> list[Any]:
@@ -725,6 +767,13 @@ class AntigravityTerminalAgent:
         self._save_conversation_id(None)
         self._reopen_failed = False
         self._generation = (self._generation or 0) + 1
+
+    async def reload_connectors(self) -> None:
+        """Close idle runtime so updated MCP servers load on the next turn (keeping conversation_id)."""
+        if self._lock.locked():
+            self._reload_after_turn = True
+            return
+        await self.close()
 
     async def close(self) -> None:
         self._deny_pending()
