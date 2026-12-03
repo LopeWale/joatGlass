@@ -406,4 +406,51 @@ describe('NativeTerminalSurface 8-container stacked command deck & cockpit telem
     expect(surface.renderedPage()!.newer).toBeGreaterThan(0);
     expect(surface.renderedPage()!.footText).toContain('newer');
   });
+
+  it('clears prior DONE duration and restores auto-follow when a session resets to empty messages', async () => {
+    vi.useFakeTimers({ now: 2_000_000 });
+    try {
+      const { surface } = rig();
+      expect(await surface.present(terminal({
+        state: 'running',
+        focus: 'Claude · running',
+        conversationId: 'claude-session',
+        messages: [{ id: 'u1', role: 'user', text: 'First task' }],
+      }))).toBe(true);
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(await surface.present(terminal({
+        state: 'ready',
+        focus: 'Claude · ready',
+        conversationId: 'claude-session',
+        messages: longTranscript('Claude'),
+      }))).toBe(true);
+      expect(surface.renderedPage()!.podBrightText).toContain('● DONE in 00:04');
+
+      // Scroll up so follow === false
+      expect(surface.scroll('up')).toBe(true);
+      await surface.whenIdle();
+      expect(surface.renderedPage()!.newer).toBeGreaterThan(0);
+
+      // Reset to an empty new session (even if conversationId was reused!)
+      expect(await surface.present(terminal({
+        state: 'ready',
+        focus: 'Claude · ready',
+        conversationId: 'claude-session',
+        messages: [],
+      }))).toBe(true);
+      expect(surface.renderedPage()!.podBrightText).not.toContain('DONE in');
+      expect(surface.renderedPage()!.podDimText).toContain('● READY');
+
+      // Subsequent multi-line output in the new session MUST auto-follow (newer === 0)!
+      expect(await surface.present(terminal({
+        state: 'ready',
+        focus: 'Claude · ready',
+        conversationId: 'claude-session',
+        messages: longTranscript('NewSession'),
+      }))).toBe(true);
+      expect(surface.renderedPage()!.newer).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

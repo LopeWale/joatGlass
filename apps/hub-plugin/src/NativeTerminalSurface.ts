@@ -845,7 +845,11 @@ export class NativeTerminalSurface {
     } else {
       if (this.thinkingSince !== undefined && (copy.state === 'ready' || copy.state === 'settled')) {
         this.lastCompletedDurationSeconds = Math.max(1, Math.floor((Date.now() - this.thinkingSince) / 1000));
-      } else if (copy.state === 'cancelled' || copy.state === 'failed') {
+      } else if (
+        copy.state === 'cancelled'
+        || copy.state === 'failed'
+        || (copy.messages ?? []).length === 0
+      ) {
         this.lastCompletedDurationSeconds = undefined;
       }
       this.thinkingSince = undefined;

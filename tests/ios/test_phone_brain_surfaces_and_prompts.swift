@@ -951,7 +951,7 @@ private func testGlassesTerminalThreeLevelsGesturesAndActivity() async {
     expectEqual(termFrame?.string("openingSelectionId"), "hud-sess-2", "Bound openingSelectionId to traceId")
     expectEqual(termFrame?.string("state"), "ready", "Resumed session state is ready")
     expectEqual(termFrame?.string("focus"), "claude · ready", "Focus is 'claude · ready'")
-    expectEqual(termFrame?.string("conversationId"), "claude-session", "conversationId is claude-session")
+    expectEqual(termFrame?.string("conversationId"), "claude-sess_alpha", "Resumed session rotates conversationId to claude-sess_alpha")
     let renderedMsgs = termFrame?["messages"] as? [[String: String]] ?? []
     expectEqual(renderedMsgs.count, 2, "Rendered 2 resumed messages")
     expectEqual(renderedMsgs.last?["text"], "Loaded session sess_alpha from Mac.", "Resumed assistant text matches")
@@ -3251,6 +3251,7 @@ private func testGlassesTerminalHybridHudGraceWindowAndMenuSwitch() async {
     }
     let finishedView = link.sent.last { $0.string("kind") == "agent_terminal.view" }?.object("terminal")
     expectEqual(finishedView?.string("state"), "ready", "Settled cleanly to ready once Mac agent finished")
+    expectEqual(finishedView?.int("toolCount"), 0, "Turn 2 with zero tools reports toolCount == 0 instead of summing turn 1 history")
 
     // 5. In-place tap-and-hold `terminal-switch-codex` + `terminal-new-session` preserving openingSelectionId!
     link.clear()
@@ -3300,6 +3301,10 @@ private func testGlassesTerminalHybridHudGraceWindowAndMenuSwitch() async {
     }
     let freshCodexView = link.sent.last { $0.string("kind") == "agent_terminal.view" }?.object("terminal")
     expectEqual((freshCodexView?["messages"] as? [[String: String]] ?? []).count, 0, "terminal-new-session cleared Codex session messages in place")
+    expect(
+        freshCodexView?.string("conversationId") != switchedView?.string("conversationId"),
+        "terminal-new-session rotates conversationId (\(freshCodexView?.string("conversationId") ?? "") vs \(switchedView?.string("conversationId") ?? ""))"
+    )
     brain.capabilities.openHome()
 }
 

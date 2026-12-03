@@ -65,6 +65,8 @@ final class GlassesTerminal: BrainFeature {
     private var lastEmittedPayloadJSON: String?
     private var optimisticTurn: OptimisticTurn?
     private var lastInlineError: String?
+    private var sessionTagByLane: [String: String] = [:]
+    private var sessionNonceByLane: [String: Int] = [:]
     private var ownsActivePrompt = false
     private var pollTask: Task<Void, Never>?
 
@@ -574,7 +576,12 @@ final class GlassesTerminal: BrainFeature {
                 guard self.visitRevision == rev,
                       case .liveSession(let curLane, let curReq, let curSel) = self.screen,
                       curLane == laneKey, curReq == requestId, curSel == selectionId else { return }
-                if !ok {
+                if ok {
+                    let keyLower = targetName.lowercased()
+                    let nextNonce = (self.sessionNonceByLane[keyLower] ?? 0) + 1
+                    self.sessionNonceByLane[keyLower] = nextNonce
+                    self.sessionTagByLane[keyLower] = "new-\(nextNonce)"
+                } else {
                     self.lastInlineError = terminal.actionError ?? "Could not start a new session."
                 }
                 self.emitTerminalView(laneKey: targetName, requestId: requestId, selectionId: selectionId, force: true)
@@ -584,7 +591,9 @@ final class GlassesTerminal: BrainFeature {
                 guard self.visitRevision == rev,
                       case .liveSession(let curLane, let curReq, let curSel) = self.screen,
                       curLane == laneKey, curReq == requestId, curSel == selectionId else { return }
-                if !ok {
+                if ok {
+                    self.sessionTagByLane[targetName.lowercased()] = Self.sanitizeSessionTag(sessionKey)
+                } else {
                     self.lastInlineError = terminal.actionError ?? "That session could not be resumed."
                 }
                 self.emitTerminalView(laneKey: targetName, requestId: requestId, selectionId: selectionId, force: true)
@@ -630,8 +639,10 @@ final class GlassesTerminal: BrainFeature {
             }
         }
 
+        let sessionTag = sessionTagByLane[laneName.lowercased()] ?? "session"
         let payload = Self.buildTerminalViewPayload(
             laneName: laneName,
+            sessionTag: sessionTag,
             agent: agent,
             allAgents: agents,
             configured: terminal.configured,
@@ -661,6 +672,7 @@ final class GlassesTerminal: BrainFeature {
 
     private static func buildTerminalViewPayload(
         laneName: String,
+        sessionTag: String = "session",
         agent: MacTerminal.AgentItem?,
         allAgents: [MacTerminal.AgentItem],
         configured: Bool,
@@ -786,7 +798,7 @@ final class GlassesTerminal: BrainFeature {
         }
 
         let activity = String(activityLines.joined(separator: "\n").prefix(1200))
-        let toolCount = countToolSteps(messages: retainedMessages, statusDetail: agent?.statusDetail ?? "")
+        let toolCount = countToolSteps(messages: retainedMessages, statusDetail: agent?.statusDetail ?? "", isBusy: isBusy)
 
         var terminalDict: [String: Any] = [
             "openingRequestId": String(requestId.prefix(128)),
@@ -798,7 +810,7 @@ final class GlassesTerminal: BrainFeature {
             "activity": activity,
             "terminalReason": String(reason.prefix(64)),
             "approvals": approvalCount,
-            "conversationId": String("\(laneName)-session".prefix(128)),
+            "conversationId": String("\(laneName)-\(sessionTag)".prefix(128)),
             "messages": mappedMessages,
             "historyTruncated": false,
             "inputRequired": false,
@@ -1075,7 +1087,12 @@ final class GlassesTerminal: BrainFeature {
                     guard self.visitRevision == rev,
                           case .liveSession(let activeLane, let activeReq, let activeSel) = self.screen,
                           activeLane == laneKey, activeReq == curReq, activeSel == curSel else { return }
-                    if !ok {
+                    if ok {
+                        let keyLower = targetName.lowercased()
+                        let nextNonce = (self.sessionNonceByLane[keyLower] ?? 0) + 1
+                        self.sessionNonceByLane[keyLower] = nextNonce
+                        self.sessionTagByLane[keyLower] = "new-\(nextNonce)"
+                    } else {
                         self.lastInlineError = terminal.actionError ?? "Could not start a new session."
                     }
                     self.emitTerminalView(laneKey: targetName, requestId: curReq, selectionId: curSel, force: true)
@@ -1357,11 +1374,25 @@ final class GlassesTerminal: BrainFeature {
         ]
     }
 
-    private static func countToolSteps(messages: [MacTerminal.RecentMessage], statusDetail: String) -> Int {
+    private static func sanitizeSessionTag(_ raw: String) -> String {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-")
+        let filtered = String(raw.unicodeScalars.filter { allowed.contains($0) })
+        let trimmed = String(filtered.prefix(64))
+        return trimmed.isEmpty ? "session" : trimmed
+    }
+
+    private static func countToolSteps(
+        messages: [MacTerminal.RecentMessage],
+        statusDetail: String,
+        isBusy: Bool
+    ) -> Int {
         var count = 0
-        for msg in messages {
+        for msg in messages.reversed() {
             let role = msg.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if role == "tool" || role == "status" {
+            if role == "user" {
+                break
+            }
+            if role == "tool" {
                 count += 1
                 continue
             }
@@ -1372,9 +1403,11 @@ final class GlassesTerminal: BrainFeature {
                 }
             }
         }
-        let trimmedDetail = statusDetail.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedDetail.hasPrefix("⏺") || trimmedDetail.hasPrefix("[tool]") {
-            count = max(count, 1)
+        if isBusy {
+            let trimmedDetail = statusDetail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedDetail.hasPrefix("⏺") || trimmedDetail.hasPrefix("[tool]") {
+                count = max(count, 1)
+            }
         }
         return count
     }

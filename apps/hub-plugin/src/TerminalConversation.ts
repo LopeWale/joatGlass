@@ -191,9 +191,10 @@ export class TerminalConversationViewport {
     measured: Map<string, MessageRows>,
     layoutKey: string,
   ): { lines: string[]; newer: number; older: number } {
+    const effectiveFollow = rows.length === 0 ? true : wasFollowing;
     const maximum = Math.max(0, rows.length - visible);
-    let top = wasFollowing ? maximum : Math.min(previousState?.top ?? 0, maximum);
-    if (!wasFollowing && anchor) {
+    let top = effectiveFollow ? maximum : Math.min(previousState?.top ?? 0, maximum);
+    if (!effectiveFollow && anchor) {
       const located = rows.findIndex((row) => row.id === anchor.id && row.line === anchor.line);
       // If retained history evicts the reading anchor, expose the explicit
       // history notice rather than silently jumping to a newer answer.
@@ -204,12 +205,12 @@ export class TerminalConversationViewport {
       rows,
       top,
       visible,
-      follow: wasFollowing,
+      follow: effectiveFollow,
       measured,
       layoutKey,
       ...(measuredAnchor
         ? { anchor: { id: measuredAnchor.id, line: measuredAnchor.line } }
-        : anchor
+        : rows.length > 0 && anchor
           ? { anchor: { ...anchor } }
           : {}),
     };
