@@ -48,6 +48,7 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
 
     func start(reason: String) {
         macTerminal.autoSyncLocalConnectors = true
+        macTerminal.connectorsStore = ConnectorsStore.shared
         ConnectorsStore.shared.macTerminal = macTerminal
         guard brain == nil else {
             // Already running: ensure background audio, STT, and loopback listener are healthy.

@@ -941,6 +941,212 @@ private func testConnectorsUIAndRuntimeHooks() throws {
     )
 }
 
+// MARK: - 6. Review Fix-Pass Regression Tests (OAuth 401 Retry, Session Invalidation, Reconcile, Form Slug, Union Schemas)
+
+@MainActor
+private func testReviewFixPassRegressions() async throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("joat_connectors_fixes_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let ephem = URLSessionConfiguration.ephemeral
+    ephem.protocolClasses = [MockConnectorHTTPProtocol.self]
+    let client = MCPClient(session: URLSession(configuration: ephem))
+    let store = ConnectorsStore(directory: dir, mcpClient: client)
+
+    // 6a. `upsert` and `remove` invalidate `MCPClient` cached `Mcp-Session-Id`
+    var mcpCfg = ConnectorPreset.joatlabsPublisher()
+    mcpCfg.id = "fix-session-cache"
+    try store.upsert(mcpCfg, secret: ConnectorSecretPayload(bearerToken: "tok1", customHeaders: nil, oauth: nil))
+    defer { ConnectorsKeychain.delete(connectorId: mcpCfg.id) }
+
+    client.setCachedSessionId("stale-sid-1", for: mcpCfg.id)
+    expectEqual(client.cachedSessionId(for: mcpCfg.id), "stale-sid-1", "Seeded cached session ID")
+    mcpCfg.url = "https://publish.joatlabs.dev/mcp?v=2"
+    try store.upsert(mcpCfg, secret: nil)
+    expectEqual(client.cachedSessionId(for: mcpCfg.id), nil, "upsert clears cached Mcp-Session-Id")
+
+    client.setCachedSessionId("stale-sid-2", for: mcpCfg.id)
+    store.remove(id: mcpCfg.id)
+    expectEqual(client.cachedSessionId(for: mcpCfg.id), nil, "remove clears cached Mcp-Session-Id")
+
+    // 6b. 1-shot OAuth 401 refresh retry when `expiresAt == nil` across BOTH `callTool` and `executeREST`
+    let oauthMCP = ConnectorConfig(
+        id: "fix-oauth-401",
+        slug: "oauth_srv",
+        displayTitle: "OAuth MCP",
+        kind: .mcp,
+        enabled: true,
+        url: "https://mcp.example.com/mcp",
+        authMode: .oauthPKCE,
+        approvalPolicy: .confirmWrites,
+        shareWithAgentTerminal: false,
+        discoveredTools: [],
+        restSpec: nil,
+        lastVerifiedAt: nil,
+        lastError: nil
+    )
+    _ = ConnectorsKeychain.save(
+        ConnectorSecretPayload(
+            bearerToken: nil,
+            customHeaders: nil,
+            oauth: OAuthTokenBundle(
+                accessToken: "expired_no_exp_token",
+                refreshToken: "refresh_tok_1",
+                expiresAt: nil,
+                tokenEndpoint: "https://auth.example.com/oauth/token",
+                clientId: "cid-1",
+                clientSecret: nil
+            )
+        ),
+        connectorId: oauthMCP.id
+    )
+    defer { ConnectorsKeychain.delete(connectorId: oauthMCP.id) }
+
+    var refreshCount = 0
+    MockConnectorHTTPProtocol.install { req in
+        if req.url == "https://auth.example.com/oauth/token" {
+            refreshCount += 1
+            let tok = #"{"access_token":"refreshed_live_token","refresh_token":"refresh_tok_2","expires_in":3600}"#
+            return .init(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data(tok.utf8))
+        }
+        let auth = req.headers.first(where: { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame })?.value ?? ""
+        if auth != "Bearer refreshed_live_token" {
+            return .init(statusCode: 401, headers: [:], body: Data("unauthorized".utf8))
+        }
+        if req.url.hasSuffix("/rest-check") {
+            return .init(statusCode: 200, headers: ["Content-Type": "text/plain"], body: Data("rest-refreshed-ok".utf8))
+        }
+        let method = req.jsonBody?["method"] as? String ?? ""
+        let reqId = req.jsonBody?["id"] as? Int ?? 0
+        if method == "initialize" {
+            let b = #"{"jsonrpc":"2.0","id":\#(reqId),"result":{"protocolVersion":"2025-03-26","capabilities":{}}}"#
+            return .init(statusCode: 200, headers: ["Content-Type": "application/json", "Mcp-Session-Id": "oa-s1"], body: Data(b.utf8))
+        }
+        if method == "notifications/initialized" {
+            return .init(statusCode: 202, headers: [:], body: Data())
+        }
+        let b = #"{"jsonrpc":"2.0","id":\#(reqId),"result":{"content":[{"type":"text","text":"mcp-refreshed-ok"}]}}"#
+        return .init(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data(b.utf8))
+    }
+
+    let oauthOut = try await client.callTool(connector: oauthMCP, toolName: "ping", arguments: [:])
+    expectEqual(oauthOut, "mcp-refreshed-ok", "MCPClient.callTool refreshed OAuth token on 401 and succeeded")
+    expectEqual(refreshCount, 1, "Performed exactly 1 OAuth token refresh")
+    expectEqual(ConnectorsKeychain.load(connectorId: oauthMCP.id)?.oauth?.accessToken, "refreshed_live_token", "Saved refreshed access token to Keychain")
+
+    // Expire token again to verify `executeREST` 401 refresh retry too
+    _ = ConnectorsKeychain.save(
+        ConnectorSecretPayload(
+            bearerToken: nil,
+            customHeaders: nil,
+            oauth: OAuthTokenBundle(
+                accessToken: "stale_rest_tok",
+                refreshToken: "refresh_tok_2",
+                expiresAt: nil,
+                tokenEndpoint: "https://auth.example.com/oauth/token",
+                clientId: "cid-1",
+                clientSecret: nil
+            )
+        ),
+        connectorId: oauthMCP.id
+    )
+    var oauthREST = oauthMCP
+    oauthREST.kind = .rest
+    oauthREST.url = "https://mcp.example.com/rest-check"
+    let restRefreshedOut = try await client.executeREST(connector: oauthREST, arguments: [:])
+    expectEqual(restRefreshedOut, "rest-refreshed-ok", "MCPClient.executeREST refreshed OAuth token on 401 and succeeded")
+    expectEqual(refreshCount, 2, "executeREST triggered 1-shot OAuth refresh")
+
+    // 6c. MacTerminal connect reconciliation clears deleted connectors & retries after transient failure
+    let terminal = MacTerminal(
+        config: MacTerminal.Config(url: "https://mac-reconcile.example.com/terminal", token: "t1"),
+        session: URLSession(configuration: ephem)
+    )
+    terminal.autoSyncLocalConnectors = true
+    terminal.connectorsStore = store // store currently has 0 connectors!
+
+    var syncAttempt = 0
+    MockConnectorHTTPProtocol.install { req in
+        if req.url.hasSuffix("/v1/state") {
+            let s = #"{"agents":[],"connectors":[{"slug":"joatlabs","title":"JOATLABS Publisher","url":"https://publish.joatlabs.dev/mcp","enabled":true,"hasAuth":true,"disabledToolsCount":0}]}"#
+            return .init(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data(s.utf8))
+        }
+        if req.url.hasSuffix("/v1/config") {
+            syncAttempt += 1
+            if syncAttempt == 1 {
+                return .init(statusCode: 503, headers: ["Content-Type": "application/json"], body: Data(#"{"error":"busy"}"#.utf8))
+            }
+            return .init(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data(#"{"ok":true,"agents":[],"connectors":[]}"#.utf8))
+        }
+        return .init(statusCode: 404, headers: [:], body: Data())
+    }
+
+    await terminal.fetchState(quiet: true) // Attempt 1 fails with 503 -> must NOT lock out retry!
+    expectEqual(syncAttempt, 1, "First fetchState attempted connectors.sync to clear stale remote connector")
+    await terminal.fetchState(quiet: true) // Attempt 2 succeeds -> clears remote connectors!
+    expectEqual(syncAttempt, 2, "Second fetchState retried connectors.sync after transient 503")
+    expectEqual(terminal.state.connectors.count, 0, "Cleared stale remote connector on Mac")
+
+    // 6d. UI form slug auto-suggestion & custom header clearing
+    var currentSlug = ""
+    currentSlug = ConnectorFormLogic.updatedSlugOnTitleChange("L", currentSlug: currentSlug, slugManuallyEdited: false)
+    currentSlug = ConnectorFormLogic.updatedSlugOnTitleChange("Li", currentSlug: currentSlug, slugManuallyEdited: false)
+    currentSlug = ConnectorFormLogic.updatedSlugOnTitleChange("Linear MCP", currentSlug: currentSlug, slugManuallyEdited: false)
+    expectEqual(currentSlug, "linear_mcp", "Slug updates across multi-char typing when not manually edited")
+    let lockedSlug = ConnectorFormLogic.updatedSlugOnTitleChange("Other Name", currentSlug: "custom_slug", slugManuallyEdited: true)
+    expectEqual(lockedSlug, "custom_slug", "Manually edited slug is preserved when title changes")
+
+    var hdrCfg = ConnectorPreset.joatlabsPublisher()
+    hdrCfg.id = "fix-clear-hdrs"
+    hdrCfg.slug = "hdr_clear"
+    hdrCfg.authMode = .customHeaders
+    try store.upsert(hdrCfg, secret: ConnectorSecretPayload(bearerToken: nil, customHeaders: ["X-Secret": "old"], oauth: nil))
+    defer { ConnectorsKeychain.delete(connectorId: hdrCfg.id) }
+    expectEqual(ConnectorsKeychain.load(connectorId: hdrCfg.id)?.customHeaders?["X-Secret"], "old", "Seeded custom header")
+    let clearOverride = try ConnectorFormLogic.buildSecretOverride(
+        authMode: .customHeaders,
+        rotatedBearerToken: "",
+        customHeaders: [(name: "", value: "")]
+    )
+    try store.upsert(hdrCfg, secret: clearOverride)
+    expectEqual(ConnectorsKeychain.load(connectorId: hdrCfg.id)?.customHeaders, nil, "Clearing custom header rows removes stale header secret from Keychain")
+
+    // 6e. Untyped `anyOf` / `oneOf` enum & object branches unwrap cleanly across Gemini, Claude, and Apple On-Device
+    let unionSchema: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "status": [
+                "anyOf": [
+                    ["enum": ["draft", "published"]],
+                    ["type": "null"],
+                ],
+                "description": "Filter status",
+            ],
+            "filter": [
+                "oneOf": [
+                    ["properties": ["tag": ["type": "string"]]],
+                    ["type": "null"],
+                ],
+            ],
+        ],
+    ]
+    let gemSanitized = PhoneToolBelt.sanitizeGeminiSchema(unionSchema)
+    let gemProps = gemSanitized["properties"] as? [String: Any]
+    let gemStatus = gemProps?["status"] as? [String: Any]
+    let gemFilter = gemProps?["filter"] as? [String: Any]
+    expectEqual(gemStatus?["enum"] as? [String], ["draft", "published"], "Gemini preserves untyped anyOf enum choices")
+    expectEqual(gemFilter?["type"] as? String, "OBJECT", "Gemini unwraps untyped oneOf object properties")
+
+    let claudeSanitized = PhoneToolBelt.sanitizeClaudeSchema(unionSchema)
+    let claudeProps = claudeSanitized["properties"] as? [String: Any]
+    let claudeStatus = claudeProps?["status"] as? [String: Any]
+    expectEqual(claudeStatus?["enum"] as? [String], ["draft", "published"], "Claude preserves untyped anyOf enum choices")
+    expect((try? AppleOnDeviceLink.buildSchema(toolName: "joatlabs__list", raw: unionSchema)) != nil,
+           "AppleOnDeviceLink builds GenerationSchema for untyped union enum & object branches")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -950,6 +1156,7 @@ func runEntry() {
             try await testDynamicPhoneToolBeltConfirmGateAndOnDeviceSelection()
             try await testMacTerminalConnectorsSync()
             try testConnectorsUIAndRuntimeHooks()
+            try await testReviewFixPassRegressions()
             print("PASS: all \(passedAssertions) connector store & Streamable HTTP MCP assertions succeeded.")
         } catch {
             fputs("FAIL: unexpected error \(error)\n", stderr)

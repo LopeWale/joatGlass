@@ -213,7 +213,8 @@ final class MCPClient: @unchecked Sendable {
 
     func executeREST(
         connector: ConnectorConfig,
-        arguments: [String: Any]
+        arguments: [String: Any],
+        allowOAuthRefreshRetry: Bool = true
     ) async throws -> String {
         let _ = try ConnectorsStore.validateEndpointURL(connector.url)
         let spec = connector.restSpec ?? RESTActionSpec(
@@ -275,6 +276,13 @@ final class MCPClient: @unchecked Sendable {
             throw MCPClientError.invalidResponse("Non-HTTP response")
         }
         if http.statusCode == 401 {
+            if allowOAuthRefreshRetry, await tryRefreshOAuthOnce(for: connector) {
+                return try await executeREST(
+                    connector: connector,
+                    arguments: arguments,
+                    allowOAuthRefreshRetry: false
+                )
+            }
             throw MCPClientError.unauthorized(connector.displayTitle)
         }
         let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -370,7 +378,8 @@ final class MCPClient: @unchecked Sendable {
         method: String,
         params: [String: Any],
         secretOverride: ConnectorSecretPayload?,
-        allowSessionRetry: Bool
+        allowSessionRetry: Bool,
+        allowOAuthRefreshRetry: Bool = true
     ) async throws -> ([String: Any], HTTPURLResponse) {
         let reqId = allocateRequestId()
         let payload: [String: Any] = [
@@ -408,11 +417,23 @@ final class MCPClient: @unchecked Sendable {
                 method: method,
                 params: params,
                 secretOverride: secretOverride,
-                allowSessionRetry: false
+                allowSessionRetry: false,
+                allowOAuthRefreshRetry: allowOAuthRefreshRetry
             )
         }
 
         if http.statusCode == 401 {
+            if allowOAuthRefreshRetry, secretOverride == nil, await tryRefreshOAuthOnce(for: connector) {
+                return try await sendJSONRPC(
+                    endpoint: endpoint,
+                    connector: connector,
+                    method: method,
+                    params: params,
+                    secretOverride: nil,
+                    allowSessionRetry: allowSessionRetry,
+                    allowOAuthRefreshRetry: false
+                )
+            }
             throw MCPClientError.unauthorized(connector.displayTitle)
         }
         guard (200..<300).contains(http.statusCode) else {
@@ -536,6 +557,26 @@ final class MCPClient: @unchecked Sendable {
     }
 
     // MARK: - OAuth Token Auto-Refresh Hook
+
+    private func tryRefreshOAuthOnce(for connector: ConnectorConfig) async -> Bool {
+        guard connector.authMode == .oauthPKCE,
+              var secret = ConnectorsKeychain.load(connectorId: connector.id),
+              let oauth = secret.oauth,
+              let refreshToken = oauth.refreshToken, !refreshToken.isEmpty,
+              let tokenEndpoint = oauth.tokenEndpoint, let tokenURL = URL(string: tokenEndpoint),
+              let refreshed = try? await MCPOAuthCoordinator.refreshAccessToken(
+                  tokenURL: tokenURL,
+                  refreshToken: refreshToken,
+                  clientId: oauth.clientId,
+                  clientSecret: oauth.clientSecret,
+                  session: session
+              ) else {
+            return false
+        }
+        secret.oauth = refreshed
+        _ = ConnectorsKeychain.save(secret, connectorId: connector.id)
+        return true
+    }
 
     private func resolvedAuthHeadersWithRefresh(
         for connector: ConnectorConfig,

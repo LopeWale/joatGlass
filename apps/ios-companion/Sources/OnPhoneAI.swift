@@ -865,29 +865,31 @@ final class AppleOnDeviceLink: @unchecked Sendable {
         return joined.isEmpty ? "schema" : joined
     }
 
+    private static func unwrapDynamicUnion(_ raw: [String: Any]) -> [String: Any] {
+        for unionKey in ["anyOf", "oneOf"] {
+            if let branches = raw[unionKey] as? [[String: Any]],
+               let nonNull = branches.first(where: { branch in
+                   guard !branch.isEmpty else { return false }
+                   let t = (branch["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                   return t != "null"
+               }) {
+                var copy = unwrapDynamicUnion(nonNull)
+                if copy["description"] == nil, let desc = raw["description"] {
+                    copy["description"] = desc
+                }
+                return copy
+            }
+        }
+        return raw
+    }
+
     private static func buildDynamicSchema(
         namePrefix: String,
         raw: [String: Any]
     ) -> DynamicGenerationSchema {
-        let desc = (raw["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let unwrapped = unwrapDynamicUnion(raw)
+        let desc = (unwrapped["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let shortDesc = desc.map { String($0.prefix(160)) }
-
-        let unwrapped: [String: Any] = {
-            for unionKey in ["anyOf", "oneOf"] {
-                if let branches = raw[unionKey] as? [[String: Any]],
-                   let nonNull = branches.first(where: {
-                       let t = ($0["type"] as? String)?.lowercased() ?? ""
-                       return !t.isEmpty && t != "null"
-                   }) {
-                    var copy = nonNull
-                    if copy["description"] == nil, let desc = raw["description"] {
-                        copy["description"] = desc
-                    }
-                    return copy
-                }
-            }
-            return raw
-        }()
 
         if let enumVals = unwrapped["enum"] as? [String], !enumVals.isEmpty {
             return DynamicGenerationSchema(
@@ -903,8 +905,12 @@ final class AppleOnDeviceLink: @unchecked Sendable {
         } else if let arr = unwrapped["type"] as? [String],
                   let first = arr.first(where: { $0.lowercased() != "null" }) {
             rawType = first.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else if unwrapped["properties"] != nil {
+            rawType = "object"
+        } else if unwrapped["items"] != nil {
+            rawType = "array"
         } else {
-            rawType = unwrapped["properties"] != nil ? "object" : "string"
+            rawType = "string"
         }
 
         switch rawType {

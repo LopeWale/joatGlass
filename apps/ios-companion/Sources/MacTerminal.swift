@@ -421,6 +421,7 @@ final class MacTerminal: ObservableObject {
     private var viewVisible = false
     private var loginPoller: Task<Void, Never>?
     var autoSyncLocalConnectors = false
+    weak var connectorsStore: ConnectorsStore?
     private var didReconcileConnectorsOnConnect = false
 
     private static func makeDefaultSession() -> URLSession {
@@ -523,15 +524,20 @@ final class MacTerminal: ObservableObject {
             applySnapshot(decoded)
             if !quiet { actionError = nil }
             if autoSyncLocalConnectors && !didReconcileConnectorsOnConnect {
-                let localShared = ConnectorsStore.shared.connectors.filter { $0.canShareWithAgentTerminal && $0.shareWithAgentTerminal }
-                let localSlugs = Set(localShared.map(\.slug))
+                let sourceStore = connectorsStore ?? ConnectorsStore.shared
+                let localAll = sourceStore.connectors
+                let localShared = localAll.filter { $0.canShareWithAgentTerminal && $0.shareWithAgentTerminal }
                 let remoteSlugs = Set(decoded.connectors.map(\.slug))
-                didReconcileConnectorsOnConnect = true
-                if !localShared.isEmpty && localSlugs != remoteSlugs {
-                    _ = await syncConnectors(ConnectorsStore.shared.connectors, quiet: true)
+                if !localShared.isEmpty || !remoteSlugs.isEmpty {
+                    if await syncConnectors(localAll, quiet: true) {
+                        didReconcileConnectorsOnConnect = true
+                    }
+                } else {
+                    didReconcileConnectorsOnConnect = true
                 }
             }
         } catch {
+            didReconcileConnectorsOnConnect = false
             let msg = Self.describe(error)
             Log.add("mac terminal state failed: \(msg)")
             if state.agents.isEmpty {

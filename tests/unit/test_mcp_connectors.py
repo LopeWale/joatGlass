@@ -267,13 +267,35 @@ async def test_claude_terminal_agent_mcp_options_auto_allow_reads_and_gates_writ
     )
 
     opts = agent._options()
-    assert opts.kwargs["mcp_servers"] == {
-        "joatlabs": {
-            "type": "http",
-            "url": "https://publish.joatlabs.dev/mcp",
-            "headers": {"Authorization": f"Bearer {SUPER_SECRET_BEARER}"},
+    assert isinstance(opts.kwargs["mcp_servers"], (str, Path))
+    cfg_file = Path(opts.kwargs["mcp_servers"])
+    assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o600
+    parsed_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert parsed_cfg == {
+        "mcpServers": {
+            "joatlabs": {
+                "type": "http",
+                "url": "https://publish.joatlabs.dev/mcp",
+                "headers": {"Authorization": f"Bearer {SUPER_SECRET_BEARER}"},
+            }
         }
     }
+    # Verify real Claude Agent SDK SubprocessCLITransport._build_command NEVER leaks secret into argv!
+    from claude_agent_sdk import ClaudeAgentOptions as RealClaudeOptions
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+    real_agent = ClaudeCodeTerminalAgent(
+        ClaudeTerminalLaneConfig("claude", str(tmp_path)),
+        cli_path=lambda: "/usr/local/bin/claude",
+        mcp_connectors_provider=lambda: [connector],
+        state_dir=tmp_path / "claude-lane-state",
+    )
+    real_opts = real_agent._options()
+    assert isinstance(real_opts, RealClaudeOptions)
+    transport = SubprocessCLITransport(prompt="hi", options=real_opts)
+    built_argv = transport._build_command()
+    assert SUPER_SECRET_BEARER not in " ".join(built_argv)
+    assert "--mcp-config" in built_argv
     assert "mcp__joatlabs__withdraw_content" in opts.kwargs["disallowed_tools"]
 
     # Read-only MCP tool auto-allows with ZERO glasses approval prompts
@@ -442,6 +464,7 @@ async def test_antigravity_terminal_agent_mcp_server_ask_user_policy_and_reload(
         ),
         policy=SimpleNamespace(
             confirm_run_command=lambda *, handler: "confirm_cmd_policy",
+            allow=lambda server_cfg, mcp_tools=None, **_: [f"allow_policy:{t}" for t in (mcp_tools or ["*"])],
             ask_user=fake_ask_user,
         ),
     )
@@ -465,10 +488,11 @@ async def test_antigravity_terminal_agent_mcp_server_ask_user_policy_and_reload(
         "headers": {"Authorization": f"Bearer {SUPER_SECRET_BEARER}"},
         "disabled_tools": ["withdraw_content"],
     }
-    # Flattened list[Policy] from ask_user sits AHEAD of confirm_run_command!
+    # Flattened allow(auto_allow_tools) + ask_user(server/*) sits AHEAD of confirm_run_command
+    # so unlisted/newly added server tools fail closed (ASK_USER) instead of falling through to allow("*")!
     assert cfg.kwargs["policies"] == [
-        "ask_policy:create_draft",
-        "ask_policy:publish",
+        "allow_policy:list_content",
+        "ask_policy:*",
         "confirm_cmd_policy",
     ]
 
@@ -487,3 +511,136 @@ async def test_antigravity_terminal_agent_mcp_server_ask_user_policy_and_reload(
     assert closed_flag is True
     assert agent._agent is None
     assert agent.conversation_id == "conv-keep-777"
+
+
+@pytest.mark.asyncio
+async def test_codex_terminal_agent_resumes_preserved_thread_after_reload_connectors(tmp_path: Path) -> None:
+    connector = SyncedMcpConnector(
+        slug="joatlabs",
+        title="JOATLABS Publisher",
+        url="https://publish.joatlabs.dev/mcp",
+        enabled=True,
+        approval_policy="confirm_writes",
+        bearer_token=SUPER_SECRET_BEARER,
+        headers={},
+        auto_allow_tools=("list_content",),
+        confirm_tools=("publish",),
+        disabled_tools=(),
+    )
+
+    methods_by_proc: list[list[str]] = []
+
+    class _TurnProc:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.returncode: int | None = None
+            self._q: asyncio.Queue[bytes] = asyncio.Queue()
+            self.methods: list[str] = []
+            self.stdin = self
+            self.stdout = self
+
+        def write(self, data: bytes) -> None:
+            msg = json.loads(data.decode("utf-8"))
+            m = msg.get("method")
+            if isinstance(m, str):
+                self.methods.append(m)
+            if m == "initialize":
+                self._q.put_nowait((json.dumps({"id": msg["id"], "result": {}}) + "\n").encode())
+            elif m == "thread/start":
+                self._q.put_nowait(
+                    (json.dumps({"id": msg["id"], "result": {"thread": {"id": "thr-reload-1"}}}) + "\n").encode()
+                )
+            elif m == "thread/resume":
+                self._q.put_nowait((json.dumps({"id": msg["id"], "result": {"thread": {"id": "thr-reload-1"}}}) + "\n").encode())
+            elif m == "turn/start":
+                # Proc 1 only knows thr-reload-1 if thread/resume ran first!
+                if self.idx > 0 and "thread/resume" not in self.methods:
+                    self._q.put_nowait(
+                        (json.dumps({"id": msg["id"], "error": {"message": "unknown threadId without thread/resume"}}) + "\n").encode()
+                    )
+                    return
+                self._q.put_nowait((json.dumps({"id": msg["id"], "result": {"turn": {"id": f"turn-{self.idx}"}}}) + "\n").encode())
+                self._q.put_nowait(
+                    (json.dumps({"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": f"ok-{self.idx}"}}}) + "\n").encode()
+                )
+                self._q.put_nowait(
+                    (json.dumps({"method": "turn/completed", "params": {"turn": {"id": f"turn-{self.idx}", "status": "completed"}}}) + "\n").encode()
+                )
+
+        async def drain(self) -> None:
+            pass
+
+        async def readline(self) -> bytes:
+            return await self._q.get()
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self._q.put_nowait(b"")
+
+        async def wait(self) -> int:
+            return 0
+
+    async def spawn_turn_proc(*_a: Any, **_kw: Any) -> _TurnProc:
+        proc = _TurnProc(len(methods_by_proc))
+        methods_by_proc.append(proc.methods)
+        return proc
+
+    agent = CodexTerminalAgent(
+        CodexTerminalLaneConfig("codex", str(tmp_path)),
+        binary=lambda: "/usr/local/bin/codex",
+        spawn=spawn_turn_proc,
+        mcp_connectors_provider=lambda: [connector],
+    )
+    out1 = [chunk async for chunk in agent.stream("first prompt")]
+    assert "".join(out1).strip() == "ok-0"
+    assert agent.thread_id == "thr-reload-1"
+
+    await agent.reload_connectors()
+    out2 = [chunk async for chunk in agent.stream("second prompt after connector reload")]
+    assert "".join(out2).strip() == "ok-1"
+    assert "thread/resume" in methods_by_proc[1]
+    assert methods_by_proc[1].index("thread/resume") < methods_by_proc[1].index("turn/start")
+
+
+@pytest.mark.asyncio
+async def test_terminal_endpoint_accepts_large_16_connector_sync_payload_over_32kb(tmp_path: Path) -> None:
+    class _StubAgent:
+        provider = "claude"
+        cwd = str(tmp_path)
+        model = "sonnet"
+        policy = SimpleNamespace(roster=True, allows_approvals=True)
+
+    endpoint = TerminalEndpoint(
+        roster=AgentTerminalRoster([("claude", _StubAgent())]),
+        models=ModelRegistry(default_slots()),
+        registry=AccountRegistry(tmp_path / "accounts.json"),
+        signin=_FakeSignIn(AccountRegistry(tmp_path / "accounts.json")),  # type: ignore[arg-type]
+        token=TOKEN,
+        port=0,
+        config_dir=tmp_path,
+        connectors=McpConnectorStore(tmp_path / "mcp-connectors.json"),
+    )
+    await endpoint.start()
+    try:
+        big_connectors = [
+            {
+                "slug": f"mcp_srv_{i}",
+                "title": f"Enterprise MCP Connector {i}",
+                "url": f"https://mcp-{i}.example.com/mcp",
+                "enabled": True,
+                "approvalPolicy": "confirm_writes",
+                "bearerToken": f"bearer_secret_value_{i}_" + ("x" * 120),
+                "headers": {"X-Workspace-Id": f"ws-{i}-" + ("y" * 80)},
+                "autoAllowTools": [f"list_resource_items_detailed_{j}" for j in range(25)],
+                "confirmTools": [f"mutate_production_entity_record_{j}" for j in range(25)],
+                "disabledTools": [f"drop_destructive_resource_{j}" for j in range(10)],
+            }
+            for i in range(16)
+        ]
+        payload = {"action": "connectors.sync", "connectors": big_connectors}
+        assert len(json.dumps(payload).encode("utf-8")) > 32 * 1024
+        status, resp = await _http_call(endpoint, "POST", "/v1/config", payload)
+        assert status == 200
+        assert len(resp["connectors"]) == 16
+    finally:
+        await endpoint.stop()

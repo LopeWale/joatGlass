@@ -402,6 +402,7 @@ class AntigravityTerminalAgent:
         policies: list[Any] = []
         mcp_servers: list[Any] = []
         mcp_server_cls = getattr(sdk.ag.types, "McpStreamableHttpServer", None)
+        allow_fn = getattr(sdk.policy, "allow", None)
         ask_user_fn = getattr(sdk.policy, "ask_user", None)
         if mcp_server_cls is not None:
             for c in self._mcp_connectors_provider():
@@ -421,16 +422,24 @@ class AntigravityTerminalAgent:
                 srv_obj = mcp_server_cls(**server_kwargs)
                 mcp_servers.append(srv_obj)
                 policy_mode = getattr(c, "approval_policy", "confirm_writes")
-                if ask_user_fn is not None and policy_mode != "auto_allow":
-                    confirm_list = list(getattr(c, "confirm_tools", ()) or ())
-                    target_tools: list[str] | None = (
-                        None if (policy_mode == "always_confirm" or not confirm_list) else confirm_list
-                    )
-                    built = ask_user_fn(srv_obj, mcp_tools=target_tools, handler=self._ask)
-                    if isinstance(built, list):
-                        policies.extend(built)
-                    else:
-                        policies.append(built)
+                if policy_mode != "auto_allow":
+                    if policy_mode == "confirm_writes" and allow_fn is not None:
+                        auto_list = list(getattr(c, "auto_allow_tools", ()) or ())
+                        if auto_list:
+                            allowed = allow_fn(srv_obj, mcp_tools=auto_list)
+                            if isinstance(allowed, list):
+                                policies.extend(allowed)
+                            else:
+                                policies.append(allowed)
+                    if ask_user_fn is not None:
+                        # Server-wide wildcard (`mcp_tools=None` -> `server/*`) ensures both
+                        # known write tools and any newly added/unlisted MCP tools fail closed
+                        # to Even G2 `APPROVE TOOL` ahead of `confirm_run_command`'s global `allow("*")`.
+                        built = ask_user_fn(srv_obj, mcp_tools=None, handler=self._ask)
+                        if isinstance(built, list):
+                            policies.extend(built)
+                        else:
+                            policies.append(built)
 
         policies.append(sdk.policy.confirm_run_command(handler=self._ask))
         options: dict[str, Any] = {

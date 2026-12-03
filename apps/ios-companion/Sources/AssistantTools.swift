@@ -169,14 +169,20 @@ final class PhoneToolBelt {
         "OBJECT", "STRING", "INTEGER", "NUMBER", "BOOLEAN", "ARRAY",
     ]
 
+    private static func isNullSchemaBranch(_ branch: [String: Any]) -> Bool {
+        if branch.isEmpty { return true }
+        if let t = (branch["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           t == "null" {
+            return true
+        }
+        return false
+    }
+
     private static func unwrapUnionSchema(_ raw: [String: Any]) -> [String: Any] {
         for unionKey in ["anyOf", "oneOf"] {
             if let branches = raw[unionKey] as? [[String: Any]], !branches.isEmpty {
-                if let nonNull = branches.first(where: {
-                    let t = ($0["type"] as? String)?.lowercased() ?? ""
-                    return !t.isEmpty && t != "null"
-                }) {
-                    var merged = nonNull
+                if let nonNull = branches.first(where: { !isNullSchemaBranch($0) }) {
+                    var merged = unwrapUnionSchema(nonNull)
                     if merged["description"] == nil, let desc = raw["description"] {
                         merged["description"] = desc
                     }
@@ -200,8 +206,12 @@ final class PhoneToolBelt {
         } else if let arr = raw["type"] as? [String],
                   let first = arr.first(where: { $0.lowercased() != "null" }) {
             rawType = first.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        } else if raw["properties"] != nil {
+            rawType = "OBJECT"
+        } else if raw["items"] != nil {
+            rawType = "ARRAY"
         } else {
-            rawType = raw["properties"] != nil ? "OBJECT" : "STRING"
+            rawType = "STRING"
         }
         let resolvedType = geminiAllowedTypes.contains(rawType) ? rawType : "STRING"
         out["type"] = resolvedType
@@ -252,8 +262,12 @@ final class PhoneToolBelt {
         } else if let arr = raw["type"] as? [String],
                   let first = arr.first(where: { $0.lowercased() != "null" }) {
             rawType = first.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else if raw["properties"] != nil {
+            rawType = "object"
+        } else if raw["items"] != nil {
+            rawType = "array"
         } else {
-            rawType = raw["properties"] != nil ? "object" : "string"
+            rawType = "string"
         }
         out["type"] = rawType
 

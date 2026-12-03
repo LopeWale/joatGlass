@@ -165,6 +165,7 @@ class ClaudeCodeTerminalAgent:
         on_approval: Callable[[str, str, str], None] | None = None,
         sdk: Any = None,
         mcp_connectors_provider: Callable[[], Sequence[Any]] = tuple,
+        state_dir: Path | None = None,
     ) -> None:
         self.config = config
         self.display_name = config.name
@@ -173,6 +174,7 @@ class ClaudeCodeTerminalAgent:
         self._on_approval = on_approval
         self._sdk = sdk
         self._mcp_connectors_provider = mcp_connectors_provider
+        self._state_dir = state_dir or (CONFIG_PATH.parent / "claude-mcp-state")
         self._session_id: str | None = None
         self._generation: int | None = None
         self._client: Any = None
@@ -291,10 +293,36 @@ class ClaudeCodeTerminalAgent:
                 mcp_servers[c.slug] = server_cfg
                 for disabled in getattr(c, "disabled_tools", ()):
                     disallowed.append(f"mcp__{c.slug}__{disabled}")
-            kwargs["mcp_servers"] = mcp_servers
+            kwargs["mcp_servers"] = str(self._write_mcp_config_file(mcp_servers))
             if disallowed:
                 kwargs["disallowed_tools"] = disallowed
         return sdk.ClaudeAgentOptions(**kwargs)
+
+    def _write_mcp_config_file(self, mcp_servers: Mapping[str, Any]) -> Path:
+        self._state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self._state_dir, 0o700)
+        except OSError:
+            pass
+        safe_lane = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in self.config.name) or "claude"
+        final_path = self._state_dir / f"mcp-{safe_lane}.json"
+        tmp_path = self._state_dir / f".mcp-{safe_lane}.{secrets.token_hex(4)}.tmp"
+        encoded = (json.dumps({"mcpServers": dict(mcp_servers)}, indent=2) + "\n").encode("utf-8")
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, final_path)
+            os.chmod(final_path, 0o600)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return final_path
 
     async def _turn(self, prompt: str) -> AsyncIterator[str]:
         if self._client is not None:

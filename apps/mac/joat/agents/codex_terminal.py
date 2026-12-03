@@ -134,6 +134,7 @@ class CodexTerminalAgent:
         self._events: asyncio.Queue[dict[str, Any]] | None = None
         self._approvals: dict[str, tuple[Any, asyncio.Future[str], str]] = {}
         self._thread_id: str | None = None
+        self._thread_loaded_in_proc = False
         self._turn_id: str | None = None
         self._cwd = config.cwd
         self._model: str | None = config.model
@@ -170,6 +171,7 @@ class CodexTerminalAgent:
         self.config = CodexTerminalLaneConfig(self.config.name, str(resolved), self.config.sandbox, self._model)
         self._cwd = str(resolved)
         self._thread_id = None
+        self._thread_loaded_in_proc = False
         self._generation = (self._generation or 0) + 1
 
     async def set_model(self, model: str | None) -> None:
@@ -181,6 +183,7 @@ class CodexTerminalAgent:
         self._model = cleaned
         self.config = CodexTerminalLaneConfig(self.config.name, self.config.cwd, self.config.sandbox, cleaned)
         self._thread_id = None
+        self._thread_loaded_in_proc = False
         self._generation = (self._generation or 0) + 1
 
     # ── process and JSON-RPC ─────────────────────────────────────────────
@@ -229,6 +232,7 @@ class CodexTerminalAgent:
             limit=LINE_LIMIT,
         )
         self._waiting = {}
+        self._thread_loaded_in_proc = False
         self._reader = asyncio.create_task(self._read_loop(self._proc))
         await self._request("initialize", {"clientInfo": {"name": "joat", "title": "JOAT", "version": "1.0"}})
         await self._send({"method": "initialized", "params": {}})
@@ -273,12 +277,13 @@ class CodexTerminalAgent:
                 elif "method" in message and self._events is not None:
                     self._events.put_nowait(message)
         finally:
-            for future in self._waiting.values():
-                if not future.done():
-                    future.set_exception(RuntimeError("Codex stopped"))
-            if self._events is not None:
-                self._events.put_nowait({"method": "joat/serverExited", "params": {}})
-            self._deny_pending()
+            if self._proc is proc:
+                for future in self._waiting.values():
+                    if not future.done():
+                        future.set_exception(RuntimeError("Codex stopped"))
+                if self._events is not None:
+                    self._events.put_nowait({"method": "joat/serverExited", "params": {}})
+                self._deny_pending()
 
     def _server_request(self, message: dict[str, Any]) -> None:
         method = str(message.get("method"))
@@ -364,6 +369,10 @@ class CodexTerminalAgent:
                     start_params["model"] = self._model
                 result = await self._request("thread/start", start_params)
                 self._thread_id = str(result["thread"]["id"])
+                self._thread_loaded_in_proc = True
+            elif not self._thread_loaded_in_proc:
+                await self._request("thread/resume", {"threadId": self._thread_id, "excludeTurns": True})
+                self._thread_loaded_in_proc = True
             started = await self._request("turn/start", {
                 "threadId": self._thread_id, "input": [{"type": "text", "text": prompt}],
             })
@@ -452,6 +461,7 @@ class CodexTerminalAgent:
             raise RuntimeError("Only a thread JOAT just listed can be resumed")
         await self._request("thread/resume", {"threadId": session_key, "excludeTurns": True})
         self._thread_id = session_key
+        self._thread_loaded_in_proc = True
         self._cwd = self._listed[session_key]
         self._generation = (self._generation or 0) + 1
 
@@ -459,6 +469,7 @@ class CodexTerminalAgent:
         if self._lock.locked():
             raise RuntimeError("Finish or cancel the running turn first")
         self._thread_id = None
+        self._thread_loaded_in_proc = False
         self._cwd = self.config.cwd
         self._generation = (self._generation or 0) + 1
 
@@ -471,6 +482,7 @@ class CodexTerminalAgent:
 
     async def close(self) -> None:
         self._deny_pending()
+        self._thread_loaded_in_proc = False
         proc, self._proc = self._proc, None
         if proc is not None and proc.returncode is None:
             proc.terminate()
@@ -478,8 +490,13 @@ class CodexTerminalAgent:
                 await asyncio.wait_for(proc.wait(), 5)
             except Exception:
                 proc.kill()
-        if self._reader is not None:
-            self._reader.cancel()
+        reader, self._reader = self._reader, None
+        if reader is not None:
+            reader.cancel()
+            try:
+                await reader
+            except (asyncio.CancelledError, Exception):
+                pass
 
 
 def build_codex_lanes(

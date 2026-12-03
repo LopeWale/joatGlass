@@ -203,13 +203,15 @@ final class ConnectorsStore: ObservableObject {
     @Published private(set) var recentRuns: [ConnectorRunRecord] = []
 
     weak var macTerminal: MacTerminal?
+    let mcpClient: MCPClient
     var onSyncRequested: (([ConnectorConfig]) -> Void)?
 
     private let directory: URL
     private var connectorsFile: URL { directory.appendingPathComponent("connectors.json") }
     private var runsFile: URL { directory.appendingPathComponent("connector-runs.json") }
 
-    init(directory: URL? = nil) {
+    init(directory: URL? = nil, mcpClient: MCPClient = .shared) {
+        self.mcpClient = mcpClient
         if let directory {
             self.directory = directory
         } else {
@@ -301,6 +303,7 @@ final class ConnectorsStore: ObservableObject {
         if let secret {
             _ = ConnectorsKeychain.save(secret, connectorId: cleaned.id)
         }
+        mcpClient.setCachedSessionId(nil, for: cleaned.id)
 
         if let idx = connectors.firstIndex(where: { $0.id == cleaned.id }) {
             connectors[idx] = cleaned
@@ -314,6 +317,7 @@ final class ConnectorsStore: ObservableObject {
     func setEnabled(id: String, enabled: Bool) {
         guard let idx = connectors.firstIndex(where: { $0.id == id }) else { return }
         connectors[idx].enabled = enabled
+        mcpClient.setCachedSessionId(nil, for: id)
         saveConnectorsToDisk()
         triggerMacSyncIfNeeded()
     }
@@ -321,6 +325,7 @@ final class ConnectorsStore: ObservableObject {
     func remove(id: String) {
         connectors.removeAll { $0.id == id }
         ConnectorsKeychain.delete(connectorId: id)
+        mcpClient.setCachedSessionId(nil, for: id)
         saveConnectorsToDisk()
         triggerMacSyncIfNeeded()
     }

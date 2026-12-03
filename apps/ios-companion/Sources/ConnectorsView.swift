@@ -1,5 +1,52 @@
 import SwiftUI
 
+enum ConnectorFormLogic {
+    static func suggestSlug(from title: String) -> String {
+        let lower = title.lowercased()
+        let filtered = lower.map { ch -> Character in
+            if ch.isASCII && (ch.isLetter || ch.isNumber) { return ch }
+            return "_"
+        }
+        let collapsed = String(filtered)
+            .split(separator: "_")
+            .joined(separator: "_")
+        return String(collapsed.prefix(24))
+    }
+
+    static func updatedSlugOnTitleChange(
+        _ newTitle: String,
+        currentSlug: String,
+        slugManuallyEdited: Bool
+    ) -> String {
+        guard !slugManuallyEdited else { return currentSlug }
+        return suggestSlug(from: newTitle)
+    }
+
+    static func buildSecretOverride(
+        authMode: ConnectorAuthMode,
+        rotatedBearerToken: String,
+        customHeaders: [(name: String, value: String)]
+    ) throws -> ConnectorSecretPayload? {
+        switch authMode {
+        case .bearer:
+            let trimmed = rotatedBearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return ConnectorSecretPayload(bearerToken: trimmed, customHeaders: nil, oauth: nil)
+        case .customHeaders:
+            var map: [String: String] = [:]
+            for row in customHeaders where !row.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let valid = try ConnectorsKeychain.validateHeaderName(row.name)
+                map[valid] = row.value
+            }
+            // Return an explicit empty customHeaders map when cleared so `ConnectorsKeychain.save`
+            // wipes stale custom header secrets instead of leaving old values behind.
+            return ConnectorSecretPayload(bearerToken: nil, customHeaders: map, oauth: nil)
+        case .oauthPKCE, .none:
+            return nil
+        }
+    }
+}
+
 // MARK: - Home Overview Card
 
 struct HomeConnectorsCard: View {
@@ -485,6 +532,7 @@ private struct AddMCPConnectorSheet: View {
 
     @State private var displayTitle = ""
     @State private var slug = ""
+    @State private var slugManuallyEdited = false
     @State private var url = "https://"
     @State private var authMode: ConnectorAuthMode = .bearer
     @State private var bearerToken = ""
@@ -501,11 +549,22 @@ private struct AddMCPConnectorSheet: View {
                 Section("Server Identity") {
                     TextField("Display name (e.g. Linear, GitHub)", text: $displayTitle)
                         .onChange(of: displayTitle) { _, newValue in
-                            if slug.isEmpty {
-                                slug = Self.suggestSlug(from: newValue)
-                            }
+                            slug = ConnectorFormLogic.updatedSlugOnTitleChange(
+                                newValue,
+                                currentSlug: slug,
+                                slugManuallyEdited: slugManuallyEdited
+                            )
                         }
-                    TextField("Slug (e.g. linear)", text: $slug)
+                    TextField(
+                        "Slug (e.g. linear)",
+                        text: Binding(
+                            get: { slug },
+                            set: { edited in
+                                slug = edited
+                                slugManuallyEdited = !edited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            }
+                        )
+                    )
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.system(.body, design: .monospaced))
@@ -691,6 +750,7 @@ private struct AddRESTConnectorSheet: View {
 
     @State private var displayTitle = ""
     @State private var slug = ""
+    @State private var slugManuallyEdited = false
     @State private var url = "https://"
     @State private var httpMethod = "GET"
     @State private var bodyEncoding = "json"
@@ -709,7 +769,23 @@ private struct AddRESTConnectorSheet: View {
             Form {
                 Section("Endpoint") {
                     TextField("Display name (e.g. Deploy Webhook)", text: $displayTitle)
-                    TextField("Slug (e.g. deploy_hook)", text: $slug)
+                        .onChange(of: displayTitle) { _, newValue in
+                            slug = ConnectorFormLogic.updatedSlugOnTitleChange(
+                                newValue,
+                                currentSlug: slug,
+                                slugManuallyEdited: slugManuallyEdited
+                            )
+                        }
+                    TextField(
+                        "Slug (e.g. deploy_hook)",
+                        text: Binding(
+                            get: { slug },
+                            set: { edited in
+                                slug = edited
+                                slugManuallyEdited = !edited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            }
+                        )
+                    )
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.system(.body, design: .monospaced))
@@ -1110,21 +1186,11 @@ private struct ConnectorDetailSheet: View {
     }
 
     private func buildPendingSecretOverride() throws -> ConnectorSecretPayload? {
-        switch draft.authMode {
-        case .bearer:
-            let trimmed = rotatedBearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            return ConnectorSecretPayload(bearerToken: trimmed, customHeaders: nil, oauth: nil)
-        case .customHeaders:
-            var map: [String: String] = [:]
-            for row in customHeaders where !row.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let valid = try ConnectorsKeychain.validateHeaderName(row.name)
-                map[valid] = row.value
-            }
-            return map.isEmpty ? nil : ConnectorSecretPayload(bearerToken: nil, customHeaders: map, oauth: nil)
-        case .oauthPKCE, .none:
-            return nil
-        }
+        try ConnectorFormLogic.buildSecretOverride(
+            authMode: draft.authMode,
+            rotatedBearerToken: rotatedBearerToken,
+            customHeaders: customHeaders.map { (name: $0.name, value: $0.value) }
+        )
     }
 
     private func refreshTools() {
@@ -1139,9 +1205,7 @@ private struct ConnectorDetailSheet: View {
                 draft.discoveredTools = discovered
                 draft.lastVerifiedAt = Date()
                 draft.lastError = nil
-                try store.upsert(draft, secret: overrideSecret)
-                rotatedBearerToken = ""
-                statusMessage = "Verified \(discovered.count) tools."
+                statusMessage = "Verified \(discovered.count) tools. Tap Save to apply."
                 refreshing = false
             } catch {
                 draft.lastError = error.localizedDescription
