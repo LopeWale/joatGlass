@@ -349,7 +349,10 @@ describe('the page of an open QuickNote — Even\'s "New note" (FEAT-002)', () =
     // Then Conversate's AI cues and Prep notes (2026-10-30).
     expect(items[1]).toMatchObject({ itemID: QUICKNOTES_CUES_MENU_ID, itemName: 'AI cues' });
     expect(items[2]).toMatchObject({ itemID: QUICKNOTES_PREP_MENU_ID, itemName: 'Prep notes' });
-    expect(items.map((item: { itemName?: string }) => item.itemName)).toContain('Search');
+    const menuNames = items.map((item: { itemName?: string }) => item.itemName);
+    expect(menuNames).toContain('Agent Terminal');
+    expect(menuNames).not.toContain('Search');
+    expect(menuNames).not.toContain('Activity');
 
     // Saved QuickNote readers carry Add to note & Create reminders, never Undo last input.
     expect(await r.hud.showList(['A short note'], {

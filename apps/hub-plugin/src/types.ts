@@ -733,18 +733,16 @@ export type Unsubscribe = () => void;
  * would spend an extra page, request, and round trip unnecessarily.
  */
 export const CAPABILITIES = [
-  // Reminders replaced Planning and its calendar; a Mac brain answers it
-  // with its Planning pages (capabilities.py). Brainstorm is omitted from
-  // the top-level menu in favour of the conversational JOAT assistant.
-  'Messages', 'Mail', 'Reminders', 'Navigation',
-  // QuickNotes lives on the overview's rail; Search opens from the menu.
-  'Search', 'Agent Terminal', 'Activity', 'Settings',
+  // Reminders replaced Planning and its calendar; Brainstorm, Search, and
+  // Activity are retired from the glasses menu in favour of the conversational
+  // JOAT assistant, Home overview, and Agent Terminal HUD.
+  'Messages', 'Mail', 'Reminders', 'Navigation', 'Agent Terminal', 'Settings',
 ] as const;
 
 export type CapabilityName = (typeof CAPABILITIES)[number];
 
 /** Pages a phone brain hands to a Mac (`brain.handoff`). */
-export const HANDOFF_CAPABILITIES = ['Messages', 'Agent Terminal', 'Activity'] as const;
+export const HANDOFF_CAPABILITIES = ['Messages', 'Agent Terminal'] as const;
 export type HandoffCapability = (typeof HANDOFF_CAPABILITIES)[number];
 
 /** Firmware menu ids for the rows above; item 0 is reserved by the protocol,

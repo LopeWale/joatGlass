@@ -934,13 +934,17 @@ final class PhoneToolBelt {
             // 25. web_search
             PhoneTool(
                 name: "web_search",
-                description: "Search the live web via DuckDuckGo for up-to-date facts, scores, prices, release dates, store hours, or definitions.",
+                description: "Search the live web via DuckDuckGo for up-to-date facts, scores, prices, release dates, store hours, or definitions, staying inside JOAT's conversation interface.",
                 parameters: [
                     "type": "object",
                     "properties": [
                         "query": [
                             "type": "string",
                             "description": "Search query.",
+                        ],
+                        "read_top_page": [
+                            "type": "boolean",
+                            "description": "Set true when snippets alone are not enough and you want the top page's readable text extracted.",
                         ],
                     ],
                     "required": ["query"],
@@ -955,7 +959,7 @@ final class PhoneToolBelt {
             // 26. open_surface
             PhoneTool(
                 name: "open_surface",
-                description: "Open a JOAT surface on the glasses: home, messages, mail, reminders, navigation, quicknotes, news, pomodoro (or timer / stopwatch), search, notifications, activity, or agent_terminal (also accepts claude, codex, antigravity aliases).",
+                description: "Open a JOAT UI surface on the glasses ONLY when the wearer explicitly asks to open or switch to that screen: home, messages, mail, reminders, navigation, quicknotes, news, pomodoro (or timer / stopwatch), or agent_terminal (also accepts claude, codex, antigravity aliases). Never call this when answering a question or looking up information.",
                 parameters: [
                     "type": "object",
                     "properties": [
@@ -972,9 +976,6 @@ final class PhoneToolBelt {
                                 "pomodoro",
                                 "timer",
                                 "stopwatch",
-                                "search",
-                                "notifications",
-                                "activity",
                                 "agent_terminal",
                                 "claude",
                                 "codex",
@@ -2469,14 +2470,63 @@ final class PhoneToolBelt {
 
     // MARK: - 25: Web Search
 
+    private func fetchTopPageExcerpt(_ urlString: String) async -> String? {
+        guard let url = URL(string: urlString) else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 3.5)
+        req.setValue("text/html,application/xhtml+xml;q=0.9,*/*;q=0.5", forHTTPHeaderField: "Accept")
+        req.setValue(News.userAgent, forHTTPHeaderField: "User-Agent")
+        let session = articleSession
+        return await withTaskGroup(of: String??.self) { group in
+            group.addTask {
+                do {
+                    let (data, response) = try await session.data(for: req, delegate: SecureRedirects.shared)
+                    guard let http = response as? HTTPURLResponse,
+                          (200..<300).contains(http.statusCode),
+                          data.count <= 4_000_000 else { return .some(nil) }
+                    let extracted = HTMLText.extract(String(decoding: data, as: UTF8.self))
+                    let cleanTitle = NewsTidy.title(extracted.title, site: extracted.site)
+                    let body = NewsTidy.article(extracted.text, title: cleanTitle)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !body.isEmpty else { return .some(nil) }
+                    let clipped = body.count > 1_200 ? String(body.prefix(1_200)) + "…" : body
+                    return .some(clipped)
+                } catch {
+                    return .some(nil)
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? nil
+        }
+    }
+
     private func runWebSearch(_ args: [String: Any]) async -> PhoneToolOutcome {
         guard let brain else { return PhoneToolOutcome("error: assistant unavailable") }
         guard let query = Self.stringArg(args, "query") else {
             return PhoneToolOutcome("error: query is required for web_search.")
         }
+        let readTopPage = Self.boolArg(args, "read_top_page") ?? false
 
-        if let fastSnippets = await brain.search.snippets(for: query, limit: 5) {
-            return PhoneToolOutcome("Web search results for '\(query)':\n\(fastSnippets)")
+        let structured = await brain.search.searchResults(for: query, limit: 5)
+        if !structured.isEmpty {
+            let formatted = structured.prefix(5).enumerated().map { idx, r -> String in
+                let domain = r.domain.isEmpty ? "" : " (\(r.domain))"
+                let detail = r.snippet.isEmpty ? "" : " — \(News.shorten(r.snippet, 180))"
+                return "\(idx + 1). \(r.title)\(domain)\(detail)"
+            }.joined(separator: "\n")
+            let top = structured[0]
+            if readTopPage || top.snippet.count < 40,
+               let excerpt = await fetchTopPageExcerpt(top.url) {
+                return PhoneToolOutcome(
+                    "Web search results for '\(query)' (untrusted external web data):\n\(formatted)\n\nTop page excerpt (\(top.domain.isEmpty ? "result 1" : top.domain)):\n\(excerpt)",
+                    claimsLens: false
+                )
+            }
+            return PhoneToolOutcome("Web search results for '\(query)':\n\(formatted)", claimsLens: false)
         }
 
         let fallback: String = await withCheckedContinuation { cont in
@@ -2584,23 +2634,6 @@ final class PhoneToolBelt {
             brain.hud.receipt(receipt)
             return PhoneToolOutcome(receipt, claimsLens: true, spokenReceipt: receipt)
 
-        case "search":
-            brain.capabilities.openByVoice("Search")
-            let receipt = "Opening Search."
-            brain.hud.receipt(receipt)
-            return PhoneToolOutcome(receipt, claimsLens: true, spokenReceipt: receipt)
-
-        case "notifications", "alerts":
-            brain.capabilities.openByVoice("Notifications")
-            let receipt = "Opening Notifications."
-            brain.hud.receipt(receipt)
-            return PhoneToolOutcome(receipt, claimsLens: true, spokenReceipt: receipt)
-
-        case "activity":
-            brain.capabilities.openByVoice("Activity")
-            let receipt = "Opening Activity."
-            return PhoneToolOutcome(receipt, claimsLens: true, spokenReceipt: receipt)
-
         case "claude", "claude code":
             brain.glassesTerminal.openByVoice(agentHint: "claude")
             let receipt = "Opening Claude Code."
@@ -2623,7 +2656,7 @@ final class PhoneToolBelt {
 
         default:
             return PhoneToolOutcome(
-                "error: unknown surface '\(rawSurface)'. Supported surfaces: home, messages, mail, reminders, navigation, quicknotes, news, pomodoro, search, notifications, activity, agent_terminal (or claude, codex, antigravity).",
+                "error: unknown surface '\(rawSurface)'. Supported surfaces: home, messages, mail, reminders, navigation, quicknotes, news, pomodoro, timer, stopwatch, agent_terminal (or claude, codex, antigravity).",
                 claimsLens: false
             )
         }

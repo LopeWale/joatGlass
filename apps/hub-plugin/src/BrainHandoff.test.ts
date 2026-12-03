@@ -69,8 +69,8 @@ function harness(
 }
 
 describe('HANDOFF_CAPABILITIES', () => {
-  it('pins Messages, Agent Terminal, and Activity to the Mac', () => {
-    expect(HANDOFF_CAPABILITIES).toEqual(['Messages', 'Agent Terminal', 'Activity']);
+  it('pins Messages and Agent Terminal to the Mac (Activity is retired)', () => {
+    expect(HANDOFF_CAPABILITIES).toEqual(['Messages', 'Agent Terminal']);
   });
 });
 

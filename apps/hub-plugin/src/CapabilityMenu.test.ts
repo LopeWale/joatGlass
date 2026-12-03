@@ -733,11 +733,11 @@ describe('CapabilityMenu', () => {
     expect(await menu.presentList('MESSAGES', rows(3), latestRequestId(sent), true)).toBe(true);
     expect(listOptions[1]).toMatchObject({ title: 'MESSAGES', nativeFirmwareList: true });
 
-    await menu.openFromContextualMenu(CAPABILITIES.indexOf('Activity')); // Activity
+    await menu.openFromContextualMenu(CAPABILITIES.indexOf('Mail')); // Mail
     await vi.waitFor(() => expect(sent.filter((m) => (m.event as { containerName?: string }).containerName === 'capmenu')).toHaveLength(2));
-    expect(listOptions[2]).toMatchObject({ title: 'ACTIVITY', nativeFirmwareList: true });
-    expect(await menu.presentList('ACTIVITY', rows(2), latestRequestId(sent), true)).toBe(true);
-    expect(listOptions[3]).toMatchObject({ title: 'ACTIVITY', nativeFirmwareList: true });
+    expect(listOptions[2]).toMatchObject({ title: 'MAIL', nativeFirmwareList: true });
+    expect(await menu.presentList('MAIL', rows(2), latestRequestId(sent), true)).toBe(true);
+    expect(listOptions[3]).toMatchObject({ title: 'MAIL', nativeFirmwareList: true });
 
     await menu.openFromContextualMenu(CAPABILITIES.indexOf('Reminders')); // Reminders
     await vi.waitFor(() => expect(sent.filter((m) => (m.event as { containerName?: string }).containerName === 'capmenu')).toHaveLength(3));
@@ -2165,7 +2165,7 @@ describe('CapabilityMenu', () => {
 
   it('closes instead of entering an invisible scrolled capability after a paint failure', async () => {
     const { menu, defaultsCount } = rig(false);
-    await menu.openFromContextualMenu(CAPABILITIES.indexOf('Activity')); // via the firmware menu
+    await menu.openFromContextualMenu(CAPABILITIES.indexOf('Mail')); // via the firmware menu
     await vi.waitFor(() => expect(menu.isOpen()).toBe(false));
 
     expect(defaultsCount()).toBe(1);
@@ -2449,10 +2449,10 @@ describe('queued conversational Terminal prelude ownership', () => {
 });
 
 describe('Phone-first capmenu routing & opt-in prepareMacHandoffPage / openOnMac', () => {
-  it('routes Messages, Agent Terminal, and Activity directly as capmenu on the connected brain without intercepting or switching sockets', async () => {
+  it('routes Messages, Agent Terminal, Mail, and Navigation directly as capmenu on the connected brain without intercepting or switching sockets', async () => {
     const { menu, lists, sent, surfaceEvents } = rig();
 
-    for (const name of ['Messages', 'Agent Terminal', 'Activity', 'Mail'] as const) {
+    for (const name of ['Messages', 'Agent Terminal', 'Mail', 'Navigation'] as const) {
       await menu.openFromContextualMenu(CAPABILITIES.indexOf(name));
       expect(lists[lists.length - 1]).toEqual([`Loading recent ${name.toLowerCase()}…`]);
       expect(sent[sent.length - 1]?.event).toMatchObject({

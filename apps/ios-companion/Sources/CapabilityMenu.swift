@@ -24,7 +24,6 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
     let reminders: Reminders
     /// The Reminders page's rows, bound to reminder ids.
     private var reminderIds: [String?] = []
-    private var cachedOpenRemindersCount: Int?
     private let cards: Cards
     let quickNotes: QuickNotes
     /// The Navigation page's question and saved places (Brain sets it).
@@ -42,11 +41,8 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
     /// Mac Agent Terminal state & glasses 3-level terminal controller (Brain sets them).
     var macTerminal: MacTerminal?
     var glassesTerminal: GlassesTerminal?
-    /// Pomodoro / Timer state for `ACTIVITY` summary (Brain sets it).
+    /// Pomodoro / Timer / Stopwatch state (Brain sets it).
     var pomodoro: Pomodoro?
-    /// The Notifications page's rows, bound to card ids (a new arrival
-    /// cannot shift what a tap opens).
-    private var notificationRows: [Cards.Card] = []
     private(set) var activeCapability: String?
     private(set) var activeRequestId: String?
     var isMessagesConversationOnGlass: Bool { activeCapability == "MESSAGES" && !messagesShowingList }
@@ -135,7 +131,6 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
             if planningActive {
                 reminders.selectPageRow(index: index, requestId: requestId)
             }
-            else if activeCapability == "NOTIFICATIONS" { selectNotification(index, requestId: requestId) }
             else if activeCapability == "QUICKNOTES" {
                 quickNotes.select(index, traceId: event.string("traceId"), pageIndex: event.int("quickNotesPageIndex"))
             }
@@ -278,7 +273,7 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
         activeRequestId = requestId
         Log.add("capability open \(name) request=\(requestId ?? "nil")")
         switch name {
-        case "Planning", "Calendar", "Tasks", "Reminders":
+        case "Reminders":
             Task { @MainActor in
                 let page = await self.reminders.listPage(resetPage: true)
                 guard self.activeRequestId == requestId else { return }
@@ -286,10 +281,8 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
                 self.sendList(page.list, requestId: requestId)
             }
         // Rail tabs are pushed, not drawn on request (capabilities.open).
-        case "News", "Pomodoro", "Search":
+        case "News", "Pomodoro":
             panels.activate(name.lowercased())
-        case "Notifications":
-            showNotifications(requestId: requestId)
         case "QuickNotes":
             quickNotes.show()
         case "Navigation" where navigation != nil:
@@ -303,12 +296,11 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
             if let glassesTerminal {
                 glassesTerminal.openPicker(requestId: requestId)
             } else {
-                notOnPhone(name, requestId: requestId)
+                retire()
             }
-        case "Activity":
-            showActivity(requestId: requestId)
         default:
-            notOnPhone(name, requestId: requestId)
+            Log.add("capability ignored (retired): \(name)")
+            retire()
         }
     }
 
@@ -331,101 +323,6 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
         guard activeCapability == "AGENT TERMINAL" else { return }
         activeCapability = nil
         activeRequestId = nil
-    }
-
-    // MARK: - Activity (`ACTIVITY` phone-local summary)
-
-    private func showActivity(requestId: String?, triggerSync: Bool = true) {
-        let rows = buildActivityRows()
-        sendList(
-            [
-                "title": "ACTIVITY",
-                "items": rows,
-                "hint": Self.backHint,
-                "selectable": false,
-            ],
-            requestId: requestId
-        )
-
-        guard triggerSync else { return }
-        Task { @MainActor [weak self] in
-            guard let self,
-                  self.activeCapability == "ACTIVITY",
-                  self.activeRequestId == requestId else { return }
-            let terminal = self.glassesTerminal?.activeTerminal ?? self.macTerminal
-            if let terminal {
-                terminal.reloadConfig()
-                if terminal.configured, terminal.state.agents.isEmpty {
-                    await terminal.fetchState(quiet: true)
-                }
-            }
-            if self.reminders.store.authorized {
-                let openItems = await self.reminders.store.incompleteRecords()
-                self.cachedOpenRemindersCount = openItems.count
-            }
-            guard self.activeCapability == "ACTIVITY",
-                  self.activeRequestId == requestId else { return }
-            let updatedRows = self.buildActivityRows()
-            if updatedRows != rows {
-                self.sendList(
-                    [
-                        "title": "ACTIVITY",
-                        "items": updatedRows,
-                        "hint": Self.backHint,
-                        "selectable": false,
-                    ],
-                    requestId: requestId
-                )
-            }
-        }
-    }
-
-    private func buildActivityRows() -> [String] {
-        var rows: [String] = []
-
-        // 1. Live Mac Agent Terminal lanes
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                let terminal = glassesTerminal?.activeTerminal ?? macTerminal
-                if let terminal, !terminal.state.agents.isEmpty {
-                    for agent in terminal.state.agents.prefix(6) {
-                        rows.append(GlassesTerminal.formatAgentPickerRow(agent))
-                    }
-                } else if terminal?.configured == true {
-                    rows.append("Agent Terminal · syncing with Mac…")
-                } else {
-                    rows.append("Agent Terminal · Mac not linked")
-                }
-            }
-        } else {
-            rows.append("Agent Terminal · syncing with Mac…")
-        }
-
-        // 2. Pomodoro / Timer / Stopwatch status
-        if let pomodoro {
-            rows.append(pomodoro.activitySummaryRow())
-        }
-
-        // 3. Open Reminders count
-        if reminders.store.authorized {
-            if let count = cachedOpenRemindersCount {
-                rows.append("Reminders · \(count) open")
-            } else {
-                rows.append("Reminders · checking…")
-            }
-        } else {
-            rows.append("Reminders · allow access in Settings")
-        }
-
-        // 4. Recent Messages & Mail counts
-        if let messages {
-            rows.append(messages.activitySummaryRow)
-        }
-        if let mail {
-            rows.append(mail.activitySummaryRow)
-        }
-
-        return rows
     }
 
     // MARK: - Messages
@@ -509,51 +406,6 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
         retire()
     }
 
-    // MARK: - Notifications (capabilities._show_notifications)
-
-    private func showNotifications(requestId: String?) {
-        notificationRows = cards.active
-        guard !notificationRows.isEmpty else {
-            sendList(["title": "NOTIFICATIONS · EMPTY", "items": ["No unread JOAT notifications."],
-                      "hint": Self.backHint], requestId: requestId)
-            return
-        }
-        sendList([
-            "title": "NOTIFICATIONS",
-            "items": notificationRows.map { "[\(Cards.age($0.at))] \($0.render.components(separatedBy: "\n")[0])" }
-                + ["Clear JOAT notifications"],
-            "controlStartIndex": notificationRows.count,
-            "hint": "tap: read · left x2: back",
-            "selectable": true,
-        ], requestId: requestId)
-    }
-
-    private func selectNotification(_ index: Int, requestId: String?) {
-        if !notificationRows.isEmpty, index == notificationRows.count {
-            cards.dismiss(notificationRows.map(\.id))
-            showNotifications(requestId: requestId)
-            return
-        }
-        guard notificationRows.indices.contains(index) else { return }
-        let card = notificationRows[index]
-        cards.dismiss([card.id])
-        let header = card.render.components(separatedBy: "\n")[0]
-        let rows = [header] + ReaderText.rows(card.body.isEmpty ? card.summary : card.body)
-        sendList(["title": "NOTIFICATIONS · DETAIL", "items": Array(rows.prefix(19)), "hint": Self.backHint],
-                 requestId: requestId)
-    }
-
-    /// A page not ported yet. Said plainly, on the page the wearer opened,
-    /// instead of a 12-second wait and a Mac timeout.
-    private func notOnPhone(_ name: String, requestId: String?) {
-        sendList([
-            "title": "\(name.uppercased()) · NOT YET",
-            "items": ["\(name) is not on the phone yet.", "It is being moved from the Mac."],
-            "hint": Self.backHint,
-            "selectable": false,
-        ], requestId: requestId)
-    }
-
     /// A page the brain opens itself (a voice command, a recording's own
     /// repaint): a fresh "voice-" generation the plugin adopts on arrival
     /// (capabilities.voice_request_id).
@@ -578,25 +430,25 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
     /// Send under whatever request is open now.
     func sendCurrent(_ list: [String: Any]) { sendList(list, requestId: activeRequestId) }
 
-    // MARK: - Voice: "open my notes", "show planning", "open mail", "open claude", "go home"
+    // MARK: - Voice: explicit UI navigation only ("open my notes", "open mail", "open claude", "go home")
 
     static let homeVoice = try! NSRegularExpression(
-        pattern: #"^(?:go(?:\s+back)?\s+home|(?:open|show|bring\s+up)(?:\s+(?:my|the))?\s+(?:home(?:\s+screen|\s+page)?|overview|dashboard))$"#,
+        pattern: #"^(?:go(?:\s+back)?\s+home|(?:open|show|bring\s+up|switch\s+to)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:home(?:\s+screen|\s+page)?|overview|dashboard))$"#,
         options: [.caseInsensitive])
     static let openCapability = try! NSRegularExpression(
-        pattern: #"^(?:open|show|read|bring\s+up)(?:\s+(?:my|the))?\s+(?<name>messages|texts|conversations|mail|email|emails|inbox|gmail|quick\s?notes|notes|planning|calendar|tasks|reminders|notifications|activity|agent\s?terminal|terminal|claude(?:\s+code)?|codex|antigravity|navigation|directions|map|news|pomodoro|timer|search)$|^check(?:\s+(?:my|the))?\s+(?<name2>mail|email|emails|inbox|gmail|messages|texts|conversations|agent\s?terminal|terminal|claude(?:\s+code)?|codex|antigravity)$"#,
+        pattern: #"^(?:open|show|bring\s+up|switch\s+to)(?:\s+me)?(?:\s+(?:my|the))?\s+(?<name>messages|texts|conversations|mail|email|emails|inbox|gmail|quick\s?notes|notes|reminders|agent\s?terminal|terminal|claude(?:\s+code)?|codex|antigravity|navigation|directions|map|news|headlines|pomodoro|timers?|stopwatch)$"#,
         options: [.caseInsensitive])
     static let spoken: [String: String] = [
         "messages": "Messages", "texts": "Messages", "conversations": "Messages",
         "mail": "Mail", "email": "Mail", "emails": "Mail", "inbox": "Mail", "gmail": "Mail",
         "quicknotes": "QuickNotes", "quick notes": "QuickNotes", "notes": "QuickNotes",
-        "planning": "Planning", "calendar": "Calendar", "tasks": "Tasks", "reminders": "Reminders",
-        "notifications": "Notifications", "activity": "Activity",
+        "reminders": "Reminders",
         "agent terminal": "Agent Terminal", "agentterminal": "Agent Terminal", "terminal": "Agent Terminal",
         "claude": "Agent Terminal", "claude code": "Agent Terminal", "codex": "Agent Terminal", "antigravity": "Agent Terminal",
         "navigation": "Navigation", "directions": "Navigation", "map": "Navigation",
-        "news": "News", "pomodoro": "Pomodoro", "timer": "Pomodoro", "timers": "Pomodoro",
-        "stopwatch": "Stopwatch", "search": "Search",
+        "news": "News", "headlines": "News",
+        "pomodoro": "Pomodoro", "timer": "Pomodoro", "timers": "Pomodoro",
+        "stopwatch": "Stopwatch",
     ]
 
     func handle(_ request: String) -> CommandReply? {
@@ -606,9 +458,13 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
             openHome()
             return CommandReply(text: "Opening Home.", activated: true)
         }
-        guard let g = Grammar.match(Self.openCapability, normalized, groups: ["name", "name2"]),
-              let said = g["name"] ?? g["name2"] else { return nil }
+        guard let g = Grammar.match(Self.openCapability, normalized, groups: ["name"]),
+              let said = g["name"] else { return nil }
         let key = said.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        // Keep `"show me my reminders"` / `"show my reminders"` conversational (Reminders.list answers in JOAT).
+        if key == "reminders", normalized.lowercased().hasPrefix("show") {
+            return nil
+        }
         guard let name = Self.spoken[key] else { return nil }
 
         if name == "Agent Terminal", let glassesTerminal {
@@ -630,9 +486,8 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
         }
 
         openByVoice(name)
-        let shown = ["Planning", "Calendar", "Tasks"].contains(name) ? "Reminders" : name
-        let suppressOverlay = ["Messages", "Agent Terminal", "Activity"].contains(name)
-        return CommandReply(text: "Opening \(shown).", activated: true, suppressesHudReceipt: suppressOverlay)
+        let suppressOverlay = ["Messages", "Agent Terminal"].contains(name)
+        return CommandReply(text: "Opening \(name).", activated: true, suppressesHudReceipt: suppressOverlay)
     }
 
     /// protocol.py HudList.to_wire, under the request it answers. A reply

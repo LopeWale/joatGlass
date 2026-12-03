@@ -202,15 +202,6 @@ final class Brain {
         quickNotes.prompts = prompts
         commands.append(quickNotes)
         commands.append(PomodoroCommands(pomodoro: pomodoro, panels: panels))
-        panels.register(search)
-        search.publish = { [panels] activate in panels.publish("search", activate: activate) }
-        search.sendReader = { [panels, activeLink] list in
-            var reader = list
-            reader["requestId"] = panels.requestId("search")
-            activeLink.send(reader)
-        }
-        search.say = { [voice] text in voice.say(text) }
-        commands.append(search)
         router.register(confirm)
         router.register(MicResume(link: activeLink))
         router.register(MessageHold(channels: [messages, mail], connected: { [server] in hasTestLink || server.clients > 0 }))
@@ -246,7 +237,6 @@ final class Brain {
         voice.onFinishSpeaking = { [weak self] in self?.refreshFollowUpAfterSpeechIfNeeded() }
         reminders.askFollowUp = { [weak self] question, answer in self?.ask(question, answer: answer) }
         reminders.onListAnswered = { [weak self] req, ans in self?.publishAnsweredCommand(user: req, assistant: ans) }
-        search.askFollowUp = { [weak self] question, answer in self?.ask(question, answer: answer) }
         navigation.askFollowUp = { [weak self] question, answer in self?.ask(question, answer: answer) }
         messages.askFollowUp = { [weak self] question, answer in self?.ask(question, answer: answer) }
         messages.armVoiceFollowUp = { [weak self] spoken, answer in self?.armSilentFollowUp(spoken: spoken, answer: answer) }

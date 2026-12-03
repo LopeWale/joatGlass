@@ -1517,12 +1517,6 @@ export class CapabilityMenu {
       await this.openSettings();
       return;
     }
-    if (picked === 'Search') {
-      // Search left the overview's rail for this menu: its own page, from
-      // the rows the Mac last pushed.
-      await this.openPanelTab('search');
-      return;
-    }
     if (picked === 'Reminders' && this.view === 'data'
       && isRemindersTitle(this.pendingTitle) && this.dataSurface && this.dataRowsSelectable) {
       // Reopening the current agenda refreshes its data without first
@@ -1556,8 +1550,9 @@ export class CapabilityMenu {
   async openNotificationsTab(): Promise<void> {
     // A wearer's choice: an older queued prelude is stale.
     this.terminalPreludeRevision += 1;
-    if (this.hud.unreadNotifications().length > 0 && await this.hud.browseNotifications()) return;
-    await this.openNotifications();
+    if (this.hud.unreadNotifications().length > 0) {
+      await this.hud.browseNotifications();
+    }
   }
 
   /** A click on the resting overview opens whichever tab the rail has
@@ -1954,7 +1949,7 @@ export class CapabilityMenu {
   }
 
   private async openCapability(
-    picked: Exclude<(typeof CAPABILITIES)[number], 'Settings' | 'Search'> | 'Notifications' | 'QuickNotes',
+    picked: Exclude<(typeof CAPABILITIES)[number], 'Settings'> | 'Notifications' | 'QuickNotes',
     index: number,
     planningAnchorUnixMs?: number,
     receiptRefresh?: {
@@ -2039,11 +2034,8 @@ export class CapabilityMenu {
     const said = (title.split('·')[0] ?? '').trim().toUpperCase();
     // A Mac brain opens Reminders by voice under its PLANNING title.
     const family = said === 'PLANNING' ? REMINDERS_TITLE : said;
-    // Notifications and QuickNotes are pages the Mac opens (by voice, or
-    // QuickNotes from the overview's rail) without being menu rows; Search
-    // is a menu row whose page is a panel tab, not a Mac capability page.
     const known = family === 'NOTIFICATIONS' || family === 'QUICKNOTES'
-      || CAPABILITIES.some((name) => name !== 'Search' && name.toUpperCase() === family);
+      || CAPABILITIES.some((name) => name !== 'Settings' && name.toUpperCase() === family);
     if (!known) return;
     this.leaveMessages();
     this.retireTerminalOpening();

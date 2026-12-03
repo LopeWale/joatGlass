@@ -49,12 +49,12 @@ final class Search: PanelProvider, VoiceCommand {
 
     // MARK: - Lookup
 
-    /// Fast 2.5 s bounded DuckDuckGo snippet lookup for grounding live assistant
-    /// answers without clobbering the Search panel's current state.
-    func snippets(for raw: String, limit: Int = 3) async -> String? {
+    /// Fast 2.5 s bounded DuckDuckGo structured lookup for grounding live assistant
+    /// answers and `PhoneToolBelt.web_search` inside JOAT's conversation interface.
+    func searchResults(for raw: String, limit: Int = 5) async -> [Result] {
         let cleaned = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
             .trimmingCharacters(in: CharacterSet(charactersIn: " ?.!"))
-        guard !cleaned.isEmpty, limit > 0 else { return nil }
+        guard !cleaned.isEmpty, limit > 0 else { return [] }
         var request = URLRequest(url: URL(string: "https://html.duckduckgo.com/html/")!)
         request.httpMethod = "POST"
         request.timeoutInterval = 2.5
@@ -66,7 +66,6 @@ final class Search: PanelProvider, VoiceCommand {
         request.httpBody = form.percentEncodedQuery?.data(using: .utf8)
 
         let client = snippetSession
-        let started = Date()
         let found: [Result]? = await withTaskGroup(of: [Result]??.self) { group in
             group.addTask {
                 do {
@@ -86,7 +85,15 @@ final class Search: PanelProvider, VoiceCommand {
             group.cancelAll()
             return first ?? nil
         }
-        guard let found, !found.isEmpty else {
+        return found ?? []
+    }
+
+    /// Fast 2.5 s bounded DuckDuckGo snippet lookup for grounding live assistant
+    /// answers without clobbering the Search panel's current state.
+    func snippets(for raw: String, limit: Int = 3) async -> String? {
+        let started = Date()
+        let found = await searchResults(for: raw, limit: limit)
+        guard !found.isEmpty else {
             Log.add("search snippets: none in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
             return nil
         }

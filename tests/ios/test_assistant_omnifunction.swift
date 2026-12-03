@@ -1121,7 +1121,6 @@ private func testAlwaysOnMacHandoffMessagesAndTerminal(brain: Brain, link: Recor
     for (localCap, expectedTitle) in [
         ("Messages", "MESSAGES"),
         ("Agent Terminal", "AGENT TERMINAL"),
-        ("Activity", "ACTIVITY"),
     ] {
         link.clear()
         brain.capabilities.open(localCap, requestId: "local-\(localCap)", anchorMs: nil)
@@ -1143,6 +1142,17 @@ private func testAlwaysOnMacHandoffMessagesAndTerminal(brain: Brain, link: Recor
         )
     }
 
+    // Retired leftover capabilities (`Search`, `Activity`, `Notifications`, `Planning`, `Calendar`)
+    // emit zero `hud.list` or `hud.panel` activation frames when passed to `open(...)`.
+    for retired in ["Search", "Activity", "Notifications", "Planning", "Calendar"] {
+        link.clear()
+        brain.capabilities.open(retired, requestId: "retired-\(retired)", anchorMs: nil)
+        expect(
+            link.sent.isEmpty,
+            "Retired capability '\(retired)' emits zero glasses list/panel frames"
+        )
+    }
+
     // `hello` with `handoff: true` or `handoff: false` still keeps all pages phone-local
     for handoffFlag in [true, false] {
         brain.capabilities.handle(kind: "hello", message: ["kind": "hello", "handoff": handoffFlag])
@@ -1158,13 +1168,13 @@ private func testAlwaysOnMacHandoffMessagesAndTerminal(brain: Brain, link: Recor
         )
     }
 
-    // Voice checks: "open messages", "check my messages", "open Claude Code", "check Claude Code"
-    // open phone-local `hud.list` surfaces with zero `brain.handoff` and zero trailing `assistant.overlay`.
+    // Voice UI opens: explicit "open/bring up" phrases open phone-local `hud.list` surfaces,
+    // whereas conversational/question/check/read/search phrases stay inside JOAT's conversation!
     for (phrase, expectedSpoken, expectedTitlePrefix) in [
         ("open my messages", "Opening Messages.", "MESSAGES"),
-        ("check my messages", "Opening Messages.", "MESSAGES"),
+        ("bring up my messages", "Opening Messages.", "MESSAGES"),
         ("open Claude Code", "Opening Claude Code.", "AGENT TERMINAL"),
-        ("check Claude Code", "Opening Claude Code.", "AGENT TERMINAL"),
+        ("switch to Claude Code", "Opening Claude Code.", "AGENT TERMINAL"),
     ] {
         link.clear()
         let reply = brain.routeCommand(phrase)
@@ -1198,12 +1208,92 @@ private func testAlwaysOnMacHandoffMessagesAndTerminal(brain: Brain, link: Recor
     expect(brain.routeCommand("did I get any texts?") == nil,
            "'did I get any texts?' falls through to PhoneToolBelt get_recent_messages")
 
+    // Conversation-First question routing: lookups, news questions, check/read queries, and
+    // retired surface opens MUST fall through to JOAT Assistant (`routeCommand == nil`),
+    // never hijacking the glasses into SEARCH, NEWS, MAIL, MESSAGES, or REMINDERS screens!
+    for conversationalPhrase in [
+        "search for Cloudflare Workers MCP",
+        "look up who won the game last night",
+        "find out about Swift FoundationModels",
+        "what's in the news",
+        "any news",
+        "what are the latest headlines",
+        "check my emails",
+        "read my messages",
+        "check my messages",
+        "check Claude Code",
+        "show my calendar",
+        "read my calendar",
+        "open search",
+        "open activity",
+        "open notifications",
+    ] {
+        link.clear()
+        let intercepted = brain.routeCommand(conversationalPhrase)
+        expect(
+            intercepted == nil,
+            "Conversational/retired phrase '\(conversationalPhrase)' must NOT hijack lens via routeCommand (got \(String(describing: intercepted?.text)))"
+        )
+        expect(
+            link.sent.isEmpty,
+            "Conversational/retired phrase '\(conversationalPhrase)' emitted zero side-effect frames before LLM"
+        )
+    }
+
+    //Meanwhile explicit News rail open still works (`News` stays on the Home rail!)
+    link.clear()
+    let openNews = brain.routeCommand("open the news")
+    expectEqual(openNews?.text, "Opening News.", "Explicit 'open the news' activates News rail tab")
+    expectEqual(openNews?.activated, true, "Explicit 'open the news' sets activated=true")
+    expect(
+        link.sent.contains { $0.string("kind") == "hud.panel" && $0.string("tab") == "news" && $0.bool("activate") == true },
+        "Explicit 'open the news' activates news panel tab"
+    )
+
+    // Live-search pre-grounding & `AppleOnDeviceLink.selectTools` gating of `open_surface`
+    expect(OnPhoneAI.needsLiveSearch("look up the release date of iOS 26"),
+           "needsLiveSearch triggers on 'look up ...'")
+    expect(OnPhoneAI.needsLiveSearch("search for Cloudflare Streamable HTTP"),
+           "needsLiveSearch triggers on 'search for ...'")
+    expect(!AppleOnDeviceLink.isExplicitSurfaceOpenRequest("look up Cloudflare Streamable HTTP"),
+           "isExplicitSurfaceOpenRequest is false for lookup question")
+    expect(AppleOnDeviceLink.isExplicitSurfaceOpenRequest("open mail on my glasses"),
+           "isExplicitSurfaceOpenRequest is true for 'open mail'")
+
+    let lookupSelected = AppleOnDeviceLink.selectTools(
+        for: "look up Cloudflare Streamable HTTP",
+        lensContext: nil,
+        from: belt.tools
+    ).map(\.name)
+    expect(lookupSelected.contains("web_search"), "Lookup question selects web_search")
+    expect(!lookupSelected.contains("open_surface"), "Lookup question omits open_surface so model stays in JOAT conversation")
+
+    let openSelected = AppleOnDeviceLink.selectTools(
+        for: "open mail on my glasses",
+        lensContext: nil,
+        from: belt.tools
+    ).map(\.name)
+    expect(openSelected.contains("open_surface"), "Explicit open command selects open_surface")
+
+    // `open_surface` schema enum excludes retired `search`, `activity`, and `notifications`
+    if let openDecl = belt.geminiDeclarations.first(where: { ($0["name"] as? String) == "open_surface" }),
+       let params = openDecl["parameters"] as? [String: Any],
+       let props = params["properties"] as? [String: Any],
+       let surfaceProp = props["surface"] as? [String: Any],
+       let surfaceEnum = surfaceProp["enum"] as? [String] {
+        expect(!surfaceEnum.contains("search"), "open_surface enum excludes 'search'")
+        expect(!surfaceEnum.contains("activity"), "open_surface enum excludes 'activity'")
+        expect(!surfaceEnum.contains("notifications"), "open_surface enum excludes 'notifications'")
+        expect(surfaceEnum.contains("news"), "open_surface enum retains 'news' for Home rail")
+    } else {
+        expect(false, "Expected open_surface declaration with enum")
+    }
+
     // 5b. PhoneToolBelt `open_surface` opens phone-local `hud.list` with zero `brain.handoff`
     for (surfaceArg, expectedTitlePrefix, expectedReceipt) in [
         ("messages", "MESSAGES", "Opening Messages."),
         ("claude", "AGENT TERMINAL", "Opening Claude Code."),
         ("codex", "AGENT TERMINAL", "Opening Codex."),
-        ("activity", "ACTIVITY", "Opening Activity."),
     ] {
         brain.beginStreamingConversationForTesting(user: "Open \(surfaceArg)")
         link.clear()

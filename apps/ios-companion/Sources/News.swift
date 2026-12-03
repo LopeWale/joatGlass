@@ -459,10 +459,6 @@ final class News: PanelProvider, VoiceCommand {
             publish?(true)
             return CommandReply(text: "Opening the news.", activated: true)
         }
-        if Grammar.match(Self.tellRe, t) != nil {
-            publish?(true)
-            return CommandReply(text: spokenHeadlines(5), activated: true)
-        }
         if Grammar.match(Self.refreshRe, t) != nil {
             Task { @MainActor in
                 _ = await self.refreshChanged(force: true)

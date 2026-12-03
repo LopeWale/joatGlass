@@ -5,7 +5,7 @@ import { PanelRail } from './PanelRail';
 import { Settings } from './Settings';
 import type { HudPresenter } from './HudPresenter';
 import type { MacLink } from './MacLink';
-import { CAPABILITIES, type PanelTab } from './types';
+import { CAPABILITIES, PANEL_CONTENT_TABS, PANEL_TABS, type PanelTab } from './types';
 
 /**
  * The overview's tab rail, through the menu: a resting swipe moves the
@@ -115,12 +115,12 @@ describe('CapabilityMenu — the overview tab rail', () => {
     expect(requests()).toEqual([]);
   });
 
-  it("a tap on the Notifications tab, with nothing unread, asks the brain for the list", async () => {
+  it("a tap on the Notifications tab, with nothing unread, stays on Home without opening the retired NOTIFICATIONS list", async () => {
     const { menu, hud, lists, sent } = rig('notifications');
     await menu.openActiveTab();
     expect(hud.browseNotifications).not.toHaveBeenCalled();
-    expect(lists[0]?.options?.title).toBe('NOTIFICATIONS');
-    expect(sent.some((m) => (m.event as { containerName?: string }).containerName === 'capmenu')).toBe(true);
+    expect(lists).toEqual([]);
+    expect(sent).toEqual([]);
   });
 
   it("a click on the Planner tab opens Planning; on News it expands the cache", async () => {
@@ -157,11 +157,12 @@ describe('CapabilityMenu — the overview tab rail', () => {
     })).toBe(true));
   });
 
-  it('Search opens from the menu, in the place QuickNotes had', async () => {
-    const { menu, lists } = rig();
-    expect(CAPABILITIES.indexOf('Search')).toBe(4);
-    await menu.openFromContextualMenu(CAPABILITIES.indexOf('Search'));
-    expect(lists[0]?.options).toMatchObject({ title: 'SEARCH' });
+  it('retires Search and Activity from CAPABILITIES while keeping News on PANEL_TABS and search wire parity', () => {
+    expect(CAPABILITIES).toEqual([
+      'Messages', 'Mail', 'Reminders', 'Navigation', 'Agent Terminal', 'Settings',
+    ]);
+    expect(PANEL_TABS).toContain('news');
+    expect(PANEL_CONTENT_TABS).toContain('search');
   });
 
   it('an empty tab expands to an honest, unselectable line', async () => {

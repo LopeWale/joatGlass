@@ -1140,20 +1140,15 @@ private func testGlassesTerminalThreeLevelsGesturesAndActivity() async {
         "retry_terminal refreshed /v1/state"
     )
 
-    // 4g. `Activity` capability (`ACTIVITY` phone-local summary) + direct voice agent open (`"open Codex"`)
-    _ = brain.pomodoro.startTimer(minutes: 15)
-    defer { brain.pomodoro.reset() }
+    // 4g. Retired `Activity` capability emits zero `ACTIVITY` frames; direct voice agent open (`"open Codex"`) works!
     link.clear()
     brain.capabilities.open("Activity", requestId: "req-activity-1", anchorMs: nil)
-    let activityFrame = link.sent.last { $0.string("kind") == "hud.list" && $0.string("title") == "ACTIVITY" }
-    expectEqual(activityFrame?.bool("selectable"), false, "ACTIVITY list is read-only (selectable: false)")
-    expectEqual(activityFrame?.string("hint"), CapabilityMenu.backHint, "ACTIVITY uses backHint")
-    let activityItems = activityFrame?["items"] as? [String] ?? []
-    expect(activityItems.contains { $0.hasPrefix("Claude Code · ") }, "ACTIVITY summarizes Claude Code lane")
-    expect(activityItems.contains { $0.hasPrefix("Pomodoro · Timer running") }, "ACTIVITY summarizes active Pomodoro timer")
-    expect(activityItems.contains { $0.hasPrefix("Reminders · ") }, "ACTIVITY summarizes Reminders")
-    expect(activityItems.contains { $0.hasPrefix("Messages · ") }, "ACTIVITY summarizes Messages")
-    expect(activityItems.contains { $0.hasPrefix("Mail · ") }, "ACTIVITY summarizes Mail")
+    expect(
+        !link.sent.contains { $0.string("kind") == "hud.list" && $0.string("title") == "ACTIVITY" },
+        "Retired Activity capability no longer emits ACTIVITY list"
+    )
+    expect(brain.routeCommand("open activity") == nil, "Voice 'open activity' is retired")
+    expect(brain.routeCommand("search for weather in Chicago") == nil, "Voice 'search for ...' stays in JOAT conversation")
 
     // Direct voice open `"open Codex"` jumps straight to `AGENT TERMINAL · CODEX`!
     link.clear()
