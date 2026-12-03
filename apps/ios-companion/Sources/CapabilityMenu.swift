@@ -647,6 +647,14 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
         if let h = list["hint"] as? String { wire["hint"] = h.utf16Prefix(96) }
         if let c = list["contextLabel"] as? String { wire["contextLabel"] = c.utf16Prefix(96) }
         if let i = list["controlStartIndex"] as? Int { wire["controlStartIndex"] = max(0, min(i, items.count)) }
+        if let card = list["terminalCard"] as? [String: String],
+           let mode = card["mode"], (mode == "fleet" || mode == "agent") {
+            wire["terminalCard"] = [
+                "mode": mode,
+                "bright": (card["bright"] ?? " ").utf16Prefix(400),
+                "dim": (card["dim"] ?? " ").utf16Prefix(400),
+            ]
+        }
         if wire["selectable"] == nil { wire["selectable"] = false }
         if let requestId { wire["requestId"] = String(requestId.prefix(128)) }
         link.send(wire)

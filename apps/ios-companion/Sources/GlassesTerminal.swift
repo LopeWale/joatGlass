@@ -25,7 +25,24 @@ final class GlassesTerminal: BrainFeature {
     private struct OptimisticTurn: Equatable {
         let laneKey: String
         let userText: String
-        var running: Bool
+        let baselineMessageCount: Int
+        let runningUntil: Date
+        var sawBusy: Bool
+
+        func isStillRunning(at now: Date, agent: MacTerminal.AgentItem?) -> Bool {
+            if agent?.busy == true { return true }
+            if sawBusy { return false }
+            if let agent {
+                let approvals = max(agent.pendingApprovals, agent.pendingApprovalItems.count)
+                if approvals > 0 { return false }
+                if agent.recentMessages.count > baselineMessageCount,
+                   let last = agent.recentMessages.last,
+                   last.role.lowercased() != "user" {
+                    return false
+                }
+            }
+            return now < runningUntil
+        }
     }
 
     private let link: PluginLink
@@ -36,7 +53,7 @@ final class GlassesTerminal: BrainFeature {
     private let prompts: Prompts
     weak var menu: CapabilityMenu?
 
-    var busyPollSeconds: TimeInterval = 1.2
+    var busyPollSeconds: TimeInterval = 0.7
     var idlePollSeconds: TimeInterval = 3.0
 
     private var screen: Screen = .closed
@@ -217,6 +234,7 @@ final class GlassesTerminal: BrainFeature {
                 "items": built.rows,
                 "hint": "tap: choose agent · 2x tap: back",
                 "selectable": true,
+                "terminalCard": Self.buildFleetTerminalCard(from: agents),
             ],
             requestId: requestId
         )
@@ -460,6 +478,7 @@ final class GlassesTerminal: BrainFeature {
     @MainActor
     private func paintSessionPicker(laneKey: String, agents: [MacTerminal.AgentItem], requestId: String?) {
         let built = Self.buildSessionPickerModel(laneKey: laneKey, agents: agents)
+        let agent = Self.findAgent(matching: laneKey, in: agents)
         sessionRows = built.actions
         lastRenderedPickerItems = built.rows
         lastRenderedPickerSelectable = true
@@ -469,6 +488,7 @@ final class GlassesTerminal: BrainFeature {
                 "items": built.rows,
                 "hint": "tap: open · 2x tap: agents",
                 "selectable": true,
+                "terminalCard": Self.buildAgentTerminalCard(laneUpper: built.laneUpper, agent: agent),
             ],
             requestId: requestId
         )
@@ -592,12 +612,20 @@ final class GlassesTerminal: BrainFeature {
         let agent = Self.findAgent(matching: laneKey, in: agents)
         let laneName = agent.map { $0.name.isEmpty ? $0.provider : $0.name } ?? laneKey
 
-        // Reconcile optimistic user turn once the Mac snapshot reflects it.
-        if let opt = optimisticTurn, opt.laneKey == laneKey {
-            if let agent, agent.recentMessages.contains(where: {
+        // Reconcile optimistic user turn once the Mac snapshot reflects completion or busy handover.
+        let now = Date()
+        if var opt = optimisticTurn, opt.laneKey == laneKey {
+            if agent?.busy == true {
+                opt.sawBusy = true
+                optimisticTurn = opt
+            }
+            let userRecorded = agent?.recentMessages.contains(where: {
                 $0.role.lowercased() == "user"
                     && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == opt.userText
-            }) {
+            }) ?? false
+            if userRecorded && !opt.isStillRunning(at: now, agent: agent) {
+                optimisticTurn = nil
+            } else if !userRecorded && !opt.isStillRunning(at: now, agent: agent) && opt.sawBusy {
                 optimisticTurn = nil
             }
         }
@@ -611,7 +639,8 @@ final class GlassesTerminal: BrainFeature {
             requestId: requestId,
             selectionId: selectionId,
             optimisticTurn: (optimisticTurn?.laneKey == laneKey) ? optimisticTurn : nil,
-            inlineError: lastInlineError
+            inlineError: lastInlineError,
+            now: now
         )
 
         let canonicalJSON: String? = {
@@ -639,10 +668,12 @@ final class GlassesTerminal: BrainFeature {
         requestId: String,
         selectionId: String,
         optimisticTurn: OptimisticTurn?,
-        inlineError: String?
+        inlineError: String?,
+        now: Date = Date()
     ) -> [String: Any] {
         let approvalCount = agent.map { max($0.pendingApprovals, $0.pendingApprovalItems.count) } ?? 0
-        let isBusy = (agent?.busy == true) || (optimisticTurn?.running == true)
+        let optRunning = optimisticTurn?.isStillRunning(at: now, agent: agent) == true
+        let isBusy = (agent?.busy == true) || optRunning
 
         let state: String
         if !configured {
@@ -657,13 +688,45 @@ final class GlassesTerminal: BrainFeature {
 
         let focus = String("\(laneName) · \(state)".prefix(96))
         let lanes: [String]
+        let lanesDetail: [[String: Any]]
         if allAgents.isEmpty {
             lanes = [String("\(laneName): \(isBusy ? "running" : "ready")".prefix(48))]
+            let canonicalKey = resolveAgentHint(laneName) ?? laneName.lowercased()
+            lanesDetail = [[
+                "key": String(canonicalKey.prefix(32)),
+                "label": String(defaultDisplayTitle(for: laneName).prefix(32)),
+                "state": isBusy ? "running" : (configured ? "ready" : "offline"),
+            ]]
         } else {
             lanes = Array(allAgents.prefix(3).map { item -> String in
                 let itemName = item.name.isEmpty ? item.provider : item.name
                 let itemBusy = item.busy || (itemName.caseInsensitiveCompare(laneName) == .orderedSame && isBusy)
                 return String("\(itemName): \(itemBusy ? "running" : "ready")".prefix(48))
+            })
+            lanesDetail = Array(allAgents.prefix(3).map { item -> [String: Any] in
+                let itemName = item.name.isEmpty ? item.provider : item.name
+                let canonicalKey = resolveAgentHint(itemName) ?? itemName.lowercased()
+                let itemApprovals = max(item.pendingApprovals, item.pendingApprovalItems.count)
+                let itemBusy = item.busy || (itemName.caseInsensitiveCompare(laneName) == .orderedSame && isBusy)
+                let itemState: String
+                if !item.installed || !item.loggedIn {
+                    itemState = "offline"
+                } else if itemApprovals > 0 {
+                    itemState = "approval"
+                } else if itemBusy {
+                    itemState = "running"
+                } else {
+                    itemState = "ready"
+                }
+                var entry: [String: Any] = [
+                    "key": String(canonicalKey.prefix(32)),
+                    "label": String(item.displayTitle.prefix(32)),
+                    "state": itemState,
+                ]
+                if itemApprovals > 0 {
+                    entry["approvals"] = itemApprovals
+                }
+                return entry
             })
         }
 
@@ -723,24 +786,33 @@ final class GlassesTerminal: BrainFeature {
         }
 
         let activity = String(activityLines.joined(separator: "\n").prefix(1200))
+        let toolCount = countToolSteps(messages: retainedMessages, statusDetail: agent?.statusDetail ?? "")
+
+        var terminalDict: [String: Any] = [
+            "openingRequestId": String(requestId.prefix(128)),
+            "openingSelectionId": String(selectionId.prefix(128)),
+            "state": state,
+            "focus": focus,
+            "lanes": lanes,
+            "lanesDetail": lanesDetail,
+            "activity": activity,
+            "terminalReason": String(reason.prefix(64)),
+            "approvals": approvalCount,
+            "conversationId": String("\(laneName)-session".prefix(128)),
+            "messages": mappedMessages,
+            "historyTruncated": false,
+            "inputRequired": false,
+            "taskRecovery": false,
+            "toolCount": toolCount,
+            "supportsSessionMenu": true,
+        ]
+        if let ws = workspaceBasename(from: agent?.cwd ?? "") {
+            terminalDict["workspace"] = ws
+        }
 
         return [
             "kind": "agent_terminal.view",
-            "terminal": [
-                "openingRequestId": String(requestId.prefix(128)),
-                "openingSelectionId": String(selectionId.prefix(128)),
-                "state": state,
-                "focus": focus,
-                "lanes": lanes,
-                "activity": activity,
-                "terminalReason": String(reason.prefix(64)),
-                "approvals": approvalCount,
-                "conversationId": String("\(laneName)-session".prefix(128)),
-                "messages": mappedMessages,
-                "historyTruncated": false,
-                "inputRequired": false,
-                "taskRecovery": false,
-            ] as [String: Any],
+            "terminal": terminalDict,
         ]
     }
 
@@ -785,7 +857,7 @@ final class GlassesTerminal: BrainFeature {
                 }
                 let terminal = self.activeTerminal
                 let agent = Self.findAgent(matching: laneKey, in: terminal.state.agents)
-                let isBusy = (agent?.busy == true) || (self.optimisticTurn?.running == true)
+                let isBusy = (agent?.busy == true) || (self.optimisticTurn?.isStillRunning(at: Date(), agent: agent) == true)
                 let delaySeconds = max(0.05, isBusy ? self.busyPollSeconds : self.idlePollSeconds)
                 try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
                 guard !Task.isCancelled, self.visitRevision == rev,
@@ -941,6 +1013,75 @@ final class GlassesTerminal: BrainFeature {
                     self.paintSessionPicker(laneKey: laneKey, agents: terminal.state.agents, requestId: resolvedReq)
                 }
 
+            case "terminal-switch-claude", "terminal-switch-codex", "terminal-switch-antigravity":
+                guard screen != .closed, isMatchingRequest(requestId) else { return }
+                let targetProvider = String(selected.dropFirst("terminal-switch-".count))
+                let resolvedReq: String
+                let resolvedSel: String
+                if case .liveSession(_, let curReq, let curSel) = screen {
+                    resolvedReq = requestId ?? curReq
+                    resolvedSel = curSel
+                } else {
+                    resolvedReq = requestId ?? currentRequestId ?? ("voice-" + ConfirmGate.hex(6))
+                    resolvedSel = resolvedReq
+                }
+                stopPolling()
+                if ownsActivePrompt {
+                    ownsActivePrompt = false
+                    prompts.cancel("switched terminal agent")
+                }
+                visitRevision += 1
+                let rev = visitRevision
+                screen = .liveSession(laneKey: targetProvider, requestId: resolvedReq, selectionId: resolvedSel)
+                lastEmittedPayloadJSON = nil
+                optimisticTurn = nil
+                lastInlineError = nil
+                menu?.syncTerminalVisit(requestId: resolvedReq)
+                Task { @MainActor [weak self] in
+                    guard let self, self.visitRevision == rev else { return }
+                    let terminal = self.activeTerminal
+                    let resolvedLane = Self.findAgent(matching: targetProvider, in: terminal.state.agents).map {
+                        $0.name.isEmpty ? $0.provider : $0.name
+                    } ?? targetProvider
+                    self.screen = .liveSession(laneKey: resolvedLane, requestId: resolvedReq, selectionId: resolvedSel)
+                    self.emitTerminalView(laneKey: resolvedLane, requestId: resolvedReq, selectionId: resolvedSel, force: true)
+                    await terminal.fetchState(quiet: true)
+                    guard self.visitRevision == rev,
+                          case .liveSession(let curLane, let curReq, let curSel) = self.screen,
+                          curLane == resolvedLane, curReq == resolvedReq, curSel == resolvedSel else { return }
+                    self.emitTerminalView(laneKey: resolvedLane, requestId: resolvedReq, selectionId: resolvedSel, force: false)
+                    self.startPolling()
+                }
+
+            case "terminal-new-session":
+                guard case .liveSession(let laneKey, let curReq, let curSel) = screen,
+                      isMatchingRequest(requestId) else { return }
+                stopPolling()
+                if ownsActivePrompt {
+                    ownsActivePrompt = false
+                    prompts.cancel("started new terminal session")
+                }
+                visitRevision += 1
+                let rev = visitRevision
+                lastEmittedPayloadJSON = nil
+                optimisticTurn = nil
+                lastInlineError = nil
+                Task { @MainActor [weak self] in
+                    guard let self, self.visitRevision == rev else { return }
+                    let terminal = self.activeTerminal
+                    let agent = Self.findAgent(matching: laneKey, in: terminal.state.agents)
+                    let targetName = agent.map { $0.name.isEmpty ? $0.provider : $0.name } ?? laneKey
+                    let ok = await terminal.newSession(lane: targetName)
+                    guard self.visitRevision == rev,
+                          case .liveSession(let activeLane, let activeReq, let activeSel) = self.screen,
+                          activeLane == laneKey, activeReq == curReq, activeSel == curSel else { return }
+                    if !ok {
+                        self.lastInlineError = terminal.actionError ?? "Could not start a new session."
+                    }
+                    self.emitTerminalView(laneKey: targetName, requestId: curReq, selectionId: curSel, force: true)
+                    self.startPolling()
+                }
+
             default:
                 if selected.hasPrefix("surface-"), !selected.hasPrefix("surface-context-menu") {
                     retireInternal(notifyMenu: false)
@@ -1040,12 +1181,19 @@ final class GlassesTerminal: BrainFeature {
         requestId: String,
         selectionId: String
     ) async {
+        let terminal = activeTerminal
+        let baselineCount = Self.findAgent(matching: laneKey, in: terminal.state.agents)?.recentMessages.count ?? 0
         lastInlineError = nil
-        optimisticTurn = OptimisticTurn(laneKey: laneKey, userText: instruction, running: true)
+        optimisticTurn = OptimisticTurn(
+            laneKey: laneKey,
+            userText: instruction,
+            baselineMessageCount: baselineCount,
+            runningUntil: Date().addingTimeInterval(5.0),
+            sawBusy: false
+        )
         emitTerminalView(laneKey: laneKey, requestId: requestId, selectionId: selectionId, force: false)
         startPolling()
 
-        let terminal = activeTerminal
         let ok = await terminal.sendInstruction(provider: providerName, instruction: instruction)
         guard case .liveSession(let curLane, let curReq, let curSel) = screen,
               curLane == laneKey, curReq == requestId, curSel == selectionId else { return }
@@ -1057,14 +1205,24 @@ final class GlassesTerminal: BrainFeature {
             return
         }
 
-        // Keep the user text visible if `/v1/config` returned before appending to `recentMessages`,
-        // while letting `agent.busy` from the fresh snapshot drive the running state.
-        if var opt = optimisticTurn, opt.laneKey == laneKey {
-            opt.running = false
-            optimisticTurn = opt
-        }
+        // Keep the 5s optimistic running grace window active across `POST /v1/config` 200 OK so
+        // the glasses HUD never snaps back to `ready` before `agent.busy` flips on `/v1/state`.
         emitTerminalView(laneKey: laneKey, requestId: requestId, selectionId: selectionId, force: false)
         startPolling()
+
+        let rev = visitRevision
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, self.visitRevision == rev,
+                  case .liveSession(let afterLane, let afterReq, let afterSel) = self.screen,
+                  afterLane == laneKey, afterReq == requestId, afterSel == selectionId,
+                  terminal.configured else { return }
+            await terminal.fetchState(quiet: true)
+            guard self.visitRevision == rev,
+                  case .liveSession(let postLane, let postReq, let postSel) = self.screen,
+                  postLane == laneKey, postReq == requestId, postSel == selectionId else { return }
+            self.emitTerminalView(laneKey: laneKey, requestId: requestId, selectionId: selectionId, force: false)
+        }
     }
 
     // MARK: - Helpers
@@ -1101,9 +1259,124 @@ final class GlassesTerminal: BrainFeature {
         wire["items"] = Array(items)
         if let t = list["title"] as? String { wire["title"] = t.utf16Prefix(46) }
         if let h = list["hint"] as? String { wire["hint"] = h.utf16Prefix(96) }
+        if let card = list["terminalCard"] as? [String: String],
+           let mode = card["mode"], (mode == "fleet" || mode == "agent") {
+            wire["terminalCard"] = [
+                "mode": mode,
+                "bright": (card["bright"] ?? " ").utf16Prefix(400),
+                "dim": (card["dim"] ?? " ").utf16Prefix(400),
+            ]
+        }
         if wire["selectable"] == nil { wire["selectable"] = false }
         if let requestId { wire["requestId"] = String(requestId.prefix(128)) }
         link.send(wire)
+    }
+
+    static func workspaceBasename(from rawCwd: String) -> String? {
+        var trimmed = rawCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        guard !trimmed.isEmpty, trimmed != "/", trimmed != "~" else { return nil }
+        let component = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+        let cleaned = component.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned != "~", cleaned != ".", cleaned != ".." else { return nil }
+        return String(cleaned.prefix(32))
+    }
+
+    private static func buildFleetTerminalCard(from agents: [MacTerminal.AgentItem]) -> [String: String] {
+        var working = 0
+        var approvals = 0
+        var ready = 0
+        var firstWorkspace: String?
+        for item in agents {
+            if firstWorkspace == nil {
+                firstWorkspace = workspaceBasename(from: item.cwd)
+            }
+            let appr = max(item.pendingApprovals, item.pendingApprovalItems.count)
+            if !item.installed || !item.loggedIn {
+                continue
+            } else if appr > 0 {
+                approvals += appr
+            } else if item.busy {
+                working += 1
+            } else {
+                ready += 1
+            }
+        }
+        let headline: String
+        if approvals > 0 {
+            headline = "◆ \(approvals) Approval needed"
+        } else if working > 0 {
+            headline = "■ \(working) Working now"
+        } else {
+            headline = "● Fleet ready"
+        }
+        let wsLine = firstWorkspace.map { "[\($0)]" } ?? "» Tap right to open"
+        return [
+            "mode": "fleet",
+            "bright": ["MAC FLEET · \(agents.count) LIVE", " ", headline, " ", " ", " "].joined(separator: "\n"),
+            "dim": [
+                " ",
+                "● \(working) Working · ○ \(ready) Ready",
+                " ",
+                "◆ \(approvals) Approval\(approvals == 1 ? "" : "s")",
+                wsLine,
+                "» Tap right to open",
+            ].joined(separator: "\n"),
+        ]
+    }
+
+    private static func buildAgentTerminalCard(laneUpper: String, agent: MacTerminal.AgentItem?) -> [String: String] {
+        let title = (agent?.displayTitle ?? laneUpper).uppercased()
+        let appr = agent.map { max($0.pendingApprovals, $0.pendingApprovalItems.count) } ?? 0
+        let badge: String
+        if let agent, (!agent.installed || !agent.loggedIn) {
+            badge = "○ SETUP NEEDED"
+        } else if appr > 0 {
+            badge = "◆ APPROVAL NEEDED"
+        } else if agent?.busy == true {
+            badge = "■ WORKING"
+        } else {
+            badge = "● READY"
+        }
+        let ws = workspaceBasename(from: agent?.cwd ?? "").map { "[\($0)]" } ?? "Mac workspace"
+        let saved = agent?.sessions.count ?? 0
+        let summary = agent.flatMap { activeSummary(for: $0) } ?? "Ready for new prompt"
+        return [
+            "mode": "agent",
+            "bright": [title, " ", badge, " ", " ", " "].joined(separator: "\n"),
+            "dim": [
+                " ",
+                ws,
+                " ",
+                "\(saved) saved session\(saved == 1 ? "" : "s")",
+                summary,
+                "» Tap session or + New",
+            ].joined(separator: "\n"),
+        ]
+    }
+
+    private static func countToolSteps(messages: [MacTerminal.RecentMessage], statusDetail: String) -> Int {
+        var count = 0
+        for msg in messages {
+            let role = msg.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if role == "tool" || role == "status" {
+                count += 1
+                continue
+            }
+            for rawLine in msg.text.split(separator: "\n", omittingEmptySubsequences: true) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("⏺") || line.hasPrefix("[tool]") {
+                    count += 1
+                }
+            }
+        }
+        let trimmedDetail = statusDetail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedDetail.hasPrefix("⏺") || trimmedDetail.hasPrefix("[tool]") {
+            count = max(count, 1)
+        }
+        return count
     }
 
     static func findAgent(matching key: String, in agents: [MacTerminal.AgentItem]) -> MacTerminal.AgentItem? {

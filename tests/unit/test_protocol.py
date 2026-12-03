@@ -996,6 +996,24 @@ class TestDownlinkWire:
             with pytest.raises(ProtocolError):
                 AgentTerminalHudView(state=bad_state, focus="claude", lanes=[], activity="x").to_wire()
 
+        hybrid = AgentTerminalHudView(
+            state="running",
+            focus="claude · running",
+            lanes=["claude: running", "codex: ready"],
+            activity="⏺ Bash(pytest -q)",
+            workspace="joatGlass",
+            lanes_detail=(
+                {"key": "claude", "label": "Claude Code", "state": "running"},
+                {"key": "codex", "label": "Codex", "state": "approval", "approvals": 1},
+            ),
+            tool_count=3,
+            supports_session_menu=True,
+        ).to_wire()["terminal"]
+        assert hybrid["workspace"] == "joatGlass"
+        assert hybrid["toolCount"] == 3
+        assert hybrid["supportsSessionMenu"] is True
+        assert len(hybrid["lanesDetail"]) == 2
+
     def test_productivity_view_is_typed_and_bounded(self) -> None:
         wire = ProductivityHudView(
             domain="reminders",
@@ -1806,6 +1824,10 @@ class TestTheTwoLanguagesDescribeTheSameWire:
             opening_request_id="visit", opening_selection_id="selection",
             conversation_id="conversation", history_truncated=False, input_required=True,
             task_recovery=False,
+            workspace="repo",
+            lanes_detail=({"key": "claude", "label": "Claude Code", "state": "ready"},),
+            tool_count=0,
+            supports_session_menu=True,
         )
         wire = view.to_wire()
         payload_key = next(k for k in wire if k != "kind")

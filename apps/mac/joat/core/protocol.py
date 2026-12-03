@@ -1071,6 +1071,10 @@ class AgentTerminalHudView:
     history_truncated: bool = False
     input_required: bool = False
     task_recovery: bool = False
+    workspace: str = ""
+    lanes_detail: tuple[dict[str, Any], ...] = ()
+    tool_count: int | None = None
+    supports_session_menu: bool = False
 
     def to_wire(self) -> dict[str, Any]:
         if self.state not in TERMINAL_HUD_STATES:
@@ -1079,6 +1083,12 @@ class AgentTerminalHudView:
             raise ProtocolError("Agent Terminal approval count is invalid")
         if len(self.lanes) > 3:
             raise ProtocolError("Agent Terminal HUD has too many lanes")
+        if len(self.lanes_detail) > 3:
+            raise ProtocolError("Agent Terminal HUD has too many detailed lanes")
+        if self.tool_count is not None and (type(self.tool_count) is not int or self.tool_count < 0):
+            raise ProtocolError("Agent Terminal toolCount is invalid")
+        if type(self.supports_session_menu) is not bool:
+            raise ProtocolError("Agent Terminal supportsSessionMenu is invalid")
         opening: dict[str, str] = {}
         if (self.opening_request_id is None) != (self.opening_selection_id is None):
             raise ProtocolError("Agent Terminal opening requires both identifiers")
@@ -1118,6 +1128,34 @@ class AgentTerminalHudView:
             }
         elif self.messages or self.history_truncated or self.input_required or self.task_recovery:
             raise ProtocolError("Agent Terminal messages require conversation identity")
+        telemetry: dict[str, Any] = {}
+        if self.workspace:
+            ws = _terminal_text(self.workspace, "workspace", 32)
+            if "/" in ws or "\\" in ws or ws in {"~", ".", ".."}:
+                raise ProtocolError("Agent Terminal workspace must be a sanitized basename")
+            telemetry["workspace"] = ws
+        if self.lanes_detail:
+            cleaned_lanes: list[dict[str, Any]] = []
+            for entry in self.lanes_detail:
+                if not isinstance(entry, dict):
+                    raise ProtocolError("Agent Terminal lane detail must be a dict")
+                key = _terminal_text(str(entry.get("key", "")), "lane key", 32)
+                label = _terminal_text(str(entry.get("label", "")), "lane label", 32)
+                lstate = str(entry.get("state", ""))
+                if lstate not in {"running", "ready", "approval", "offline"}:
+                    raise ProtocolError("Agent Terminal lane detail state is invalid")
+                out_entry: dict[str, Any] = {"key": key, "label": label, "state": lstate}
+                if "approvals" in entry and entry["approvals"] is not None:
+                    appr = entry["approvals"]
+                    if type(appr) is not int or appr < 0:
+                        raise ProtocolError("Agent Terminal lane detail approvals is invalid")
+                    out_entry["approvals"] = appr
+                cleaned_lanes.append(out_entry)
+            telemetry["lanesDetail"] = cleaned_lanes
+        if self.tool_count is not None:
+            telemetry["toolCount"] = self.tool_count
+        if self.supports_session_menu:
+            telemetry["supportsSessionMenu"] = True
         return {
             "kind": "agent_terminal.view",
             "terminal": {
@@ -1136,6 +1174,7 @@ class AgentTerminalHudView:
                 "approvals": self.approvals,
                 **opening,
                 **conversation,
+                **telemetry,
             },
         }
 

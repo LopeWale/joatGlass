@@ -3022,12 +3022,294 @@ private func testMessagesGroupVsDirectIsolationAndAmbiguousContactPicker() async
     brain.confirm.declineActive(reason: "test cleanup")
 }
 
+@MainActor
+private func testGlassesTerminalHybridHudGraceWindowAndMenuSwitch() async {
+    // 1. Workspace path basename sanitization (never leaks parent host paths)
+    expectEqual(GlassesTerminal.workspaceBasename(from: "/Users/test/Developer/joatGlass/"), "joatGlass", "workspaceBasename strips trailing slash and parent dirs")
+    expectEqual(GlassesTerminal.workspaceBasename(from: "~/Developer/my-very-long-microservice-repository-name"), "my-very-long-microservice-reposi", "workspaceBasename caps at 32 chars")
+    expect(GlassesTerminal.workspaceBasename(from: "/") == nil, "workspaceBasename('/') is nil")
+    expect(GlassesTerminal.workspaceBasename(from: "~") == nil, "workspaceBasename('~') is nil")
+    expect(GlassesTerminal.workspaceBasename(from: "   ") == nil, "workspaceBasename('') is nil")
+
+    let sessionCfg = URLSessionConfiguration.ephemeral
+    sessionCfg.protocolClasses = [MockRelayURLProtocol.self]
+    let mockSession = URLSession(configuration: sessionCfg)
+
+    // Simulate real Mac `/terminal` timing: `POST /v1/config` (`send_instruction`) returns 200 OK
+    // BEFORE `claudeBusy` flips to `true` on `/v1/state`!
+    var claudeBusy = false
+    var claudeMessages: [[String: String]] = [
+        ["role": "user", "text": "Inspect HUD"],
+        ["role": "assistant", "text": "⏺ Read(src/NativeTerminalSurface.ts)\nChecked layout."],
+    ]
+    var codexMessages: [[String: String]] = [
+        ["role": "assistant", "text": "Codex ready for commands."],
+    ]
+
+    func makeState() -> [String: Any] {
+        [
+            "assistantSeat": "claude",
+            "agents": [
+                [
+                    "name": "claude",
+                    "provider": "claude",
+                    "title": "Claude",
+                    "installed": true,
+                    "loggedIn": true,
+                    "statusDetail": claudeBusy ? "⏺ Bash(pytest -q)" : "Ready",
+                    "cwd": "/Users/tester/Developer/joatGlass/",
+                    "currentModel": "claude-sonnet-4-6",
+                    "modelOptions": ["claude-sonnet-4-6"],
+                    "busy": claudeBusy,
+                    "activeSessionTitle": "HUD overhaul",
+                    "pendingApprovals": 0,
+                    "recentMessages": claudeMessages,
+                    "pendingApprovalItems": [],
+                    "sessions": [["key": "s1", "label": "Earlier HUD audit"]],
+                ],
+                [
+                    "name": "codex",
+                    "provider": "codex",
+                    "title": "Codex",
+                    "installed": true,
+                    "loggedIn": true,
+                    "statusDetail": "Awaiting approval",
+                    "cwd": "/Users/tester/Developer/joatGlass/",
+                    "currentModel": "gpt-5.4",
+                    "modelOptions": ["gpt-5.4"],
+                    "busy": false,
+                    "activeSessionTitle": "Verify connectors",
+                    "pendingApprovals": 1,
+                    "recentMessages": codexMessages,
+                    "pendingApprovalItems": [["id": "a1", "kind": "bash", "summary": "npm test"]],
+                    "sessions": [],
+                ],
+                [
+                    "name": "antigravity",
+                    "provider": "antigravity",
+                    "title": "Antigravity",
+                    "installed": true,
+                    "loggedIn": true,
+                    "statusDetail": "Ready",
+                    "cwd": "/Users/tester/Developer/joatGlass/",
+                    "currentModel": "gemini-3.5-pro",
+                    "modelOptions": ["gemini-3.5-pro"],
+                    "busy": false,
+                    "pendingApprovals": 0,
+                    "recentMessages": [],
+                    "pendingApprovalItems": [],
+                    "sessions": [],
+                ],
+            ],
+        ]
+    }
+
+    MockRelayURLProtocol.install { req, body in
+        let path = req.url?.path ?? ""
+        if path.hasSuffix("/v1/state") {
+            return .init(statusCode: 200, body: try! JSONSerialization.data(withJSONObject: makeState()))
+        }
+        if path.hasSuffix("/v1/config"), let action = body?["action"] as? String {
+            if action == "new_session", (body?["provider"] as? String ?? body?["lane"] as? String) == "codex" {
+                codexMessages = []
+            }
+            // Deliberately DO NOT set `claudeBusy = true` inside `send_instruction` 200 OK!
+            var resp = makeState()
+            resp["notice"] = "ok:\(action)"
+            return .init(statusCode: 200, body: try! JSONSerialization.data(withJSONObject: resp))
+        }
+        return .init(statusCode: 200, body: Data("{}".utf8))
+    }
+
+    let cardSuite = "joat.test.termhybrid.\(UUID().uuidString)"
+    let cardDefaults = UserDefaults(suiteName: cardSuite)!
+    defer { cardDefaults.removePersistentDomain(forName: cardSuite) }
+
+    let link = RecordingLink()
+    let server = LoopbackServer(port: 0)
+    let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test")
+    let voice = Voice()
+    voice.spokenReplies = false
+    let macTerminal = MacTerminal(
+        config: MacTerminal.Config(url: "https://mac-mini.example.ts.net/terminal", token: "term-tok"),
+        session: mockSession
+    )
+    let brain = Brain(
+        server: server,
+        stt: stt,
+        shadow: nil,
+        voice: voice,
+        macTerminal: macTerminal,
+        cardDefaults: cardDefaults,
+        linkOverride: link
+    )
+    brain.glassesTerminal.busyPollSeconds = 0.06
+    brain.glassesTerminal.idlePollSeconds = 0.12
+    link.clear()
+
+    // 2. Level 1 & Level 2 `hud.list` frames carry `terminalCard` while keeping `items` intact
+    brain.capabilities.open("Agent Terminal", requestId: "req-hybrid-1", anchorMs: nil)
+    for _ in 0..<30 where link.sent.filter({ $0.string("kind") == "hud.list" }).count < 2 {
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
+    let fleetFrame = link.sent.last { $0.string("kind") == "hud.list" }
+    let fleetCard = fleetFrame?.object("terminalCard")
+    expectEqual(fleetCard?.string("mode"), "fleet", "Level 1 AGENT TERMINAL emits terminalCard.mode == 'fleet'")
+    expect((fleetCard?.string("bright") ?? "").contains("MAC FLEET"), "Fleet terminalCard.bright names MAC FLEET")
+    expectEqual(
+        fleetFrame?["items"] as? [String],
+        ["Claude Code · ready", "Codex · approval needed", "Antigravity · ready"],
+        "Level 1 items remain unchanged alongside terminalCard"
+    )
+
+    link.clear()
+    brain.glassesTerminal.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "AGENT TERMINAL",
+                "selectedIndex": 0,
+                "requestId": "req-hybrid-1",
+                "traceId": "hud-hybrid-agent-0",
+            ],
+        ]
+    )
+    for _ in 0..<20 where !link.sent.contains(where: { $0.string("title") == "AGENT TERMINAL · CLAUDE" }) {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let sessFrame = link.sent.first { $0.string("title") == "AGENT TERMINAL · CLAUDE" }
+    let sessCard = sessFrame?.object("terminalCard")
+    expectEqual(sessCard?.string("mode"), "agent", "Level 2 AGENT TERMINAL · CLAUDE emits terminalCard.mode == 'agent'")
+    expect((sessCard?.string("dim") ?? "").contains("joatGlass"), "Agent terminalCard.dim includes sanitized workspace basename")
+
+    // 3. Open Level 3 (`Active · HUD overhaul`) and verify hybrid telemetry fields
+    link.clear()
+    brain.glassesTerminal.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "AGENT TERMINAL",
+                "selectedIndex": 0,
+                "requestId": "req-hybrid-1",
+                "traceId": "hud-hybrid-live",
+            ],
+        ]
+    )
+    for _ in 0..<20 where !link.sent.contains(where: { $0.string("kind") == "agent_terminal.view" }) {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let liveView = link.sent.last { $0.string("kind") == "agent_terminal.view" }?.object("terminal")
+    expectEqual(liveView?.string("workspace"), "joatGlass", "agent_terminal.view emits sanitized workspace == 'joatGlass'")
+    expectEqual(liveView?.bool("supportsSessionMenu"), true, "agent_terminal.view emits supportsSessionMenu == true")
+    expect((liveView?.int("toolCount") ?? 0) >= 1, "agent_terminal.view counts ⏺ tool call in retained messages")
+    let lanesDetail = liveView?["lanesDetail"] as? [[String: Any]] ?? []
+    expectEqual(lanesDetail.count, 3, "agent_terminal.view emits 3 lanesDetail items")
+
+    // 4. Optimistic running grace window: `send_instruction` 200 OK arrives BEFORE `claudeBusy` turns true!
+    link.clear()
+    MockRelayURLProtocol.clearRequests()
+    brain.glassesTerminal.handle(
+        kind: "terminal.action",
+        message: ["kind": "terminal.action", "action": "begin_terminal_input"]
+    )
+    for _ in 0..<20 where !link.sent.contains(where: { $0.string("kind") == "prompt.present" }) {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let pid = link.sent.last { $0.string("kind") == "prompt.present" }?.string("promptId") ?? ""
+    _ = brain.prompts.heard("Run pytest suite", spokeUntil: Date())
+    brain.prompts.handle(
+        kind: "input",
+        message: ["kind": "input", "event": ["containerName": "prompt-commit", "selectedName": pid]]
+    )
+    for _ in 0..<30 where !MockRelayURLProtocol.recordedRequests().contains(where: {
+        ($0.body?["action"] as? String) == "send_instruction"
+    }) {
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
+    // Wait past `send_instruction` 200 OK processing while `claudeBusy` is STILL false!
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    let viewsAfterDispatch = link.sent.compactMap { $0.string("kind") == "agent_terminal.view" ? $0.object("terminal") : nil }
+    expect(!viewsAfterDispatch.isEmpty, "Emitted agent_terminal.view on spoken instruction")
+    expect(
+        viewsAfterDispatch.allSatisfy { $0.string("state") == "running" },
+        "All agent_terminal.view frames stay in state=='running' during grace window (never snapping prematurely to 'ready')"
+    )
+
+    // Now Mac flips `claudeBusy = true` -> then finishes with assistant reply (`claudeBusy = false`) -> settles to `ready`!
+    claudeBusy = true
+    claudeMessages.append(["role": "user", "text": "Run pytest suite"])
+    try? await Task.sleep(nanoseconds: 120_000_000)
+    link.clear()
+    claudeBusy = false
+    claudeMessages.append(["role": "assistant", "text": "All tests green."])
+    for _ in 0..<30 where !link.sent.contains(where: { $0.string("kind") == "agent_terminal.view" }) {
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
+    let finishedView = link.sent.last { $0.string("kind") == "agent_terminal.view" }?.object("terminal")
+    expectEqual(finishedView?.string("state"), "ready", "Settled cleanly to ready once Mac agent finished")
+
+    // 5. In-place tap-and-hold `terminal-switch-codex` + `terminal-new-session` preserving openingSelectionId!
+    link.clear()
+    MockRelayURLProtocol.clearRequests()
+    brain.glassesTerminal.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capability-lifecycle",
+                "selectedName": "terminal-switch-codex",
+                "requestId": "req-hybrid-1",
+            ],
+        ]
+    )
+    for _ in 0..<20 where !link.sent.contains(where: { $0.string("kind") == "agent_terminal.view" }) {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let switchedView = link.sent.last { $0.string("kind") == "agent_terminal.view" }?.object("terminal")
+    expectEqual(switchedView?.string("focus"), "codex · ready", "terminal-switch-codex switched focus in place to 'codex · ready'")
+    expectEqual(switchedView?.string("openingSelectionId"), "hud-hybrid-live", "terminal-switch-codex preserved openingSelectionId so CapabilityMenu.ts accepts frame")
+
+    link.clear()
+    MockRelayURLProtocol.clearRequests()
+    brain.glassesTerminal.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capability-lifecycle",
+                "selectedName": "terminal-new-session",
+                "requestId": "req-hybrid-1",
+            ],
+        ]
+    )
+    for _ in 0..<25 where !MockRelayURLProtocol.recordedRequests().contains(where: {
+        ($0.body?["action"] as? String) == "new_session"
+    }) {
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
+    expect(
+        MockRelayURLProtocol.recordedRequests().contains { ($0.body?["action"] as? String) == "new_session" },
+        "terminal-new-session POSTed action='new_session'"
+    )
+    for _ in 0..<20 where !link.sent.contains(where: { $0.string("kind") == "agent_terminal.view" }) {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let freshCodexView = link.sent.last { $0.string("kind") == "agent_terminal.view" }?.object("terminal")
+    expectEqual((freshCodexView?["messages"] as? [[String: String]] ?? []).count, 0, "terminal-new-session cleared Codex session messages in place")
+    brain.capabilities.openHome()
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
         await testCardsPersistenceDedupTimestampsAndOrdering()
         await testPromptsMultiClauseFenceAndMessagesSync()
         await testGlassesTerminalThreeLevelsGesturesAndActivity()
+        await testGlassesTerminalHybridHudGraceWindowAndMenuSwitch()
         await testNotesCloseOnlySummaryAllNoteTypesAndCuesOff()
         await testReplyListeningSettleEarlyTapRetryAndThinkingState()
         await testNotificationAndMessageReadSyncAcrossGlassesThreadsMailAndMac()
