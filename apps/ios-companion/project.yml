@@ -73,4 +73,7 @@ targets:
             CFBundleTypeRole: Viewer
             LSHandlerRank: Alternate
             LSItemContentTypes: [com.adobe.pdf, public.plain-text, public.rtf, public.html, net.daringfireball.markdown, public.text]
+        CFBundleURLTypes:
+          - CFBundleURLName: com.joat.brain.oauth
+            CFBundleURLSchemes: [joatbrain]
         LSSupportsOpeningDocumentsInPlace: false
