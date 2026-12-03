@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CryptoKit
 
 enum ConnectorKind: String, Codable, CaseIterable, Identifiable {
     case mcp
@@ -364,6 +365,356 @@ final class ConnectorsStore: ObservableObject {
             parts.append("Synced to Mac")
         }
         return parts.joined(separator: " · ")
+    }
+
+    // MARK: - Dynamic PhoneToolBelt Builder & <= 120 UTF-16 ConfirmGate Formatter
+
+    nonisolated static func sanitizeToolIdentifier(_ raw: String) -> String {
+        let mapped = raw.map { ch -> Character in
+            if ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "-") {
+                return ch
+            }
+            return "_"
+        }
+        var clean = String(mapped).trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
+        if clean.isEmpty { clean = "tool" }
+        if let first = clean.first, !(first.isASCII && first.isLetter) {
+            clean = "t_" + clean
+        }
+        return clean
+    }
+
+    nonisolated static func makeSafeToolName(
+        slug: String,
+        rawToolName: String,
+        usedNames: inout Set<String>
+    ) -> String {
+        let safeSlug = sanitizeToolIdentifier(slug.lowercased())
+        let safeTool = sanitizeToolIdentifier(rawToolName)
+        let candidate = "\(safeSlug)__\(safeTool)"
+        if candidate.count <= 64 && !usedNames.contains(candidate) {
+            usedNames.insert(candidate)
+            return candidate
+        }
+        let digest = SHA256.hash(data: Data("\(slug):\(rawToolName)".utf8))
+            .prefix(2)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let maxPrefix = 64 - 1 - digest.count // "_<4hex>" = 5 chars
+        let head = String(candidate.prefix(maxPrefix)).trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
+        var hashed = "\(head)_\(digest)"
+        var bump = 1
+        while usedNames.contains(hashed) {
+            let suffix = "\(digest)\(bump)"
+            let trimmedHead = String(candidate.prefix(max(1, 64 - 1 - suffix.count)))
+            hashed = "\(trimmedHead)_\(suffix)"
+            bump += 1
+        }
+        usedNames.insert(hashed)
+        return hashed
+    }
+
+    /// Formats a hardware-valid `ConfirmGate` prompt strictly `<= 120` UTF-16 code units
+    /// (`CONFIRM_PROMPT_MAX_UNITS = 120` in `HudPresenter.ts`), never splitting surrogate pairs.
+    nonisolated static func formatConfirmationPrompt(
+        connectorTitle: String,
+        toolName: String,
+        arguments: [String: Any]
+    ) -> String {
+        let cleanTitle = connectorTitle.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let shortTitle = cleanTitle.utf16.count > 28 ? (cleanTitle.utf16Prefix(27) + "…") : cleanTitle
+        let cleanAction = toolName.replacingOccurrences(of: "_", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+
+        var detailParts: [String] = []
+        if let rev = arguments["expectedRevision"] {
+            detailParts.append("rev \(rev)")
+        }
+        if let dests = arguments["destinations"] as? [String], !dests.isEmpty {
+            detailParts.append("→ " + dests.joined(separator: ", "))
+        }
+        for key in ["title", "slug", "id", "url"] {
+            if let s = (arguments[key] as? String)?.split(whereSeparator: { $0.isWhitespace }).joined(separator: " "),
+               !s.isEmpty {
+                detailParts.append(s)
+                break
+            }
+        }
+
+        let base = "\(shortTitle) · \(cleanAction)"
+        let rawDetail = detailParts.joined(separator: " · ")
+        if rawDetail.isEmpty {
+            let plain = "\(base)?"
+            return plain.utf16.count <= ConfirmGate.promptMaxUnits
+                ? plain
+                : (plain.utf16Prefix(ConfirmGate.promptMaxUnits - 2) + "…?")
+        }
+
+        let full = "\(base) (\(rawDetail))?"
+        if full.utf16.count <= ConfirmGate.promptMaxUnits {
+            return full
+        }
+
+        // Fit `rawDetail` inside `120 - base.utf16.count - 4` (`" (…)?"` = 4 units)
+        let budget = ConfirmGate.promptMaxUnits - base.utf16.count - 4
+        if budget >= 4 {
+            let clippedDetail = rawDetail.utf16Prefix(budget - 1).trimmingCharacters(in: .whitespaces) + "…"
+            let fitted = "\(base) (\(clippedDetail))?"
+            if fitted.utf16.count <= ConfirmGate.promptMaxUnits {
+                return fitted
+            }
+        }
+        let fallback = "\(base)?"
+        return fallback.utf16.count <= ConfirmGate.promptMaxUnits
+            ? fallback
+            : (fallback.utf16Prefix(ConfirmGate.promptMaxUnits - 2) + "…?")
+    }
+
+    private nonisolated static func canonicalPayloadDigestSource(
+        connectorId: String,
+        toolName: String,
+        arguments: [String: Any]
+    ) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys]),
+           let json = String(data: data, encoding: .utf8) {
+            return "\(connectorId):\(toolName):\(json)"
+        }
+        return "\(connectorId):\(toolName)"
+    }
+
+    func buildPhoneTools(
+        brain: Brain?,
+        client: MCPClient = .shared,
+        dismissConversation: @escaping @MainActor () -> Void
+    ) -> [PhoneTool] {
+        var built: [PhoneTool] = []
+        var usedNames = Set<String>()
+
+        for connector in connectors where connector.enabled {
+            switch connector.kind {
+            case .mcp:
+                for spec in connector.discoveredTools where spec.enabled {
+                    let safeName = Self.makeSafeToolName(
+                        slug: connector.slug,
+                        rawToolName: spec.name,
+                        usedNames: &usedNames
+                    )
+                    let schemaDict: [String: Any]
+                    if let data = spec.inputSchemaJSON.data(using: .utf8),
+                       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                        schemaDict = obj
+                    } else {
+                        schemaDict = ["type": "object", "properties": [:] as [String: Any]]
+                    }
+
+                    let needsConfirm = Self.toolRequiresConfirmation(connector: connector, tool: spec)
+                    let descPrefix = "[\(connector.displayTitle) MCP]"
+                    let rawDesc = spec.description.isEmpty ? spec.title : spec.description
+                    let confirmSuffix = needsConfirm ? " (Requires Even G2 touchpad confirmation before executing.)" : " (Read-only.)"
+                    let fullDesc = "\(descPrefix) \(rawDesc)\(confirmSuffix)"
+
+                    let connectorSnapshot = connector
+                    let rawToolName = spec.name
+
+                    built.append(
+                        PhoneTool(
+                            name: safeName,
+                            description: fullDesc,
+                            parameters: schemaDict,
+                            dismissesConversationBeforeRun: false,
+                            timeoutSeconds: needsConfirm ? 40.0 : 15.0,
+                            run: { [weak self, weak brain] args in
+                                guard let self else {
+                                    return PhoneToolOutcome("error: connectors store unavailable", claimsLens: false)
+                                }
+                                let currentConnector = self.connectors.first(where: { $0.id == connectorSnapshot.id }) ?? connectorSnapshot
+                                let currentTool = currentConnector.discoveredTools.first(where: { $0.name == rawToolName })
+                                let confirmRequired = Self.toolRequiresConfirmation(connector: currentConnector, tool: currentTool)
+
+                                if confirmRequired {
+                                    guard let brain else {
+                                        return PhoneToolOutcome("error: glasses confirmation unavailable", claimsLens: false)
+                                    }
+                                    dismissConversation()
+                                    let prompt = Self.formatConfirmationPrompt(
+                                        connectorTitle: currentConnector.displayTitle,
+                                        toolName: rawToolName,
+                                        arguments: args
+                                    )
+                                    let payload = Self.canonicalPayloadDigestSource(
+                                        connectorId: currentConnector.id,
+                                        toolName: rawToolName,
+                                        arguments: args
+                                    )
+                                    let verdict: ConfirmGate.Outcome = await withCheckedContinuation { cont in
+                                        brain.confirm.ask(prompt: prompt, payload: payload) { outcome in
+                                            cont.resume(returning: outcome)
+                                        }
+                                    }
+                                    if verdict != .accepted {
+                                        self.recordRun(
+                                            ConnectorRunRecord(
+                                                connectorTitle: currentConnector.displayTitle,
+                                                toolName: rawToolName,
+                                                status: .declined,
+                                                durationMs: 0,
+                                                summary: "Declined on Even G2"
+                                            )
+                                        )
+                                        return PhoneToolOutcome(
+                                            "Cancelled on glasses; nothing was sent to \(currentConnector.displayTitle).",
+                                            claimsLens: false
+                                        )
+                                    }
+                                }
+
+                                let started = Date()
+                                do {
+                                    let out = try await client.callTool(
+                                        connector: currentConnector,
+                                        toolName: rawToolName,
+                                        arguments: args
+                                    )
+                                    let ms = Int(Date().timeIntervalSince(started) * 1000)
+                                    let isErr = out.hasPrefix("error:")
+                                    self.recordRun(
+                                        ConnectorRunRecord(
+                                            connectorTitle: currentConnector.displayTitle,
+                                            toolName: rawToolName,
+                                            status: isErr ? .failed : .succeeded,
+                                            durationMs: ms,
+                                            summary: out
+                                        )
+                                    )
+                                    return PhoneToolOutcome(out, claimsLens: false)
+                                } catch {
+                                    let ms = Int(Date().timeIntervalSince(started) * 1000)
+                                    let msg = error.localizedDescription
+                                    self.recordRun(
+                                        ConnectorRunRecord(
+                                            connectorTitle: currentConnector.displayTitle,
+                                            toolName: rawToolName,
+                                            status: .failed,
+                                            durationMs: ms,
+                                            summary: msg
+                                        )
+                                    )
+                                    return PhoneToolOutcome("error: \(msg)", claimsLens: false)
+                                }
+                            }
+                        )
+                    )
+                }
+
+            case .rest:
+                guard let rest = connector.restSpec else { continue }
+                let actionVerb = rest.httpMethod.lowercased()
+                let safeName = Self.makeSafeToolName(
+                    slug: connector.slug,
+                    rawToolName: actionVerb,
+                    usedNames: &usedNames
+                )
+                var props: [String: Any] = [:]
+                var required: [String] = []
+                for p in rest.parameters {
+                    props[p.name] = [
+                        "type": p.type.lowercased(),
+                        "description": p.description,
+                    ]
+                    if p.required { required.append(p.name) }
+                }
+                var schemaDict: [String: Any] = [
+                    "type": "object",
+                    "properties": props,
+                ]
+                if !required.isEmpty { schemaDict["required"] = required }
+
+                let needsConfirm = Self.toolRequiresConfirmation(connector: connector, tool: nil)
+                let connectorSnapshot = connector
+                built.append(
+                    PhoneTool(
+                        name: safeName,
+                        description: "[\(connector.displayTitle) REST \(rest.httpMethod.uppercased())] \(rest.description)",
+                        parameters: schemaDict,
+                        dismissesConversationBeforeRun: false,
+                        timeoutSeconds: needsConfirm ? 40.0 : 15.0,
+                        run: { [weak self, weak brain] args in
+                            guard let self else {
+                                return PhoneToolOutcome("error: connectors store unavailable", claimsLens: false)
+                            }
+                            let currentConnector = self.connectors.first(where: { $0.id == connectorSnapshot.id }) ?? connectorSnapshot
+                            let confirmRequired = Self.toolRequiresConfirmation(connector: currentConnector, tool: nil)
+                            if confirmRequired {
+                                guard let brain else {
+                                    return PhoneToolOutcome("error: glasses confirmation unavailable", claimsLens: false)
+                                }
+                                dismissConversation()
+                                let prompt = Self.formatConfirmationPrompt(
+                                    connectorTitle: currentConnector.displayTitle,
+                                    toolName: rest.httpMethod.uppercased(),
+                                    arguments: args
+                                )
+                                let payload = Self.canonicalPayloadDigestSource(
+                                    connectorId: currentConnector.id,
+                                    toolName: rest.httpMethod.uppercased(),
+                                    arguments: args
+                                )
+                                let verdict: ConfirmGate.Outcome = await withCheckedContinuation { cont in
+                                    brain.confirm.ask(prompt: prompt, payload: payload) { outcome in
+                                        cont.resume(returning: outcome)
+                                    }
+                                }
+                                if verdict != .accepted {
+                                    self.recordRun(
+                                        ConnectorRunRecord(
+                                            connectorTitle: currentConnector.displayTitle,
+                                            toolName: rest.httpMethod.uppercased(),
+                                            status: .declined,
+                                            durationMs: 0,
+                                            summary: "Declined on Even G2"
+                                        )
+                                    )
+                                    return PhoneToolOutcome(
+                                        "Cancelled on glasses; nothing was sent to \(currentConnector.displayTitle).",
+                                        claimsLens: false
+                                    )
+                                }
+                            }
+                            let started = Date()
+                            do {
+                                let out = try await client.executeREST(connector: currentConnector, arguments: args)
+                                let ms = Int(Date().timeIntervalSince(started) * 1000)
+                                self.recordRun(
+                                    ConnectorRunRecord(
+                                        connectorTitle: currentConnector.displayTitle,
+                                        toolName: rest.httpMethod.uppercased(),
+                                        status: .succeeded,
+                                        durationMs: ms,
+                                        summary: out
+                                    )
+                                )
+                                return PhoneToolOutcome(out, claimsLens: false)
+                            } catch {
+                                let ms = Int(Date().timeIntervalSince(started) * 1000)
+                                let msg = error.localizedDescription
+                                self.recordRun(
+                                    ConnectorRunRecord(
+                                        connectorTitle: currentConnector.displayTitle,
+                                        toolName: rest.httpMethod.uppercased(),
+                                        status: .failed,
+                                        durationMs: ms,
+                                        summary: msg
+                                    )
+                                )
+                                return PhoneToolOutcome("error: \(msg)", claimsLens: false)
+                            }
+                        }
+                    )
+                )
+            }
+        }
+        return built
     }
 
     private func triggerMacSyncIfNeeded() {

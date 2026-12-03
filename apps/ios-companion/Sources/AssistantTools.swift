@@ -30,15 +30,41 @@ struct PhoneTool {
     let description: String
     let parameters: [String: Any]
     let dismissesConversationBeforeRun: Bool
+    let timeoutSeconds: Double
     let run: @MainActor ([String: Any]) async -> PhoneToolOutcome
+
+    init(
+        name: String,
+        description: String,
+        parameters: [String: Any],
+        dismissesConversationBeforeRun: Bool,
+        timeoutSeconds: Double = 15.0,
+        run: @escaping @MainActor ([String: Any]) async -> PhoneToolOutcome
+    ) {
+        self.name = name
+        self.description = description
+        self.parameters = parameters
+        self.dismissesConversationBeforeRun = dismissesConversationBeforeRun
+        self.timeoutSeconds = timeoutSeconds
+        self.run = run
+    }
 }
 
 @MainActor
 final class PhoneToolBelt {
     private weak var brain: Brain?
     private let dismissConversation: @MainActor () -> Void
-    private(set) var tools: [PhoneTool] = []
-    private var toolsByName: [String: PhoneTool] = [:]
+    private var staticTools: [PhoneTool] = []
+    var connectorsStore: ConnectorsStore = .shared
+    var mcpClient: MCPClient = .shared
+
+    var tools: [PhoneTool] {
+        staticTools + connectorsStore.buildPhoneTools(
+            brain: brain,
+            client: mcpClient,
+            dismissConversation: dismissConversation
+        )
+    }
 
     private lazy var fallbackPrep = Prep(claude: ClaudeLink())
     private lazy var fallbackMacTerminal = MacTerminal()
@@ -62,13 +88,7 @@ final class PhoneToolBelt {
     init(brain: Brain, dismissConversation: @escaping @MainActor () -> Void) {
         self.brain = brain
         self.dismissConversation = dismissConversation
-        let built = Self.buildTools(belt: self)
-        self.tools = built
-        var map: [String: PhoneTool] = [:]
-        for tool in built {
-            map[tool.name] = tool
-        }
-        self.toolsByName = map
+        self.staticTools = Self.buildTools(belt: self)
     }
 
     var geminiDeclarations: [[String: Any]] {
@@ -111,7 +131,7 @@ final class PhoneToolBelt {
     }
 
     func execute(name: String, arguments: [String: Any]) async -> PhoneToolOutcome {
-        guard let tool = toolsByName[name] else {
+        guard let tool = tools.first(where: { $0.name == name }) else {
             Log.add("tool unknown: \(name)")
             return PhoneToolOutcome("error: unknown tool '\(name)'", claimsLens: false)
         }
@@ -120,7 +140,7 @@ final class PhoneToolBelt {
         }
 
         let safeArgs = arguments
-        let timeoutSeconds: Double = 15.0
+        let timeoutSeconds: Double = tool.timeoutSeconds
         var timeoutTask: Task<Void, Never>?
 
         let outcome: PhoneToolOutcome = await withCheckedContinuation { cont in
@@ -149,13 +169,40 @@ final class PhoneToolBelt {
         "OBJECT", "STRING", "INTEGER", "NUMBER", "BOOLEAN", "ARRAY",
     ]
 
+    private static func unwrapUnionSchema(_ raw: [String: Any]) -> [String: Any] {
+        for unionKey in ["anyOf", "oneOf"] {
+            if let branches = raw[unionKey] as? [[String: Any]], !branches.isEmpty {
+                if let nonNull = branches.first(where: {
+                    let t = ($0["type"] as? String)?.lowercased() ?? ""
+                    return !t.isEmpty && t != "null"
+                }) {
+                    var merged = nonNull
+                    if merged["description"] == nil, let desc = raw["description"] {
+                        merged["description"] = desc
+                    }
+                    return merged
+                }
+            }
+        }
+        return raw
+    }
+
     /// Strips unsupported JSON Schema keywords (`additionalProperties`, `minLength`,
     /// `maxLength`, `pattern`, `anyOf`, etc.) and uppercases every `"type"` so
     /// Gemini `v1beta` never rejects declarations with HTTP 400 `Unknown name`.
-    static func sanitizeGeminiSchema(_ raw: [String: Any]) -> [String: Any] {
+    static func sanitizeGeminiSchema(_ inputRaw: [String: Any]) -> [String: Any] {
+        let raw = unwrapUnionSchema(inputRaw)
         var out: [String: Any] = [:]
 
-        let rawType = (raw["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? "OBJECT"
+        var rawType: String
+        if let s = raw["type"] as? String {
+            rawType = s.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        } else if let arr = raw["type"] as? [String],
+                  let first = arr.first(where: { $0.lowercased() != "null" }) {
+            rawType = first.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        } else {
+            rawType = raw["properties"] != nil ? "OBJECT" : "STRING"
+        }
         let resolvedType = geminiAllowedTypes.contains(rawType) ? rawType : "STRING"
         out["type"] = resolvedType
 
@@ -196,9 +243,18 @@ final class PhoneToolBelt {
         return out
     }
 
-    static func sanitizeClaudeSchema(_ raw: [String: Any]) -> [String: Any] {
+    static func sanitizeClaudeSchema(_ inputRaw: [String: Any]) -> [String: Any] {
+        let raw = unwrapUnionSchema(inputRaw)
         var out: [String: Any] = [:]
-        let rawType = (raw["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "object"
+        let rawType: String
+        if let s = raw["type"] as? String {
+            rawType = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else if let arr = raw["type"] as? [String],
+                  let first = arr.first(where: { $0.lowercased() != "null" }) {
+            rawType = first.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else {
+            rawType = raw["properties"] != nil ? "object" : "string"
+        }
         out["type"] = rawType
 
         if let desc = raw["description"] as? String, !desc.isEmpty {

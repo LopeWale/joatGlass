@@ -872,7 +872,24 @@ final class AppleOnDeviceLink: @unchecked Sendable {
         let desc = (raw["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let shortDesc = desc.map { String($0.prefix(160)) }
 
-        if let enumVals = raw["enum"] as? [String], !enumVals.isEmpty {
+        let unwrapped: [String: Any] = {
+            for unionKey in ["anyOf", "oneOf"] {
+                if let branches = raw[unionKey] as? [[String: Any]],
+                   let nonNull = branches.first(where: {
+                       let t = ($0["type"] as? String)?.lowercased() ?? ""
+                       return !t.isEmpty && t != "null"
+                   }) {
+                    var copy = nonNull
+                    if copy["description"] == nil, let desc = raw["description"] {
+                        copy["description"] = desc
+                    }
+                    return copy
+                }
+            }
+            return raw
+        }()
+
+        if let enumVals = unwrapped["enum"] as? [String], !enumVals.isEmpty {
             return DynamicGenerationSchema(
                 name: sanitizeSchemaIdentifier("\(namePrefix)_enum"),
                 description: shortDesc,
@@ -880,9 +897,15 @@ final class AppleOnDeviceLink: @unchecked Sendable {
             )
         }
 
-        let rawType = (raw["type"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased() ?? "object"
+        let rawType: String
+        if let s = unwrapped["type"] as? String {
+            rawType = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else if let arr = unwrapped["type"] as? [String],
+                  let first = arr.first(where: { $0.lowercased() != "null" }) {
+            rawType = first.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else {
+            rawType = unwrapped["properties"] != nil ? "object" : "string"
+        }
 
         switch rawType {
         case "string":
@@ -894,17 +917,18 @@ final class AppleOnDeviceLink: @unchecked Sendable {
         case "boolean":
             return DynamicGenerationSchema(type: Bool.self)
         case "array":
-            let itemRaw = (raw["items"] as? [String: Any]) ?? ["type": "string"]
+            let itemRaw = (unwrapped["items"] as? [String: Any]) ?? ["type": "string"]
             let itemSchema = buildDynamicSchema(namePrefix: "\(namePrefix)_item", raw: itemRaw)
             return DynamicGenerationSchema(arrayOf: itemSchema)
         default:
-            let requiredSet = Set((raw["required"] as? [String]) ?? [])
-            let propsDict = (raw["properties"] as? [String: Any]) ?? [:]
+            let requiredSet = Set((unwrapped["required"] as? [String]) ?? [])
+            let propsDict = (unwrapped["properties"] as? [String: Any]) ?? [:]
+            let descCap = namePrefix.contains("__") ? 80 : 140
             let props: [DynamicGenerationSchema.Property] = propsDict.keys.sorted().compactMap { key in
                 guard let childRaw = propsDict[key] as? [String: Any] else { return nil }
                 let propDesc = (childRaw["description"] as? String)?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .prefix(140)
+                    .prefix(descCap)
                     .description
                 let childSchema = buildDynamicSchema(
                     namePrefix: "\(namePrefix)_\(key)",
@@ -985,6 +1009,51 @@ final class AppleOnDeviceLink: @unchecked Sendable {
         if explicitOpen {
             add(["open_surface"])
         }
+
+        // Score dynamic MCP/REST connector tools (`<slug>__<tool>`) FIRST so matching
+        // connectors sit near the front of Apple FoundationModels' 4K tool window.
+        let queryWords = Set(
+            haystack.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map { String($0) }
+                .filter { $0.count >= 2 }
+        )
+        let publishIntentTerms: Set<String> = [
+            "publish", "publisher", "publishing", "draft", "drafts", "blog", "paper",
+            "article", "post", "linkedin", "substack", "joatlabs", "withdraw", "pdf", "website",
+        ]
+        let hasPublishIntent = !queryWords.isDisjoint(with: publishIntentTerms)
+        var scoredConnectors: [(name: String, score: Int)] = []
+        for tool in allTools where tool.name.contains("__") {
+            let parts = tool.name.lowercased().components(separatedBy: "__")
+            let slugPart = parts.first ?? ""
+            let actionPart = parts.dropFirst().joined(separator: "_")
+            let actionWords = Set(actionPart.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+            let descWords = Set(
+                tool.description.lowercased()
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                    .map(String.init)
+                    .filter { $0.count >= 4 }
+            )
+            var score = 0
+            if !slugPart.isEmpty && queryWords.contains(slugPart) { score += 5 }
+            score += queryWords.intersection(actionWords).count * 4
+            score += queryWords.intersection(descWords).count * 2
+            if hasPublishIntent && (slugPart.contains("joatlabs") || !descWords.isDisjoint(with: publishIntentTerms)) {
+                score += 2
+            }
+            if score > 0 {
+                scoredConnectors.append((tool.name, score))
+            }
+        }
+        scoredConnectors.sort { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.name < rhs.name
+        }
+        let matchedConnectorNames = Array(scoredConnectors.prefix(4).map(\.name))
+        if !matchedConnectorNames.isEmpty {
+            add(matchedConnectorNames)
+        }
+        let effectiveLimit = matchedConnectorNames.isEmpty ? limit : max(limit, 10)
         if containsAny(["text", "texts", "message", "messages", "sms", "imessage", "reply", "respond", "contact", "contacts", "phone", "number", "wife", "husband", "mom", "dad", "brother", "sister", "friend", "boss"]) {
             add(["prepare_message", "get_recent_messages", "read_message_thread", "contacts_lookup", "remember_relationship"])
         }
@@ -1029,8 +1098,8 @@ final class AppleOnDeviceLink: @unchecked Sendable {
         }
 
         let capped: [String]
-        if wanted.count > limit {
-            var slice = Array(wanted.prefix(max(1, limit - 1)))
+        if wanted.count > effectiveLimit {
+            var slice = Array(wanted.prefix(max(1, effectiveLimit - 1)))
             if !slice.contains("glasses_command"), byName["glasses_command"] != nil {
                 slice.append("glasses_command")
             }

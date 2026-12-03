@@ -536,12 +536,284 @@ private func testStreamableHTTPMCPAndREST() async throws {
     expect(restOut.contains("Ship it"), "REST remaining arguments encoded as JSON body")
 }
 
+// MARK: - 3. Dynamic PhoneToolBelt Injection, Inline ConfirmGate (<= 120 UTF-16), & AppleOnDeviceLink Scoring
+
+private final class RecordingTestLink: PluginLink {
+    var sent: [[String: Any]] = []
+    func send(_ object: [String: Any]) { sent.append(object) }
+    func clear() { sent.removeAll() }
+}
+
+private func containsForbiddenGeminiKey(_ dict: [String: Any]) -> String? {
+    let forbidden: Set<String> = [
+        "$schema", "additionalProperties", "minLength", "maxLength",
+        "pattern", "anyOf", "oneOf", "allOf", "default",
+    ]
+    for (k, v) in dict {
+        if forbidden.contains(k) { return k }
+        if let sub = v as? [String: Any], let bad = containsForbiddenGeminiKey(sub) { return bad }
+        if let arr = v as? [[String: Any]] {
+            for item in arr {
+                if let bad = containsForbiddenGeminiKey(item) { return bad }
+            }
+        }
+    }
+    return nil
+}
+
+@MainActor
+private func testDynamicPhoneToolBeltConfirmGateAndOnDeviceSelection() async throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("joat_belt_connectors_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let store = ConnectorsStore(directory: tempDir)
+    let ephem = URLSessionConfiguration.ephemeral
+    ephem.protocolClasses = [MockConnectorHTTPProtocol.self]
+    let client = MCPClient(session: URLSession(configuration: ephem))
+
+    let link = RecordingTestLink()
+    let server = LoopbackServer(port: 0)
+    let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test")
+    let voice = Voice()
+    voice.spokenReplies = false
+    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    let belt = brain.toolBelt!
+    belt.connectorsStore = store
+    belt.mcpClient = client
+
+    let joatlabsTools: [(name: String, readOnly: Bool?)] = [
+        ("get_content_schema", true),
+        ("list_content", true),
+        ("get_content", true),
+        ("preview", true),
+        ("get_status", true),
+        ("create_draft", false),
+        ("update_draft", false),
+        ("import_pdf", false),
+        ("publish", false),
+        ("withdraw_content", false),
+        ("retry_job", false),
+    ]
+
+    let complexSchema = """
+    {"$schema":"http://json-schema.org/draft-07/schema#","type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"\(String(repeating: "Content ID ", count: 12))"},"expectedRevision":{"anyOf":[{"type":"integer"},{"type":"null"}],"description":"Expected revision"},"destinations":{"type":"array","items":{"type":"string","enum":["website","linkedin","x","substack_note"]}},"title":{"type":"string"}},"required":["id"]}
+    """
+
+    var cfg = ConnectorPreset.joatlabsPublisher()
+    cfg.id = "belt-joatlabs"
+    cfg.discoveredTools = joatlabsTools.map { item in
+        ConnectorToolSpec(
+            name: item.name,
+            title: item.name,
+            description: "JOATLABS publishing tool \(item.name) for blog, paper, LinkedIn, X, and Substack",
+            inputSchemaJSON: complexSchema,
+            readOnlyHint: item.readOnly,
+            destructiveHint: item.name == "publish" || item.name == "withdraw_content",
+            enabled: true,
+            approvalOverride: nil
+        )
+    }
+    // Also add 2 extra-long colliding tool names to verify deterministic <=64-char naming
+    let longPrefix = String(repeating: "very_long_publishing_workflow_operation_name_", count: 2)
+    cfg.discoveredTools.append(
+        ConnectorToolSpec(
+            name: longPrefix + "alpha",
+            title: "Long Alpha",
+            description: "Long tool A",
+            inputSchemaJSON: "{\"type\":\"object\"}",
+            readOnlyHint: true,
+            destructiveHint: false,
+            enabled: true,
+            approvalOverride: nil
+        )
+    )
+    cfg.discoveredTools.append(
+        ConnectorToolSpec(
+            name: longPrefix + "beta",
+            title: "Long Beta",
+            description: "Long tool B",
+            inputSchemaJSON: "{\"type\":\"object\"}",
+            readOnlyHint: true,
+            destructiveHint: false,
+            enabled: true,
+            approvalOverride: nil
+        )
+    )
+
+    try store.upsert(
+        cfg,
+        secret: ConnectorSecretPayload(bearerToken: "tok_belt_live_999", customHeaders: nil, oauth: nil)
+    )
+    defer { ConnectorsKeychain.delete(connectorId: cfg.id) }
+
+    // 3a. Dynamic tool injection & schema sanitization
+    let toolNames = Set(belt.tools.map(\.name))
+    for item in joatlabsTools {
+        expect(toolNames.contains("joatlabs__\(item.name)"), "Injected dynamic tool joatlabs__\(item.name)")
+    }
+    let joatlabsInjected = belt.tools.filter { $0.name.hasPrefix("joatlabs__") }
+    expectEqual(joatlabsInjected.count, 13, "All 11 JOATLABS tools + 2 long-name tools injected without collision")
+    for tool in joatlabsInjected {
+        expect(tool.name.count <= 64, "Tool name '\(tool.name)' is <= 64 chars")
+    }
+    let publishTool = belt.tools.first(where: { $0.name == "joatlabs__publish" })
+    let listTool = belt.tools.first(where: { $0.name == "joatlabs__list_content" })
+    expectEqual(publishTool?.timeoutSeconds, 40.0, "Confirmable write tool uses 40s watchdog")
+    expectEqual(listTool?.timeoutSeconds, 15.0, "Read-only tool keeps 15s watchdog")
+
+    for decl in belt.geminiDeclarations where (decl["name"] as? String)?.hasPrefix("joatlabs__") == true {
+        if let params = decl["parameters"] as? [String: Any] {
+            expectEqual(containsForbiddenGeminiKey(params), nil, "Gemini declaration strips $schema/additionalProperties/anyOf")
+            if let props = params["properties"] as? [String: Any],
+               let revProp = props["expectedRevision"] as? [String: Any] {
+                expectEqual(revProp["type"] as? String, "INTEGER", "anyOf nullable integer unwrapped to INTEGER for Gemini")
+            }
+        }
+    }
+
+    // Disabling the connector removes its tools immediately with zero Brain re-init
+    store.setEnabled(id: cfg.id, enabled: false)
+    expect(!belt.tools.contains(where: { $0.name.hasPrefix("joatlabs__") }), "Disabling connector immediately removes dynamic tools")
+    store.setEnabled(id: cfg.id, enabled: true)
+    expect(belt.tools.contains(where: { $0.name == "joatlabs__publish" }), "Re-enabling connector immediately restores dynamic tools")
+
+    // 3b. AppleOnDeviceLink dynamic connector selection & FoundationModels GenerationSchema
+    let selectedForPublish = AppleOnDeviceLink.selectTools(
+        for: "publish my latest blog draft on JOATLABS to LinkedIn and X",
+        lensContext: nil,
+        from: belt.tools
+    )
+    expect(selectedForPublish.contains(where: { $0.name == "joatlabs__publish" }),
+           "AppleOnDeviceLink.selectTools includes joatlabs__publish")
+    expect(AppleOnDeviceLink.canBuildSchemas(for: selectedForPublish),
+           "AppleOnDeviceLink builds valid FoundationModels GenerationSchema for selected MCP tools")
+
+    // 3c. Read-only execution vs. Inline ConfirmGate (<= 120 UTF-16, Decline & Multi-Step Accept)
+    var rpcCalls: [String] = []
+    MockConnectorHTTPProtocol.install { req in
+        let method = req.jsonBody?["method"] as? String ?? ""
+        let reqId = req.jsonBody?["id"] as? Int ?? 0
+        switch method {
+        case "initialize":
+            let body = #"{"jsonrpc":"2.0","id":\#(reqId),"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}"#
+            return .init(statusCode: 200, headers: ["Content-Type": "application/json", "Mcp-Session-Id": "belt-s1"], body: Data(body.utf8))
+        case "notifications/initialized":
+            return .init(statusCode: 202, headers: [:], body: Data())
+        case "tools/call":
+            let params = req.jsonBody?["params"] as? [String: Any]
+            let name = params?["name"] as? String ?? ""
+            rpcCalls.append(name)
+            let body = #"{"jsonrpc":"2.0","id":\#(reqId),"result":{"content":[{"type":"text","text":"ok:\#(name):rev=1"}]}}"#
+            return .init(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data(body.utf8))
+        default:
+            return .init(statusCode: 400, headers: [:], body: Data())
+        }
+    }
+
+    // Read-only `list_content` auto-runs with zero `confirm.request`
+    link.clear()
+    let listOutcome = await belt.execute(name: "joatlabs__list_content", arguments: [:])
+    expectEqual(listOutcome.output, "ok:list_content:rev=1", "Read-only MCP tool returned live output")
+    expectEqual(listOutcome.claimsLens, false, "Read-only MCP tool keeps JOAT conversation open")
+    expect(!link.sent.contains { ($0["kind"] as? String) == "confirm.request" }, "Read-only MCP tool never prompts ConfirmGate")
+    expectEqual(store.recentRuns.first?.status, .succeeded, "Read-only run recorded as .succeeded")
+
+    // Write tool `publish` with huge emoji title:
+    // Case 1: Declined on G2 (`accepted: false`) -> ZERO `tools/call` HTTP requests!
+    rpcCalls.removeAll()
+    link.clear()
+    let hugeEmojiTitle = "🚀🧪🔥 " + String(repeating: "Quantum Agentic Architecture ", count: 25)
+    let declineTask = Task { @MainActor in
+        await belt.execute(
+            name: "joatlabs__publish",
+            arguments: [
+                "id": "draft-99",
+                "title": hugeEmojiTitle,
+                "expectedRevision": 2,
+                "destinations": ["website", "linkedin", "x"],
+            ]
+        )
+    }
+    for _ in 0..<50 where !link.sent.contains(where: { ($0["kind"] as? String) == "confirm.request" }) {
+        try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+    guard let confirmReq = link.sent.last(where: { ($0["kind"] as? String) == "confirm.request" }) else {
+        expect(false, "Expected confirm.request for joatlabs__publish")
+        return
+    }
+    let promptText = confirmReq["prompt"] as? String ?? ""
+    expect(promptText.utf16.count <= 120, "ConfirmGate prompt strictly <= 120 UTF-16 units (got \(promptText.utf16.count))")
+    expectEqual(String(decoding: Array(promptText.utf16), as: UTF16.self), promptText, "Prompt has no split UTF-16 surrogate pairs")
+
+    // Simulate wearer double-tap decline on G2
+    brain.router.route(
+        kind: "confirm",
+        message: [
+            "kind": "confirm",
+            "actionId": confirmReq["actionId"] as Any,
+            "accepted": false,
+            "challengeId": confirmReq["challengeId"] as Any,
+            "sessionId": confirmReq["sessionId"] as Any,
+            "payloadDigest": confirmReq["payloadDigest"] as Any,
+            "previewDigest": confirmReq["previewDigest"] as Any,
+        ],
+        raw: "{}"
+    )
+    let declinedOutcome = await declineTask.value
+    expectEqual(rpcCalls, [], "Declined ConfirmGate sent ZERO MCP tools/call requests")
+    expectEqual(declinedOutcome.claimsLens, false, "Declined connector call returns claimsLens=false")
+    expect(declinedOutcome.output.contains("Cancelled on glasses"), "Declined outcome explains cancellation")
+    expectEqual(store.recentRuns.first?.status, .declined, "Declined run recorded as .declined")
+
+    // Case 2: Accepted on G2 (`accepted: true`) across a 2-step chain (`create_draft` -> `publish`)
+    // verifying `claimsLens == false` and zero duplicate `assistant.overlay` receipts!
+    for stepTool in ["joatlabs__create_draft", "joatlabs__publish"] {
+        link.clear()
+        let acceptTask = Task { @MainActor in
+            await belt.execute(
+                name: stepTool,
+                arguments: ["id": "draft-99", "title": "Shipping MCP Connectors", "expectedRevision": 1]
+            )
+        }
+        for _ in 0..<50 where !link.sent.contains(where: { ($0["kind"] as? String) == "confirm.request" }) {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        guard let req = link.sent.last(where: { ($0["kind"] as? String) == "confirm.request" }) else {
+            expect(false, "Expected confirm.request for \(stepTool)")
+            return
+        }
+        expect((req["prompt"] as? String ?? "").utf16.count <= 120, "\(stepTool) prompt <= 120 UTF-16 units")
+        brain.router.route(
+            kind: "confirm",
+            message: [
+                "kind": "confirm",
+                "actionId": req["actionId"] as Any,
+                "accepted": true,
+                "challengeId": req["challengeId"] as Any,
+                "sessionId": req["sessionId"] as Any,
+                "payloadDigest": req["payloadDigest"] as Any,
+                "previewDigest": req["previewDigest"] as Any,
+            ],
+            raw: "{}"
+        )
+        let acceptedOutcome = await acceptTask.value
+        expect(acceptedOutcome.output.hasPrefix("ok:"), "\(stepTool) executed after touchpad accept")
+        expectEqual(acceptedOutcome.claimsLens, false, "\(stepTool) keeps claimsLens=false so multi-step LLM loop continues")
+        expect(!link.sent.contains { ($0["kind"] as? String) == "assistant.overlay" },
+               "\(stepTool) emits zero duplicate assistant.overlay receipts inside tool runner")
+    }
+    expectEqual(rpcCalls, ["create_draft", "publish"], "Multi-step create_draft -> publish executed in order")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
         do {
             try testStoreKeychainAndValidation()
             try await testStreamableHTTPMCPAndREST()
+            try await testDynamicPhoneToolBeltConfirmGateAndOnDeviceSelection()
             print("PASS: all \(passedAssertions) connector store & Streamable HTTP MCP assertions succeeded.")
         } catch {
             fputs("FAIL: unexpected error \(error)\n", stderr)
