@@ -1208,6 +1208,7 @@ async function boot(): Promise<void> {
           msg.pageControls,
           msg.cuesEnabled,
           msg.noteCanCreateReminders,
+          msg.terminalCard,
         ))) {
           break;
         }

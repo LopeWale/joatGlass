@@ -79,21 +79,22 @@ describe('prompt question ownership', () => {
   }
 
   it('publishes a terminal question inline only after its exact paint and restores the conversation on cancel', async () => {
-    const upgrades: TextContainerUpgrade[] = [];
+    const rebuilds: RebuildPageContainer[] = [];
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
     let entered = false;
     const client = {
       require: () => ({
-        rebuildPageContainer: async () => true,
-        textContainerUpgrade: async (upgrade: TextContainerUpgrade) => {
-          upgrades.push(upgrade);
-          if (upgrade.containerName === 'terminal-bright' && upgrade.content?.includes('> Listening…')) {
+        rebuildPageContainer: async (page: RebuildPageContainer) => {
+          rebuilds.push(page);
+          const pod = page.textObject?.find(c => c.containerName === 'terminal-pod-bright')?.content ?? '';
+          if (pod.includes('● LISTENING')) {
             entered = true;
             await held;
           }
           return true;
         },
+        textContainerUpgrade: async () => true,
       }),
     } as unknown as BridgeClient;
     const hud = new HudPresenter(client, new HudPageBuilder(), {
@@ -102,7 +103,8 @@ describe('prompt question ownership', () => {
       forgetPage: () => undefined,
       withPageTransition: async (replace: () => Promise<boolean>) => replace(),
     });
-    const bright = () => lastOf(upgrades.filter(u => u.containerName === 'terminal-bright')).content ?? '';
+    const podBright = () => rebuilds[rebuilds.length - 1]?.textObject?.find(c => c.containerName === 'terminal-pod-bright')?.content ?? '';
+    const bright = () => rebuilds[rebuilds.length - 1]?.textObject?.find(c => c.containerName === 'terminal-bright')?.content ?? '';
     const model = {
       state: 'ready' as const,
       focus: 'Claude · ready',
@@ -117,12 +119,12 @@ describe('prompt question ownership', () => {
       .then(ok => { settled = true; return ok; });
     await vi.waitFor(() => expect(entered).toBe(true));
     expect(settled).toBe(false);
-    expect(bright()).toContain('> Listening…');
+    expect(podBright()).toContain('● LISTENING');
     expect(bright()).not.toContain('QUESTION >');
     expect(bright()).toContain('Previous answer remains visible.');
     release(); expect(await publication).toBe(true);
     expect(await hud.dismissPromptQuestion('terminal-prompt')).toBe(true);
-    expect(bright()).not.toContain('> Listening…');
+    expect(podBright()).not.toContain('● LISTENING');
     expect(bright()).toContain('Previous answer remains visible.');
   });
 

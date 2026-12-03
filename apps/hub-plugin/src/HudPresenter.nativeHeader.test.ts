@@ -199,7 +199,13 @@ describe('the head line of the native terminal page', () => {
       const page = last(rebuilds);
       // The status line became the two header halves; no text head remains.
       expect(page?.textObject?.map((c) => c.containerName)).toEqual([
-        'terminal-card', 'terminal-dim', 'terminal-bright', 'terminal-foot',
+        'terminal-roster',
+        'terminal-pod-dim',
+        'terminal-pod-bright',
+        'terminal-card',
+        'terminal-dim',
+        'terminal-bright',
+        'terminal-foot',
       ]);
       expect(page?.imageObject?.map((c) => c.containerID)).toEqual([HeaderImageId.Left, HeaderImageId.Right]);
       expect(last(headers)).toBe('CLAUDE');

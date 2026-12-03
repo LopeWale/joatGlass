@@ -16,6 +16,10 @@ import {
   QUICKNOTES_PREP_MENU_ID,
   QUICKNOTES_REMINDERS_MENU_ID,
   QUICKNOTES_UNDO_MENU_ID,
+  TERMINAL_NEW_SESSION_MENU_ID,
+  TERMINAL_SWITCH_ANTIGRAVITY_MENU_ID,
+  TERMINAL_SWITCH_CLAUDE_MENU_ID,
+  TERMINAL_SWITCH_CODEX_MENU_ID,
   TIMEKEEPING_POMODORO_MENU_ID,
   TIMEKEEPING_STOPWATCH_MENU_ID,
   TIMEKEEPING_TIMER_MENU_ID,
@@ -835,6 +839,22 @@ export class EventRouter {
     }
     if (itemID === NAVIGATION_STOP_MENU_ID) {
       this.navigation?.handleCancel();
+      return;
+    }
+    if (
+      itemID === TERMINAL_SWITCH_CLAUDE_MENU_ID
+      || itemID === TERMINAL_SWITCH_CODEX_MENU_ID
+      || itemID === TERMINAL_SWITCH_ANTIGRAVITY_MENU_ID
+      || itemID === TERMINAL_NEW_SESSION_MENU_ID
+    ) {
+      const action = itemID === TERMINAL_SWITCH_CLAUDE_MENU_ID
+        ? 'switch-claude'
+        : itemID === TERMINAL_SWITCH_CODEX_MENU_ID
+          ? 'switch-codex'
+          : itemID === TERMINAL_SWITCH_ANTIGRAVITY_MENU_ID
+            ? 'switch-antigravity'
+            : 'new-session';
+      this.menu.sendTerminalMenuAction?.(action);
       return;
     }
     if (

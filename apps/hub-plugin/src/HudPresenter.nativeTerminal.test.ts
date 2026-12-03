@@ -6,8 +6,6 @@ import { HudPresenter, setNativeOverviewForTest } from './HudPresenter';
 import { ContainerId, type AgentTerminalHudModel } from './types';
 import type { HudVisualFrame } from './HudVisualSurface';
 
-// These tests pin the IMAGE overview (VITE_NATIVE_OVERVIEW=0). The text
-// overview, which is Home by default, has its own: HudPresenter.textOverview.test.ts.
 setNativeOverviewForTest(false);
 
 function terminal(overrides: Partial<AgentTerminalHudModel> = {}): AgentTerminalHudModel {
@@ -82,7 +80,7 @@ function last<T>(values: readonly T[]): T | undefined {
 }
 
 describe('HudPresenter native Agent Terminal journey', () => {
-  it('uses firmware list selection, the 5-container dual-brightness card, inline voice, truthful paging, and explicit Back transitions', async () => {
+  it('mounts the split fleet picker card, 8-container Level-3 deck, inline voice pod, truthful paging, and Back transitions', async () => {
     const r = rig();
     expect(await r.hud.showText('9:41 JOAT listening bat 87%', ContainerId.StatusBar)).toBe(true);
     const framesBeforeList = r.frames.length;
@@ -95,6 +93,8 @@ describe('HudPresenter native Agent Terminal journey', () => {
     })).toBe(true);
     expect(r.rebuilds).toHaveLength(1);
     expect(r.rebuilds[0]?.listObject).toHaveLength(1);
+    expect(r.rebuilds[0]?.listObject?.[0]?.xPosition).toBe(288);
+    expect(r.rebuilds[0]?.textObject?.find((c) => c.containerName === 'tp-frame')).toBeDefined();
     expect(r.rebuilds[0]?.imageObject ?? []).toHaveLength(0);
     expect(r.rebuilds[0]?.textObject?.find((c) => c.containerName === 'status')?.content)
       .toBe('AGENT TERMINAL · 9:41 JOAT listening bat 87%');
@@ -103,6 +103,9 @@ describe('HudPresenter native Agent Terminal journey', () => {
     expect(r.rebuilds).toHaveLength(2);
     expect(r.rebuilds[1]?.textObject?.map((item) => item.containerName)).toEqual([
       'terminal-head',
+      'terminal-roster',
+      'terminal-pod-dim',
+      'terminal-pod-bright',
       'terminal-card',
       'terminal-dim',
       'terminal-bright',
@@ -116,22 +119,21 @@ describe('HudPresenter native Agent Terminal journey', () => {
     expect(await r.hud.showPromptQuestion(
       'terminal_prompt', 'What should Claude inspect?', () => true, 'terminal',
     )).toBe(true);
-    const brightUpgrades = () => r.upgrades.filter((u) => u.containerName === 'terminal-bright');
+    // compact -> expanded rebuilds once to mount the 3-line voice dictation pod
+    expect(containerText(last(r.rebuilds), 'terminal-pod-bright')).toContain('● LISTENING');
+    expect(containerText(last(r.rebuilds), 'terminal-foot')).toBe('● Listening · tap: done · 2x: cancel');
+
+    const podBrightUpgrades = () => r.upgrades.filter((u) => u.containerName === 'terminal-pod-bright');
     const footUpgrades = () => r.upgrades.filter((u) => u.containerName === 'terminal-foot');
-    expect(last(brightUpgrades())?.content).toContain('> Listening…');
-    expect(last(brightUpgrades())?.content).not.toContain('QUESTION >');
-    expect(last(footUpgrades())?.content).toBe('● Listening · tap: done · 2x: cancel');
 
     expect(await r.hud.showPromptPartial('terminal_prompt', 'Check tests and summarize.')).toBe(true);
-    expect(last(brightUpgrades())?.content).toContain('> Check tests and summarize.');
-    expect(last(brightUpgrades())?.content).not.toContain('YOU >');
+    expect(last(podBrightUpgrades())?.content).toContain('> Check tests and summarize.');
 
     expect(await r.hud.showPromptTranscribing('terminal_prompt')).toBe(true);
-    expect(last(footUpgrades())?.content).toBe('◐ Transcribing… · 2x: cancel');
+    expect(last(footUpgrades())?.content).toBe('■ ■ □ Transcribing… · 2x: cancel');
 
     expect(await r.hud.dismissPromptQuestion('terminal_prompt')).toBe(true);
-    expect(last(brightUpgrades())?.content).not.toContain('> Check tests and summarize.');
-    expect(last(footUpgrades())?.content).toBe('tap: speak · 2x: sessions');
+    expect(containerText(last(r.rebuilds), 'terminal-foot')).toBe('tap: speak · 2x: sessions');
 
     expect(await r.hud.showTerminal(longAnswer())).toBe(true);
     await r.hud.whenNativeTerminalIdle();
@@ -150,7 +152,7 @@ describe('HudPresenter native Agent Terminal journey', () => {
     })).toBe(true);
     expect(r.rebuilds).toHaveLength(rebuildsBeforeBack + 1);
     expect(last(r.rebuilds)?.listObject).toHaveLength(1);
-    expect(last(r.rebuilds)?.imageObject ?? []).toHaveLength(0);
+    expect(last(r.rebuilds)?.textObject?.find((c) => c.containerName === 'tp-frame')).toBeDefined();
 
     const opsBeforeHome = r.operations.length;
     expect(await r.hud.showDefault()).toBe(true);
@@ -159,6 +161,41 @@ describe('HudPresenter native Agent Terminal journey', () => {
 
     const activeTerminalOperations = r.operations.slice(1, opsBeforeHome);
     expect(activeTerminalOperations.some((entry) => entry.endsWith(':4'))).toBe(false);
+  });
+
+  it('re-arms the 1s thinking ticker across prompt dismissal, background restore, and assistant exit while state=running', async () => {
+    vi.useFakeTimers({ now: 5_000_000 });
+    try {
+      const r = rig();
+      expect(await r.hud.showTerminal(terminal({
+        state: 'running',
+        focus: 'Claude · running',
+        messages: [{ id: 'u1', role: 'user', text: 'Run full verification' }],
+      }))).toBe(true);
+      expect(containerText(last(r.rebuilds), 'terminal-pod-bright')).toContain('WORKING · 00:00');
+
+      // Open inline prompt -> let existing 1s timer fire while prompt is up (stops ticker) -> dismiss prompt
+      expect(await r.hud.showPromptQuestion('p1', 'Follow up?', () => true, 'terminal')).toBe(true);
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(await r.hud.dismissPromptQuestion('p1')).toBe(true);
+
+      const podWritesBefore = r.upgrades.filter((u) => u.containerName === 'terminal-pod-bright').length;
+      await vi.advanceTimersByTimeAsync(1_050);
+      await r.hud.whenNativeTerminalIdle();
+      expect(r.upgrades.filter((u) => u.containerName === 'terminal-pod-bright').length).toBeGreaterThan(podWritesBefore);
+
+      // Export & import into a fresh WebView while running -> repaintRestoredSurface must re-arm ticker!
+      const snap = JSON.parse(JSON.stringify(r.hud.exportBackgroundState())) as Record<string, unknown>;
+      const after = rig();
+      expect(after.hud.importBackgroundState(snap)).toBe(true);
+      expect(await after.hud.repaintRestoredSurface()).toBe(true);
+      const afterWritesBefore = after.upgrades.filter((u) => u.containerName === 'terminal-pod-bright').length;
+      await vi.advanceTimersByTimeAsync(1_050);
+      await after.hud.whenNativeTerminalIdle();
+      expect(after.upgrades.filter((u) => u.containerName === 'terminal-pod-bright').length).toBeGreaterThan(afterWritesBefore);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('restores the semantic reading anchor into a fresh WebView', async () => {
@@ -178,7 +215,7 @@ describe('HudPresenter native Agent Terminal journey', () => {
     expect(after.frames).toHaveLength(0);
   });
 
-  it('returns from a native assistant answer to the retained 5-container terminal', async () => {
+  it('returns from a native assistant answer to the retained 8-container terminal', async () => {
     const r = rig();
     expect(await r.hud.showTerminal(longAnswer())).toBe(true);
     expect(await r.hud.showAssistantConversation({
@@ -196,6 +233,9 @@ describe('HudPresenter native Agent Terminal journey', () => {
     expect(await r.hud.requestAssistantConversationExit()).toBe('exited');
     expect(last(r.rebuilds)?.textObject?.map((item) => item.containerName)).toEqual([
       'terminal-head',
+      'terminal-roster',
+      'terminal-pod-dim',
+      'terminal-pod-bright',
       'terminal-card',
       'terminal-dim',
       'terminal-bright',

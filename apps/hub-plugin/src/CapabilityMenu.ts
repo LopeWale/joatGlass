@@ -113,6 +113,7 @@ import {
   type HudPanelPomodoro,
   type PanelContentTab,
   type ProductivityHudModel,
+  type TerminalPickerCardPayload,
 } from './types';
 
 /** What an expanded tab says before the Mac has pushed anything for it.
@@ -143,6 +144,7 @@ interface DataSurfaceSnapshot {
   selectable: boolean;
   hint?: string;
   reminderCard?: ReminderCard;
+  terminalCard?: TerminalPickerCardPayload;
   selectedIndex: number;
   messagesRetry: boolean;
   messagesScreen?: MessagesScreen;
@@ -352,6 +354,7 @@ export class CapabilityMenu {
       ...surface,
       items: [...surface.items],
       ...(surface.reminderCard ? { reminderCard: { ...surface.reminderCard } } : {}),
+      ...(surface.terminalCard ? { terminalCard: { ...surface.terminalCard } } : {}),
       ...(surface.pageControls ? { pageControls: { ...surface.pageControls } } : {}),
       ...(surface.readerPage ? { readerPage: { ...surface.readerPage } } : {}),
       ...(surface.quickNotesPage ? { quickNotesPage: { ...surface.quickNotesPage } } : {}),
@@ -772,6 +775,7 @@ export class CapabilityMenu {
     pageControls?: { newerIndex?: number; olderIndex?: number },
     cuesEnabled?: boolean,
     noteCanCreateReminders?: boolean,
+    terminalCard?: TerminalPickerCardPayload,
   ): Promise<boolean> {
     // Read-only Planning details answer a row tap. Once Back retires that
     // tap, a delayed detail cannot replace its restored agenda.
@@ -964,6 +968,7 @@ export class CapabilityMenu {
       hint: effectiveHint,
       selectable: effectiveSelectable,
       ...(reminderCard ? { reminderCard } : {}),
+      ...(terminalCard ? { terminalCard } : {}),
       ...(initialSelection > 0 ? { initialSelectedIndex: initialSelection } : {}),
       ...(railTab ? { railTab } : {}),
       ...(firmwareList ? { nativeFirmwareList: true } : {}),
@@ -1006,6 +1011,7 @@ export class CapabilityMenu {
       selectable: effectiveSelectable,
       hint: effectiveHint,
       ...(reminderCard ? { reminderCard: { ...reminderCard } } : {}),
+      ...(terminalCard ? { terminalCard: { ...terminalCard } } : {}),
       selectedIndex: initialSelection,
       messagesRetry: this.messagesRetry,
       messagesScreen: this.messagesScreen,
@@ -1146,7 +1152,7 @@ export class CapabilityMenu {
       if (this.terminalOpening || this.terminalOwnsSurface) {
         if (this.terminalSessionSurface) {
           await this.returnFromTerminalToSessions();
-        } else if (this.terminalOpening) {
+        } else if (this.terminalOpening || this.terminalAgentSurface) {
           this.clearStashedTerminalPickers();
           this.retireTerminalSurface();
           this.retireTerminalOpening();
@@ -1851,6 +1857,26 @@ export class CapabilityMenu {
     return true;
   }
 
+  /** Quick-switch CLI agent or start a new session from the Level-3 Agent Terminal tap-and-hold menu. */
+  sendTerminalMenuAction(
+    item: 'switch-claude' | 'switch-codex' | 'switch-antigravity' | 'new-session',
+  ): boolean {
+    const requestId = this.terminalOpening?.requestId ?? this.terminalReturnRequestId ?? this.pendingRequestId;
+    if ((!this.terminalOpening && !this.terminalOwnsSurface) || !requestId) return false;
+    if (item.startsWith('switch-')) {
+      this.terminalSessionSurface = undefined;
+    }
+    this.link.send({
+      kind: 'input',
+      event: {
+        containerName: 'capability-lifecycle',
+        selectedName: `terminal-${item}`,
+        requestId,
+      },
+    });
+    return true;
+  }
+
   private isQuickNotesReader(): boolean {
     return this.view === 'data' && this.pendingTitle === 'QUICKNOTES'
       && this.dataSurface !== undefined
@@ -2187,6 +2213,7 @@ export class CapabilityMenu {
       ...this.dataSurface,
       items: [...this.dataSurface.items],
       ...(this.dataSurface.reminderCard ? { reminderCard: { ...this.dataSurface.reminderCard } } : {}),
+      ...(this.dataSurface.terminalCard ? { terminalCard: { ...this.dataSurface.terminalCard } } : {}),
       selectedIndex: this.selectedIndex,
     };
   }
@@ -2251,6 +2278,7 @@ export class CapabilityMenu {
       hint: parent.hint,
       selectable: parent.selectable,
       ...(parent.reminderCard ? { reminderCard: parent.reminderCard } : {}),
+      ...(parent.terminalCard ? { terminalCard: parent.terminalCard } : {}),
       ...(parent.railTab ? { railTab: parent.railTab } : {}),
       ...(typeof parent.cuesEnabled === 'boolean' ? { cuesEnabled: parent.cuesEnabled } : {}),
       ...(typeof parent.noteCanCreateReminders === 'boolean'
@@ -2323,6 +2351,7 @@ export class CapabilityMenu {
       planningEntries: sessionSurface.planningEntries,
       hint: sessionSurface.hint,
       selectable: sessionSurface.selectable,
+      ...(sessionSurface.terminalCard ? { terminalCard: sessionSurface.terminalCard } : {}),
     });
     if (!this.isCurrentTransition(transition)) return;
     if (!shown) {

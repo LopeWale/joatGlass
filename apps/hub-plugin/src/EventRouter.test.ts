@@ -14,6 +14,10 @@ import {
   QUICKNOTES_REMINDERS_MENU_ID,
   QUICKNOTES_UNDO_MENU_ID,
   NAVIGATION_STOP_MENU_ID,
+  TERMINAL_NEW_SESSION_MENU_ID,
+  TERMINAL_SWITCH_ANTIGRAVITY_MENU_ID,
+  TERMINAL_SWITCH_CLAUDE_MENU_ID,
+  TERMINAL_SWITCH_CODEX_MENU_ID,
 } from './types';
 import { Settings } from './Settings';
 import type { HudPresenter } from './HudPresenter';
@@ -72,6 +76,7 @@ function make(
     isPanelRefreshable: vi.fn(() => panelRefreshable),
     refreshPanel: vi.fn(),
     openFromContextualMenu: vi.fn(async () => {}),
+    sendTerminalMenuAction: vi.fn(() => true),
   };
   const navigation = {
     isActive: vi.fn(() => navigationActive),
@@ -1668,5 +1673,19 @@ describe('EventRouter — the contextual-menu flag always comes down (2026-10-14
     r.fire(ENTER);
     expect(r.lifecycle.onForegroundEnter).toHaveBeenCalledTimes(1);
     expect(r.lifecycle.onContextualMenu).not.toHaveBeenCalled();
+  });
+
+  it('routes tap-and-hold Agent Terminal quick-switch and + New session menu IDs (26-29) to menu.sendTerminalMenuAction without muting or cancelling', () => {
+    const r = make(false, undefined, false, true);
+    r.fire({ menuItemClickEvent: { itemID: TERMINAL_SWITCH_CLAUDE_MENU_ID } });
+    expect(r.menu.sendTerminalMenuAction).toHaveBeenLastCalledWith('switch-claude');
+    r.fire({ menuItemClickEvent: { itemID: TERMINAL_SWITCH_CODEX_MENU_ID } });
+    expect(r.menu.sendTerminalMenuAction).toHaveBeenLastCalledWith('switch-codex');
+    r.fire({ menuItemClickEvent: { itemID: TERMINAL_SWITCH_ANTIGRAVITY_MENU_ID } });
+    expect(r.menu.sendTerminalMenuAction).toHaveBeenLastCalledWith('switch-antigravity');
+    r.fire({ menuItemClickEvent: { itemID: TERMINAL_NEW_SESSION_MENU_ID } });
+    expect(r.menu.sendTerminalMenuAction).toHaveBeenLastCalledWith('new-session');
+    expect(r.audio.stop).not.toHaveBeenCalled();
+    expect(r.terminal.handleLongPress).not.toHaveBeenCalled();
   });
 });

@@ -2819,4 +2819,40 @@ describe('Phone-first capmenu routing & opt-in prepareMacHandoffPage / openOnMac
       },
     });
   });
+
+  it('sendTerminalMenuAction switches lanes cleanly and invalidates prior-agent session cache so 2x tap never flashes stale sessions', async () => {
+    const r = rig();
+    r.hud.showTerminal = vi.fn(async () => true);
+    await r.menu.openFromContextualMenu(CAPABILITIES.indexOf('Agent Terminal'));
+    const reqId = latestRequestId(r.sent);
+
+    await r.menu.presentList('AGENT TERMINAL', ['Claude Code · ready', 'Codex · ready'], reqId, true);
+    r.menu.handleList({ eventType: OsEventTypeList.CLICK_EVENT, currentSelectItemIndex: 0 } as never);
+    await r.menu.presentList('AGENT TERMINAL · CLAUDE', ['Active · Claude task', '+ New session'], reqId, true);
+    r.menu.handleList({ eventType: OsEventTypeList.CLICK_EVENT, currentSelectItemIndex: 0 } as never);
+    const traceId = ((r.sent[r.sent.length - 1] as { event?: { traceId?: string } }).event?.traceId) ?? reqId;
+
+    expect(await r.menu.presentTerminalOpening(
+      { state: 'ready', focus: 'Claude · ready', lanes: ['Claude · ready', 'Codex · ready'], activity: 'Ready' },
+      { requestId: reqId, selectionId: traceId },
+      () => true,
+    )).toBe(true);
+
+    // Switch in-place to Codex via tap-and-hold menu!
+    expect(r.menu.sendTerminalMenuAction('switch-codex')).toBe(true);
+    expect(r.sent[r.sent.length - 1]).toMatchObject({
+      kind: 'input',
+      event: {
+        containerName: 'capability-lifecycle',
+        selectedName: 'terminal-switch-codex',
+        requestId: reqId,
+      },
+    });
+
+    // Pressing 2x tap now MUST NOT flash cached 'AGENT TERMINAL · CLAUDE'!
+    const listsBeforeBack = r.listOptions.length;
+    await r.menu.toggle();
+    const paintedTitlesAfterBack = r.listOptions.slice(listsBeforeBack).map((o) => o?.title);
+    expect(paintedTitlesAfterBack).not.toContain('AGENT TERMINAL · CLAUDE');
+  });
 });

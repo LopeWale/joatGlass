@@ -71,6 +71,11 @@ import {
   type TimekeepingCardText,
 } from './TimekeepingCard';
 import {
+  composeTerminalPickerCard,
+  normalizeTerminalPickerCard,
+  withTerminalPickerCard,
+} from './TerminalPickerCard';
+import {
   CONFIRM_PROMPT_MAX_UNITS,
   MESSAGE_REVIEW_PROMPT_MAX_UNITS,
   ContainerId,
@@ -84,6 +89,7 @@ import {
   type PanelTab,
   type PromptOwnerKind,
   type ProductivityHudModel,
+  type TerminalPickerCardPayload,
   QUICKNOTES_NOTE_TITLE,
   QUICKNOTES_CUES_MENU_ID,
   QUICKNOTES_CUES_MENU_LABEL,
@@ -174,6 +180,8 @@ export interface ListSurfaceOptions {
   initialSelectedIndex?: number;
   /** The Reminders page: the next reminder as an image card beside the list. */
   reminderCard?: ReminderCard;
+  /** The Agent Terminal fleet/session picker card beside the narrowed list. */
+  terminalCard?: TerminalPickerCardPayload;
   /** This list is an expanded panel tab: keep its rail lit on the left. */
   railTab?: PanelContentTab;
   /** A background refresh of the ALREADY-open capability/panel keeps an active
@@ -201,6 +209,7 @@ interface ResolvedListSurfaceOptions {
   hint: string;
   selectable: boolean;
   reminderCard?: ReminderCard;
+  terminalCard?: TerminalPickerCardPayload;
   railTab?: PanelContentTab;
   /** This page is intentionally rendered by the G2 firmware list. */
   nativeFirmwareList?: boolean;
@@ -878,8 +887,10 @@ export class HudPresenter {
     await this.settlePageReplacement();
     if (!displayCurrent()) return false;
     if (this.surface.kind === 'terminal') {
-      return this.nativeTerminal.present(this.surface.terminal,
+      const shown = await this.nativeTerminal.present(this.surface.terminal,
         this.nativeHeader(this.nativePageTitle()), displayCurrent);
+      if (shown) this.armThinkingTicker();
+      return shown;
     }
     if (this.surface.kind === 'list' && this.surface.options.nativeFirmwareList) {
       return this.replaceNativePage(this.nativeListLayout(this.surface), 'terminal-list-native');
@@ -1631,7 +1642,9 @@ export class HudPresenter {
     this.promptQuestion = undefined;
     if (prompt.inlineTerminal) {
       this.promptQuestionPaint = undefined;
-      return this.nativeTerminal.dismissPrompt(promptId);
+      const dismissed = await this.nativeTerminal.dismissPrompt(promptId);
+      if (dismissed) this.armThinkingTicker();
+      return dismissed;
     }
     // The old frame may already have one bridge write in flight. Its guard
     // prevents further writes; restore only after that owned work settles.
@@ -1855,6 +1868,14 @@ export class HudPresenter {
         return withTimekeepingCard(layout, content.pomodoro, Date.now());
       }
       return layout;
+    }
+    if (surface.options.selectable && !surface.options.nativeTextPage) {
+      const terminalCard = composeTerminalPickerCard(
+        surface.options.title,
+        surface.items,
+        surface.options.terminalCard,
+      );
+      if (terminalCard) return withTerminalPickerCard(layout, terminalCard);
     }
     // The Reminders page: the list on the right, the next-up card on the
     // left, where the painter can draw it.
@@ -3338,7 +3359,10 @@ export class HudPresenter {
       stillCurrent,
     );
     if (!stillCurrent()) return false;
-    if (painted) return true;
+    if (painted) {
+      this.armThinkingTicker();
+      return true;
+    }
 
     this.restorePresenterSnapshot(prior);
     if (!wasActive) {
@@ -4436,6 +4460,7 @@ export class HudPresenter {
 
   private resolveListOptions(options: ListSurfaceOptions): ResolvedListSurfaceOptions {
     const reminderCard = normalizeReminderCard(options.reminderCard);
+    const terminalCard = normalizeTerminalPickerCard(options.terminalCard);
     const planningEntries = Array.isArray(options.planningEntries)
       ? options.planningEntries.slice(0, 20).map(entry => entry && typeof entry.title === 'string'
         && typeof entry.time === 'string' && (entry.kind === 'event' || entry.kind === 'reminder')
@@ -4460,6 +4485,7 @@ export class HudPresenter {
         ? { noteCanCreateReminders: options.noteCanCreateReminders } : {}),
       ...(options.railTab ? { railTab: options.railTab } : {}),
       ...(reminderCard ? { reminderCard } : {}),
+      ...(terminalCard ? { terminalCard } : {}),
       ...(planningEntries ? { planningEntries } : {}),
     };
   }
@@ -4574,9 +4600,15 @@ export class HudPresenter {
     this.visual?.forgetPage?.();
     if (this.assistantConversation.isActive()) return this.assistantConversation.repaint();
     if (this.surface.kind === 'terminal') {
-      if (this.nativeTerminal.isActive()) return this.nativeTerminal.repaint();
-      return this.nativeTerminal.present(this.surface.terminal,
-        this.nativeHeader(this.nativePageTitle()), displayCurrent);
+      const repainted = this.nativeTerminal.isActive()
+        ? await this.nativeTerminal.repaint()
+        : await this.nativeTerminal.present(
+          this.surface.terminal,
+          this.nativeHeader(this.nativePageTitle()),
+          displayCurrent,
+        );
+      if (repainted) this.armThinkingTicker();
+      return repainted;
     }
     if (this.surface.kind === 'list' && this.surface.options.nativeFirmwareList) {
       return this.replaceNativePage(this.nativeListLayout(this.surface), 'terminal-list-native');
@@ -4834,6 +4866,7 @@ export class HudPresenter {
       options: {
         ...surface.options,
         ...(surface.options.reminderCard ? { reminderCard: { ...surface.options.reminderCard } } : {}),
+        ...(surface.options.terminalCard ? { terminalCard: { ...surface.options.terminalCard } } : {}),
       },
       selectedIndex: surface.selectedIndex,
     };
