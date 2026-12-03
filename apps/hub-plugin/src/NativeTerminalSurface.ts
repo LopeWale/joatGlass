@@ -6,7 +6,8 @@ import {
 import { getTextWidth, pxTruncate } from '@evenrealities/pretext';
 import type { BridgeClient } from './BridgeClient';
 import { TEXT_CONTAINER_MAX_BYTES, fitUtf8 } from './FirmwareLimits';
-import { firmwareLineWidth } from './FirmwareText';
+import { FIRMWARE_LINE_HEIGHT, firmwareLineWidth } from './FirmwareText';
+import type { MenuLeadItem } from './HudPageBuilder';
 import {
   TerminalConversationViewport,
   type TerminalLayeredLine,
@@ -14,21 +15,33 @@ import {
 import { wrapTerminalParagraph } from './TerminalText';
 import {
   ContainerId,
+  TERMINAL_NEW_SESSION_MENU_ID,
+  TERMINAL_NEW_SESSION_MENU_LABEL,
+  TERMINAL_SWITCH_ANTIGRAVITY_MENU_ID,
+  TERMINAL_SWITCH_ANTIGRAVITY_MENU_LABEL,
+  TERMINAL_SWITCH_CLAUDE_MENU_ID,
+  TERMINAL_SWITCH_CLAUDE_MENU_LABEL,
+  TERMINAL_SWITCH_CODEX_MENU_ID,
+  TERMINAL_SWITCH_CODEX_MENU_LABEL,
+  TerminalPodBrightId,
+  TerminalPodDimId,
+  TerminalRosterId,
   type AgentTerminalHudModel,
   type TerminalConversationMessage,
   type TerminalHudState,
+  type TerminalLaneSummary,
 } from './types';
 
-/** Page-local container identities for the 5-container framed Agent Terminal.
- *
- * - Head (`StatusBar = 1`): live status bar (or swapped for image spine 16/17).
- * - Card (`12`): rounded card frame (`borderWidth: 1, borderColor: 8, borderRadius: 4`) + sole event capture owner.
- * - Dim (`13`): 7-row dim layer (`textColor: 2`) for `> ` user turns, `>> ` tool calls, `! ` notices, and dimmed context above approvals.
- * - Bright (`14`): 7-row bright layer (`textColor: 4`) for full-width assistant prose, live `> ` speech, and the Unicode approval box.
- * - Foot (`Hint = 7`): 1-line dim footer (`textColor: 2`) for state + truthful gestures.
+/**
+ * Page-local container identities for the 8-text-container Stacked Command Deck
+ * & Persistent Cockpit Telemetry Agent Terminal HUD (`textObject.length <= 8`
+ * nanopb firmware hard cap in both `HeaderImage` and text-header modes).
  */
 export const NativeTerminalContainer = {
   Head: { id: ContainerId.StatusBar, name: 'terminal-head' },
+  Roster: { id: TerminalRosterId, name: 'terminal-roster' },
+  PodDim: { id: TerminalPodDimId, name: 'terminal-pod-dim' },
+  PodBright: { id: TerminalPodBrightId, name: 'terminal-pod-bright' },
   Card: { id: 12, name: 'terminal-card' },
   Dim: { id: 13, name: 'terminal-dim' },
   Bright: { id: 14, name: 'terminal-bright' },
@@ -40,33 +53,48 @@ export const NATIVE_TERMINAL_GEOMETRY = {
   headX: 0,
   headY: 0,
   headWidth: 576,
-  headHeight: 32,
-  headPadding: 2,
+  headHeight: 29,
+  headPadding: 1,
   headTextWidth: 572,
+  rosterX: 12,
+  rosterY: 30,
+  rosterWidth: 552,
+  rosterHeight: 29,
+  rosterPadding: 0,
+  rosterBorderWidth: 1,
+  rosterBorderColor: 6,
+  rosterBorderRadius: 4,
+  rosterTextWidth: 540,
+  podX: 12,
+  podY: 61,
+  podWidth: 552,
+  podPadding: 1,
+  podBorderRadius: 5,
+  podTextWidth: 536,
   cardX: 12,
-  cardY: 34,
   cardWidth: 552,
-  cardHeight: 214,
   cardBorderWidth: 1,
-  cardBorderColor: 8,
-  cardBorderRadius: 4,
-  bodyX: 24,
-  bodyY: 42,
-  bodyWidth: 528,
-  bodyHeight: 198,
-  bodyTextWidth: 528,
-  bodyLineCapacity: 7,
-  lineHeight: 27,
+  cardBorderColor: 5,
+  cardBorderRadius: 5,
+  bodyX: 22,
+  bodyWidth: 532,
+  bodyTextWidth: 532,
+  lineHeight: FIRMWARE_LINE_HEIGHT,
   footX: 12,
-  footY: 252,
+  footY: 258,
   footWidth: 552,
-  footHeight: 34,
-  footTextWidth: 552,
+  footHeight: 29,
+  footPadding: 1,
+  footTextWidth: 548,
 } as const;
 
-export const TERMINAL_WORKING_SPINNERS = ['◐', '◓', '◑', '◒'] as const;
+/** Verified 20px full-width Even G2 LVGL glyphs (never 4px missing-glyph fallbacks). */
+export const TERMINAL_WORKING_PULSES = ['■ □ □', '■ ■ □', '■ ■ ■', '□ ■ ■'] as const;
+export const TERMINAL_WORKING_SPINNERS = TERMINAL_WORKING_PULSES;
+const TERMINAL_WORKING_BARS = ['━━────', '━━━───', '──━━━─', '───━━━'] as const;
 
-const MAX_PROMPT_ROWS = 4;
+export type TerminalPodTier = 'compact' | 'working' | 'expanded';
+
 const MAX_LINE_UNITS = 190;
 const USER_PREFIX = '> ';
 const USER_INDENT = '  ';
@@ -77,6 +105,20 @@ const MODEL_ID_PATTERN = /\b(?:gemini-[\w.-]+|claude-(?:sonnet|opus|haiku|3|4)[\
 
 export interface NativeTerminalPage {
   headText: string;
+  rosterText: string;
+  podTier: TerminalPodTier;
+  podBorderWidth: 1 | 2;
+  podBorderColor: number;
+  podHeight: number;
+  podInnerHeight: number;
+  podInset: number;
+  podDimText: string;
+  podBrightText: string;
+  cardY: number;
+  cardHeight: number;
+  bodyY: number;
+  bodyHeight: number;
+  bodyLineCapacity: 3 | 4 | 5;
   dimLines: readonly string[];
   brightLines: readonly string[];
   dimText: string;
@@ -86,6 +128,8 @@ export interface NativeTerminalPage {
   older: number;
   newer: number;
   state: TerminalHudState;
+  menuLead: readonly MenuLeadItem[];
+  layoutKey: string;
   promptId?: string;
 }
 
@@ -95,9 +139,6 @@ export type NativeTerminalLayoutFactory = (
 
 export interface NativeTerminalSurfaceOptions {
   measureTextWidth?: (text: string) => number;
-  /** Whether the mounted page's status line is the image spine. The
-   * presenter repaints that from the status model, so the head text
-   * container is not on the glass to upgrade. */
   imageHeader?: () => boolean;
 }
 
@@ -136,6 +177,7 @@ function copyModel(model: AgentTerminalHudModel): AgentTerminalHudModel {
   return {
     ...model,
     lanes: [...model.lanes],
+    lanesDetail: model.lanesDetail?.map((lane) => ({ ...lane })),
     messages: model.messages?.map((message) => ({ ...message })),
   };
 }
@@ -171,6 +213,23 @@ export function terminalAgentTitle(focus: string): string {
 export function terminalHeadTitle(focus: string): string {
   const title = terminalAgentTitle(focus);
   return title === 'Agent' ? 'AGENT TERMINAL' : title.toUpperCase();
+}
+
+function formatMmSs(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function sanitizeWorkspaceLabel(raw: string | undefined): string {
+  if (!raw) return '';
+  const trimmed = raw.trim().replace(/\/+$/gu, '');
+  if (!trimmed || trimmed === '/' || trimmed === '~') return '';
+  const parts = trimmed.split('/').filter(Boolean);
+  const base = (parts[parts.length - 1] ?? '').trim();
+  if (!base || base === '~') return '';
+  return Array.from(base).slice(0, 24).join('');
 }
 
 function validQuestion(id: string, question: string): boolean {
@@ -226,6 +285,37 @@ export function oneMeasuredTerminalLine(
   return '…';
 }
 
+/** Compose a single-layer left + right justified row without leading spaces at col 0. */
+function justifySingleLayerLine(
+  left: string,
+  right: string,
+  maxWidth: number,
+  measureTextWidth: (text: string) => number,
+): string {
+  const measure = combinedMeasure(measureTextWidth);
+  const cleanLeft = left.replace(/\s+/gu, ' ').trim();
+  const cleanRight = right.replace(/\s+/gu, ' ').trim();
+  if (!cleanRight) return oneMeasuredTerminalLine(cleanLeft || ' ', maxWidth, measureTextWidth);
+  if (!cleanLeft) return oneMeasuredTerminalLine(cleanRight, maxWidth, measureTextWidth);
+
+  const minJoin = `${cleanLeft}  ·  ${cleanRight}`;
+  if (measure(minJoin) > maxWidth) {
+    const simpleJoin = `${cleanLeft} · ${cleanRight}`;
+    if (measure(simpleJoin) <= maxWidth) return simpleJoin;
+    return oneMeasuredTerminalLine(simpleJoin, maxWidth, measureTextWidth);
+  }
+
+  let spaces = 3;
+  let best = `${cleanLeft}   ${cleanRight}`;
+  while (spaces < 48) {
+    const candidate = `${cleanLeft}${' '.repeat(spaces + 1)}${cleanRight}`;
+    if (measure(candidate) > maxWidth) break;
+    spaces += 1;
+    best = candidate;
+  }
+  return best;
+}
+
 function wrapPrefixedBlock(
   text: string,
   firstPrefix: string,
@@ -255,29 +345,29 @@ function wrapPrefixedBlock(
   return out;
 }
 
-/** Parse a `⏺ ` tool line from Claude Code, Codex, or Antigravity into a compact
- * 1-line `>> <tool> · <detail>` row measured against `maxWidth`. */
+/** Parse a `⏺ ` tool line into a compact 1-line `>> <tool> · <detail>` or `» <tool> · <detail>` row. */
 export function formatToolLine(
   raw: string,
   maxWidth: number = NATIVE_TERMINAL_GEOMETRY.bodyTextWidth,
   measureTextWidth: (text: string) => number = firmwareLineWidth,
+  prefix = '>> ',
 ): string {
   const body = raw.replace(/^\s*⏺\s*/u, '').replace(/\s+/gu, ' ').trim();
-  if (!body) return '>> tool';
+  if (!body) return `${prefix.trim()} tool`;
   let formatted: string;
   const callMatch = /^([A-Za-z0-9_./-]+)\((.*)\)$/u.exec(body);
   if (callMatch) {
     const tool = callMatch[1]!.trim();
     const detail = callMatch[2]!.trim();
-    formatted = detail ? `>> ${tool} · ${detail}` : `>> ${tool}`;
+    formatted = detail ? `${prefix}${tool} · ${detail}` : `${prefix}${tool}`;
   } else {
     const colonIndex = body.indexOf(':');
     if (colonIndex > 0 && !body.slice(0, colonIndex).includes(' ')) {
       const tool = body.slice(0, colonIndex).trim();
       const detail = body.slice(colonIndex + 1).trim();
-      formatted = detail ? `>> ${tool} · ${detail}` : `>> ${tool}`;
+      formatted = detail ? `${prefix}${tool} · ${detail}` : `${prefix}${tool}`;
     } else {
-      formatted = `>> ${body}`;
+      formatted = `${prefix}${body}`;
     }
   }
   return oneMeasuredTerminalLine(formatted, maxWidth, measureTextWidth);
@@ -321,55 +411,166 @@ function approvalSummaryFor(model: AgentTerminalHudModel): string {
   return fallback && !/^ready$/iu.test(fallback) ? fallback : 'Tool execution requested';
 }
 
-/** Build a firmware-measured Unicode approval box (`<= maxWidth` on every row). */
-export function buildApprovalBox(
-  summary: string,
-  count = 1,
-  maxWidth: number = NATIVE_TERMINAL_GEOMETRY.bodyTextWidth,
+function parseLanesFallback(model: AgentTerminalHudModel): TerminalLaneSummary[] {
+  if (model.lanesDetail && model.lanesDetail.length > 0) {
+    return model.lanesDetail.slice(0, 3);
+  }
+  const out: TerminalLaneSummary[] = [];
+  for (const raw of model.lanes.slice(0, 3)) {
+    const clean = stripTerminalModelIds(raw);
+    const parts = clean.split(/\s*(?::|·)\s*/u);
+    const name = (parts[0] ?? '').trim();
+    if (!name) continue;
+    const statusRaw = (parts[1] ?? 'ready').toLowerCase();
+    const state: TerminalLaneSummary['state'] = statusRaw.includes('appr')
+      ? 'approval'
+      : statusRaw.includes('run') || statusRaw.includes('work') || statusRaw.includes('busy')
+        ? 'running'
+        : statusRaw.includes('off') || statusRaw.includes('setup') || statusRaw.includes('unavail')
+          ? 'offline'
+          : 'ready';
+    out.push({
+      key: name.toLowerCase(),
+      label: terminalAgentTitle(name),
+      state,
+    });
+  }
+  if (out.length === 0) {
+    const focused = terminalAgentTitle(model.focus);
+    out.push({
+      key: focused.toLowerCase(),
+      label: focused,
+      state: (model.approvals ?? 0) > 0 ? 'approval' : model.state === 'running' ? 'running' : 'ready',
+      approvals: model.approvals,
+    });
+  }
+  return out;
+}
+
+/** Format the 1-line framed `RosterBar` (`<= maxWidth` px) with multi-agent states + `[workspace]`. */
+export function formatTerminalRosterLine(
+  model: AgentTerminalHudModel,
+  promptActive: boolean,
+  maxWidth: number = NATIVE_TERMINAL_GEOMETRY.rosterTextWidth,
   measureTextWidth: (text: string) => number = firmwareLineWidth,
-): string[] {
+): string {
   const measure = combinedMeasure(measureTextWidth);
-  const title = count > 1 ? `Approve command (${count})` : 'Approve command';
+  const focusedTitle = terminalAgentTitle(model.focus).toLowerCase();
+  const lanes = parseLanesFallback(model);
+  const workspace = sanitizeWorkspaceLabel(model.workspace);
 
-  let topDashes = 2;
-  let top = `╭── ${title} ──╮`;
-  if (measure(top) > maxWidth) {
-    top = oneMeasuredTerminalLine(`╭─ ${title} ─╮`, maxWidth, measureTextWidth);
-  } else {
-    while (topDashes < 64) {
-      const candidate = `╭── ${title} ${'─'.repeat(topDashes + 1)}╮`;
-      if (measure(candidate) > maxWidth) break;
-      topDashes += 1;
-      top = candidate;
+  const buildChips = (compactNames: boolean): string => {
+    const chips = lanes.map((lane) => {
+      const title = terminalAgentTitle(lane.label || lane.key);
+      const shortTitle = compactNames && title === 'Antigravity' ? 'Antigrav' : title;
+      const isFocused = title.toLowerCase() === focusedTitle || lane.key.toLowerCase() === focusedTitle;
+      const appr = isFocused ? Math.max(lane.approvals ?? 0, model.approvals ?? 0) : (lane.approvals ?? 0);
+      const busy = isFocused ? (model.state === 'running' || lane.state === 'running') : lane.state === 'running';
+
+      if (isFocused) {
+        const upper = shortTitle.toUpperCase();
+        if (promptActive) return `● ${upper} · mic`;
+        if (appr > 0) return `◆ ${upper} · ${appr} appr`;
+        if (busy) return `● ${upper} · work`;
+        return `● ${upper} · ready`;
+      }
+      if (appr > 0) return `◆ ${shortTitle} · ${appr} appr`;
+      if (busy) return `◆ ${shortTitle} · work`;
+      if (lane.state === 'offline') return `○ ${shortTitle} · off`;
+      return compactNames ? `○ ${shortTitle}` : `○ ${shortTitle} · idle`;
+    });
+    return chips.join('  ');
+  };
+
+  const fullLeft = buildChips(false);
+  const compactLeft = buildChips(true);
+
+  if (workspace) {
+    const shortRepo = workspace.length > 14 ? `${workspace.slice(0, 13)}…` : workspace;
+    for (const [left, right] of [
+      [fullLeft, `[${workspace}]`],
+      [compactLeft, `[${workspace}]`],
+      [compactLeft, `[${shortRepo}]`],
+    ] as const) {
+      if (measure(`${left}  ${right}`) <= maxWidth) {
+        return justifySingleLayerLine(left, right, maxWidth, measureTextWidth);
+      }
     }
   }
-  const targetWidth = Math.min(maxWidth, measure(top));
 
-  let bottomDashes = 2;
-  let bottom = '╰──╯';
-  while (bottomDashes < 80) {
-    const candidate = `╰${'─'.repeat(bottomDashes + 1)}╯`;
-    if (measure(candidate) > targetWidth || measure(candidate) > maxWidth) break;
-    bottomDashes += 1;
-    bottom = candidate;
+  if (measure(fullLeft) <= maxWidth) return fullLeft;
+  if (measure(compactLeft) <= maxWidth) return compactLeft;
+  return oneMeasuredTerminalLine(compactLeft, maxWidth, measureTextWidth);
+}
+
+function computeMenuLead(model: AgentTerminalHudModel): readonly MenuLeadItem[] {
+  if (!model.supportsSessionMenu) return [];
+  const focused = terminalAgentTitle(model.focus).toLowerCase();
+  const lead: MenuLeadItem[] = [];
+  if (focused !== 'claude') {
+    lead.push({ id: TERMINAL_SWITCH_CLAUDE_MENU_ID, name: TERMINAL_SWITCH_CLAUDE_MENU_LABEL });
   }
+  if (focused !== 'codex') {
+    lead.push({ id: TERMINAL_SWITCH_CODEX_MENU_ID, name: TERMINAL_SWITCH_CODEX_MENU_LABEL });
+  }
+  if (focused !== 'antigravity') {
+    lead.push({ id: TERMINAL_SWITCH_ANTIGRAVITY_MENU_ID, name: TERMINAL_SWITCH_ANTIGRAVITY_MENU_LABEL });
+  }
+  const cappedSwitches = lead.slice(0, 2);
+  cappedSwitches.push({ id: TERMINAL_NEW_SESSION_MENU_ID, name: TERMINAL_NEW_SESSION_MENU_LABEL });
+  return cappedSwitches;
+}
 
-  const barPrefix = '│ ';
-  const innerWidth = Math.max(48, maxWidth - measure(barPrefix));
-  const cleanSummary = summary.replace(/\s+/gu, ' ').trim() || 'Tool execution requested';
-  const wrapped = wrapToWidth(cleanSummary, innerWidth, measureTextWidth);
-  const contentRows: string[] = [];
-  if (wrapped.length <= 2) {
-    for (const row of wrapped) {
-      contentRows.push(oneMeasuredTerminalLine(`${barPrefix}${row}`, maxWidth, measureTextWidth));
+function countLatestTurnTools(model: AgentTerminalHudModel): number {
+  if (typeof model.toolCount === 'number' && model.toolCount >= 0) {
+    return model.toolCount;
+  }
+  const messages = model.messages ?? [];
+  let count = 0;
+  for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+    const msg = messages[idx]!;
+    if (msg.role === 'user') break;
+    for (const line of msg.text.split(/\r?\n/gu)) {
+      if (line.trim().startsWith('⏺')) count += 1;
     }
-  } else {
-    contentRows.push(oneMeasuredTerminalLine(`${barPrefix}${wrapped[0]!}`, maxWidth, measureTextWidth));
-    const rest = wrapped.slice(1).join(' ');
-    contentRows.push(oneMeasuredTerminalLine(`${barPrefix}${rest}`, maxWidth, measureTextWidth));
+  }
+  for (const line of model.activity.split(/\r?\n/gu)) {
+    if (line.trim().startsWith('⏺')) count = Math.max(count, 1);
+  }
+  return count;
+}
+
+function extractWorkingStepLine(
+  model: AgentTerminalHudModel,
+  maxWidth: number,
+  measureTextWidth: (text: string) => number,
+): string {
+  const activityLines = model.activity.replace(/\r\n?/gu, '\n').split('\n');
+  for (let idx = activityLines.length - 1; idx >= 0; idx -= 1) {
+    const raw = cleanTerminalMarkdown(stripTerminalModelIds(activityLines[idx] ?? '')).trim();
+    if (!raw || isApprovalLine(raw)) continue;
+    if (/^(?:ready|idle|working[.…]*)$/iu.test(raw)) continue;
+    if (raw.startsWith('⏺') || /^[A-Za-z0-9_./-]+\(.*\)$/u.test(raw)) {
+      return formatToolLine(raw, maxWidth, measureTextWidth, '» ');
+    }
+    const clean = raw.replace(/^\[!\]\s*/u, '').replace(/^»\s*/u, '');
+    return oneMeasuredTerminalLine(`» ${clean}`, maxWidth, measureTextWidth);
   }
 
-  return [top, ...contentRows, bottom];
+  const messages = model.messages ?? [];
+  for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+    const msg = messages[idx]!;
+    if (msg.role === 'user') break;
+    const lines = msg.text.replace(/\r\n?/gu, '\n').split('\n');
+    for (let lIdx = lines.length - 1; lIdx >= 0; lIdx -= 1) {
+      const trimmed = lines[lIdx]!.trim();
+      if (trimmed.startsWith('⏺')) {
+        return formatToolLine(cleanTerminalMarkdown(trimmed), maxWidth, measureTextWidth, '» ');
+      }
+    }
+  }
+
+  return oneMeasuredTerminalLine('» Executing on Mac…', maxWidth, measureTextWidth);
 }
 
 /** Strip markdown link targets and U+0060 backticks (missing from G2 LVGL font). */
@@ -381,7 +582,6 @@ export function cleanTerminalMarkdown(value: string): string {
 
 function formatTerminalMessage(
   message: TerminalConversationMessage,
-  _hideApprovals: boolean,
   maxWidth: number,
   measureTextWidth: (text: string) => number,
 ): TerminalLayeredLine[] {
@@ -416,7 +616,6 @@ function formatTerminalMessage(
     return out;
   }
 
-  // Assistant turn: prose on Bright (full width, NO `AGENT >` prefix), `⏺` tool calls on Dim.
   const out: TerminalLayeredLine[] = [];
   const rawLines = message.text
     .replace(/^\s*AGENT\s*>\s*/iu, '')
@@ -458,27 +657,11 @@ function messagesFor(model: AgentTerminalHudModel): readonly TerminalConversatio
   }
   const fallback = stripTerminalModelIds(model.terminalReason ?? '')
     || stripTerminalModelIds(model.activity);
-  if (!fallback || /^ready$/iu.test(fallback)) return [];
+  if (!fallback || /^(?:ready|working[.…]*)$/iu.test(fallback)) return [];
   return [{ id: '__activity', role: 'status', text: fallback }];
 }
 
-function promptBrightRows(
-  prompt: TerminalPrompt | undefined,
-  maxWidth: number,
-  measureTextWidth: (text: string) => number,
-): string[] | undefined {
-  if (!prompt) return [];
-  if (!validQuestion(prompt.id, prompt.question) || !current(prompt.isCurrent)) return undefined;
-  const partial = prompt.partial?.replace(/\s+/gu, ' ').trim();
-  if (!partial) {
-    return [prompt.transcribing ? '> …' : '> Listening…'];
-  }
-  const wrapped = wrapPrefixedBlock(partial, USER_PREFIX, USER_INDENT, maxWidth, measureTextWidth);
-  if (wrapped.length <= MAX_PROMPT_ROWS) return wrapped;
-  return ['> …', ...wrapped.slice(-(MAX_PROMPT_ROWS - 1))];
-}
-
-/** Truthful 1-line footer for `terminal-foot` (`12, 252, 552, 34`, `textColor: 2`). */
+/** Truthful 1-line footer for `terminal-foot` (`textColor: 2`, verified G2 glyphs only). */
 export function nativeTerminalFooter(
   model: AgentTerminalHudModel,
   older: number,
@@ -497,7 +680,7 @@ export function nativeTerminalFooter(
   if (options.promptVisible) {
     return oneMeasuredTerminalLine(
       options.promptTranscribing
-        ? '◐ Transcribing… · 2x: cancel'
+        ? '■ ■ □ Transcribing… · 2x: cancel'
         : '● Listening · tap: done · 2x: cancel',
       maxWidth,
       measure,
@@ -505,25 +688,26 @@ export function nativeTerminalFooter(
   }
 
   if ((model.approvals ?? 0) > 0) {
+    const switchHint = model.supportsSessionMenu ? ' · menu: agent' : '';
     return oneMeasuredTerminalLine(
-      'tap: approve · swipe: deny · 2x: sessions',
+      `tap: approve · swipe: deny${switchHint} · 2x: sessions`,
       maxWidth,
       measure,
     );
   }
 
   if (model.state === 'running') {
-    const spinner = TERMINAL_WORKING_SPINNERS[
-      Math.abs(options.spinnerIndex ?? 2) % TERMINAL_WORKING_SPINNERS.length
+    const pulse = TERMINAL_WORKING_PULSES[
+      Math.abs(options.spinnerIndex ?? 1) % TERMINAL_WORKING_PULSES.length
     ]!;
     const elapsed = options.elapsedSeconds !== undefined && options.elapsedSeconds >= 1
       ? ` · ${options.elapsedSeconds}s`
       : '';
     const scrollCue = newer > 0 ? ` · ▼ ${newer}` : (older > 0 ? ' · swipe: scroll' : '');
-    const candidate = `${spinner} Working${elapsed}${scrollCue} · hold: stop · 2x: sessions`;
+    const candidate = `${pulse} Working${elapsed}${scrollCue} · hold: stop · 2x: sessions`;
     if (combinedMeasure(measure)(candidate) <= maxWidth) return candidate;
     return oneMeasuredTerminalLine(
-      `${spinner} Working${elapsed} · hold: stop · 2x: sessions`,
+      `${pulse} Working${elapsed} · hold: stop · 2x: sessions`,
       maxWidth,
       measure,
     );
@@ -539,48 +723,46 @@ export function nativeTerminalFooter(
     ...(newer > 0 ? [`▼ ${newer} newer`] : []),
     primary,
     ...(older > 0 || newer > 0 ? ['swipe: scroll'] : []),
+    ...(model.supportsSessionMenu ? ['menu: agent'] : []),
     '2x: sessions',
   ];
-  return oneMeasuredTerminalLine(parts.join(' · '), maxWidth, measure);
+  const full = parts.join(' · ');
+  if (combinedMeasure(measure)(full) <= maxWidth) return full;
+  const withoutMenu = parts.filter((p) => p !== 'menu: agent').join(' · ');
+  return oneMeasuredTerminalLine(withoutMenu, maxWidth, measure);
 }
 
-function validLayout(layout: RebuildPageContainer, page: NativeTerminalPage): boolean {
+function validLayout(layout: RebuildPageContainer, _page: NativeTerminalPage): boolean {
   const text = layout.textObject ?? [];
-  const head = text.find((item) => item.containerID === NativeTerminalContainer.Head.id
-    && item.containerName === NativeTerminalContainer.Head.name);
-  const card = text.find((item) => item.containerID === NativeTerminalContainer.Card.id
-    && item.containerName === NativeTerminalContainer.Card.name);
-  const dim = text.find((item) => item.containerID === NativeTerminalContainer.Dim.id
-    && item.containerName === NativeTerminalContainer.Dim.name);
-  const bright = text.find((item) => item.containerID === NativeTerminalContainer.Bright.id
-    && item.containerName === NativeTerminalContainer.Bright.name);
-  const foot = text.find((item) => item.containerID === NativeTerminalContainer.Foot.id
-    && item.containerName === NativeTerminalContainer.Foot.name);
-  return layout.containerTotalNum === 5
-    && text.length === 5
+  const byId = (id: number, name: string) => text.find((item) => item.containerID === id && item.containerName === name);
+  const head = byId(NativeTerminalContainer.Head.id, NativeTerminalContainer.Head.name);
+  const roster = byId(NativeTerminalContainer.Roster.id, NativeTerminalContainer.Roster.name);
+  const podDim = byId(NativeTerminalContainer.PodDim.id, NativeTerminalContainer.PodDim.name);
+  const podBright = byId(NativeTerminalContainer.PodBright.id, NativeTerminalContainer.PodBright.name);
+  const card = byId(NativeTerminalContainer.Card.id, NativeTerminalContainer.Card.name);
+  const dim = byId(NativeTerminalContainer.Dim.id, NativeTerminalContainer.Dim.name);
+  const bright = byId(NativeTerminalContainer.Bright.id, NativeTerminalContainer.Bright.name);
+  const foot = byId(NativeTerminalContainer.Foot.id, NativeTerminalContainer.Foot.name);
+  const all = [head, roster, podDim, podBright, card, dim, bright, foot];
+
+  return layout.containerTotalNum === 8
+    && text.length === 8
     && (layout.imageObject?.length ?? 0) === 0
     && (layout.listObject?.length ?? 0) === 0
     && text.filter((item) => item.isEventCapture === 1).length === 1
-    && head?.isEventCapture === 0
     && card?.isEventCapture === 1
-    && dim?.isEventCapture === 0
-    && bright?.isEventCapture === 0
-    && foot?.isEventCapture === 0
     && card.content === ' '
-    && head.content === (page.headText || ' ')
-    && dim.content === (page.dimText || ' ')
-    && bright.content === (page.brightText || ' ')
-    && foot.content === (page.footText || ' ')
-    && [head, card, dim, bright, foot].every(
+    && all.every(
       (item) => item !== undefined && utf8ByteLength(item.content ?? '') <= TEXT_CONTAINER_MAX_BYTES,
     );
 }
 
 /**
- * Owns the 5-container framed dual-brightness Agent Terminal surface.
- * Installs the layout once per visit via `RebuildPageContainer` and uses
- * selective `TextContainerUpgrade` writes on `Head`, `Dim`, `Bright`, and `Foot`
- * for all streaming, speech-in-text, scrolling, spinner ticks, and approvals.
+ * Owns the 8-container Stacked Command Deck & Persistent Cockpit Telemetry
+ * Agent Terminal surface. Installs the layout via `RebuildPageContainer` on
+ * initial entry or `(podTier, podBorderWidth, podBorderColor, menuSignature)`
+ * transitions, and uses selective `TextContainerUpgrade` writes for all 1s
+ * working ticks, streaming tokens, spoken partials, lane roster updates, and scrolling.
  */
 export class NativeTerminalSurface {
   private readonly viewport = new TerminalConversationViewport();
@@ -596,13 +778,18 @@ export class NativeTerminalSurface {
   private visit = 0;
   private renderedToken = 0;
   private renderedPromptId?: string;
+  private renderedLayoutKey = '';
   private committedPage?: NativeTerminalPage;
   private physicalHeadText = '';
+  private physicalRosterText = '';
+  private physicalPodDimText = '';
+  private physicalPodBrightText = '';
   private physicalDimText = '';
   private physicalBrightText = '';
   private physicalFootText = '';
   private thinkingSince?: number;
-  private spinnerIndex = 2; // starts at '◑' on initial working frame, cycles ['◐', '◓', '◑', '◒'] on ticks
+  private lastCompletedDurationSeconds?: number;
+  private spinnerIndex = 1;
   private lastPaintSucceeded = false;
   private draining?: Promise<void>;
 
@@ -645,24 +832,27 @@ export class NativeTerminalSurface {
     this.paused = false;
     if (entering || conversationChanged) {
       this.thinkingSince = undefined;
-      this.spinnerIndex = 2;
+      this.lastCompletedDurationSeconds = undefined;
+      this.spinnerIndex = 1;
     }
     const terminalWorking = copy.state === 'running' && (copy.approvals ?? 0) === 0;
     if (terminalWorking) {
+      this.lastCompletedDurationSeconds = undefined;
       if (this.thinkingSince === undefined) {
         this.thinkingSince = Date.now();
-        this.spinnerIndex = 2;
+        this.spinnerIndex = 1;
       }
     } else {
+      if (this.thinkingSince !== undefined && (copy.state === 'ready' || copy.state === 'settled')) {
+        this.lastCompletedDurationSeconds = Math.max(1, Math.floor((Date.now() - this.thinkingSince) / 1000));
+      } else if (copy.state === 'cancelled' || copy.state === 'failed') {
+        this.lastCompletedDurationSeconds = undefined;
+      }
       this.thinkingSince = undefined;
-      this.spinnerIndex = 2;
+      this.spinnerIndex = 1;
     }
     if (entering) {
-      this.pageMounted = false;
-      this.physicalHeadText = '';
-      this.physicalDimText = '';
-      this.physicalBrightText = '';
-      this.physicalFootText = '';
+      this.resetPhysicalCache();
       this.renderedPromptId = undefined;
       this.prompt = undefined;
     } else if (conversationChanged) {
@@ -682,9 +872,6 @@ export class NativeTerminalSurface {
   ): Promise<boolean> {
     if (!this.canInteract() || !validQuestion(id, question) || !current(isCurrent)) return false;
     const candidate: TerminalPrompt = { id, question, isCurrent };
-    if (promptBrightRows(candidate, NATIVE_TERMINAL_GEOMETRY.bodyTextWidth, this.measureTextWidth) === undefined) {
-      return false;
-    }
     const existing = this.prompt;
     if (existing?.id === id) {
       return existing.question === question && this.renderedPromptId === id
@@ -781,10 +968,10 @@ export class NativeTerminalSurface {
     return this.canInteract() && this.thinkingSince !== undefined && this.prompt === undefined;
   }
 
-  /** Advance the local working spinner and elapsed counter via `terminal-foot` upgrade only. */
+  /** Advance the local working block pulse, sliding bar, and MM:SS clock via `TextContainerUpgrade`. */
   tick(): boolean {
     if (!this.isThinking()) return false;
-    this.spinnerIndex = (this.spinnerIndex + 1) % TERMINAL_WORKING_SPINNERS.length;
+    this.spinnerIndex = (this.spinnerIndex + 1) % TERMINAL_WORKING_PULSES.length;
     this.bumpDesired();
     this.dirty = true;
     void this.ensureDrain();
@@ -808,11 +995,7 @@ export class NativeTerminalSurface {
     await this.whenIdle();
     if (!this.canInteract() || !this.desired) return false;
     const desired = this.desired;
-    this.pageMounted = false;
-    this.physicalHeadText = '';
-    this.physicalDimText = '';
-    this.physicalBrightText = '';
-    this.physicalFootText = '';
+    this.resetPhysicalCache();
     this.bumpDesired();
     this.dirty = true;
     await this.ensureDrain();
@@ -846,11 +1029,7 @@ export class NativeTerminalSurface {
   async resume(): Promise<boolean> {
     if (!this.active || !this.paused || !this.desired) return false;
     this.paused = false;
-    this.pageMounted = false;
-    this.physicalHeadText = '';
-    this.physicalDimText = '';
-    this.physicalBrightText = '';
-    this.physicalFootText = '';
+    this.resetPhysicalCache();
     this.bumpDesired();
     this.dirty = true;
     await this.ensureDrain();
@@ -884,79 +1063,269 @@ export class NativeTerminalSurface {
     this.desired = { ...this.desired, token: ++this.nextToken };
   }
 
+  private resetPhysicalCache(): void {
+    this.pageMounted = false;
+    this.renderedLayoutKey = '';
+    this.physicalHeadText = '';
+    this.physicalRosterText = '';
+    this.physicalPodDimText = '';
+    this.physicalPodBrightText = '';
+    this.physicalDimText = '';
+    this.physicalBrightText = '';
+    this.physicalFootText = '';
+  }
+
+  private resolvePodGeometry(
+    model: AgentTerminalHudModel,
+    prompt: TerminalPrompt | undefined,
+  ): {
+    podTier: TerminalPodTier;
+    podBorderWidth: 1 | 2;
+    podBorderColor: number;
+    podHeight: number;
+    podInnerHeight: number;
+    podInset: number;
+    cardY: number;
+    cardHeight: number;
+    bodyY: number;
+    bodyHeight: number;
+    bodyLineCapacity: 3 | 4 | 5;
+  } {
+    const approvals = prompt === undefined ? (model.approvals ?? 0) : 0;
+    const isBlocked = model.state === 'blocked'
+      || model.state === 'unavailable'
+      || model.state === 'approval_required';
+
+    if (prompt !== undefined || approvals > 0 || isBlocked) {
+      const podBorderWidth: 1 | 2 = approvals > 0 ? 2 : 1;
+      const podBorderColor = approvals > 0 ? 15 : 12;
+      const podInset = NATIVE_TERMINAL_GEOMETRY.podPadding + podBorderWidth;
+      const podInnerHeight = 3 * FIRMWARE_LINE_HEIGHT; // 81
+      const podHeight = podInnerHeight + 2 * podInset; // 87 or 85
+      return {
+        podTier: 'expanded',
+        podBorderWidth,
+        podBorderColor,
+        podHeight,
+        podInnerHeight,
+        podInset,
+        cardY: 150,
+        cardHeight: 105,
+        bodyY: 154,
+        bodyHeight: 3 * FIRMWARE_LINE_HEIGHT, // 81
+        bodyLineCapacity: 3,
+      };
+    }
+
+    if (model.state === 'running') {
+      const podBorderWidth: 1 = 1;
+      const podInset = NATIVE_TERMINAL_GEOMETRY.podPadding + podBorderWidth; // 2
+      const podInnerHeight = 2 * FIRMWARE_LINE_HEIGHT; // 54
+      const podHeight = podInnerHeight + 2 * podInset; // 58
+      return {
+        podTier: 'working',
+        podBorderWidth,
+        podBorderColor: 12,
+        podHeight,
+        podInnerHeight,
+        podInset,
+        cardY: 122,
+        cardHeight: 133,
+        bodyY: 125,
+        bodyHeight: 4 * FIRMWARE_LINE_HEIGHT, // 108
+        bodyLineCapacity: 4,
+      };
+    }
+
+    const podBorderWidth: 1 = 1;
+    const podInset = NATIVE_TERMINAL_GEOMETRY.podPadding + podBorderWidth; // 2
+    const podInnerHeight = FIRMWARE_LINE_HEIGHT; // 27
+    const podHeight = podInnerHeight + 2 * podInset; // 31
+    return {
+      podTier: 'compact',
+      podBorderWidth,
+      podBorderColor: model.state === 'failed' ? 10 : 5,
+      podHeight,
+      podInnerHeight,
+      podInset,
+      cardY: 95,
+      cardHeight: 160,
+      bodyY: 98,
+      bodyHeight: 5 * FIRMWARE_LINE_HEIGHT, // 135
+      bodyLineCapacity: 5,
+    };
+  }
+
+  private composePodText(
+    model: AgentTerminalHudModel,
+    prompt: TerminalPrompt | undefined,
+    podTier: TerminalPodTier,
+    podMaxWidth: number,
+    older: number,
+    newer: number,
+    elapsedSeconds: number | undefined,
+  ): { podDimText: string; podBrightText: string } {
+    const agentTitle = terminalAgentTitle(model.focus);
+    const approvals = prompt === undefined ? (model.approvals ?? 0) : 0;
+
+    if (podTier === 'expanded') {
+      if (prompt !== undefined) {
+        const header = prompt.transcribing
+          ? oneMeasuredTerminalLine('■ ■ □ TRANSCRIBING… · 2x: cancel', podMaxWidth, this.measureTextWidth)
+          : oneMeasuredTerminalLine('● LISTENING · tap: send · 2x: cancel', podMaxWidth, this.measureTextWidth);
+        const partial = prompt.partial?.replace(/\s+/gu, ' ').trim();
+        if (!partial) {
+          const placeholder = oneMeasuredTerminalLine(
+            `> Speak instruction for ${agentTitle}…`,
+            podMaxWidth,
+            this.measureTextWidth,
+          );
+          return {
+            podBrightText: [header, ' ', ' '].join('\n'),
+            podDimText: [' ', placeholder, ' '].join('\n'),
+          };
+        }
+        const wrapped = wrapPrefixedBlock(partial, USER_PREFIX, USER_INDENT, podMaxWidth, this.measureTextWidth);
+        const tail = wrapped.length <= 2 ? wrapped : [`> …${wrapped[wrapped.length - 2]!.trim()}`, wrapped[wrapped.length - 1]!];
+        const row2 = oneMeasuredTerminalLine(tail[0] ?? ' ', podMaxWidth, this.measureTextWidth);
+        const row3 = tail[1] ? oneMeasuredTerminalLine(tail[1], podMaxWidth, this.measureTextWidth) : ' ';
+        return {
+          podBrightText: [header, row2, row3].join('\n'),
+          podDimText: [' ', ' ', ' '].join('\n'),
+        };
+      }
+
+      if (approvals > 0) {
+        const title = approvals > 1
+          ? `◆ APPROVE TOOL (1/${approvals}) · ▶ TAP: ALLOW · SWIPE: DENY`
+          : '◆ APPROVE TOOL · ▶ TAP: ALLOW · SWIPE: DENY';
+        const line1 = oneMeasuredTerminalLine(title, podMaxWidth, this.measureTextWidth);
+        const summary = cleanTerminalMarkdown(approvalSummaryFor(model));
+        const wrapped = wrapToWidth(summary, podMaxWidth, this.measureTextWidth);
+        const line2 = oneMeasuredTerminalLine(wrapped[0] ?? 'Tool execution requested', podMaxWidth, this.measureTextWidth);
+        const rest = wrapped.length > 1
+          ? wrapped.slice(1).join(' ')
+          : 'Confirm tool execution on glasses';
+        const line3 = oneMeasuredTerminalLine(rest, podMaxWidth, this.measureTextWidth);
+        return {
+          podBrightText: [line1, line2, ' '].join('\n'),
+          podDimText: [' ', ' ', line3].join('\n'),
+        };
+      }
+
+      // Blocked / Unavailable / Approval Required
+      const line1 = oneMeasuredTerminalLine('◆ CONNECTION NEEDED · tap: retry', podMaxWidth, this.measureTextWidth);
+      const reason = cleanTerminalMarkdown(
+        stripTerminalModelIds(model.terminalReason ?? '') || stripTerminalModelIds(model.activity) || 'Check JOAT Brain connection.',
+      );
+      const wrapped = wrapToWidth(reason, podMaxWidth, this.measureTextWidth);
+      const line2 = oneMeasuredTerminalLine(wrapped[0] ?? ' ', podMaxWidth, this.measureTextWidth);
+      const line3 = wrapped.length > 1
+        ? oneMeasuredTerminalLine(wrapped.slice(1).join(' '), podMaxWidth, this.measureTextWidth)
+        : ' ';
+      return {
+        podBrightText: [line1, ' ', ' '].join('\n'),
+        podDimText: [' ', line2, line3].join('\n'),
+      };
+    }
+
+    if (podTier === 'working') {
+      const idx = Math.abs(this.spinnerIndex) % TERMINAL_WORKING_PULSES.length;
+      const pulse = TERMINAL_WORKING_PULSES[idx]!;
+      const bar = TERMINAL_WORKING_BARS[idx % TERMINAL_WORKING_BARS.length]!;
+      const clock = formatMmSs(elapsedSeconds ?? 0);
+      const tools = countLatestTurnTools(model);
+      const stepTag = tools > 0 ? `  step ${tools}` : '';
+      const candidate = `${pulse} WORKING · ${clock}   ${bar}${stepTag}`;
+      const line1 = combinedMeasure(this.measureTextWidth)(candidate) <= podMaxWidth
+        ? candidate
+        : oneMeasuredTerminalLine(`${pulse} WORKING · ${clock}  ${bar}`, podMaxWidth, this.measureTextWidth);
+      const line2 = extractWorkingStepLine(model, podMaxWidth, this.measureTextWidth);
+      return {
+        podBrightText: `${line1}\n `,
+        podDimText: ` \n${line2}`,
+      };
+    }
+
+    // `podTier === 'compact'` (single-layer justified line so LVGL never strips leading spaces!)
+    const scrollStatus = newer > 0
+      ? (older > 0 ? `▲ ${older} · ▼ ${newer} newer` : `▼ ${newer} newer`)
+      : (older > 0 ? `▲ ${older} older · at bottom` : '');
+
+    if (model.state === 'failed') {
+      const reason = stripTerminalModelIds(model.terminalReason ?? '');
+      const left = reason ? `◆ RUN FAILED · ${reason}` : '◆ RUN FAILED · tap: speak';
+      return {
+        podBrightText: justifySingleLayerLine(left, scrollStatus, podMaxWidth, this.measureTextWidth),
+        podDimText: ' ',
+      };
+    }
+
+    const tools = countLatestTurnTools(model);
+    const toolLabel = tools > 0 ? ` · ${tools} ${tools === 1 ? 'tool' : 'tools'}` : '';
+    if (this.lastCompletedDurationSeconds !== undefined) {
+      const left = `● DONE in ${formatMmSs(this.lastCompletedDurationSeconds)}${toolLabel}`;
+      return {
+        podBrightText: justifySingleLayerLine(left, scrollStatus, podMaxWidth, this.measureTextWidth),
+        podDimText: ' ',
+      };
+    }
+
+    const userTurns = (model.messages ?? []).filter((m) => m.role === 'user').length;
+    const turnsLabel = userTurns > 0 ? ` · ${userTurns} ${userTurns === 1 ? 'turn' : 'turns'}` : '';
+    const left = `● READY${turnsLabel}${toolLabel}`;
+    return {
+      podBrightText: ' ',
+      podDimText: justifySingleLayerLine(left, scrollStatus, podMaxWidth, this.measureTextWidth),
+    };
+  }
+
   private pageFor(desired: DesiredTerminal, prompt: TerminalPrompt | undefined): NativeTerminalPage | undefined {
     if (!current(desired.isCurrent)) return undefined;
-    const capacity = NATIVE_TERMINAL_GEOMETRY.bodyLineCapacity; // 7
-    const width = NATIVE_TERMINAL_GEOMETRY.bodyTextWidth; // 528
-    const promptLines = promptBrightRows(prompt, width, this.measureTextWidth);
-    if (promptLines === undefined) return undefined;
+    if (prompt && (!validQuestion(prompt.id, prompt.question) || !current(prompt.isCurrent))) {
+      return undefined;
+    }
 
-    const approvals = prompt === undefined ? (desired.model.approvals ?? 0) : 0;
-    const approvalBox = approvals > 0
-      ? buildApprovalBox(approvalSummaryFor(desired.model), approvals, width, this.measureTextWidth)
-      : [];
+    const geom = this.resolvePodGeometry(desired.model, prompt);
+    const bodyWidth = NATIVE_TERMINAL_GEOMETRY.bodyTextWidth;
+    const podMaxWidth = Math.min(
+      NATIVE_TERMINAL_GEOMETRY.podTextWidth,
+      NATIVE_TERMINAL_GEOMETRY.podWidth - 2 * geom.podInset - 4,
+    );
 
-    const reservedBottom = promptLines.length > 0 ? promptLines.length : approvalBox.length;
-    const transcriptCapacity = Math.max(1, capacity - reservedBottom);
-    const hideApprovals = approvals > 0;
     const view = this.viewport.viewLayered(
       this.conversationKey(desired.model),
       messagesFor(desired.model),
-      transcriptCapacity,
-      (message) => formatTerminalMessage(message, hideApprovals, width, this.measureTextWidth),
+      geom.bodyLineCapacity,
+      (message) => formatTerminalMessage(message, bodyWidth, this.measureTextWidth),
       desired.model.historyTruncated,
-      `${width}|${MAX_LINE_UNITS}|${hideApprovals ? 1 : 0}`,
+      `${bodyWidth}|${MAX_LINE_UNITS}|${geom.bodyLineCapacity}`,
     );
 
     const agentTitle = terminalAgentTitle(desired.model.focus);
+    const approvals = prompt === undefined ? (desired.model.approvals ?? 0) : 0;
     const visibleRows: TerminalLayeredLine[] = view.rows.length > 0
-      ? view.rows.slice(0, transcriptCapacity)
-      : (promptLines.length === 0 && approvalBox.length === 0)
-        ? [{ layer: 'dim', text: oneMeasuredTerminalLine(`Tap to speak to ${agentTitle}.`, width, this.measureTextWidth) }]
+      ? view.rows.slice(0, geom.bodyLineCapacity)
+      : (prompt === undefined && approvals === 0 && desired.model.state !== 'running')
+        ? [{ layer: 'dim', text: oneMeasuredTerminalLine(`Tap to speak to ${agentTitle}.`, bodyWidth, this.measureTextWidth) }]
         : [];
 
     const combined: TerminalLayeredLine[] = [];
-    if (approvalBox.length > 0) {
-      // Dim context rows above the bright Unicode approval callout box.
-      const contextSlots = capacity - approvalBox.length;
-      const contextRows = visibleRows.slice(-contextSlots);
-      for (const row of contextRows) {
+    if (approvals > 0) {
+      // Dim context rows inside StreamCard while Approval Pod holds bright focus above.
+      for (const row of visibleRows) {
         combined.push(row.layer === 'blank' ? { layer: 'blank', text: ' ' } : { layer: 'dim', text: row.text });
-      }
-      while (combined.length < contextSlots) {
-        combined.push({ layer: 'blank', text: ' ' });
-      }
-      for (const boxLine of approvalBox) {
-        combined.push({ layer: 'bright', text: boxLine });
-      }
-    } else if (promptLines.length > 0) {
-      const contextSlots = capacity - promptLines.length;
-      let contextRows = visibleRows.slice(-contextSlots);
-      if (contextRows[contextRows.length - 1]?.layer === 'bright' && contextSlots >= 2) {
-        if (contextRows.length >= contextSlots) {
-          contextRows = visibleRows.slice(-(contextSlots - 1));
-        }
-        for (const row of contextRows) combined.push(row);
-        combined.push({ layer: 'blank', text: ' ' });
-      } else {
-        for (const row of contextRows) combined.push(row);
-      }
-      for (const line of promptLines) {
-        combined.push({ layer: 'bright', text: line });
-      }
-      while (combined.length < capacity) {
-        combined.push({ layer: 'blank', text: ' ' });
       }
     } else {
       for (const row of visibleRows) {
         combined.push(row);
       }
-      while (combined.length < capacity) {
-        combined.push({ layer: 'blank', text: ' ' });
-      }
+    }
+    while (combined.length < geom.bodyLineCapacity) {
+      combined.push({ layer: 'blank', text: ' ' });
     }
 
-    const aligned = combined.slice(0, capacity);
+    const aligned = combined.slice(0, geom.bodyLineCapacity);
     const dimLines = aligned.map((row) => (row.layer === 'dim' && row.text.trim() ? row.text : ' '));
     const brightLines = aligned.map((row) => (row.layer === 'bright' && row.text.trim() ? row.text : ' '));
 
@@ -969,6 +1338,21 @@ export class NativeTerminalSurface {
       oneMeasuredTerminalLine(stripTerminalModelIds(headRaw), NATIVE_TERMINAL_GEOMETRY.headTextWidth, this.measureTextWidth),
       TEXT_CONTAINER_MAX_BYTES,
     );
+    const rosterText = fitUtf8(
+      formatTerminalRosterLine(desired.model, prompt !== undefined, NATIVE_TERMINAL_GEOMETRY.rosterTextWidth, this.measureTextWidth),
+      TEXT_CONTAINER_MAX_BYTES,
+    );
+    const pod = this.composePodText(
+      desired.model,
+      prompt,
+      geom.podTier,
+      podMaxWidth,
+      view.older,
+      view.newer,
+      elapsedSeconds,
+    );
+    const podDimText = fitUtf8(pod.podDimText || ' ', TEXT_CONTAINER_MAX_BYTES);
+    const podBrightText = fitUtf8(pod.podBrightText || ' ', TEXT_CONTAINER_MAX_BYTES);
     const dimText = fitUtf8(dimLines.join('\n'), TEXT_CONTAINER_MAX_BYTES);
     const brightText = fitUtf8(brightLines.join('\n'), TEXT_CONTAINER_MAX_BYTES);
     const footText = fitUtf8(
@@ -982,8 +1366,26 @@ export class NativeTerminalSurface {
       TEXT_CONTAINER_MAX_BYTES,
     );
 
+    const menuLead = computeMenuLead(desired.model);
+    const menuSig = menuLead.map((m) => m.id).join(',');
+    const layoutKey = `${geom.podTier}:${geom.podBorderWidth}:${geom.podBorderColor}:${menuSig}`;
+
     return {
       headText,
+      rosterText,
+      podTier: geom.podTier,
+      podBorderWidth: geom.podBorderWidth,
+      podBorderColor: geom.podBorderColor,
+      podHeight: geom.podHeight,
+      podInnerHeight: geom.podInnerHeight,
+      podInset: geom.podInset,
+      podDimText,
+      podBrightText,
+      cardY: geom.cardY,
+      cardHeight: geom.cardHeight,
+      bodyY: geom.bodyY,
+      bodyHeight: geom.bodyHeight,
+      bodyLineCapacity: geom.bodyLineCapacity,
       dimLines,
       brightLines,
       dimText,
@@ -993,6 +1395,8 @@ export class NativeTerminalSurface {
       older: view.older,
       newer: view.newer,
       state: desired.model.state,
+      menuLead,
+      layoutKey,
       ...(prompt ? { promptId: prompt.id } : {}),
     };
   }
@@ -1022,21 +1426,19 @@ export class NativeTerminalSurface {
         continue;
       }
       const snapshot: RenderSnapshot = { desired, prompt, page };
-      let painted = this.pageMounted
+      const canUpgradeInPlace = this.pageMounted && this.renderedLayoutKey === page.layoutKey;
+      let painted = canUpgradeInPlace
         ? await this.upgradeContainers(snapshot)
         : await this.rebuild(snapshot);
-      if (!painted && this.pageMounted && this.snapshotCurrent(snapshot)) {
-        this.pageMounted = false;
-        this.physicalHeadText = '';
-        this.physicalDimText = '';
-        this.physicalBrightText = '';
-        this.physicalFootText = '';
+      if (!painted && canUpgradeInPlace && this.snapshotCurrent(snapshot)) {
+        this.resetPhysicalCache();
         painted = await this.rebuild(snapshot);
       }
       if (!this.snapshotCurrent(snapshot)) continue;
       this.lastPaintSucceeded = painted;
       if (!painted) continue;
       this.pageMounted = true;
+      this.renderedLayoutKey = page.layoutKey;
       this.renderedToken = desired.token;
       this.renderedPromptId = prompt?.id;
       this.committedPage = page;
@@ -1061,7 +1463,11 @@ export class NativeTerminalSurface {
       const replaced = await this.replacePage(layout);
       if (replaced && this.active && this.desired?.visit === snapshot.desired.visit) {
         this.pageMounted = true;
+        this.renderedLayoutKey = snapshot.page.layoutKey;
         this.physicalHeadText = snapshot.page.headText;
+        this.physicalRosterText = snapshot.page.rosterText;
+        this.physicalPodDimText = snapshot.page.podDimText;
+        this.physicalPodBrightText = snapshot.page.podBrightText;
         this.physicalDimText = snapshot.page.dimText;
         this.physicalBrightText = snapshot.page.brightText;
         this.physicalFootText = snapshot.page.footText;
@@ -1072,59 +1478,77 @@ export class NativeTerminalSurface {
 
   private async upgradeContainers(snapshot: RenderSnapshot): Promise<boolean> {
     if (!this.snapshotCurrent(snapshot)) return false;
-    if (!this.imageHeader() && this.physicalHeadText !== snapshot.page.headText) {
-      const ok = await this.upgradeOne(
-        NativeTerminalContainer.Head.id,
-        NativeTerminalContainer.Head.name,
-        snapshot.page.headText,
-        this.physicalHeadText,
-      );
+
+    const steps: Array<{
+      skip?: boolean;
+      id: number;
+      name: string;
+      next: string;
+      prev: () => string;
+      commit: (val: string) => void;
+    }> = [
+      {
+        skip: this.imageHeader(),
+        id: NativeTerminalContainer.Head.id,
+        name: NativeTerminalContainer.Head.name,
+        next: snapshot.page.headText,
+        prev: () => this.physicalHeadText,
+        commit: (v) => { this.physicalHeadText = v; },
+      },
+      {
+        id: NativeTerminalContainer.Roster.id,
+        name: NativeTerminalContainer.Roster.name,
+        next: snapshot.page.rosterText,
+        prev: () => this.physicalRosterText,
+        commit: (v) => { this.physicalRosterText = v; },
+      },
+      {
+        id: NativeTerminalContainer.PodDim.id,
+        name: NativeTerminalContainer.PodDim.name,
+        next: snapshot.page.podDimText,
+        prev: () => this.physicalPodDimText,
+        commit: (v) => { this.physicalPodDimText = v; },
+      },
+      {
+        id: NativeTerminalContainer.PodBright.id,
+        name: NativeTerminalContainer.PodBright.name,
+        next: snapshot.page.podBrightText,
+        prev: () => this.physicalPodBrightText,
+        commit: (v) => { this.physicalPodBrightText = v; },
+      },
+      {
+        id: NativeTerminalContainer.Dim.id,
+        name: NativeTerminalContainer.Dim.name,
+        next: snapshot.page.dimText,
+        prev: () => this.physicalDimText,
+        commit: (v) => { this.physicalDimText = v; },
+      },
+      {
+        id: NativeTerminalContainer.Bright.id,
+        name: NativeTerminalContainer.Bright.name,
+        next: snapshot.page.brightText,
+        prev: () => this.physicalBrightText,
+        commit: (v) => { this.physicalBrightText = v; },
+      },
+      {
+        id: NativeTerminalContainer.Foot.id,
+        name: NativeTerminalContainer.Foot.name,
+        next: snapshot.page.footText,
+        prev: () => this.physicalFootText,
+        commit: (v) => { this.physicalFootText = v; },
+      },
+    ];
+
+    for (const step of steps) {
+      if (step.skip) continue;
+      const previous = step.prev();
+      if (previous === step.next) continue;
+      const ok = await this.upgradeOne(step.id, step.name, step.next, previous);
       if (!ok) return false;
       if (this.active && this.desired?.visit === snapshot.desired.visit) {
-        this.physicalHeadText = snapshot.page.headText;
+        step.commit(step.next);
       }
       if (!this.snapshotCurrent(snapshot)) return false;
-    }
-
-    if (this.physicalDimText !== snapshot.page.dimText) {
-      const ok = await this.upgradeOne(
-        NativeTerminalContainer.Dim.id,
-        NativeTerminalContainer.Dim.name,
-        snapshot.page.dimText,
-        this.physicalDimText,
-      );
-      if (!ok) return false;
-      if (this.active && this.desired?.visit === snapshot.desired.visit) {
-        this.physicalDimText = snapshot.page.dimText;
-      }
-      if (!this.snapshotCurrent(snapshot)) return false;
-    }
-
-    if (this.physicalBrightText !== snapshot.page.brightText) {
-      const ok = await this.upgradeOne(
-        NativeTerminalContainer.Bright.id,
-        NativeTerminalContainer.Bright.name,
-        snapshot.page.brightText,
-        this.physicalBrightText,
-      );
-      if (!ok) return false;
-      if (this.active && this.desired?.visit === snapshot.desired.visit) {
-        this.physicalBrightText = snapshot.page.brightText;
-      }
-      if (!this.snapshotCurrent(snapshot)) return false;
-    }
-
-    if (this.physicalFootText !== snapshot.page.footText) {
-      const ok = await this.upgradeOne(
-        NativeTerminalContainer.Foot.id,
-        NativeTerminalContainer.Foot.name,
-        snapshot.page.footText,
-        this.physicalFootText,
-      );
-      if (!ok) return false;
-      if (this.active && this.desired?.visit === snapshot.desired.visit) {
-        this.physicalFootText = snapshot.page.footText;
-      }
     }
 
     return true;
@@ -1157,16 +1581,13 @@ export class NativeTerminalSurface {
     this.nextToken += 1;
     this.active = false;
     this.paused = false;
-    this.pageMounted = false;
     this.dirty = false;
     this.desired = undefined;
     this.prompt = undefined;
-    this.physicalHeadText = '';
-    this.physicalDimText = '';
-    this.physicalBrightText = '';
-    this.physicalFootText = '';
+    this.resetPhysicalCache();
     this.thinkingSince = undefined;
-    this.spinnerIndex = 2;
+    this.lastCompletedDurationSeconds = undefined;
+    this.spinnerIndex = 1;
     this.lastPaintSucceeded = false;
     this.renderedPromptId = undefined;
     this.committedPage = undefined;

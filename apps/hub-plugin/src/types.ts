@@ -90,6 +90,14 @@ export const NavigationPodValuesId = 28;
 export const TimekeepingCardFrameId = 29;
 export const TimekeepingBrightId = 30;
 export const TimekeepingDimId = 31;
+/** Level-3 Agent Terminal command deck containers (32-34). */
+export const TerminalRosterId = 32;
+export const TerminalPodDimId = 33;
+export const TerminalPodBrightId = 34;
+/** Level-1/2 Agent Terminal split fleet/session picker card containers (35-37). */
+export const TerminalPickerFrameId = 35;
+export const TerminalPickerDimId = 36;
+export const TerminalPickerBrightId = 37;
 
 /** Canvas constants from the SDK. Never hardcode these elsewhere. */
 export const CANVAS = { width: 576, height: 288, greyLevels: 16 } as const;
@@ -178,6 +186,19 @@ export interface TerminalConversationFields {
   taskRecovery?: boolean;
 }
 
+export interface TerminalLaneSummary {
+  key: string;
+  label: string;
+  state: 'running' | 'ready' | 'approval' | 'offline';
+  approvals?: number;
+}
+
+export interface TerminalPickerCardPayload {
+  mode: 'fleet' | 'agent';
+  bright: string;
+  dim: string;
+}
+
 /** The Agent Terminal HUD model on the wire (`agent_terminal.view`). */
 export interface AgentTerminalHudModel extends TerminalConversationFields {
   /** Opaque visit and row-selection identity; both are present together. */
@@ -196,6 +217,14 @@ export interface AgentTerminalHudModel extends TerminalConversationFields {
    * CONNECTION whose device has not been approved — a different problem
    * whose remedy is retry, not approve. */
   approvals?: number;
+  /** Sanitized basename of active repo/workspace directory (never a full host path). */
+  workspace?: string;
+  /** Optional structured status per lane (`Claude`, `Codex`, `Antigravity`). */
+  lanesDetail?: TerminalLaneSummary[];
+  /** Optional count of tool calls executed in the active/latest turn. */
+  toolCount?: number;
+  /** True on Mac CLI sessions supporting tap-and-hold quick lane switch & `+ New session`. */
+  supportsSessionMenu?: boolean;
 }
 
 /**
@@ -569,6 +598,8 @@ export type DownlinkMessage =
     cuesEnabled?: boolean;
     /** Whether a saved QuickNote reader has AI/Reminders available to extract commitments. */
     noteCanCreateReminders?: boolean;
+    /** Optional left-column Fleet/Agent summary card for `AGENT TERMINAL` pickers. */
+    terminalCard?: TerminalPickerCardPayload;
   }
   | { kind: 'agent_terminal.view'; terminal: AgentTerminalHudModel }
   | { kind: 'productivity.view'; productivity: ProductivityHudModel }
@@ -748,6 +779,15 @@ export const TIMEKEEPING_TIMER_MENU_ID = 24;
 export const TIMEKEEPING_TIMER_MENU_LABEL = 'Timer';
 export const TIMEKEEPING_STOPWATCH_MENU_ID = 25;
 export const TIMEKEEPING_STOPWATCH_MENU_LABEL = 'Stopwatch';
+/** Live Agent Terminal (`supportsSessionMenu`) tap-and-hold quick switch & new session items (<= 3 + 7 = 10 max). */
+export const TERMINAL_SWITCH_CLAUDE_MENU_ID = 26;
+export const TERMINAL_SWITCH_CLAUDE_MENU_LABEL = 'Switch: Claude';
+export const TERMINAL_SWITCH_CODEX_MENU_ID = 27;
+export const TERMINAL_SWITCH_CODEX_MENU_LABEL = 'Switch: Codex';
+export const TERMINAL_SWITCH_ANTIGRAVITY_MENU_ID = 28;
+export const TERMINAL_SWITCH_ANTIGRAVITY_MENU_LABEL = 'Switch: Antigravity';
+export const TERMINAL_NEW_SESSION_MENU_ID = 29;
+export const TERMINAL_NEW_SESSION_MENU_LABEL = '+ New session';
 
 /**
  * The overview's right panel is a vertical rail of tabs. Order is the rail
