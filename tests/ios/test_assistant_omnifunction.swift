@@ -493,16 +493,20 @@ private func testStripPoliteLeadInAndDeterministicRouting(brain: Brain, link: Re
     expect(link.sent.contains { $0.string("kind") == "confirm.request" }, "Mail sent confirm.request")
     brain.confirm.declineActive(reason: "test")
 
-    // 1d. Messages: polite recipient-only "can you text Mom?" & full "please text Mom saying ..."
+    // 1d. Messages: polite recipient-only "can you text Mom?" opens Stage 1 `prompt.present` (`tap: review`),
+    // and full "please text +13125550177 saying ..." arms Stage 2 `ConfirmGate`!
     link.clear()
-    var followUpAsked: String?
-    brain.messages.askFollowUp = { question, _ in followUpAsked = question }
     let textMomOnly = brain.routeCommand("Can you text Mom?")
     expectEqual(textMomOnly?.text, "", "Polite 'Can you text Mom?' matched Messages recipient-only grammar")
-    for _ in 0..<20 where followUpAsked == nil {
+    for _ in 0..<20 where !link.sent.contains(where: { $0.string("kind") == "prompt.present" }) {
         try? await Task.sleep(nanoseconds: 25_000_000)
     }
-    expect(followUpAsked?.contains("Mom") == true, "'text Mom' resolves saved Mom relationship and asks follow-up body")
+    let stageOnePrompt = link.sent.last { $0.string("kind") == "prompt.present" }
+    expectEqual(stageOnePrompt?.string("ownerKind"), "messages", "'Can you text Mom?' mounts Stage 1 messages prompt card")
+    expectEqual(stageOnePrompt?.string("field"), "body", "'Can you text Mom?' Stage 1 prompt asks for body")
+    expect((stageOnePrompt?.string("question") ?? "").contains("Mom"),
+           "'Can you text Mom?' resolves saved Mom relationship and asks Stage 1 body on glasses")
+    brain.prompts.cancel("test stage 1 cleanup")
 
     link.clear()
     let textMomWithBody = brain.routeCommand("Could you please text +13125550177 saying on my way home")

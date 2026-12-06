@@ -1,20 +1,18 @@
 import Foundation
 
-/// One question the glasses ask for a feature, answered by the wearer's
-/// next sentence (or multi-clause dictation for `body` / `instruction`):
-/// the Mac's prompt wire (prompted_input.py, the plugin's PromptedInputController).
-/// The plugin draws the question card, opens the glasses mic for it and
-/// acknowledges; the words so far show under the question (`prompt.partial`);
-/// a tap on the card takes them immediately (`prompt-commit`). Either side can
-/// cancel.
+/// One question the glasses ask for a feature, answered when the wearer taps
+/// `tap: review` / `tap: done` (`prompt-commit`): the Mac's prompt wire
+/// (`prompted_input.py`, the plugin's `PromptedInputController`).
+/// The plugin draws Stage 1 (the listening card), opens the glasses mic for it
+/// and acknowledges; the words so far show under the question (`prompt.partial`);
+/// Stage 1 NEVER auto-cuts off on pauses or single clauses — tapping the card
+/// (`prompt-commit`) commits what was heard to Stage 2, and `2x tap` cancels.
 final class Prompts: BrainFeature {
     let name = "prompts"
     let uplinkKinds: Set<String> = ["prompt.ack", "prompt.cancel", "input", "device", "policy"]
 
-    static let multiClauseFields: Set<String> = ["body", "instruction"]
-    private static let trailingConnectorWords: Set<String> = [
-        "and", "or", "but", "so", "because", "if", "like", "to", "for", "with", "a", "an", "the", "that",
-    ]
+    private static let partialCoalesceSeconds: TimeInterval = 0.14
+    private static let emptyTapLatchExpirySeconds: TimeInterval = 1.50
 
     private struct Open {
         let id: String
@@ -24,8 +22,12 @@ final class Prompts: BrainFeature {
         let answer: (String?) -> Void
         var segments: [String] = []
         var partial = ""
+        var lastSentPartial = ""
+        var lastPartialSentAt: Date = .distantPast
+        var partialWorkItem: DispatchWorkItem?
         var heardAfterAck = false
         var commitRequested = false
+        var commitRequestedAt: Date?
         let timeout: DispatchWorkItem
         var settleWorkItem: DispatchWorkItem?
         /// Answered, the card stays until the next question replaces it.
@@ -33,8 +35,7 @@ final class Prompts: BrainFeature {
     }
 
     private let link: PluginLink
-    /// Quiet window after a finalized or volatile clause on `body` / `instruction`
-    /// before auto-committing, pushed forward whenever volatile speech arrives.
+    /// Retained for API compatibility; Stage 1 never auto-commits before `prompt-commit`.
     var multiClauseSettleSeconds: TimeInterval = 2.4
     /// The plugin echoes it: one value per plugin connection.
     private var generation = "phone-" + ConfirmGate.hex(8)
@@ -63,24 +64,20 @@ final class Prompts: BrainFeature {
         finish(nil, notify: false, why: "plugin reconnected")
     }
 
-    /// Show `question` and hand the next sentence (or nil: cancelled, timed
-    /// out, the mic refused) to `answer`, once, on the main queue. `hold`:
+    /// Show `question` and hand the wearer's tapped answer (or nil: cancelled,
+    /// timed out, the mic refused) to `answer`, once, on the main queue. `hold`:
     /// the answered card stays up until the owner asks again or cancels.
     func ask(_ question: String, ownerKind: String, ownerId: String, field: String,
-             seconds: Int = 30, hold: Bool = false, answer: @escaping (String?) -> Void) {
+             seconds: Int = 45, hold: Bool = false, answer: @escaping (String?) -> Void) {
         finish(nil, notify: true, why: "replaced")
         // The glasses replace a held card with this question themselves.
         held = nil
+        let boundedSeconds = min(max(1, seconds), 45)
         let id = ConfirmGate.hex(16)
         let now = Date()
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, let current = self.open, current.id == id else { return }
-            let accumulated = Self.combine(segments: current.segments, partial: current.partial)
-            if !accumulated.isEmpty {
-                self.finish(accumulated, notify: true, why: "timeout with accumulated speech")
-            } else {
-                self.finish(nil, notify: true, why: "no answer in \(seconds) s")
-            }
+            self.finish(nil, notify: true, why: "no answer in \(boundedSeconds) s")
         }
         open = Open(
             id: id,
@@ -93,12 +90,12 @@ final class Prompts: BrainFeature {
             hold: hold
         )
         onPromptOpened?()
-        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(seconds), execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(boundedSeconds), execute: timeout)
         link.send([
             "kind": "prompt.present", "promptId": id, "question": String(question.prefix(1000)),
             "presentationBinding": ConfirmGate.sha256("\(id)|\(question)|\(generation)"),
             "connectionGeneration": generation, "source": micSource,
-            "expiresInMs": seconds * 1000, "ownerKind": ownerKind, "ownerId": ownerId, "field": field,
+            "expiresInMs": boundedSeconds * 1000, "ownerKind": ownerKind, "ownerId": ownerId, "field": field,
         ])
         Log.add("tx prompt.present \(field) for \(ownerId): \(question)")
         #if DEBUG
@@ -127,9 +124,9 @@ final class Prompts: BrainFeature {
     /// - If `spokeUntil` ended before `listeningSince ?? askedAt`, ignores the
     ///   stale pre-prompt utterance so the tail of `"JOAT, text Mom"` never
     ///   bleeds into the answer.
-    /// - For `body` and `instruction` with live STT (`spokeUntil != nil`),
-    ///   accumulates clauses across natural pauses and settles after `1.5s` of
-    ///   quiet (or `0 ms` on tap `prompt-commit`).
+    /// - For live STT (`spokeUntil != nil`), accumulates clauses onto Stage 1
+    ///   across natural pauses without auto-committing until the wearer taps
+    ///   `prompt-commit`.
     @discardableResult
     func heard(_ text: String, spokeUntil: Date? = nil) -> Bool {
         guard var o = open else { return false }
@@ -146,7 +143,7 @@ final class Prompts: BrainFeature {
             return true
         }
 
-        let stripped = WakeGate.strip(text)
+        let stripped = WakeGate.stripPromptControl(text)
         if let stripped {
             if stripped.isEmpty {
                 Log.add("prompt yielded to standalone JOAT wake call")
@@ -164,6 +161,14 @@ final class Prompts: BrainFeature {
         let words = rawWords.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty else { return true }
 
+        if o.commitRequested,
+           let latchedAt = o.commitRequestedAt,
+           o.segments.isEmpty,
+           Date().timeIntervalSince(latchedAt) >= Self.emptyTapLatchExpirySeconds {
+            o.commitRequested = false
+            o.commitRequestedAt = nil
+        }
+
         if o.commitRequested {
             let full = Self.combine(segments: o.segments + [words], partial: "")
             Log.add("prompt answered via latched tap (\(full.count) chars)")
@@ -171,11 +176,18 @@ final class Prompts: BrainFeature {
             return true
         }
 
-        if spokeUntil != nil, Self.multiClauseFields.contains(o.field) {
+        // Live STT (`spokeUntil != nil`) accumulates all clauses onto Stage 1 without
+        // ever auto-closing on pauses or single clauses; the wearer's tap (`prompt-commit`)
+        // is what transitions to Stage 2. Synthetic/DebugSeed calls (`spokeUntil == nil`)
+        // still resolve immediately.
+        if spokeUntil != nil {
+            o.partialWorkItem?.cancel()
+            o.partialWorkItem = nil
             o.segments.append(words)
             o.partial = ""
             let combined = Self.combine(segments: o.segments, partial: "")
-            armSettleTimer(&o, trailingText: combined)
+            o.lastSentPartial = combined
+            o.lastPartialSentAt = Date()
             open = o
             sendPartial(promptId: o.id, text: combined)
             Log.add("prompt clause \(o.segments.count) (\(combined.count) chars)")
@@ -188,10 +200,9 @@ final class Prompts: BrainFeature {
         return true
     }
 
-    /// Words so far, under the question. Publishes the accumulated text + volatile
-    /// clause and slides the settle timer forward so active speech is never cut off
-    /// AND volatile-only speech (when ambient noise keeps VAD from emitting `.final`)
-    /// still settles cleanly to review instead of hanging on listening.
+    /// Words so far, shown live under the question on Stage 1 (`You: …`).
+    /// Never starts a silence cutoff timer while waiting for the wearer's tap;
+    /// coalesces rapid volatile callbacks so BLE mic audio stays uncontended.
     func hearing(_ text: String) {
         guard var o = open else { return }
         o.partial = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -199,18 +210,50 @@ final class Prompts: BrainFeature {
             o.heardAfterAck = true
         }
         let combined = Self.combine(segments: o.segments, partial: o.partial)
-        if !combined.isEmpty {
-            if o.commitRequested {
-                armSettleTimer(&o, trailingText: combined, overrideDelay: min(0.5, max(0.05, multiClauseSettleSeconds)))
-            } else if !o.segments.isEmpty || Self.multiClauseFields.contains(o.field) {
-                armSettleTimer(&o, trailingText: combined)
-            } else {
-                armSettleTimer(&o, trailingText: combined, overrideDelay: max(multiClauseSettleSeconds, 2.6))
-            }
+        if o.commitRequested,
+           let latchedAt = o.commitRequestedAt,
+           o.segments.isEmpty,
+           Date().timeIntervalSince(latchedAt) >= Self.emptyTapLatchExpirySeconds {
+            o.commitRequested = false
+            o.commitRequestedAt = nil
         }
-        open = o
-        guard !combined.isEmpty else { return }
-        sendPartial(promptId: o.id, text: combined)
+        if o.commitRequested, !combined.isEmpty {
+            armLatchedTapSettle(&o)
+        }
+        guard !combined.isEmpty, combined != o.lastSentPartial else {
+            open = o
+            return
+        }
+        let now = Date()
+        let elapsed = now.timeIntervalSince(o.lastPartialSentAt)
+        if elapsed >= Self.partialCoalesceSeconds {
+            o.partialWorkItem?.cancel()
+            o.partialWorkItem = nil
+            o.lastSentPartial = combined
+            o.lastPartialSentAt = now
+            open = o
+            sendPartial(promptId: o.id, text: combined)
+        } else {
+            let promptId = o.id
+            o.partialWorkItem?.cancel()
+            let wait = max(0.02, Self.partialCoalesceSeconds - elapsed)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, var current = self.open, current.id == promptId else { return }
+                current.partialWorkItem = nil
+                let latest = Self.combine(segments: current.segments, partial: current.partial)
+                guard !latest.isEmpty, latest != current.lastSentPartial else {
+                    self.open = current
+                    return
+                }
+                current.lastSentPartial = latest
+                current.lastPartialSentAt = Date()
+                self.open = current
+                self.sendPartial(promptId: promptId, text: latest)
+            }
+            o.partialWorkItem = work
+            open = o
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+        }
     }
 
     func handle(kind: String, message: [String: Any]) {
@@ -262,6 +305,8 @@ final class Prompts: BrainFeature {
             let said = Self.combine(segments: o.segments, partial: o.partial)
             if said.isEmpty {
                 o.commitRequested = true
+                o.commitRequestedAt = Date()
+                armEmptyTapLatchExpiry(&o)
                 open = o
                 Log.add("prompt commit latched awaiting in-flight speech")
                 return
@@ -272,28 +317,38 @@ final class Prompts: BrainFeature {
         }
     }
 
-    private func armSettleTimer(_ o: inout Open, trailingText: String = "", overrideDelay: TimeInterval? = nil) {
+    private func armEmptyTapLatchExpiry(_ o: inout Open) {
         o.settleWorkItem?.cancel()
         let promptId = o.id
-        var delay = max(0.05, overrideDelay ?? multiClauseSettleSeconds)
-        if overrideDelay == nil, delay >= 1.0 {
-            let lastWord = trailingText
-                .split(whereSeparator: { !$0.isLetter && $0 != "'" && $0 != "’" })
-                .last
-                .map { $0.lowercased() } ?? ""
-            if Self.trailingConnectorWords.contains(lastWord) {
-                delay += 0.8
-            }
-        }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let current = self.open, current.id == promptId else { return }
+            guard let self, var current = self.open, current.id == promptId, current.commitRequested else { return }
             let full = Self.combine(segments: current.segments, partial: current.partial)
-            guard !full.isEmpty else { return }
-            Log.add("prompt multi-clause settled (\(full.count) chars, \(current.segments.count) segment(s))")
-            self.finish(full, notify: true, why: "settled")
+            guard full.isEmpty else { return }
+            current.commitRequested = false
+            current.commitRequestedAt = nil
+            current.settleWorkItem = nil
+            self.open = current
+            self.sendPartial(promptId: promptId, text: "")
+            Log.add("prompt empty-tap latch expired after \(Self.emptyTapLatchExpirySeconds)s; staying on Stage 1")
         }
         o.settleWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.emptyTapLatchExpirySeconds, execute: work)
+    }
+
+    /// Used ONLY when the wearer has ALREADY tapped `prompt-commit` before in-flight
+    /// audio finished transcribing and STT emits volatile text without `.final`.
+    private func armLatchedTapSettle(_ o: inout Open) {
+        o.settleWorkItem?.cancel()
+        let promptId = o.id
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let current = self.open, current.id == promptId, current.commitRequested else { return }
+            let full = Self.combine(segments: current.segments, partial: current.partial)
+            guard !full.isEmpty else { return }
+            Log.add("prompt answered via latched tap volatile tail (\(full.count) chars)")
+            self.finish(full, notify: true, why: "tapped")
+        }
+        o.settleWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
     }
 
     private func sendPartial(promptId: String, text: String) {
@@ -318,6 +373,7 @@ final class Prompts: BrainFeature {
         open = nil
         o.timeout.cancel()
         o.settleWorkItem?.cancel()
+        o.partialWorkItem?.cancel()
         let hold = o.hold && said != nil
         if hold { held = o.id }
         if notify && !hold {

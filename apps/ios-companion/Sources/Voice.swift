@@ -17,6 +17,22 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     static let earPorts: Set<AVAudioSession.Port> = [
         .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .headphones, .carAudio, .usbAudio,
     ]
+    /// Outputs that radiate into open air where the G2 temple mics can hear TTS echo
+    /// (personal AirPods/headphones stay inside the ear canal and must NEVER drop wearer speech).
+    static let openAirPorts: Set<AVAudioSession.Port> = [
+        .carAudio, .builtInSpeaker,
+    ]
+
+    static func routeCausesAcousticEcho(_ portTypes: [AVAudioSession.Port]) -> Bool {
+        portTypes.contains { openAirPorts.contains($0) }
+    }
+
+    /// Route query seam (defaults to active `AVAudioSession` output ports).
+    var currentOutputPorts: () -> [AVAudioSession.Port] = {
+        AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
+    }
+    /// Synthesizer active seam for unit tests simulating CarPlay/call TTS start contention.
+    var isSynthSpeaking: (() -> Bool)?
 
     @Published private(set) var speaking = false
     /// Invoked on the main queue when an utterance finishes so `Brain` can give
@@ -24,6 +40,7 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     var onFinishSpeaking: (() -> Void)?
     private var startedAt = Date.distantPast
     private var finishedAt = Date.distantPast
+    private var speakingOutLoud = false
     private var synth = AVSpeechSynthesizer()
 
     override init() {
@@ -40,6 +57,7 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             self.synth.delegate = self
             self.synth.usesApplicationAudioSession = true
             self.speaking = false
+            self.speakingOutLoud = false
         }
     }
 
@@ -61,9 +79,9 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     private func speakToHeadphones(_ text: String, stopCurrent: Bool, tag: String) {
-        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-        let route = outputs.map { $0.portType.rawValue }.joined(separator: ",")
-        guard outputs.contains(where: { Self.earPorts.contains($0.portType) }) else {
+        let portTypes = currentOutputPorts()
+        let route = portTypes.map(\.rawValue).joined(separator: ",")
+        guard portTypes.contains(where: { Self.earPorts.contains($0) }) else {
             Log.add("not spoken, no headphones (\(route)): \(text.prefix(120))")
             return
         }
@@ -71,6 +89,9 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             synth.stopSpeaking(at: .word)
         }
         Log.add("\(tag) (\(route)): \(text.prefix(120))")
+        speaking = true
+        startedAt = Date()
+        speakingOutLoud = Self.routeCausesAcousticEcho(portTypes)
         let u = AVSpeechUtterance(string: text)
         u.voice = AVSpeechSynthesisVoice(language: "en-US")
         synth.speak(u)
@@ -99,11 +120,14 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    /// Was the phone talking when a sentence that ended at `moment` was
-    /// heard? (Speaker out loud, glasses mic close by: an echo.)
+    /// Was an open-air speaker (e.g. `.carAudio`) talking when a sentence that
+    /// ended at `moment` was heard? Personal headphones (AirPods / BT) never
+    /// leak into the G2 temple mics and must never discard the wearer's speech.
     func wasSpeaking(at moment: Date) -> Bool {
-        // No reply runs a minute: a `speaking` that old was never ended.
-        if speaking, Date().timeIntervalSince(startedAt) > 60, !synth.isSpeaking { speaking = false }
+        // Recover quickly if AVSpeechSynthesizer never started speaking (e.g. CarPlay / call contention).
+        let synthActive = isSynthSpeaking?() ?? synth.isSpeaking
+        if speaking, Date().timeIntervalSince(startedAt) > 1.5, !synthActive { speaking = false }
+        guard speakingOutLoud else { return false }
         if speaking { return true }
         return moment >= startedAt && moment <= finishedAt.addingTimeInterval(0.3)
     }

@@ -3,8 +3,10 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   CONFIRMATION_DECISION_WINDOW_MS,
   CONFIRMATION_DISMISSAL_BUDGET_MS,
+  buildConfirmationRetry,
   confirmationDecisionWindowMs,
   deliverAfterConfirmationDismissal,
+  onDemandHoldUplinkAction,
 } from './ConfirmationCommit';
 
 describe('deliverAfterConfirmationDismissal', () => {
@@ -97,5 +99,61 @@ describe('confirmationDecisionWindowMs', () => {
   it('falls back to eight seconds without a usable deadline', () => {
     expect(confirmationDecisionWindowMs(undefined, now)).toBe(CONFIRMATION_DECISION_WINDOW_MS);
     expect(confirmationDecisionWindowMs(Number.NaN, now)).toBe(CONFIRMATION_DECISION_WINDOW_MS);
+  });
+});
+
+describe('buildConfirmationRetry and onDemandHoldUplinkAction', () => {
+  it('routes 2x-tap retry on voice-initiated messages/mail confirmations (no messageUIActionId) to message-retry uplink before declining', () => {
+    const order: string[] = [];
+    const retry = buildConfirmationRetry({
+      actionId: 'phone-voice-42',
+      diagnosticKind: 'messages',
+      messageUIActionId: undefined,
+      ownerCurrent: () => true,
+      retryMessageUIAction: () => {
+        order.push('ui-retry');
+        return true;
+      },
+      sendVoiceMessageRetry: (id) => order.push(`voice-retry:${id}`),
+      declineByTap: () => order.push('decline'),
+    });
+
+    expect(retry).toBeTypeOf('function');
+    expect(retry?.()).toBe(true);
+    expect(order).toEqual(['voice-retry:phone-voice-42', 'decline']);
+  });
+
+  it('keeps UI-bound messageUIActionId retry gated by retryMessageUIAction and omits non-message confirmations', () => {
+    const order: string[] = [];
+    const uiRetry = buildConfirmationRetry({
+      actionId: 'phone-ui-1',
+      diagnosticKind: 'messages',
+      messageUIActionId: 'messages-ui-1',
+      ownerCurrent: () => true,
+      retryMessageUIAction: (id) => {
+        order.push(`ui-retry:${id}`);
+        return true;
+      },
+      sendVoiceMessageRetry: () => order.push('voice-retry'),
+      declineByTap: () => order.push('decline'),
+    });
+    expect(uiRetry?.()).toBe(true);
+    expect(order).toEqual(['ui-retry:messages-ui-1', 'decline']);
+
+    expect(buildConfirmationRetry({
+      actionId: 'phone-mcp-1',
+      diagnosticKind: 'mcp',
+      messageUIActionId: undefined,
+      ownerCurrent: () => true,
+      retryMessageUIAction: () => true,
+      sendVoiceMessageRetry: () => {},
+      declineByTap: () => {},
+    })).toBeUndefined();
+  });
+
+  it('maps every on-demand overview hold phase (including menu/background cancel) to a matching uplink action', () => {
+    expect(onDemandHoldUplinkAction('start')).toBe('ptt_start');
+    expect(onDemandHoldUplinkAction('end')).toBe('ptt_end');
+    expect(onDemandHoldUplinkAction('cancel')).toBe('ptt_cancel');
   });
 });

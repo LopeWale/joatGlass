@@ -141,7 +141,7 @@ struct HomeView: View {
     @Binding var showConnectors: Bool
 
     @AppStorage(Brain.followUpKey) private var followUpSeconds: Double = 8
-    @AppStorage(Cues.enabledKey) private var cuesOn = true
+    @AppStorage(Cues.enabledKey) private var cuesOn = false
 
     @State private var keySheetTarget: OnPhoneKeyKind?
     @State private var showingQuickAISheet = false
@@ -1245,7 +1245,7 @@ struct NotesView: View {
     @ObservedObject private var prep = JOATRuntime.shared.prep
     @Binding var filter: NotesFilter
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @AppStorage(Cues.enabledKey) private var cuesOn = true
+    @AppStorage(Cues.enabledKey) private var cuesOn = false
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var searchQuery = ""
@@ -1929,7 +1929,7 @@ private struct TextNoteEditorSheet: View {
 private struct NotebookPageCardView: View {
     let note: QuickNotes.VoiceNote
     let isSelected: Bool
-    @AppStorage(Cues.enabledKey) private var cuesOn = true
+    @AppStorage(Cues.enabledKey) private var cuesOn = false
 
     private var templateInfo: (label: String, icon: String) {
         switch note.paperTemplate {
@@ -2122,7 +2122,7 @@ private struct NoteSummaryLine: View {
 
 private struct VoiceNoteRowView: View {
     let note: QuickNotes.VoiceNote
-    @AppStorage(Cues.enabledKey) private var cuesOn = true
+    @AppStorage(Cues.enabledKey) private var cuesOn = false
 
     var body: some View {
         let cueCount = cuesOn ? (note.cues?.count ?? 0) : 0
@@ -2183,7 +2183,7 @@ struct OfferSheet: Identifiable {
 struct NoteDetailView: View {
     let noteId: String
     @ObservedObject var model: NotesModel
-    @AppStorage(Cues.enabledKey) private var cuesOn = true
+    @AppStorage(Cues.enabledKey) private var cuesOn = false
     @State private var sheet: OfferSheet?
     @State private var finding = false
     @State private var summarizing = false
@@ -2388,7 +2388,7 @@ struct ReminderReviewSheet: View {
 /// Standalone Prep view kept accessible for compatibility; inline Prep lives inside `NotesView`.
 struct PrepView: View {
     @ObservedObject private var prep = JOATRuntime.shared.prep
-    @AppStorage(Cues.enabledKey) private var cuesOn = true
+    @AppStorage(Cues.enabledKey) private var cuesOn = false
     @State private var path: [String] = []
 
     var body: some View {

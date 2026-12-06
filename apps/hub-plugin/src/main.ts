@@ -87,9 +87,11 @@ import { BrainHandoff, HANDOFF_LAST_MAC_KEY } from './BrainHandoff';
 import { reminderDueAckFor } from './ReminderDueReceipt';
 import { productivityViewAckFor } from './ProductivityViewReceipt';
 import {
+  buildConfirmationRetry,
   confirmationDecisionWindowMs,
   deliverAfterConfirmationDismissal,
   handleConfirmCancel,
+  onDemandHoldUplinkAction,
 } from './ConfirmationCommit';
 import {
   replaySyntheticAudioFixture,
@@ -844,7 +846,7 @@ async function boot(): Promise<void> {
         clearOnDemandTimer();
         link.send({
           kind: 'input',
-          event: { containerName: 'assistant-conversation', selectedName: 'ptt_start' },
+          event: { containerName: 'assistant-conversation', selectedName: onDemandHoldUplinkAction('start') },
         });
         void audio.start(AudioInputSource.Glasses).then((ok) => {
           if (!exiting) void hud.setStatus(ok ? 'JOAT · listening…' : 'JOAT · mic unavailable');
@@ -854,7 +856,7 @@ async function boot(): Promise<void> {
       if (phase === 'end') {
         link.send({
           kind: 'input',
-          event: { containerName: 'assistant-conversation', selectedName: 'ptt_end' },
+          event: { containerName: 'assistant-conversation', selectedName: onDemandHoldUplinkAction('end') },
         });
         clearOnDemandTimer();
         onDemandReleaseTimer = setTimeout(() => {
@@ -867,6 +869,10 @@ async function boot(): Promise<void> {
         }, 4_500);
         return true;
       }
+      link.send({
+        kind: 'input',
+        event: { containerName: 'assistant-conversation', selectedName: onDemandHoldUplinkAction('cancel') },
+      });
       clearOnDemandTimer();
       void audio.stop().then(() => {
         if (!exiting) void hud.setStatus('JOAT · hold to talk');
@@ -1275,16 +1281,18 @@ async function boot(): Promise<void> {
         if (msg.diagnosticKind === 'messages' && msg.messageUIActionId === undefined) {
           menu.stageLegacyReviewReturn(msg.actionId);
         }
-        const messageUIActionId = msg.messageUIActionId;
-        const retry = msg.diagnosticKind === 'messages' && messageUIActionId !== undefined
-          ? () => {
-            // Ask the Mac to say it again, then decline this draft: the Mac
-            // asks afresh once the draft has ended, in either order.
-            if (!ownerCurrent() || !menu.retryMessageAction(messageUIActionId)) return false;
-            imu.declineByTap();
-            return true;
-          }
-          : undefined;
+        const retry = buildConfirmationRetry({
+          actionId: msg.actionId,
+          diagnosticKind: msg.diagnosticKind,
+          messageUIActionId: msg.messageUIActionId,
+          ownerCurrent,
+          retryMessageUIAction: (id) => menu.retryMessageAction(id),
+          sendVoiceMessageRetry: (id) => link.send({
+            kind: 'input',
+            event: { containerName: 'message-retry', selectedName: id },
+          }),
+          declineByTap: () => imu.declineByTap(),
+        });
         confirmationRetry = retry ? { actionId: msg.actionId, run: retry } : undefined;
         imu.prepare(msg.actionId, (accepted) => {
           if (confirmationRetry?.actionId === msg.actionId) confirmationRetry = undefined;

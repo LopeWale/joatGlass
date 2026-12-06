@@ -74,3 +74,43 @@ export function confirmationDecisionWindowMs(expiresAtMs: number | undefined, no
   const remaining = expiresAtMs - nowMs - CONFIRMATION_DISMISSAL_BUDGET_MS;
   return Math.max(CONFIRMATION_DECISION_FLOOR_MS, Math.min(CONFIRMATION_DECISION_WINDOW_MS, remaining));
 }
+
+export interface ConfirmationRetryTarget {
+  actionId: string;
+  diagnosticKind: string | undefined;
+  messageUIActionId: string | undefined;
+  ownerCurrent: () => boolean;
+  retryMessageUIAction: (messageUIActionId: string) => boolean;
+  sendVoiceMessageRetry: (actionId: string) => void;
+  declineByTap: () => void;
+}
+
+/**
+ * Build the `2x tap: retry` handler for Stage 2 `messages` review cards,
+ * supporting both surface-bound (`messageUIActionId`) and voice/tool-initiated
+ * (`messageUIActionId === undefined`) text and email confirmations.
+ */
+export function buildConfirmationRetry(
+  target: ConfirmationRetryTarget,
+): (() => boolean) | undefined {
+  if (target.diagnosticKind !== 'messages') return undefined;
+  return () => {
+    if (!target.ownerCurrent()) return false;
+    if (target.messageUIActionId !== undefined) {
+      if (!target.retryMessageUIAction(target.messageUIActionId)) return false;
+    } else {
+      target.sendVoiceMessageRetry(target.actionId);
+    }
+    target.declineByTap();
+    return true;
+  };
+}
+
+export type OnDemandHoldPhase = 'start' | 'end' | 'cancel';
+export type OnDemandHoldUplinkAction = 'ptt_start' | 'ptt_end' | 'ptt_cancel';
+
+export function onDemandHoldUplinkAction(phase: OnDemandHoldPhase): OnDemandHoldUplinkAction {
+  if (phase === 'start') return 'ptt_start';
+  if (phase === 'end') return 'ptt_end';
+  return 'ptt_cancel';
+}

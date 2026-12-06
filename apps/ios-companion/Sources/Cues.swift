@@ -58,6 +58,7 @@ final class Cues {
     private var generation = 0
     private var pauseTimer: DispatchWorkItem?
     private var running = false
+    private var recordingActive = false
 
     /// A cue for the open note, on the main queue.
     var onCue: ((Cue) -> Void)?
@@ -65,7 +66,7 @@ final class Cues {
     init(claude: ClaudeLink = ClaudeLink()) { self.claude = claude }
 
     var enabled: Bool {
-        UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool ?? true
+        UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool ?? false
     }
     var available: Bool { OnPhoneAI.shared.anyConfigured || claude.configured }
 
@@ -79,6 +80,7 @@ final class Cues {
         lastAsk = .distantPast
         inFlight = false
         running = true
+        recordingActive = false
         pauseTimer?.cancel()
         Log.add("cues: note opened\(prepNote.map { " with prep note “\($0.title)” (\($0.items.count) items)" } ?? " without prep")\(enabled ? "" : " (cues off)")")
     }
@@ -104,10 +106,21 @@ final class Cues {
         }
     }
 
+    /// Called by `QuickNotes` when the mic lane opens/closes so zero LLM cue
+    /// timers or requests can fire while the wearer is actively speaking.
+    func setRecordingActive(_ active: Bool) {
+        recordingActive = active
+        if active {
+            pauseTimer?.cancel()
+            pauseTimer = nil
+        }
+    }
+
     /// The note was saved or discarded.
     func end() {
         generation += 1
         running = false
+        recordingActive = false
         inFlight = false
         pauseTimer?.cancel()
         pauseTimer = nil
@@ -119,6 +132,7 @@ final class Cues {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty else { return }
         transcript += (transcript.isEmpty ? "" : " ") + words
+        guard !recordingActive else { return }
         pauseTimer?.cancel()
         let t = DispatchWorkItem { [weak self] in self?.consider(paused: true) }
         pauseTimer = t
@@ -132,7 +146,7 @@ final class Cues {
     }
 
     private func consider(paused: Bool) {
-        guard running, enabled, available, !inFlight else { return }
+        guard running, !recordingActive, enabled, available, !inFlight else { return }
         let count = newPart.split(whereSeparator: { $0.isWhitespace }).count
         let wait = Self.minGap - Date().timeIntervalSince(lastAsk)
         if paused, count >= Self.pauseWords, wait <= 0 { ask(); return }

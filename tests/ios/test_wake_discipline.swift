@@ -140,6 +140,8 @@ func runEntry() {
     }
 }
 #else
+import AVFoundation
+import Speech
 
 // MARK: - Assertions & Test Doubles
 
@@ -570,16 +572,115 @@ private func testJoatModalOverActiveFeatures(brain: Brain, link: RecordingPlugin
 
     // Closing JOAT's modal returns speech capture immediately to the still-recording QuickNote:
     brain.conversationChoice("exit")
-    brain.handle(.final("Second note line", latencyMs: 10))
+    // Phonetic false-positive openers ("Jot down…", "Joke aside…", "Jolt of…") during active recording
+    // MUST stay inside the QuickNote and NEVER hijack speech into JOAT's AI conversation modal!
+    link.clear()
+    brain.handle(.volatile("Jot down the action items"))
+    brain.handle(.final("Jot down the action items for Friday", latencyMs: 10))
+    brain.handle(.final("Joke aside we ship on Monday", latencyMs: 10))
+    expectEqual(link.conversations.count, 0,
+                "phonetic 'Jot down…' / 'Joke aside…' during active QuickNote recording NEVER triggers JOAT AI")
     let noteResumed = (brain.quickNotes.openVoiceNoteSnapshot?.paragraphs ?? []).joined(separator: " ")
-    expect(noteResumed.contains("Second note line"),
-           "after dismissing JOAT modal, unaddressed speech resumes recording into the QuickNote")
+    expect(noteResumed.contains("Jot down the action items for Friday") && noteResumed.contains("Joke aside we ship on Monday"),
+           "unaddressed note sentences starting with 'Jot'/'Joke' stay inside the QuickNote (\(noteResumed))")
 
     _ = brain.quickNotes.handle("discard voice note")
     _ = brain.quickNotes.handle("confirm discard")
     brain.capabilities.openHome()
 
-    // (c) Active feature Prompt (`Where to?` / `What should I say?`):
+    // (d) Home Hold-to-Talk (`ptt_start` -> `ptt_end`) buffers multi-clause speech across pauses while held
+    // and processes ONCE when released (`ptt_end`), NEVER mid-hold!
+    brain.conversationChoice("exit")
+    link.clear()
+    brain.conversationChoice("ptt_start")
+    brain.handle(.volatile("what's"))
+    brain.handle(.final("what's", latencyMs: 10))
+    expectEqual(link.conversations.count, 0,
+                "ptt_start MUST buffer intermediate .final clauses without firing AI while finger is still holding")
+    brain.handle(.volatile("today's date?"))
+    brain.handle(.final("today's date?", latencyMs: 10))
+    expectEqual(link.conversations.count, 0,
+                "second clause while still holding ptt_start stays buffered until ptt_end")
+    brain.conversationChoice("ptt_end")
+    settle(0.05)
+    expect((lastTurns(link).last?["text"] ?? "").hasPrefix("Today is "),
+           "releasing ptt_end processes buffered 'what's today's date?' as one complete request (got: \(lastTurns(link)))")
+    brain.conversationChoice("exit")
+    link.clear()
+
+    // (d2) Cancelled hold (`ptt_cancel` on menu open / background) or surface/reconnect MUST reset `pttHolding`
+    // so subsequent speech is NEVER swallowed, and filler PTT (`"um"`) MUST NOT leak `nameOnlyUntil`!
+    brain.conversationChoice("ptt_start")
+    brain.handle(.volatile("half spoken cancelled hold"))
+    brain.handle(.final("half spoken cancelled hold", latencyMs: 10))
+    brain.conversationChoice("ptt_cancel")
+    link.clear()
+    brain.handle(.final("Hey JOAT, what time is it?", latencyMs: 10))
+    expect(!link.conversations.isEmpty,
+           "After ptt_cancel, pttHolding is cleared so normal addressed speech is answered immediately instead of swallowed")
+    expect(!(lastTurns(link).first?["text"] ?? "").contains("half spoken"),
+           "Cancelled ptt_start buffer never leaks into the next request")
+    brain.conversationChoice("exit")
+    link.clear()
+
+    // Filler PTT (`"um"`) MUST NOT leave a 2s wake-free window open after release:
+    brain.conversationChoice("ptt_start")
+    brain.handle(.final("um", latencyMs: 10))
+    brain.conversationChoice("ptt_end")
+    settle(0.05)
+    expect(!brain.followUpWindowOpen, "Filler-only PTT release does not leak an unaddressed wake-free window")
+    link.clear()
+    brain.handle(.final("pass the salt please", latencyMs: 10))
+    expectEqual(link.conversations.count, 0, "Unaddressed speech right after filler PTT is ignored")
+
+    // (c) Active feature Prompt (`Where to?` / `Who should I text?` / `What should I say?`):
+    // Saying `"Joe"` as a recipient or `"Hey Joe, are you free? Jot down 7741"` as a body MUST NOT cancel or strip words!
+    var joeRecipient: String? = "UNSET"
+    brain.prompts.ask("Who should I text?", ownerKind: "messages", ownerId: "msg-joe", field: "recipient") { ans in
+        joeRecipient = ans
+    }
+    guard let joePromptId = link.sent.last(where: { ($0["kind"] as? String) == "prompt.present" })?["promptId"] as? String else {
+        expect(false, "Expected prompt.present for msg-joe")
+        return
+    }
+    settle(0.03)
+    link.clear()
+    brain.handle(.volatile("Joe"))
+    expect(link.sent.contains { ($0["kind"] as? String) == "prompt.partial" && ($0["text"] as? String) == "Joe" },
+           "Volatile 'Joe' streams onto Stage 1 prompt.partial without WakeGate suppression")
+    brain.handle(.final("Joe", latencyMs: 10))
+    expect(brain.prompts.active, "Saying 'Joe' on 'Who should I text?' MUST NOT cancel Stage 1 as a standalone JOAT call")
+    brain.prompts.handle(
+        kind: "input",
+        message: ["kind": "input", "event": ["containerName": "prompt-commit", "selectedName": joePromptId]]
+    )
+    expectEqual(joeRecipient, "Joe", "Tapping Stage 1 submits 'Joe' verbatim as the recipient")
+
+    var joeBody: String? = "UNSET"
+    brain.prompts.ask("What should I say to Joe?", ownerKind: "messages", ownerId: "msg-joe-body", field: "body") { ans in
+        joeBody = ans
+    }
+    guard let joeBodyPromptId = link.sent.last(where: { ($0["kind"] as? String) == "prompt.present" })?["promptId"] as? String else {
+        expect(false, "Expected prompt.present for msg-joe-body")
+        return
+    }
+    // Accidental tap BEFORE speaking MUST expire cleanly if still empty after 1.6s, instead of auto-committing later speech!
+    brain.prompts.handle(
+        kind: "input",
+        message: ["kind": "input", "event": ["containerName": "prompt-commit", "selectedName": joeBodyPromptId]]
+    )
+    settle(1.65)
+    brain.handle(.final("Hey Joe, are you free?", latencyMs: 10))
+    expect(brain.prompts.active && joeBody == "UNSET",
+           "Accidental empty tap expires after 1.5s so speech spoken 1.65s later stays in Stage 1 until tapped")
+    brain.handle(.final("Jot down 7741. Joke!", latencyMs: 10))
+    expect(brain.prompts.active, "Clauses with 'Jot' or 'Joke!' stay in Stage 1 without cancelling or stripping")
+    brain.prompts.handle(
+        kind: "input",
+        message: ["kind": "input", "event": ["containerName": "prompt-commit", "selectedName": joeBodyPromptId]]
+    )
+    expectEqual(joeBody, "Hey Joe, are you free? Jot down 7741. Joke!",
+                "Stage 1 preserves 'Hey Joe', 'Jot', and 'Joke!' verbatim without WakeGate corruption")
     var promptResult: String? = "UNSET"
     brain.prompts.ask("Where to?", ownerKind: "navigation", ownerId: "nav-1", field: "destination") { ans in
         promptResult = ans
@@ -599,9 +700,35 @@ private func testJoatModalOverActiveFeatures(brain: Brain, link: RecordingPlugin
 
 @MainActor
 private func testZeroGapTranscriberPromptFenceAndAppleOnDeviceAI(brain: Brain, link: RecordingPluginLink) async {
-    // 9a. Transcriber MUST NOT use `.shortForm` and MUST restart in <= 0.1s on normal `results ended`
-    // (never escalating to 5s..60s `Mic Standby` blackouts across quiet sessions!):
+    // 9a. Transcriber MUST use `progressiveLongDictation` + `.farField` (omitting `.shortForm` and `.frequentFinalization`)
+    // and MUST restart in <= 0.1s on normal `results ended`:
     expect(Transcriber.dictationOmitsShortForm, "DictationTranscriber omits .shortForm so continuous G2 mic sessions do not auto-terminate")
+    let sttPreset = Transcriber.baseDictationPreset()
+    let sttHints = Transcriber.configuredContentHints(for: sttPreset)
+    expect(sttHints.contains(.farField), "DictationTranscriber enables .farField for G2 4-mic temple array")
+    expect(!sttHints.contains(.shortForm), "DictationTranscriber never sets .shortForm")
+    expect(!sttPreset.reportingOptions.contains(.frequentFinalization),
+           "DictationTranscriber uses progressiveLongDictation without .frequentFinalization micro-pause chopping")
+    expect(sttPreset.reportingOptions.contains(.volatileResults),
+           "DictationTranscriber streams live .volatileResults onto Stage 1 and QuickNotes")
+
+    // Voice headphone vs open-air echo gate: personal headphones (AirPods / BT HFP / A2DP) NEVER discard
+    // the wearer's opening words as acoustic echo, whereas open-air `.carAudio` still guards against echo!
+    let testVoice = Voice()
+    testVoice.spokenReplies = true
+    testVoice.currentOutputPorts = { [.bluetoothA2DP] }
+    testVoice.say("What should I say to Alex?")
+    expectEqual(testVoice.wasSpeaking(at: Date()), false,
+                "AirPods (.bluetoothA2DP) TTS never marks open-air echo or drops wearer speech")
+    testVoice.currentOutputPorts = { [.carAudio] }
+    testVoice.say("Turn right onto Main Street")
+    expectEqual(testVoice.wasSpeaking(at: Date()), true,
+                "Open-air .carAudio TTS still suppresses speaker echo into G2 mics")
+    testVoice.isSynthSpeaking = { false }
+    settle(1.65)
+    expectEqual(testVoice.wasSpeaking(at: Date()), false,
+                "If AVSpeechSynthesizer fails to start (!isSpeaking), open-air echo gate recovers within 1.6s instead of 60s")
+    testVoice.spokenReplies = false
     expect(NameModel.usesPersistentCache, "NameModel caches compiled custom pronunciation model instead of recompiling for 3.5s on every rollover")
     expect(Transcriber.restartDelaySeconds(isNormalRollover: true, retries: 0) <= 0.1,
            "Normal 'results ended' rollover restarts immediately (<= 0.1s), never 5s")

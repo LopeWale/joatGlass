@@ -284,17 +284,43 @@ final class MicResume: BrainFeature {
 /// `input` with containerName "assistant-conversation").
 final class ConversationInput: BrainFeature {
     let name = "conversation"
-    let uplinkKinds: Set<String> = ["input"]
+    let uplinkKinds: Set<String> = ["input", "device", "policy"]
     private let choice: (String) -> Void
 
     init(_ choice: @escaping (String) -> Void) { self.choice = choice }
 
-    func pluginConnected() {}
+    func pluginConnected() {
+        choice("ptt_cancel")
+    }
 
     func handle(kind: String, message: [String: Any]) {
-        guard let event = message.object("event"), event.string("containerName") == "assistant-conversation",
-              let action = event.string("selectedName") else { return }
-        choice(action)
+        if kind == "policy" {
+            if let mode = message.string("micMode"), mode != "on_demand" {
+                choice("ptt_cancel")
+            }
+            return
+        }
+        if kind == "device" {
+            if message.string("connect") == "disconnected" || message.bool("wearing") == false {
+                choice("ptt_cancel")
+            }
+            return
+        }
+        guard let event = message.object("event") else { return }
+        let container = event.string("containerName")
+        if container == "assistant-conversation", let action = event.string("selectedName") {
+            choice(action)
+            return
+        }
+        if container == "capmenu" {
+            choice("ptt_cancel")
+            return
+        }
+        if container == "capability-lifecycle",
+           let sel = event.string("selectedName"),
+           sel == "surface-feature" || sel == "surface-settings" {
+            choice("ptt_cancel")
+        }
     }
 }
 

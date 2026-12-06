@@ -484,17 +484,21 @@ private func testPromptsMultiClauseFenceAndMessagesSync() async {
     expectEqual(committedAnswer, "UNSET", "Pre-ack speech before listeningSince did NOT answer prompt")
     expectEqual(prompts.active, true, "Prompt remains active after pre-ack speech")
 
-    // 2b. Multi-clause dictation (`field == "body"`) with volatile sliding window!
+    // 2b. Tap-only Stage 1 (`field == "body"`): clauses and volatile partials accumulate on the
+    // card (`prompt.partial`) across multi-second pauses and NEVER auto-commit before `prompt-commit`!
     link.clear()
     _ = prompts.heard("Hey, I'm running 5 minutes late.", spokeUntil: Date())
     expectEqual(committedAnswer, "UNSET", "First clause does NOT prematurely finish body prompt")
-    expectEqual(prompts.active, true, "Prompt stays open waiting for next clause")
+    expectEqual(prompts.active, true, "Prompt stays open waiting for wearer tap")
     let partial1 = link.sent.last { $0.string("kind") == "prompt.partial" }?.string("text")
     expectEqual(partial1, "Hey, I'm running 5 minutes late.", "Published Clause 1 via prompt.partial")
 
-    // Wait 140ms (> half of 220ms settle window), then emit volatile speech for Clause 2!
+    // Wait 140ms, then emit volatile speech for Clause 2!
     try? await Task.sleep(nanoseconds: 140_000_000)
     prompts.hearing("Start without")
+    for _ in 0..<15 where link.sent.last(where: { $0.string("kind") == "prompt.partial" })?.string("text") != "Hey, I'm running 5 minutes late. Start without" {
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
     let partialVolatile = link.sent.last { $0.string("kind") == "prompt.partial" }?.string("text")
     expectEqual(
         partialVolatile,
@@ -502,11 +506,8 @@ private func testPromptsMultiClauseFenceAndMessagesSync() async {
         "Volatile speech combines with finalized Clause 1 in prompt.partial"
     )
 
-    // Wait another 130ms (270ms total since Clause 1 — would have expired if `hearing` hadn't pushed timer!)
-    try? await Task.sleep(nanoseconds: 130_000_000)
-    expectEqual(committedAnswer, "UNSET", "Volatile speech pushed settleWorkItem forward without cutting off wearer!")
-
-    // Finalize Clause 2
+    // Finalize Clause 2 and pause longer than `multiClauseSettleSeconds` (320ms > 220ms):
+    // Stage 1 MUST NOT auto-close without the wearer tapping `tap: review` (`prompt-commit`)!
     _ = prompts.heard("Start without me.", spokeUntil: Date())
     let partial2 = link.sent.last { $0.string("kind") == "prompt.partial" }?.string("text")
     expectEqual(
@@ -514,17 +515,24 @@ private func testPromptsMultiClauseFenceAndMessagesSync() async {
         "Hey, I'm running 5 minutes late. Start without me.",
         "Both finalized clauses combined in prompt.partial"
     )
+    try? await Task.sleep(nanoseconds: 320_000_000)
+    expectEqual(committedAnswer, "UNSET", "Stage 1 NEVER cuts off on a silence timer before wearer taps review")
+    expectEqual(prompts.active, true, "Stage 1 stays active across thinking pauses until tap")
 
-    // Wait for settle timer to fire
-    for _ in 0..<25 where committedAnswer == "UNSET" {
-        try? await Task.sleep(nanoseconds: 25_000_000)
-    }
+    // Tapping `prompt-commit` commits both clauses immediately in 0 ms!
+    prompts.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "prompt-commit", "selectedName": promptId],
+        ]
+    )
     expectEqual(
         committedAnswer,
         "Hey, I'm running 5 minutes late. Start without me.",
-        "Multi-clause body settled cleanly with both sentences intact"
+        "Multi-clause body commits cleanly when wearer taps review"
     )
-    expectEqual(prompts.active, false, "Prompt closed after settling")
+    expectEqual(prompts.active, false, "Prompt closed after tap")
 
     // 2c. Immediate `0 ms` tap commit (`prompt-commit`) combining finalized segments + live partial!
     var tapCommitted: String? = "UNSET"
@@ -551,13 +559,25 @@ private func testPromptsMultiClauseFenceAndMessagesSync() async {
     )
     expectEqual(prompts.active, false, "Prompt inactive immediately after tap commit")
 
-    // 2d. Single-slot field (`recipient`) and `spokeUntil == nil` (`DebugSeed`) finish immediately!
-    var recipientCommitted: String?
+    // 2d. `recipient` field ALSO stays open across micro-pauses until tap (`prompt-commit`),
+    // while `spokeUntil == nil` (`DebugSeed`) still finishes immediately!
+    var recipientCommitted: String? = "UNSET"
     prompts.ask("Who should I text?", ownerKind: "messages", ownerId: "draft-2", field: "recipient") { said in
         recipientCommitted = said
     }
-    _ = prompts.heard("Priya Nair", spokeUntil: Date())
-    expectEqual(recipientCommitted, "Priya Nair", "Single-slot recipient finishes immediately on first .final")
+    let recPromptId = link.sent.last { $0.string("kind") == "prompt.present" }?.string("promptId") ?? ""
+    _ = prompts.heard("Priya", spokeUntil: Date())
+    expectEqual(recipientCommitted, "UNSET", "Recipient Stage 1 does NOT cut off on first .final word")
+    expectEqual(prompts.active, true, "Recipient prompt stays open for full name until wearer taps")
+    _ = prompts.heard("Nair", spokeUntil: Date())
+    prompts.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "prompt-commit", "selectedName": recPromptId],
+        ]
+    )
+    expectEqual(recipientCommitted, "Priya Nair", "Recipient prompt combines full name on tap commit")
 
     var seedCommitted: String?
     prompts.ask("What should I say?", ownerKind: "messages", ownerId: "draft-3", field: "body") { said in
@@ -1291,7 +1311,8 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
         )
     }
 
-    // 5c. `AI cues during QuickNotes` (`Cues.enabledKey`) OFF applies across Cues, live glasses menu, and reader!
+    // 5c. `AI cues during QuickNotes` defaults to OFF (`false`), NEVER calls AI while recording/holding
+    // even when enabled, and live recording emits ZERO 1-second BLE clock spam!
     let prevCuesPref = UserDefaults.standard.object(forKey: Cues.enabledKey)
     defer {
         if let prevCuesPref {
@@ -1300,7 +1321,8 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
             UserDefaults.standard.removeObject(forKey: Cues.enabledKey)
         }
     }
-    UserDefaults.standard.set(false, forKey: Cues.enabledKey)
+    UserDefaults.standard.removeObject(forKey: Cues.enabledKey)
+    expectEqual(Cues(claude: ClaudeLink()).enabled, false, "Cues.enabled defaults to false when unset")
 
     let cues = Cues(claude: ClaudeLink())
     qn.cues = cues
@@ -1309,15 +1331,31 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
 
     _ = qn.handle("start a voice note called Weekly Sync")
     let liveOffFrame = link.sent.last { $0.string("kind") == "hud.list" && $0.string("title") == QuickNotes.liveTitle }
-    expectEqual(liveOffFrame?.bool("cuesEnabled"), false, "Live QuickNote carries cuesEnabled=false when AI cues are off")
+    expectEqual(liveOffFrame?.bool("cuesEnabled"), false, "Live QuickNote carries cuesEnabled=false by default")
+
+    // Verify 1.8s of quiet active recording emits ZERO 1 Hz BLE clock-tick repaints and ZERO 1.5s mic reopens!
+    try? await Task.sleep(nanoseconds: 300_000_000)
+    link.clear()
+    try? await Task.sleep(nanoseconds: 1_800_000_000)
+    expectEqual(
+        link.sent.filter { $0.string("title") == QuickNotes.liveTitle }.count,
+        0,
+        "Active QuickNote recording emits ZERO 1-second clock-tick hud.list BLE repaints while silent"
+    )
+    expectEqual(
+        link.sent.filter { $0.string("kind") == "audio.control" }.count,
+        0,
+        "Active QuickNote recording does NOT spam audio.control reopen at 1.5s"
+    )
 
     qn.heard("What is our target p95 latency for the March release and who owns sign-off?", audioEnd: Date())
     expectEqual(MockRelayURLProtocol.recordedRequests().count, 0, "Zero cue requests while AI cues are off")
     expect(cues.given.isEmpty, "Zero cues generated while AI cues are off")
 
-    // Toggling AI cues ON mid-recording updates the live glasses page with cuesEnabled=true;
-    // toggling back OFF updates cuesEnabled=false immediately!
+    // Toggling AI cues ON updates cuesEnabled=true, yet speaking MORE words while still recording
+    // STILL makes ZERO mid-speech AI requests until the wearer pauses/stops!
     link.clear()
+    MockRelayURLProtocol.clearRequests()
     UserDefaults.standard.set(true, forKey: Cues.enabledKey)
     NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: nil)
     for _ in 0..<20 where link.sent.last(where: { $0.string("title") == QuickNotes.liveTitle }) == nil {
@@ -1327,6 +1365,34 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
         link.sent.last { $0.string("title") == QuickNotes.liveTitle }?.bool("cuesEnabled"),
         true,
         "Toggling AI cues ON repaints live QuickNote with cuesEnabled=true"
+    )
+    qn.heard(
+        "We also need to verify OPC UA throughput benchmarks across all eighteen edge gateways before Thursday's review.",
+        audioEnd: Date()
+    )
+    try? await Task.sleep(nanoseconds: 120_000_000)
+    expectEqual(
+        MockRelayURLProtocol.recordedRequests().count,
+        0,
+        "Even with Cues enabled, ZERO LLM requests fire while QuickNote mic lane is actively recording"
+    )
+
+    // Pausing after a short (<14 words, >=4 words) question arms Cues.pause (2.5s), and resuming before
+    // 2.5s MUST cancel that pending Cues timer so ZERO LLM calls fire while recording resumed!
+    _ = qn.handle("pause recording")
+    try? await Task.sleep(nanoseconds: 3_150_000_000)
+    _ = qn.handle("resume recording")
+    expectEqual(qn.laneOpen, true, "QuickNote resumed recording")
+    qn.heard("What is our March p95 target?", audioEnd: Date())
+    MockRelayURLProtocol.clearRequests()
+    _ = qn.handle("pause recording")
+    try? await Task.sleep(nanoseconds: 3_150_000_000) // flushPendingCuesIfStopped arms 2.5s Cues.pauseTimer!
+    _ = qn.handle("resume recording")
+    try? await Task.sleep(nanoseconds: 2_700_000_000) // past 2.5s Cues.pauseTimer while actively recording!
+    expectEqual(
+        MockRelayURLProtocol.recordedRequests().count,
+        0,
+        "Resuming QuickNote recording cancels pending Cues timer so ZERO Cues LLM requests run while speaking"
     )
 
     link.clear()
@@ -1361,23 +1427,31 @@ private func testReplyListeningSettleEarlyTapRetryAndThinkingState() async {
     let prompts = Prompts(link: link)
     prompts.multiClauseSettleSeconds = 0.18
 
-    // 1. Volatile-only dictation (when ambient noise keeps VAD open so `.final` never fires)
-    // settles cleanly to review instead of hanging on listening for 30s!
+    // 1. Volatile-only dictation NEVER auto-settles on a timer; it stays on Stage 1 until the wearer
+    // taps `tap: review` (`prompt-commit`), then commits the full volatile text in 0 ms!
     var volatileAnswered: String? = "UNSET"
     prompts.ask("What should I say to Edward?", ownerKind: "messages", ownerId: "draft-vol-1", field: "body") { said in
         volatileAnswered = said
     }
+    let volPromptId = link.sent.last { $0.string("kind") == "prompt.present" }?.string("promptId") ?? ""
     prompts.hearing("I know you got this bro")
     prompts.hearing("I know you got this bro let me know how I can help")
-    for _ in 0..<25 where volatileAnswered == "UNSET" {
-        try? await Task.sleep(nanoseconds: 25_000_000)
-    }
+    try? await Task.sleep(nanoseconds: 320_000_000)
+    expectEqual(volatileAnswered, "UNSET", "Volatile-only speech NEVER auto-commits before wearer taps review")
+    expectEqual(prompts.active, true, "Prompt stays open on Stage 1 until tap")
+    prompts.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "prompt-commit", "selectedName": volPromptId],
+        ]
+    )
     expectEqual(
         volatileAnswered,
         "I know you got this bro let me know how I can help",
-        "Volatile-only speech settles automatically to review without hanging on listening"
+        "Tapping review immediately commits volatile-only speech to Stage 2"
     )
-    expectEqual(prompts.active, false, "Prompt inactive after volatile-only settle")
+    expectEqual(prompts.active, false, "Prompt inactive after tap commit")
 
     // 2. Early touchpad tap (`prompt-commit` before in-flight audio finishes transcribing)
     // latches commit so as soon as the words arrive, it transitions immediately to review!
@@ -1436,6 +1510,27 @@ private func testReplyListeningSettleEarlyTapRetryAndThinkingState() async {
     if let cIdx = cancelConfirmIdx, let pIdx = retryPresentIdx {
         expect(cIdx < pIdx, "confirm.cancel emitted BEFORE new prompt.present so glasses dismiss confirmation first")
     }
+    msgPrompts.cancel("cleanup reply retry")
+
+    // Also verify `Messages.retryUI` works on `New message` (`activeThread == nil`), re-asking body for the same recipient!
+    msgLink.clear()
+    messages.beginNew(requestId: "req-new-retry", traceId: "trace-new-retry")
+    _ = msgPrompts.heard("+13125550199") // synthetic instant recipient
+    for _ in 0..<20 where !(msgLink.sent.last { $0.string("kind") == "prompt.present" }?.string("field") == "body") {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let newDraftActionId = msgLink.sent.last { $0.string("kind") == "message.ui" }?.string("actionId") ?? ""
+    _ = msgPrompts.heard("First draft text")
+    expectEqual(confirm.hasPending, true, "New message Stage 2 ConfirmGate pending")
+    msgLink.clear()
+    messages.retryUI(actionId: newDraftActionId)
+    expectEqual(confirm.hasPending, false, "New message retryUI cancels pending ConfirmGate")
+    expectEqual(
+        msgLink.sent.last { $0.string("kind") == "prompt.present" }?.string("field"),
+        "body",
+        "New message retryUI re-opens Stage 1 body prompt for the already-resolved recipient"
+    )
+    msgPrompts.cancel("cleanup new retry")
 
     // 4. Post-restart bogus `latencyMs` (e.g. 300_000 ms after Bluetooth HFP restart) is clamped in `Brain`,
     // AND `Brain` emits `state == "thinking"` when starting a conversation turn before first token!
@@ -1447,12 +1542,16 @@ private func testReplyListeningSettleEarlyTapRetryAndThinkingState() async {
     let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, cardDefaults: cardDefaults, linkOverride: brainLink)
     // Verify a post-restart 300_000 ms latency on `.final` does NOT discard fresh prompt speech:
     var clampedPromptAnswer: String? = "UNSET"
-    brain.prompts.multiClauseSettleSeconds = 0.08
     brain.prompts.ask("What should I say?", ownerKind: "messages", ownerId: "draft-clamp-1", field: "recipient") { said in
         clampedPromptAnswer = said
     }
+    let clampPromptId = brainLink.sent.last { $0.string("kind") == "prompt.present" }?.string("promptId") ?? ""
     brain.handle(.volatile("Alex Rivera"))
     brain.handle(.final("Alex Rivera", latencyMs: 300_000))
+    brain.prompts.handle(
+        kind: "input",
+        message: ["kind": "input", "event": ["containerName": "prompt-commit", "selectedName": clampPromptId]]
+    )
     expectEqual(
         clampedPromptAnswer,
         "Alex Rivera",
@@ -3014,7 +3113,39 @@ private func testMessagesGroupVsDirectIsolationAndAmbiguousContactPicker() async
     let toolConfirm = link.sent.last { $0.string("kind") == "confirm.request" }?.string("prompt") ?? ""
     expect(toolConfirm.contains("Alex Rivera") && toolConfirm.contains("0333") && toolConfirm.contains("On my way"),
            "Tapping Alex Rivera after tool picker arms ConfirmGate for Alex Rivera (…0333) with 'On my way' (\(toolConfirm))")
+    expect(
+        link.sent.contains {
+            $0.string("kind") == "message.ui"
+                && $0.string("requestId") == toolPickReq
+                && $0.string("selectionId") == "t-tool-pick-2"
+        },
+        "Tapping a row on voice/tool MESSAGES · PICK CONTACT emits message.ui so CapabilityMenu clears its 12s responseTimeout"
+    )
     brain.confirm.declineActive(reason: "test cleanup")
+
+    // Flow D: Voice-initiated Stage 2 review card (`diagnosticKind == "messages"`, no `messageUIActionId`)
+    // MUST support `2x tap: retry` (`message-retry` with `confirm` actionId) by re-opening Stage 1 without cancelling!
+    brain.capabilities.openHome()
+    link.clear()
+    _ = brain.messages.handle("text Sam Patel saying First draft")
+    for _ in 0..<25 where !link.sent.contains(where: { $0.string("kind") == "confirm.request" }) {
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    let voiceConfirmActionId = link.sent.last { $0.string("kind") == "confirm.request" }?.string("actionId") ?? ""
+    expect(!voiceConfirmActionId.isEmpty, "Voice draft to Sam Patel presented Stage 2 confirm.request")
+    link.clear()
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": ["containerName": "message-retry", "selectedName": voiceConfirmActionId],
+        ]
+    )
+    let retriedStage1 = link.sent.last { $0.string("kind") == "prompt.present" }
+    expectEqual(retriedStage1?.string("question"), "What should I say to Sam Patel?",
+                "2x tap retry on voice-initiated Stage 2 review card re-opens Stage 1 prompt.present for Sam Patel")
+    expect(!brain.confirm.hasPending, "Retrying Stage 2 retires the old confirmation challenge")
+    brain.prompts.cancel("test cleanup")
 }
 
 @MainActor

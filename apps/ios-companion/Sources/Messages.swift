@@ -567,11 +567,32 @@ final class Messages: VoiceCommand, HoldableChannel {
         return Grammar.match(Self.replyRe, t) != nil || Grammar.match(Self.bareReplyRe, Grammar.normalize(t)) != nil
     }
 
+    /// Stage 1 voice input for voice- or tool-initiated Messages: uses the glasses'
+    /// `tap: review · 2x tap: cancel` card (`Prompts.ask`) whenever wired, falling back
+    /// to `askFollowUp` only in standalone unit tests without `Prompts`.
+    private func askVoicePrompt(
+        _ question: String,
+        field: String,
+        hold: Bool = false,
+        answer: @escaping (String) -> Void
+    ) {
+        if let prompts {
+            say?(question)
+            let ownerId = "messages-voice-" + ConfirmGate.hex(8)
+            prompts.ask(question, ownerKind: "messages", ownerId: ownerId, field: field, hold: hold) { said in
+                guard let clean = said?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else { return }
+                answer(clean)
+            }
+        } else {
+            askFollowUp?(question, answer)
+        }
+    }
+
     func handle(_ request: String) -> CommandReply? {
         let said = request.trimmingCharacters(in: .whitespacesAndNewlines)
         if Grammar.match(Self.bareReplyRe, Grammar.normalize(said)) != nil {
             guard let target = replyTarget() else { return CommandReply(text: Self.noTarget, activated: false) }
-            askFollowUp?("What should I say to \(target.label)?") { [weak self] answer in
+            askVoicePrompt("What should I say to \(target.label)?", field: "body") { [weak self] answer in
                 self?.draft(label: target.label, recipient: target.recipient, body: answer,
                             threadId: target.threadId, isGroupOverride: target.group)
             }
@@ -614,7 +635,7 @@ final class Messages: VoiceCommand, HoldableChannel {
                 guard let self else { return }
                 switch result {
                 case .exact(let resolved):
-                    self.askFollowUp?("What should I say to \(resolved.label)?") { [weak self] answer in
+                    self.askVoicePrompt("What should I say to \(resolved.label)?", field: "body") { [weak self] answer in
                         self?.draft(label: resolved.label, recipient: resolved.handle, body: answer)
                     }
                 case .ambiguous(let candidates):
@@ -623,7 +644,7 @@ final class Messages: VoiceCommand, HoldableChannel {
                     )
                 case .notFound:
                     if let fallback = self.fallbackMatchForKnownThread(who) {
-                        self.askFollowUp?("What should I say to \(fallback.label)?") { [weak self] answer in
+                        self.askVoicePrompt("What should I say to \(fallback.label)?", field: "body") { [weak self] answer in
                             self?.draft(label: fallback.label, recipient: fallback.handle, body: answer)
                         }
                     } else {
@@ -712,7 +733,17 @@ final class Messages: VoiceCommand, HoldableChannel {
         }
         let to = Self.confirmHandleSuffix(label: label, recipient: recipient, isGroup: grp)
         let prompt = ConfirmGate.fitMessagePrompt(header: "Send to \(Self.fit(label, units: 24))\(to)", body: body)
-        confirm.ask(prompt: prompt, payload: "messages.send|\(threadId ?? recipient)|\(body)", diagnosticKind: "messages") { [weak self] outcome in
+        confirm.ask(
+            prompt: prompt,
+            payload: "messages.send|\(threadId ?? recipient)|\(body)",
+            diagnosticKind: "messages",
+            onRetry: { [weak self] in
+                guard let self else { return }
+                self.askVoicePrompt("What should I say to \(Self.fit(label, units: 40))?", field: "body") { [weak self] answer in
+                    self?.draft(label: label, recipient: recipient, body: answer, threadId: threadId, isGroupOverride: grp)
+                }
+            }
+        ) { [weak self] outcome in
             guard let self else { return }
             switch outcome {
             case .declined: self.finish("Message cancelled.")
@@ -1401,7 +1432,12 @@ final class Messages: VoiceCommand, HoldableChannel {
         }
         if let picked = matchVoiceCandidate(rawChoice, in: picker.candidates) {
             clearRecipientPicker()
-            commitPickedRecipient(picked, picker: picker, requestId: visit?.requestId, traceId: visit?.selectionId)
+            commitPickedRecipient(
+                picked,
+                picker: picker,
+                requestId: picker.fromMessagesSurface ? visit?.requestId : nil,
+                traceId: picker.fromMessagesSurface ? visit?.selectionId : nil
+            )
             return
         }
         let retry = "I didn't catch which \(picker.query). Tap one on the glasses or say their full name or number 1 to \(picker.candidates.count)."
@@ -1463,7 +1499,7 @@ final class Messages: VoiceCommand, HoldableChannel {
         requestId: String?,
         traceId: String?
     ) {
-        if picker.fromMessagesSurface, let req = requestId, let tid = traceId {
+        if let req = requestId, let tid = traceId {
             visit = (req, tid)
             let d = Draft(requestId: req, selectionId: tid, label: picked.label, recipient: picked.handle)
             draftUI = d
@@ -1478,7 +1514,7 @@ final class Messages: VoiceCommand, HoldableChannel {
         if let body = picker.pendingBody, !body.isEmpty {
             draft(label: picked.label, recipient: picked.handle, body: body)
         } else {
-            askFollowUp?("What should I say to \(picked.label)?") { [weak self] answer in
+            askVoicePrompt("What should I say to \(picked.label)?", field: "body") { [weak self] answer in
                 self?.draft(label: picked.label, recipient: picked.handle, body: answer)
             }
         }
@@ -1534,11 +1570,32 @@ final class Messages: VoiceCommand, HoldableChannel {
 
     /// Long press / 2x tap on a draft review: say it again.
     func retryUI(actionId: String) {
+        if confirm.retryPending(actionId: actionId) { return }
         guard let d = draftUI, d.id == actionId else { return }
+        let savedLabel = d.label
+        let savedRecipient = d.recipient
+        let savedThreadId = d.threadId
+        let savedIsGroup = d.isGroup
+        let reqId = d.requestId
+        let selId = d.selectionId
         prompts?.cancel("draft retried")
         confirm.cancelPending(forMessageActionId: d.id, reason: "draft retried")
         ui(d, "cancelled", "Say it again.")
-        if threadSender != nil { beginReply() }
+        if threadSender != nil {
+            beginReply()
+        } else if !savedRecipient.isEmpty {
+            let retryDraft = Draft(
+                requestId: reqId,
+                selectionId: selId,
+                label: savedLabel,
+                recipient: savedRecipient,
+                threadId: savedThreadId,
+                isGroup: savedIsGroup
+            )
+            draftUI = retryDraft
+            ui(retryDraft, "preparing", "Preparing your message…")
+            askBody(retryDraft)
+        }
     }
 
     /// Back from `MESSAGES · CONVERSATION` or `MESSAGES · PICK CONTACT` to `MESSAGES`.
@@ -2009,7 +2066,7 @@ final class Messages: VoiceCommand, HoldableChannel {
                 )
             }
             let question = "What should I say to \(target.label)?"
-            askFollowUp?(question) { [weak self] answer in
+            askVoicePrompt(question, field: "body") { [weak self] answer in
                 self?.draft(label: target.label, recipient: target.recipient, body: answer,
                             threadId: target.threadId, isGroupOverride: target.group)
             }
@@ -2019,33 +2076,38 @@ final class Messages: VoiceCommand, HoldableChannel {
         // mode == "new"
         guard let who = cleanRecipient, !who.isEmpty else {
             let capturedBody = cleanBody
-            askFollowUp?("Who should I text?") { [weak self] whoAnswer in
+            askVoicePrompt("Who should I text?", field: "recipient", hold: true) { [weak self] whoAnswer in
                 guard let self else { return }
+                self.prompts?.note("\(Self.fit(whoAnswer, units: 40)) · looking up…")
                 Recipients.resolveAll(whoAnswer) { [weak self] result in
                     guard let self else { return }
                     switch result {
                     case .exact(let resolved):
                         if let body = capturedBody, !body.isEmpty {
+                            self.prompts?.cancel("recipient resolved")
                             self.draft(label: resolved.label, recipient: resolved.handle, body: body)
                         } else {
-                            self.askFollowUp?("What should I say to \(resolved.label)?") { [weak self] bodyAnswer in
+                            self.askVoicePrompt("What should I say to \(resolved.label)?", field: "body") { [weak self] bodyAnswer in
                                 self?.draft(label: resolved.label, recipient: resolved.handle, body: bodyAnswer)
                             }
                         }
                     case .ambiguous(let candidates):
+                        self.prompts?.cancel("ambiguous recipient")
                         self.presentAmbiguousRecipients(
                             query: whoAnswer, candidates: candidates, pendingBody: capturedBody, fromMessagesSurface: false
                         )
                     case .notFound:
                         if let resolved = self.fallbackMatchForKnownThread(whoAnswer) {
                             if let body = capturedBody, !body.isEmpty {
+                                self.prompts?.cancel("recipient resolved")
                                 self.draft(label: resolved.label, recipient: resolved.handle, body: body)
                             } else {
-                                self.askFollowUp?("What should I say to \(resolved.label)?") { [weak self] bodyAnswer in
+                                self.askVoicePrompt("What should I say to \(resolved.label)?", field: "body") { [weak self] bodyAnswer in
                                     self?.draft(label: resolved.label, recipient: resolved.handle, body: bodyAnswer)
                                 }
                             }
                         } else {
+                            self.prompts?.cancel("no contact matched")
                             self.finish("I can't find \(whoAnswer) in your contacts.")
                         }
                     }
@@ -2094,7 +2156,7 @@ final class Messages: VoiceCommand, HoldableChannel {
         }
 
         let question = "What should I say to \(resolved.label)?"
-        askFollowUp?(question) { [weak self] answer in
+        askVoicePrompt(question, field: "body") { [weak self] answer in
             self?.draft(label: resolved.label, recipient: resolved.handle, body: answer)
         }
         return PhoneToolOutcome("Asked the wearer on the glasses: \(question)", claimsLens: true)

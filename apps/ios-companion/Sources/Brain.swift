@@ -84,6 +84,14 @@ final class Brain {
     private var followUp: ((String) -> Void)?
     private var followUpUntil = Date.distantPast
     private var followUpIsSilent = false
+    /// Hold-to-talk (`ptt_start` -> `ptt_end`) accumulation so speech is purely
+    /// transcribed while held and processed ONCE when the wearer lets go.
+    private var pttHolding = false
+    private var pttSegments: [String] = []
+    private var pttPartial = ""
+    private var pttReleaseWork: DispatchWorkItem?
+    private var pttMaxHoldWork: DispatchWorkItem?
+    private var dispatchingPtt = false
     /// The request a command is answering, for the turn its question shows.
     private var currentRequest: String?
     /// The deterministic command chain, ahead of any model (commands.py).
@@ -161,7 +169,6 @@ final class Brain {
                 }
             }
         }
-        prompts.onPromptOpened = { [weak stt] in stt?.ensureRunningNow() }
         router.register(prompts)
         server.onUplink = { [router] kind, obj, raw in router.route(kind: kind, message: obj, raw: raw) }
         panels.register(pomodoro)
@@ -218,12 +225,21 @@ final class Brain {
         self.stt = stt
         self.shadow = shadow
         self.voice = voice
+        prompts.onPromptOpened = { [weak self, weak stt] in
+            stt?.ensureRunningNow()
+            guard let self else { return }
+            self.resetPttState()
+            if self.conversationVisible {
+                self.rotateCardConversation()
+            }
+        }
         quickNotes.onLaneOpened = { [weak self] in
             self?.clearResidualAssistantWindowsForNote()
         }
         server.onPluginConnected = { [weak self, router, pomodoro] in
             router.pluginConnected()
             DispatchQueue.main.async {
+                self?.resetPttState()
                 self?.rotateCardConversation()
                 pomodoro.flushRecoveryCard()
             }
@@ -443,7 +459,15 @@ final class Brain {
         switch event {
         case .volatile(let words):
             if prompts.active {
-                if WakeGate.strip(words) == nil { prompts.hearing(words) }
+                if WakeGate.stripPromptControl(words) == nil { prompts.hearing(words) }
+                return
+            }
+            if pttHolding, !quickNotes.laneOpen {
+                pttPartial = words.trimmingCharacters(in: .whitespacesAndNewlines)
+                return
+            }
+            if pttReleaseWork != nil, !quickNotes.laneOpen {
+                pttPartial = words.trimmingCharacters(in: .whitespacesAndNewlines)
                 return
             }
             let now = Date()
@@ -451,7 +475,8 @@ final class Brain {
             let inJoatWindow = now < conversationUntil || now < speechLatchedUntil
                 || now < nameOnlyUntil || now < nameOnlyLatchedUntil
                 || (now < followUpUntil && followUp != nil)
-            let addressedVolatile = !trimmed.isEmpty && WakeGate.strip(trimmed) != nil
+            let addressedVolatile = !trimmed.isEmpty
+                && WakeGate.stripExplicit(trimmed, allowingControl: QuickNotes.isVoiceControlRequest) != nil
             if !inJoatWindow && !addressedVolatile && quickNotes.wantsVolatile(at: now) {
                 quickNotes.hearing(words)
                 return
@@ -489,13 +514,34 @@ final class Brain {
             if prompts.heard(text, spokeUntil: spokeUntil) { return }
         }
 
+        if !dispatchingPtt, !quickNotes.laneOpen {
+            if pttHolding {
+                let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty { pttSegments.append(clean) }
+                pttPartial = ""
+                return
+            }
+            if pttReleaseWork != nil {
+                pttReleaseWork?.cancel()
+                pttReleaseWork = nil
+                let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty { pttSegments.append(clean) }
+                pttPartial = ""
+                flushHeldPttIfNonEmpty()
+                return
+            }
+        }
+
         let inNameOnly = (now < nameOnlyUntil || now < nameOnlyLatchedUntil)
         let inFollowUp = (now < conversationUntil || now < speechLatchedUntil)
         let inAskedFollowUp = (now < followUpUntil && followUp != nil)
 
-        let preAddressed = WakeGate.strip(text)
+        let noteActive = quickNotes.wantsSpeech(audioEnd: spokeUntil)
+        let preAddressed = noteActive
+            ? WakeGate.stripExplicit(text, allowingControl: QuickNotes.isVoiceControlRequest)
+            : WakeGate.strip(text)
         let escapesRecordingNote = (preAddressed != nil) || inNameOnly || inFollowUp || inAskedFollowUp
-        if !escapesRecordingNote, quickNotes.wantsSpeech(audioEnd: spokeUntil) {
+        if !escapesRecordingNote, noteActive {
             if voice.wasSpeaking(at: spokeUntil) {
                 Log.add("own voice kept out of the note: \(text.prefix(80))")
                 return
@@ -570,7 +616,7 @@ final class Brain {
             }
         }
 
-        var query = WakeGate.strip(text)
+        var query = noteActive ? preAddressed : WakeGate.strip(text)
         if query != nil, voice.wasSpeaking(at: spokeUntil) {
             Log.add("own voice ignored: \(text.prefix(80))")
             return
@@ -984,19 +1030,62 @@ final class Brain {
     /// Tapping to exit retires `conversationId` in Even Hub (`this.retired.add`),
     /// so we MUST immediately rotate to a fresh `conversationId` while keeping
     /// `modelHistory` for 30 s of conversational context!
+    private func resetPttState() {
+        pttReleaseWork?.cancel()
+        pttReleaseWork = nil
+        pttMaxHoldWork?.cancel()
+        pttMaxHoldWork = nil
+        pttHolding = false
+        pttSegments.removeAll()
+        pttPartial = ""
+    }
+
     func conversationChoice(_ action: String) {
         if action == "ptt_start" {
-            nameOnlyUntil = Date().addingTimeInterval(15)
-            nameOnlyLatchedUntil = nameOnlyUntil
-            Log.add("on-demand push-to-talk started")
+            resetPttState()
+            pttHolding = true
+            stt.ensureRunningNow()
+            let failsafe = DispatchWorkItem { [weak self] in
+                guard let self, self.pttHolding else { return }
+                Log.add("on-demand push-to-talk failsafe expired after 60s; resetting hold state")
+                self.resetPttState()
+            }
+            pttMaxHoldWork = failsafe
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: failsafe)
+            Log.add("on-demand push-to-talk started (buffering until release)")
             return
         }
         if action == "ptt_end" {
-            nameOnlyUntil = Date().addingTimeInterval(4)
+            pttHolding = false
+            pttMaxHoldWork?.cancel()
+            pttMaxHoldWork = nil
+            pttReleaseWork?.cancel()
+            pttReleaseWork = nil
             Log.add("on-demand push-to-talk released")
+            if !pttSegments.isEmpty && pttPartial.isEmpty {
+                flushHeldPttIfNonEmpty()
+            } else {
+                let wait: TimeInterval = pttPartial.isEmpty ? 0.8 : 0.30
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.pttReleaseWork = nil
+                    self.flushHeldPttIfNonEmpty()
+                }
+                pttReleaseWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+            }
+            return
+        }
+        if action == "ptt_cancel" {
+            let hadHold = pttHolding || pttReleaseWork != nil || !pttSegments.isEmpty || !pttPartial.isEmpty
+            resetPttState()
+            if hadHold {
+                Log.add("on-demand push-to-talk cancelled")
+            }
             return
         }
         if action == "exit" {
+            resetPttState()
             conversationUntil = .distantPast
             speechLatchedUntil = .distantPast
             nameOnlyUntil = .distantPast
@@ -1014,11 +1103,32 @@ final class Brain {
         Log.add("conversation \(action)")
     }
 
+    private func flushHeldPttIfNonEmpty() {
+        let combined = (pttSegments + [pttPartial])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        pttSegments.removeAll()
+        pttPartial = ""
+        guard !combined.isEmpty else { return }
+        dispatchingPtt = true
+        let tempDeadline = Date().addingTimeInterval(2)
+        nameOnlyUntil = tempDeadline
+        nameOnlyLatchedUntil = tempDeadline
+        defer {
+            dispatchingPtt = false
+            if nameOnlyUntil == tempDeadline { nameOnlyUntil = .distantPast }
+            if nameOnlyLatchedUntil == tempDeadline { nameOnlyLatchedUntil = .distantPast }
+        }
+        handle(.final(combined, latencyMs: 0))
+    }
+
     /// Retires residual assistant listening windows (`"Yes?"`, follow-up, or Home PTT)
     /// when the wearer explicitly starts dictating into a QuickNote lane, so live note
     /// words are never stolen by an earlier assistant prompt while explicit `"Hey JOAT"`
-    /// commands still escape via `WakeGate.strip`.
+    /// commands still escape via `WakeGate.stripExplicit`.
     private func clearResidualAssistantWindowsForNote() {
+        resetPttState()
         conversationUntil = .distantPast
         speechLatchedUntil = .distantPast
         nameOnlyUntil = .distantPast

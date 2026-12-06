@@ -52,6 +52,89 @@ enum WakeGate {
     /// How deep into an utterance a leading wake phrase may start.
     static let plausibleLeadTokens = 2
 
+    /// Explicit wake phrases safe to interrupt an actively recording QuickNote
+    /// (excludes ambiguous dictation words like "jot", "jolt", "joke", and bare "joe <verb>").
+    private static let explicitRecordingWords: [[String]] = [
+        "hey joat", "hey jote", "hey joats", "hey jotes", "hey jode", "hey joad", "hey choat",
+        "yo joat", "yo jote", "yo joats", "yo jotes",
+        "joat", "jote", "joats", "jotes", "jode", "joad", "choat",
+    ].sorted { $0.count > $1.count }.map { $0.split(separator: " ").map(String.init) }
+
+    private static let explicitRecordingAnchored: [[String]] = [
+        "hey joe", "hey jo", "yo joe", "yo jo",
+    ].sorted { $0.count > $1.count }.map { $0.split(separator: " ").map(String.init) }
+
+    private static let explicitRecordingStandalone: Set<String> = [
+        "joat", "jote", "joats", "jotes", "jode", "joad", "choat",
+    ]
+
+    /// Strict wake check used while a QuickNote recording/hold lane is open so normal
+    /// note sentences ("Jot down…", "Joke aside…", "Joe said…") stay inside the note.
+    static func stripExplicit(
+        _ text: String,
+        allowingControl: ((String) -> Bool)? = nil
+    ) -> String? {
+        let tokens = Self.tokens(text)
+        guard !tokens.isEmpty else { return nil }
+        var leadOffset = 0
+        while leadOffset < min(plausibleLeadTokens, tokens.count - 1),
+              hesitationTokens.contains(tokens[leadOffset]) {
+            leadOffset += 1
+        }
+        let tailCount = tokens.count - leadOffset
+        if tailCount == 1, explicitRecordingStandalone.contains(tokens[leadOffset]) {
+            return ""
+        }
+        let candidates = explicitRecordingWords.map { ($0, false) } + explicitRecordingAnchored.map { ($0, true) }
+        for (wake, atStart) in candidates {
+            let n = wake.count
+            guard tokens.count >= n else { continue }
+            let last = atStart ? min(leadOffset, tokens.count - n) : tokens.count - n
+            guard last >= 0 else { continue }
+            for i in 0...last where Array(tokens[i..<(i + n)]) == wake {
+                if i > 0, atStart {
+                    return removeLeadingTokens(count: i + n, wake: wake, from: text)
+                }
+                return removeWakeTokens(wake, from: text)
+            }
+        }
+        if let allow = allowingControl, let soft = strip(text, maxStart: plausibleLeadTokens), allow(soft) {
+            return soft
+        }
+        return nil
+    }
+
+    /// Strict leading wake check for Stage 1 `Prompts` (`Who should I text?` / `What should I say?`):
+    /// matches ONLY explicit `"JOAT"` / `"Hey JOAT"` tokens at the start of the utterance and NEVER
+    /// `"Joe"`, `"Jo"`, `"Hey Joe"`, `"Jot"`, `"Jolt"`, or `"Joke"` so recipients named Joe and normal
+    /// message/terminal sentences are never cancelled or stripped.
+    static func stripPromptControl(_ text: String) -> String? {
+        let tokens = Self.tokens(text)
+        guard !tokens.isEmpty else { return nil }
+        var leadOffset = 0
+        while leadOffset < min(plausibleLeadTokens, tokens.count - 1),
+              hesitationTokens.contains(tokens[leadOffset]) {
+            leadOffset += 1
+        }
+        let tailCount = tokens.count - leadOffset
+        if tailCount == 1, explicitRecordingStandalone.contains(tokens[leadOffset]) {
+            return ""
+        }
+        for wake in explicitRecordingWords {
+            let n = wake.count
+            guard tokens.count >= n else { continue }
+            let last = min(leadOffset, tokens.count - n)
+            guard last >= 0 else { continue }
+            for i in 0...last where Array(tokens[i..<(i + n)]) == wake {
+                if i > 0 {
+                    return removeLeadingTokens(count: i + n, wake: wake, from: text)
+                }
+                return removeWakeTokens(wake, from: text)
+            }
+        }
+        return nil
+    }
+
     /// nil = not addressed to JOAT; "" = the name alone; else the request.
     static func strip(_ text: String) -> String? {
         strip(text, maxStart: nil)

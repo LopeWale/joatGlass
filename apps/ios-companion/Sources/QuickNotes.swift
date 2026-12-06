@@ -116,13 +116,13 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     var cues: Cues? {
         didSet {
             cues?.onCue = { [weak self] cue in self?.cueArrived(cue) }
-            lastKnownCuesEnabled = cues?.enabled ?? (UserDefaults.standard.object(forKey: Cues.enabledKey) as? Bool ?? true)
+            lastKnownCuesEnabled = cues?.enabled ?? (UserDefaults.standard.object(forKey: Cues.enabledKey) as? Bool ?? false)
         }
     }
     weak var prep: Prep?
     /// Pages currently open in `PageView` — never summarized in the background until closed.
     private var editingPageIds = Set<String>()
-    private var lastKnownCuesEnabled: Bool = UserDefaults.standard.object(forKey: Cues.enabledKey) as? Bool ?? true
+    private var lastKnownCuesEnabled: Bool = UserDefaults.standard.object(forKey: Cues.enabledKey) as? Bool ?? false
     private var defaultsObserver: NSObjectProtocol?
 
     func beginEditingPage(_ id: String) { editingPageIds.insert(id) }
@@ -168,7 +168,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     }
 
     private func handleCuesSettingChanged() {
-        let nowEnabled = cues?.enabled ?? (UserDefaults.standard.object(forKey: Cues.enabledKey) as? Bool ?? true)
+        let nowEnabled = cues?.enabled ?? (UserDefaults.standard.object(forKey: Cues.enabledKey) as? Bool ?? false)
         guard nowEnabled != lastKnownCuesEnabled else { return }
         lastKnownCuesEnabled = nowEnabled
         cues?.syncEnabledState()
@@ -232,6 +232,11 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     private var holdSettleWork: DispatchWorkItem?
     private var micCloseWork: DispatchWorkItem?
     private var autoCommittedPartial: (text: String, paragraph: Int, at: Date)?
+    /// Words spoken while the mic lane was actively open; evaluated by `Cues` ONLY after
+    /// the wearer stops recording (`pause()`) or releases hold-to-talk (`settleHold()`),
+    /// never competing with live speech-to-text while speaking.
+    private var pendingCueWords: [String] = []
+    private var pendingCueCountAtHoldStart = 0
     /// Pre-append snapshot when reopening an existing saved `VoiceNote` / Notebook Page
     /// or `TextNote`, so `Undo` cannot erase prior paragraphs and `Discard` restores the saved note intact.
     private var resumedSnapshot: VoiceNote?
@@ -346,7 +351,20 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         stored.voice[i].updated = Date()
         persist()
         changed()
-        cues?.heard(words)
+        if rec == .recording || holding || pauseGraceWork != nil || holdSettleWork != nil || finalizing {
+            pendingCueWords.append(words)
+        } else {
+            cues?.heard(words)
+        }
+    }
+
+    private func flushPendingCuesIfStopped() {
+        guard rec == .paused, !holding, pauseGraceWork == nil, holdSettleWork == nil, !finalizing else { return }
+        cues?.setRecordingActive(false)
+        guard !pendingCueWords.isEmpty else { return }
+        let combined = pendingCueWords.joined(separator: " ")
+        pendingCueWords.removeAll()
+        cues?.heard(combined)
     }
 
     private func openLane() {
@@ -356,6 +374,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         holdSettleWork = nil
         micCloseWork?.cancel()
         micCloseWork = nil
+        cues?.setRecordingActive(true)
         let micMode = BleDiagnostics.currentMicModeRaw()
         let audioIsFresh = lastAudioAt.map { Date().timeIntervalSince($0) < 1.0 } ?? false
         rec = .recording
@@ -422,6 +441,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         openIndex = stored.voice.count - 1
         inputs = []; recordedBefore = 0; discardPending = false; resumeAfterKeep = false
         holding = false; holdInput = nil; laneClosedAt = nil; finalizing = false
+        pendingCueWords = []
         closeCueViews()
         cues?.begin(usePrep: notePrepChoice)
         notePrepChoice = true
@@ -463,6 +483,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         openIndex = idx
         inputs = []; recordedBefore = 0; discardPending = false; resumeAfterKeep = false
         holding = false; holdInput = nil; laneClosedAt = nil; finalizing = false
+        pendingCueWords = []
         finishShown = false; readerOpen = false; readerTap = nil; viewedNote = nil
         closeCueViews()
         cues?.begin(usePrep: notePrepChoice)
@@ -517,6 +538,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         openIndex = stored.voice.count - 1
         inputs = []; recordedBefore = 0; discardPending = false; resumeAfterKeep = false
         holding = false; holdInput = nil; laneClosedAt = nil; finalizing = false
+        pendingCueWords = []
         finishShown = false; readerOpen = false; readerTap = nil; viewedNote = nil
         closeCueViews()
         cues?.begin(usePrep: notePrepChoice)
@@ -543,6 +565,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             self.pauseGraceWork = nil
             guard self.active, self.rec == .paused, !self.holding, !self.finalizing else { return }
             self.commitPendingPartialIfNeeded()
+            self.flushPendingCuesIfStopped()
             self.paintLive(force: false)
         }
         pauseGraceWork = work
@@ -574,6 +597,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         holdSettleWork = nil
         commitPendingPartialIfNeeded()
         settleHold()
+        pendingCueCountAtHoldStart = pendingCueWords.count
         stored.voice[i].paragraphs.append("")
         holdInput = Input(paragraph: stored.voice[i].paragraphs.count - 1, offset: 0)
         holding = true
@@ -626,6 +650,9 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         if stored.voice[i].paragraphs.indices.contains(hold.paragraph) {
             stored.voice[i].paragraphs[hold.paragraph] = ""
         }
+        if pendingCueWords.count > pendingCueCountAtHoldStart {
+            pendingCueWords.removeSubrange(pendingCueCountAtHoldStart..<pendingCueWords.count)
+        }
         holdInput = nil
         dropEmptyParagraphs()
         persist()
@@ -643,6 +670,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         }
         dropEmptyParagraphs()
         persist()
+        flushPendingCuesIfStopped()
         changed()
     }
 
@@ -677,6 +705,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         }
         _ = inputs.popLast()
         stored.voice[i].paragraphs[last.paragraph] = ""
+        pendingCueWords.removeAll()
         if growing == last.paragraph { growing = nil }
         dropEmptyParagraphs()
         stored.voice[i].updated = Date()
@@ -752,6 +781,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         rec = .paused; holding = false; holdInput = nil; laneClosedAt = nil
         inputs = []; growing = nil; partial = ""; discardPending = false; resumeAfterKeep = false
         finalizing = false; laneOpenedAt = nil; recordedBefore = 0
+        pendingCueWords = []
         closeCueViews()
         cues?.end()
         if micCloseWork == nil {
@@ -1170,7 +1200,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         let capturing = rec == .recording
         if !partial.isEmpty { lines.append(partial) }
         var notice: String?
-        if capturing, silentFor >= 3, partial.isEmpty {
+        if capturing, silentFor >= 5, partial.isEmpty {
             notice = "No audio from the mic — check the glasses."
         }
         if lines.isEmpty, notice == nil {
@@ -1186,7 +1216,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         let hint = holding ? "● Listening \(clock) · let go: done"
             : capturing ? "● REC \(clock) · tap: pause · left x2: finish"
             : "\(clock) · tap: record · hold: talk"
-        let cuesOn = cues?.enabled ?? (UserDefaults.standard.object(forKey: Cues.enabledKey) as? Bool ?? true)
+        let cuesOn = cues?.enabled ?? (UserDefaults.standard.object(forKey: Cues.enabledKey) as? Bool ?? false)
         let key = "\(rowsOut)|\(capturing)|\(holding)|\(cuesOn)"
         if !force, key == liveKey, page == .live { return }
         rows = [.control("live", "toggle")]
@@ -1217,18 +1247,20 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         liveTicker = nil
     }
 
-    /// capabilities._live_check on the 1 s beat.
+    /// Silent-stream health check while a live QuickNote is open.
+    /// Deliberately avoids 1 Hz clock-tick BLE repaints so downlink writes
+    /// never collide with live 16 kHz G2 microphone audio over BLE.
     private func tick() {
         guard active, page == .live, current else { stopTicker(); return }
-        if rec == .recording, silentFor >= 1.5 {
+        if rec == .recording, silentFor >= 5.0 {
             if !micReopened {
                 // A muted mic makes a silent recording: ask the plugin to open it.
                 micReopened = true
                 link.send(["kind": "audio.control", "open": true, "reason": "quicknotes"])
-                Log.add("quicknotes: no audio for 1.5 s, asked the plugin to reopen the mic")
+                Log.add("quicknotes: no audio for 5.0 s, asked the plugin to reopen the mic")
+                paintLive(force: true)
             }
         }
-        paintLive(force: recordedSeconds != liveClock)
     }
 
     /// The recorder changed: repaint within 0.25 s, coalesced.
@@ -1498,7 +1530,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             if latest, insightsAvailable { lines.append("Say: summarize the last note.") }
         }
         if latest, insightsAvailable { lines += ["", "Say: ask the last note …"] }
-        let cuesOn = cues?.enabled ?? (UserDefaults.standard.object(forKey: Cues.enabledKey) as? Bool ?? true)
+        let cuesOn = cues?.enabled ?? (UserDefaults.standard.object(forKey: Cues.enabledKey) as? Bool ?? false)
         if cuesOn, let c = n.cues, !c.isEmpty { lines += ["", "AI CUES"] + c }
         lines += ["", "TRANSCRIPT"] + sections
         if sections.isEmpty { lines.append("No transcript is available; retained audio may need recovery.") }
@@ -2186,8 +2218,9 @@ extension QuickNotes {
             self.stored.voice[i].keyPoints = parsed.keyPoints
             self.stored.voice[i].todos = parsed.todos
             // Newer words are on their way: still stale until that run lands.
+            // Never overwrite `updated` when an async summary completes — otherwise a
+            // slow summary on an older note jumps ahead of a newer note in `retained`.
             self.stored.voice[i].summaryStale = rerun ? true : nil
-            self.stored.voice[i].updated = Date()
             var shown = self.stored.voice[i].title
             if !parsed.title.isEmpty, Grammar.match(Self.clockTitleRe, shown) != nil {
                 // A tapped start is titled by the clock until there is something better.

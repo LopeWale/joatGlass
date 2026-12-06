@@ -13,6 +13,28 @@ final class Transcriber: ObservableObject {
     /// Continuous G2 mic capture must NEVER pass `.shortForm` (which instructs Apple's
     /// recognizer to close `results` after a single short phrase).
     static let dictationOmitsShortForm = true
+
+    static func baseDictationPreset() -> DictationTranscriber.Preset {
+        // `progressiveLongDictation` keeps punctuation and `.volatileResults` while
+        // omitting `.shortForm` AND omitting `.frequentFinalization`, so speech is not
+        // chopped into premature `.final` fragments on brief thinking breaths.
+        DictationTranscriber.Preset.progressiveLongDictation
+    }
+
+    static func configuredContentHints(
+        for preset: DictationTranscriber.Preset,
+        customModel: SFSpeechLanguageModel.Configuration? = nil
+    ) -> Set<DictationTranscriber.ContentHint> {
+        var hints = preset.contentHints
+        hints.remove(.shortForm)
+        // G2's 4 microphones sit on the glasses temples off-axis from the wearer's lips;
+        // `.farField` switches Apple's acoustic front-end from handset close-talk to far-field.
+        hints.insert(.farField)
+        if let customModel {
+            hints.insert(.customizedLanguage(modelConfiguration: customModel))
+        }
+        return hints
+    }
     /// 3.0 seconds of 16 kHz mono PCM kept while `builder == nil` (boot / 50 ms session rollover)
     /// so zero spoken words from the G2 4-mic array are dropped across transitions.
     static let maxPrebufferSamples = 48_000
@@ -177,21 +199,14 @@ final class Transcriber: ObservableObject {
         var context: AnalysisContext?
         switch kind {
         case .dictation(let words):
-            // Keep punctuation, volatile results, and frequent finalization from
-            // `progressiveShortDictation`, EXCEPT `.shortForm` — `.shortForm` tells
-            // iOS to close `results` after a single brief utterance, which caused
-            // constant session terminations on continuous smart-glasses audio.
-            let preset = DictationTranscriber.Preset.progressiveShortDictation
-            var hints = preset.contentHints
-            hints.remove(.shortForm)
-            if let model = await NameModel.prepare() {
-                hints.insert(.customizedLanguage(modelConfiguration: model))
-            }
+            let preset = Self.baseDictationPreset()
+            let model = await NameModel.prepare()
+            let hints = Self.configuredContentHints(for: preset, customModel: model)
             let t = DictationTranscriber(locale: locale, contentHints: hints,
                                          transcriptionOptions: preset.transcriptionOptions,
                                          reportingOptions: preset.reportingOptions,
                                          attributeOptions: preset.attributeOptions.union([.audioTimeRange]))
-            module = t; name = "DictationTranscriber"
+            module = t; name = "DictationTranscriber (long, far-field)"
             if !words.isEmpty {
                 let ctx = AnalysisContext()
                 ctx.contextualStrings[.general] = words
@@ -371,6 +386,7 @@ final class Transcriber: ObservableObject {
             if let err { Log.add("convert error: \(err)"); return }
             out = converted
         }
+        guard out.frameLength > 0 else { return }
         var peak: Int32 = 0
         for s in samples.lazy.prefix(640) {
             let mag = abs(Int32(s))

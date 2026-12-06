@@ -24,6 +24,7 @@ final class ConfirmGate: BrainFeature {
         let previewDigest: String
         let messageUIActionId: String?
         let expires: Date
+        let onRetry: (() -> Void)?
         let completion: (Outcome) -> Void
         let timeout: DispatchWorkItem
     }
@@ -65,6 +66,19 @@ final class ConfirmGate: BrainFeature {
             link.send(["kind": "confirm.cancel", "actionId": actionId])
             Log.add("tx confirm.cancel \(actionId) (\(reason))")
         }
+        return true
+    }
+
+    /// Retries a voice/tool-initiated Stage 2 confirmation (`2x tap: retry`) without
+    /// firing its `.declined` cancellation completion.
+    @discardableResult
+    func retryPending(actionId: String) -> Bool {
+        guard let p = pending[actionId], let onRetry = p.onRetry else { return false }
+        pending.removeValue(forKey: actionId)
+        p.timeout.cancel()
+        link.send(["kind": "confirm.cancel", "actionId": actionId])
+        Log.add("confirm \(actionId) → retried (wearer)")
+        onRetry()
         return true
     }
 
@@ -137,7 +151,7 @@ final class ConfirmGate: BrainFeature {
     /// `messageUIActionId`: the Messages draft this confirms (the plugin
     /// draws it over the conversation and drops it when the draft ends).
     func ask(prompt: String, payload: String, diagnosticKind: String? = nil, messageUIActionId: String? = nil,
-             completion: @escaping (Outcome) -> Void) {
+             onRetry: (() -> Void)? = nil, completion: @escaping (Outcome) -> Void) {
         let actionId = "phone-\(Self.hex(8))"
         let challengeId = Self.hex(16)
         let payloadDigest = Self.sha256(payload)
@@ -146,7 +160,7 @@ final class ConfirmGate: BrainFeature {
         let timeout = DispatchWorkItem { [weak self] in self?.resolve(actionId, .unverified, reason: "no answer in time") }
         pending[actionId] = Pending(challengeId: challengeId, payloadDigest: payloadDigest,
                                     previewDigest: previewDigest, messageUIActionId: messageUIActionId,
-                                    expires: expires, completion: completion, timeout: timeout)
+                                    expires: expires, onRetry: onRetry, completion: completion, timeout: timeout)
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.windowSeconds + 1, execute: timeout)
         var request: [String: Any] = [
             "kind": "confirm.request", "actionId": actionId, "prompt": prompt,

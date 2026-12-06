@@ -856,6 +856,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
     }
 
     func retryUI(actionId: String) {
+        if confirm.retryPending(actionId: actionId) { return }
         guard let d = draftUI, d.id == actionId else { return }
         let wasReply = d.isReply
         let savedAccount = d.account
@@ -936,6 +937,27 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
             || Grammar.match(Messages.bareReplyRe, Grammar.normalize(trimmed)) != nil
     }
 
+    /// Stage 1 voice input for voice- or tool-initiated Mail: presents the glasses'
+    /// `tap: review · 2x tap: cancel` card (`Prompts.ask`) whenever wired, falling back
+    /// to `askFollowUp` only in standalone unit tests without `Prompts`.
+    private func askVoicePrompt(
+        _ question: String,
+        field: String,
+        hold: Bool = false,
+        answer: @escaping (String) -> Void
+    ) {
+        if let prompts {
+            say?(question)
+            let ownerId = "mail-voice-" + ConfirmGate.hex(8)
+            prompts.ask(question, ownerKind: "messages", ownerId: ownerId, field: field, hold: hold) { said in
+                guard let clean = said?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else { return }
+                answer(clean)
+            }
+        } else {
+            askFollowUp?(question, answer)
+        }
+    }
+
     func handle(_ request: String) -> CommandReply? {
         let said = request.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = Grammar.normalize(said)
@@ -943,7 +965,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         // 1. Explicit "reply to email"
         if Grammar.match(Self.explicitBareEmailReplyRe, normalized) != nil {
             guard let target = replyTarget() else { return CommandReply(text: Self.noTarget, activated: false) }
-            askFollowUp?("What should I reply to \(target.summary.participantLabel)?") { [weak self] answer in
+            askVoicePrompt("What should I reply to \(target.summary.participantLabel)?", field: "body") { [weak self] answer in
                 self?.draftVoiceReply(target: target, body: answer)
             }
             return CommandReply(text: "", activated: false)
@@ -961,7 +983,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
             guard let target = replyTarget() else {
                 return threadIdOnGlass != nil ? CommandReply(text: Self.noTarget, activated: false) : nil
             }
-            askFollowUp?("What should I reply to \(target.summary.participantLabel)?") { [weak self] answer in
+            askVoicePrompt("What should I reply to \(target.summary.participantLabel)?", field: "body") { [weak self] answer in
                 self?.draftVoiceReply(target: target, body: answer)
             }
             return CommandReply(text: "", activated: false)
@@ -1009,8 +1031,12 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
                     self.finish("I couldn't find an email address for \(who).")
                     return
                 }
-                self.askFollowUp?("What should the email to \(match.label) say?") { [weak self] answer in
-                    guard let self, let account = self.accountStore.defaultAccount else { return }
+                self.askVoicePrompt("What should the email to \(match.label) say?", field: "body", hold: true) { [weak self] answer in
+                    guard let self, let account = self.accountStore.defaultAccount else {
+                        self?.prompts?.cancel("missing mail account")
+                        return
+                    }
+                    self.prompts?.note("Preparing email…")
                     self.confirmVoiceNewEmail(account: account, recipient: match, body: answer)
                 }
             }
@@ -1070,7 +1096,13 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         confirm.ask(
             prompt: prompt,
             payload: "mail.reply|\(account.id)|\(summary.replyEmail)|\(replySubj)|\(body)",
-            diagnosticKind: "messages"
+            diagnosticKind: "messages",
+            onRetry: { [weak self] in
+                guard let self else { return }
+                self.askVoicePrompt("What should your reply to \(summary.participantLabel) say?", field: "body") { [weak self] answer in
+                    self?.draftVoiceReply(target: (account: account, summary: summary), body: answer)
+                }
+            }
         ) { [weak self] outcome in
             guard let self else { return }
             switch outcome {
@@ -1123,12 +1155,14 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
     private func confirmVoiceNewEmail(account: GmailAccount, recipient: Recipients.Match, body rawBody: String) {
         let body = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else {
+            prompts?.cancel("empty email body")
             finish("Nothing to send.")
             return
         }
 
         generateSubject(for: body) { [weak self] subject in
             guard let self else { return }
+            self.prompts?.cancel("moving to confirm")
             self.presentVoiceNewEmailConfirmation(
                 account: account,
                 recipient: recipient,
@@ -1154,7 +1188,14 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         confirm.ask(
             prompt: prompt,
             payload: "mail.send|\(account.id)|\(recipient.handle)|\(subject)|\(body)",
-            diagnosticKind: "messages"
+            diagnosticKind: "messages",
+            onRetry: { [weak self] in
+                guard let self else { return }
+                self.askVoicePrompt("What should the email to \(recipient.label) say?", field: "body", hold: true) { [weak self] bodyAnswer in
+                    self?.prompts?.note("Preparing email…")
+                    self?.confirmVoiceNewEmail(account: account, recipient: recipient, body: bodyAnswer)
+                }
+            }
         ) { [weak self] outcome in
             guard let self else { return }
             switch outcome {
@@ -1268,7 +1309,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
             }
 
             let question = "What should I reply to \(target.summary.participantLabel)?"
-            askFollowUp?(question) { [weak self] answer in
+            askVoicePrompt(question, field: "body") { [weak self] answer in
                 self?.draftVoiceReply(target: target, body: answer)
             }
             return PhoneToolOutcome("Asked the wearer on the glasses: \(question)", claimsLens: true)
@@ -1288,18 +1329,22 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
 
         guard let who = cleanRecipient, !who.isEmpty else {
             let capturedBody = cleanBody
-            askFollowUp?("Who should I email?") { [weak self] whoAnswer in
+            askVoicePrompt("Who should I email?", field: "recipient", hold: true) { [weak self] whoAnswer in
                 guard let self else { return }
+                self.prompts?.note("\(Self.fit(whoAnswer, units: 40)) · looking up…")
                 self.resolveEmailRecipient(whoAnswer) { [weak self] match in
                     guard let self else { return }
                     guard let match else {
+                        self.prompts?.cancel("no email matched")
                         self.finish("I couldn't find an email address for \(whoAnswer).")
                         return
                     }
                     if let body = capturedBody, !body.isEmpty {
+                        self.prompts?.note("Preparing email…")
                         self.confirmVoiceNewEmail(account: account, recipient: match, body: body)
                     } else {
-                        self.askFollowUp?("What should the email to \(match.label) say?") { [weak self] bodyAnswer in
+                        self.askVoicePrompt("What should the email to \(match.label) say?", field: "body", hold: true) { [weak self] bodyAnswer in
+                            self?.prompts?.note("Preparing email…")
                             self?.confirmVoiceNewEmail(account: account, recipient: match, body: bodyAnswer)
                         }
                     }
@@ -1339,7 +1384,8 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         }
 
         let question = "What should the email to \(match.label) say?"
-        askFollowUp?(question) { [weak self] answer in
+        askVoicePrompt(question, field: "body", hold: true) { [weak self] answer in
+            self?.prompts?.note("Preparing email…")
             self?.confirmVoiceNewEmail(account: account, recipient: match, body: answer)
         }
         return PhoneToolOutcome("Asked the wearer on the glasses: \(question)", claimsLens: true)
