@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-08 — Build JOAT 0.1.173: remove 8 s Stage 2 review auto-cancel on Even G2, extend Stage 1 speech lease while speaking, and eliminate 900 ms BLE listening spinner
+
+- **Even G2 glasses plugin Stage 1 / Stage 2 timer & BLE fixes** (`apps/hub-plugin/src/ConfirmationCommit.ts`, `PromptedInputController.ts`, `HudPresenter.ts`, `main.ts`, `ConfirmationCommit.test.ts`, `PromptedInputController.test.ts`, `HudPresenter.promptPartial.test.ts`):
+  - Raised `CONFIRMATION_DECISION_WINDOW_MS` from `8_000` (8 s) to `60_000` (60 s) with `MESSAGE_CONFIRMATION_DISMISSAL_BUDGET_MS = 2_000` for `diagnosticKind === 'messages'` so Stage 2 Review cards (`tap: confirm · 2x tap: retry`) on the glasses no longer auto-cancel after 8 seconds while reading drafts on the lens.
+  - Raised `MAX_PROMPT_EXPIRES_IN_MS` from `45_000` to `300_000` and added `extendForActiveSpeech` inside `PromptedInputController.partial` whenever `acknowledged` non-empty speech arrives so Stage 1 (`tap: review · 2x tap: cancel`) extends its lease while speaking instead of cutting off on a fixed timer.
+  - Removed `armReplyListening` (`REPLY_LISTENING_TICK_MS = 900`) from `HudPresenter` so Stage 1 paints its initial listening card once (`You:  ■`) and performs zero background `textContainerUpgrade` BLE writes while the G2 4-mic array streams opening words.
+  - Packed and promoted `0.1.173` to Even Hub `beta` (`apps/hub-plugin/joat.ehpk`, 193065 bytes, SHA-256 `44ff3ed64d3ca3a715c2b8dd6eada46c6a267bcc36de6f8924bdd8aa7a7298a8`).
+
 ## 2026-12-06 — Build JOAT 0.1.172 (`JOAT Brain` `202612060640`): restore tap-only Stage 1 voice prompts, wire `2x tap: retry` across voice/UI Stage 2 review cards, isolate `QuickNotes` & hold-to-talk from live AI, and tune Even G2 far-field dictation + headphone echo gating
 
 - **Tap-only Stage 1 prompts & Stage 2 `2x tap: retry` across UI and voice drafts** (`apps/ios-companion/Sources/Prompts.swift`, `Messages.swift`, `Mail.swift`, `Confirm.swift`, `WakeGate.swift`, `apps/hub-plugin/src/ConfirmationCommit.ts`, `main.ts`, `ConfirmationCommit.test.ts`, `tests/ios/test_phone_brain_surfaces_and_prompts.swift`, `tests/ios/test_wake_discipline.swift`, `tests/ios/test_assistant_omnifunction.swift`):
