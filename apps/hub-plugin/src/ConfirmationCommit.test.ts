@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   CONFIRMATION_DECISION_WINDOW_MS,
   CONFIRMATION_DISMISSAL_BUDGET_MS,
+  MESSAGE_CONFIRMATION_DISMISSAL_BUDGET_MS,
   buildConfirmationRetry,
   confirmationDecisionWindowMs,
   deliverAfterConfirmationDismissal,
@@ -81,8 +82,16 @@ describe('deliverAfterConfirmationDismissal', () => {
 describe('confirmationDecisionWindowMs', () => {
   const now = 1_700_000_000_000;
 
-  it('keeps the full eight seconds while the Mac deadline comfortably covers them', () => {
-    expect(confirmationDecisionWindowMs(now + 20_000, now)).toBe(CONFIRMATION_DECISION_WINDOW_MS);
+  it('gives Stage 2 review and confirmations up to 60 seconds instead of cutting off at 8 seconds', () => {
+    expect(CONFIRMATION_DECISION_WINDOW_MS).toBe(60_000);
+    expect(confirmationDecisionWindowMs(now + 70_000, now)).toBe(60_000);
+    expect(confirmationDecisionWindowMs(now + 70_000, now, 'messages')).toBe(60_000);
+    // Against a 20s phone challenge, Stage 2 messages review gets 18.5s (not 8s!),
+    // while raster-capable confirmations reserve 4s dismissal budget (16s, not 8s!).
+    expect(confirmationDecisionWindowMs(now + 20_000, now, 'messages'))
+      .toBe(20_000 - MESSAGE_CONFIRMATION_DISMISSAL_BUDGET_MS);
+    expect(confirmationDecisionWindowMs(now + 20_000, now))
+      .toBe(20_000 - CONFIRMATION_DISMISSAL_BUDGET_MS);
   });
 
   it('shrinks the window so the tap and the dismissal still land before the Mac deadline', () => {
@@ -96,7 +105,7 @@ describe('confirmationDecisionWindowMs', () => {
     expect(confirmationDecisionWindowMs(now + 1_000, now)).toBe(3_000);
   });
 
-  it('falls back to eight seconds without a usable deadline', () => {
+  it('falls back to the full 60-second window without a usable deadline', () => {
     expect(confirmationDecisionWindowMs(undefined, now)).toBe(CONFIRMATION_DECISION_WINDOW_MS);
     expect(confirmationDecisionWindowMs(Number.NaN, now)).toBe(CONFIRMATION_DECISION_WINDOW_MS);
   });

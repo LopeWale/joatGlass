@@ -142,6 +142,45 @@ describe('PromptedInputController tap to review', () => {
     await r.elapse(1001);
     expect(r.controller.commit()).toBeUndefined();
   });
+
+  it('extends Stage 1 lifetime while speech partials stream in so speaking past 45s never cuts off before tap', async () => {
+    const r = rig();
+    const ctx = await r.publish(present({ promptId: 'long_speech', expiresInMs: 45_000 }));
+
+    await r.elapse(30_000);
+    await r.controller.partial({
+      kind: 'prompt.partial',
+      promptId: 'long_speech',
+      connectionGeneration: 'mac_session_one',
+      text: 'First sentence of a thoughtful message',
+    }, ctx);
+
+    await r.elapse(30_000); // t = 60s (past original 45s!)
+    expect(r.controller.isActive()).toBe(true);
+    await r.controller.partial({
+      kind: 'prompt.partial',
+      promptId: 'long_speech',
+      connectionGeneration: 'mac_session_one',
+      text: 'First sentence of a thoughtful message and second sentence still speaking',
+    }, ctx);
+
+    await r.elapse(30_000); // t = 90s (2x original 45s!)
+    expect(r.controller.isActive()).toBe(true);
+    expect(r.controller.commit()).toBe('long_speech');
+    expect(r.sent.some(({ message }) => message.kind === 'prompt.cancel')).toBe(false);
+
+    // Empty partial (e.g. empty-tap latch expiry) must NOT extend an idle lease:
+    await r.controller.partial({
+      kind: 'prompt.partial',
+      promptId: 'long_speech',
+      connectionGeneration: 'mac_session_one',
+      text: '',
+    }, ctx);
+
+    // Once completely silent for the remaining 15s of the 45s lease with no tap, it retires cleanly:
+    await r.elapse(15_001);
+    expect(r.controller.isActive()).toBe(false);
+  });
 });
 
 describe('PromptedInputController application owner binding', () => {
@@ -595,7 +634,7 @@ describe('PromptedInputController strict runtime boundary', () => {
     ['nonliteral owner', { ...present(), ownerId: 'message one' }], ['long field', { ...present(), field: 'a'.repeat(65) }],
     ['invalid field', { ...present(), field: 'recipient name' }], ['zero TTL', { ...present(), expiresInMs: 0 }],
     ['fractional TTL', { ...present(), expiresInMs: 1.5 }], ['boolean TTL', { ...present(), expiresInMs: true }],
-    ['long TTL', { ...present(), expiresInMs: 45001 }], ['NaN TTL', { ...present(), expiresInMs: NaN }],
+    ['long TTL', { ...present(), expiresInMs: 300_001 }], ['NaN TTL', { ...present(), expiresInMs: NaN }],
     ['cancel extra key', { kind: 'prompt.cancel', promptId: 'prompt_one', connectionGeneration: 'mac_session_one', all: true }],
   ];
   it.each(invalid)('rejects %s without destroying a current valid question', async (_label, bad) => {

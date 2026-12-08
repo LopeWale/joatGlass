@@ -431,13 +431,6 @@ interface NativeTextPageState {
   behind?: string[];
 }
 
-/** The swipe promises a Mac reader writes for its own pages, formatted. */
-/** The reply card's footers. The wearer's own words come back for
- * consent: tap sends them, long-press says them again, and Back cancels to
- * the thread. Both fit the card's 458 px footer (pretext). */
-/** The working glyph's cadence on the wearer's row of a reply card. */
-const REPLY_LISTENING_TICK_MS = 900;
-
 /** The reply/compose consent (`Send to Ada? “words”`, `Reply (Work) to …? “words”`,
  * or `Email (Personal) to …? “words”`, optionally `(reviewed)`), split back into
  * the JOAT header question and the wearer's body. Anything else keeps the plain decision page. */
@@ -553,11 +546,6 @@ interface PromptQuestionState {
   partial?: string;
   /** The reply card as last built, so a partial can upgrade it in place. */
   layout?: RebuildPageContainer;
-  /** The working glyph's frame on the wearer's row until their words come. */
-  listeningFrame?: number;
-  /** A tick of the glyph waits to be painted. */
-  listeningDirty?: boolean;
-  listeningTimer?: ReturnType<typeof setTimeout>;
   /** The newest partial waiting for the one in flight to land. */
   pendingPartial?: string;
   partialPaint?: Promise<boolean>;
@@ -1518,7 +1506,6 @@ export class HudPresenter {
         : this.layouts.promptQuestionLayout(pages[0] ?? ' ', this.nativeHeader(this.nativePageTitle()));
       prompt.layout = layout;
       painted = await this.replaceNativePage(layout, 'prompt-native');
-      if (painted && prompt.liveTranscriptCard) this.armReplyListening(prompt);
       return painted && this.isPromptCurrent(prompt);
     } catch {
       return false;
@@ -1537,7 +1524,7 @@ export class HudPresenter {
     const spoken = Boolean(prompt.partial?.trim());
     if (spoken) turns.push({ role: 'user', text: prompt.partial! });
     return overlayConversation(this.layouts.assistantConversationLayout(
-      replyDraftView(turns, spoken ? undefined : prompt.listeningFrame ?? 0, prompt.replyFooterHint),
+      replyDraftView(turns, spoken ? undefined : 0, prompt.replyFooterHint),
       this.nativeHeader(this.nativePageTitle()),
     ), this.conversationUnderlay());
   }
@@ -1575,35 +1562,18 @@ export class HudPresenter {
     return Promise.resolve(false);
   }
 
-  /** The working glyph moves on the wearer's row of a reply card until
-   * their first words replace it. */
-  private armReplyListening(prompt: PromptQuestionState): void {
-    if (prompt.listeningTimer !== undefined) clearTimeout(prompt.listeningTimer);
-    prompt.listeningTimer = setTimeout(() => {
-      prompt.listeningTimer = undefined;
-      if (!this.isPromptCurrent(prompt) || prompt.partial?.trim()) return;
-      prompt.listeningFrame = (prompt.listeningFrame ?? 0) + 1;
-      prompt.listeningDirty = true;
-      void this.drainReplyCard(prompt).finally(() => {
-        if (this.isPromptCurrent(prompt) && !prompt.partial?.trim()) this.armReplyListening(prompt);
-      });
-    }, REPLY_LISTENING_TICK_MS);
-  }
-
-  /** Paint the reply card's newest words or glyph frame: one paint at a
-   * time, the newest state wins. */
+  /** Paint the reply card's newest words: one paint at a time, the newest
+   * state wins, with zero background BLE spinner writes while listening. */
   private drainReplyCard(prompt: PromptQuestionState): Promise<boolean> {
     if (prompt.partialPaint) return prompt.partialPaint;
     const run = async (): Promise<boolean> => {
       let painted = false;
       try {
         await prompt.paint?.catch(() => false);
-        while ((prompt.pendingPartial !== undefined || prompt.listeningDirty) && this.isPromptCurrent(prompt)) {
-          const words = prompt.pendingPartial ?? prompt.partial;
-          const tick = prompt.listeningDirty === true;
+        while (prompt.pendingPartial !== undefined && this.isPromptCurrent(prompt)) {
+          const words = prompt.pendingPartial;
           prompt.pendingPartial = undefined;
-          prompt.listeningDirty = false;
-          if (words === prompt.partial && !(tick && !words?.trim())) continue;
+          if (words === prompt.partial) continue;
           prompt.partial = words;
           const previous = prompt.layout;
           const next = this.replyCardLayout(prompt);
@@ -1664,9 +1634,6 @@ export class HudPresenter {
    * the loop ends. */
   private async settlePromptPaints(prompt: PromptQuestionState): Promise<void> {
     prompt.pendingPartial = undefined;
-    prompt.listeningDirty = false;
-    if (prompt.listeningTimer !== undefined) clearTimeout(prompt.listeningTimer);
-    prompt.listeningTimer = undefined;
     await prompt.paint?.catch(() => false);
     while (prompt.partialPaint) {
       const painting = prompt.partialPaint;

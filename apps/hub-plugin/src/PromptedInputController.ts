@@ -25,7 +25,7 @@ interface PromptedInputOptions {
 interface Publication {
   readonly message: Readonly<PromptPresentMessage>;
   readonly context: DownlinkContext;
-  readonly deadline: number;
+  deadline: number;
   readonly abort: () => void;
   timer?: ReturnType<typeof setTimeout>;
   started: boolean;
@@ -33,6 +33,8 @@ interface Publication {
   acknowledged: boolean;
   microphone?: PromptMicrophone;
 }
+
+export const MAX_PROMPT_EXPIRES_IN_MS = 300_000;
 
 const PRESENT_KEYS = [
   'kind', 'promptId', 'question', 'presentationBinding', 'connectionGeneration',
@@ -83,7 +85,7 @@ function parse(value: unknown): PromptPresentMessage | PromptCancelMessage | und
     || typeof data.presentationBinding !== 'string' || !/^[0-9a-f]{64}$/.test(data.presentationBinding)
     || (data.source !== 'glasses' && data.source !== 'phone')
     || typeof data.expiresInMs !== 'number' || !Number.isInteger(data.expiresInMs)
-    || data.expiresInMs < 1 || data.expiresInMs > 45000
+    || data.expiresInMs < 1 || data.expiresInMs > MAX_PROMPT_EXPIRES_IN_MS
     || (data.ownerKind !== 'messages'
       && data.ownerKind !== 'terminal' && data.ownerKind !== 'capability')
     || !ownerIdentifier(data.ownerId, 256) || !ownerIdentifier(data.field, 64)) return;
@@ -131,6 +133,9 @@ export class PromptedInputController {
       || current.message.promptId !== data.promptId
       || current.message.connectionGeneration !== data.connectionGeneration
       || !this.isCurrent(current)) return Promise.resolve(false);
+    if (current.acknowledged && data.text.trim().length > 0) {
+      this.extendForActiveSpeech(current);
+    }
     const show = this.options.presenter.showPromptPartial;
     return show ? show.call(this.options.presenter, data.promptId, data.text) : Promise.resolve(false);
   }
@@ -171,8 +176,22 @@ export class PromptedInputController {
     if (previous) this.cleanup(previous, true);
     if (this.current !== publication) return;
     context.signal.addEventListener('abort', publication.abort, { once: true });
-    publication.timer = setTimeout(() => this.retire(publication, true), message.expiresInMs);
+    this.armTimer(publication, message.expiresInMs);
     if (context.signal.aborted) this.retire(publication, false);
+  }
+
+  private armTimer(publication: Publication, durationMs: number): void {
+    if (publication.timer !== undefined) clearTimeout(publication.timer);
+    publication.deadline = this.now() + durationMs;
+    publication.timer = setTimeout(() => this.retire(publication, true), durationMs);
+  }
+
+  private extendForActiveSpeech(publication: Publication): void {
+    const remaining = publication.deadline - this.now();
+    const lease = publication.message.expiresInMs;
+    if (lease > remaining) {
+      this.armTimer(publication, lease);
+    }
   }
 
   async handle(value: unknown, context: DownlinkContext): Promise<void> {

@@ -159,4 +159,20 @@ describe('HudPresenter reply card words so far', () => {
     const painted = [...r.rebuilds.map(wearerWords), ...r.upgrades.map((u) => u.content)];
     expect(painted.some((words) => words?.includes('Running') && !words.includes('late'))).toBe(false);
   });
+
+  it('sends zero 900 ms BLE spinner textContainerUpgrade writes while Stage 1 waits for the wearer to speak', async () => {
+    vi.useFakeTimers();
+    try {
+      const r = rig();
+      expect(await r.hud.showPromptQuestion('p1', QUESTION, () => true, 'messages')).toBe(true);
+      const openedRebuilds = r.rebuilds.length;
+      expect(r.upgrades).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(3_600);
+      expect(r.upgrades).toHaveLength(0);
+      expect(r.rebuilds).toHaveLength(openedRebuilds);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

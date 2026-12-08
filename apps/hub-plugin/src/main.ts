@@ -1330,7 +1330,10 @@ async function boot(): Promise<void> {
           // Content-free acceptance synchronization for the official desktop
           // simulator. Vite removes this branch from packed builds.
           if (import.meta.env.DEV) console.info('[joat] acceptance confirmation-visible');
-          imu.activate(msg.actionId, confirmationDecisionWindowMs(msg.expiresAtMs));
+          imu.activate(
+            msg.actionId,
+            confirmationDecisionWindowMs(msg.expiresAtMs, Date.now(), msg.diagnosticKind),
+          );
         } else if (cancelledConfirmations.has(msg.actionId)) {
           if (confirmationRetry?.actionId === msg.actionId) confirmationRetry = undefined;
           imu.disarm(msg.actionId);
