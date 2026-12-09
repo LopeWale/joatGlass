@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { DeviceMonitor } from './DeviceMonitor';
+import {
+  DeviceMonitor,
+  isUnpopulatedSdkDefaultStatus,
+  shouldSkipBootAutoMic,
+} from './DeviceMonitor';
 import { Settings } from './Settings';
 import type { BridgeClient } from './BridgeClient';
 import type { MacLink } from './MacLink';
@@ -229,5 +233,129 @@ describe('DeviceMonitor R1 ring / non-G2 sn isolation & micMode', () => {
     pttRig.push({ sn: 'G2_GLASSES_7788', isWearing: true, connectType: 'connected' });
     expect(pttRig.audio.start).not.toHaveBeenCalled();
     expect(pttRig.hud.setStatus).toHaveBeenCalledWith('JOAT · hold to talk');
+  });
+
+  it('ignores SDK 0.0.16 zero-default status packets (isWearing=false, batteryLevel=0) and numeric R1 ring SNs', () => {
+    expect(
+      isUnpopulatedSdkDefaultStatus({
+        sn: '2501000279',
+        isWearing: false,
+        batteryLevel: 0,
+        isCharging: false,
+        isInCase: false,
+        connectType: 'connected',
+      }),
+    ).toBe(true);
+    expect(
+      isUnpopulatedSdkDefaultStatus({
+        sn: '2501000279',
+        isWearing: false,
+        batteryLevel: 76,
+        isCharging: false,
+        isInCase: false,
+        connectType: 'connected',
+      }),
+    ).toBe(false);
+
+    const rig = make('auto', true);
+    // Unpopulated SDK default packet before glassesSn is known must NOT stop the open G2 mic:
+    rig.push({
+      sn: '2501000279',
+      batteryLevel: 0,
+      isWearing: false,
+      isCharging: false,
+      isInCase: false,
+      connectType: 'connected',
+    });
+    expect(rig.audio.stop).not.toHaveBeenCalled();
+
+    // Never accepts model='ring1' as glassesSn; marks numeric ring SN as non-glasses accessory!
+    rig.monitor.setGlassesSn('2501000279', 'ring1');
+    rig.push({
+      sn: '2501000279',
+      batteryLevel: 64,
+      isWearing: false,
+      isCharging: false,
+      isInCase: false,
+      connectType: 'connected',
+    });
+    expect(rig.audio.stop).not.toHaveBeenCalled();
+    expect(rig.sent[rig.sent.length - 1]).toMatchObject({
+      kind: 'device',
+      deviceRole: 'other',
+      snTail: '0279',
+    });
+  });
+
+  it('keeps G2 4-mic open under auto resume when capacitive wear sensor persistently reads off-head out of case, and self-heals on temple/ring touch', () => {
+    // Boot skips auto mic ONLY when physically in case or charging, never merely worn === false:
+    expect(shouldSkipBootAutoMic({ isWearing: false, isInCase: false, isCharging: false })).toBe(false);
+    expect(shouldSkipBootAutoMic({ isWearing: false, isInCase: true, isCharging: false })).toBe(true);
+    expect(shouldSkipBootAutoMic({ isWearing: false, isInCase: false, isCharging: true })).toBe(true);
+
+    // Under auto resume, initial off-head reading out of the case does not kill the boot-opened G2 mic:
+    const rig = make('auto', true, 'G2_0279');
+    rig.push({
+      sn: 'G2_0279',
+      batteryLevel: 81,
+      isWearing: false,
+      isCharging: false,
+      isInCase: false,
+      connectType: 'connected',
+    });
+    expect(rig.audio.stop).not.toHaveBeenCalled();
+
+    // Putting glasses in the charging case STILL immediately stops the mic:
+    rig.push({
+      sn: 'G2_0279',
+      batteryLevel: 81,
+      isWearing: false,
+      isCharging: false,
+      isInCase: true,
+      connectType: 'connected',
+    });
+    expect(rig.audio.stop).toHaveBeenCalledTimes(1);
+
+    // Once out of case, if mic is closed while wear sensor still reads false, touching temple/ring re-opens G2 mic:
+    rig.audio.isOpen = false;
+    rig.push({
+      sn: 'G2_0279',
+      batteryLevel: 82,
+      isWearing: false,
+      isCharging: false,
+      isInCase: false,
+      connectType: 'connected',
+    });
+    rig.monitor.noteWearerInteraction();
+    expect(rig.audio.start).toHaveBeenCalledWith('glasses');
+  });
+
+  it('preserves prev wearing/battery across unpopulated SDK packets and stops mic after recentTouch grace on genuine true->false removal', () => {
+    vi.useFakeTimers();
+    try {
+      const rig = make('auto', true, 'G2_0279');
+      const batteries: Array<[number | undefined, boolean]> = [];
+      rig.monitor.onBattery = (lvl, chg) => batteries.push([lvl, chg]);
+
+      // 1. Real worn status:
+      rig.push({ sn: 'G2_0279', batteryLevel: 84, isWearing: true, isCharging: false, connectType: 'connected' });
+      expect(batteries).toEqual([[84, false]]);
+
+      // 2. Unpopulated SDK 0.0.16 packet must NOT wipe HUD battery or prev.wearing=true:
+      rig.push({ sn: 'G2_0279', batteryLevel: 0, isWearing: false, isCharging: false, isInCase: false, connectType: 'connected' });
+      expect(batteries).toEqual([[84, false]]);
+      expect(rig.audio.stop).not.toHaveBeenCalled();
+
+      // 3. Wearer taps temple, then genuinely removes glasses onto desk (true -> false within 5s):
+      rig.monitor.noteWearerInteraction();
+      vi.advanceTimersByTime(1_000);
+      rig.push({ sn: 'G2_0279', batteryLevel: 84, isWearing: false, isCharging: false, isInCase: false, connectType: 'connected' });
+      // Deferred briefly during touch grace, then stops cleanly once the 5s window elapses (never stuck hot!):
+      expect(rig.audio.stop).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(4_100);
+      expect(rig.audio.stop).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

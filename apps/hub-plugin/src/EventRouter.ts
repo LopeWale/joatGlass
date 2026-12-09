@@ -159,6 +159,8 @@ export class EventRouter {
   onOverviewHold?: (phase: 'start' | 'end' | 'cancel') => boolean;
   /** Optional QuickNotes hold hook so Hub opens/re-arms the mic immediately on hold press. */
   onQuickNotesHold?: (phase: 'start' | 'end' | 'cancel') => void;
+  /** Optional wearer-gesture hook proving the glasses are actively worn out of the case. */
+  onWearerInteraction?: () => void;
 
   constructor(
     private readonly client: BridgeClient,
@@ -307,8 +309,7 @@ export class EventRouter {
     const sys = event.sysEvent;
     if (!sys || sys.imuData) return false;
     if (sys.eventType === OsEventTypeList.DOUBLE_CLICK_EVENT) return true;
-    return (sys.eventType === undefined || sys.eventType === OsEventTypeList.CLICK_EVENT)
-      && sys.eventSource !== undefined;
+    return touch.has(sys.eventType) && sys.eventSource !== undefined;
   }
 
   /** A press that ends without its release reaching handleLongPress: the
@@ -376,6 +377,9 @@ export class EventRouter {
       this.audio.ingest(
         event.audioEvent.audioPcm, event.audioEvent.speakerRole, event.audioEvent.source,
       );
+    }
+    if (this.isWearerGesture(event)) {
+      this.onWearerInteraction?.();
     }
     if (this.contextualMenuOverlayOpen) {
       // 2026-10-14: the flag had no way down but a foreground-exit event. If

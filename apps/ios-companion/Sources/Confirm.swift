@@ -13,6 +13,12 @@ final class ConfirmGate: BrainFeature {
     let uplinkKinds: Set<String> = ["confirm"]
     /// productivity_actions.py _CONFIRM_SECONDS
     static let windowSeconds: Double = 20
+    /// Stage 2 message/reply review window matching Even Hub `CONFIRMATION_DECISION_WINDOW_MS = 60_000`.
+    static let messageWindowSeconds: Double = 60
+
+    static func windowSeconds(for diagnosticKind: String?) -> Double {
+        diagnosticKind == "messages" ? messageWindowSeconds : windowSeconds
+    }
     /// protocol.py CONFIRM_PROMPT_MAX_UTF16_UNITS
     static let promptMaxUnits = 120
     /// 7-row message/mail review card ceiling (< 280 UTF-16 units in HudPresenter).
@@ -156,12 +162,13 @@ final class ConfirmGate: BrainFeature {
         let challengeId = Self.hex(16)
         let payloadDigest = Self.sha256(payload)
         let previewDigest = Self.sha256(prompt)
-        let expires = Date().addingTimeInterval(Self.windowSeconds)
+        let window = Self.windowSeconds(for: diagnosticKind)
+        let expires = Date().addingTimeInterval(window)
         let timeout = DispatchWorkItem { [weak self] in self?.resolve(actionId, .unverified, reason: "no answer in time") }
         pending[actionId] = Pending(challengeId: challengeId, payloadDigest: payloadDigest,
                                     previewDigest: previewDigest, messageUIActionId: messageUIActionId,
                                     expires: expires, onRetry: onRetry, completion: completion, timeout: timeout)
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.windowSeconds + 1, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + window + 1, execute: timeout)
         var request: [String: Any] = [
             "kind": "confirm.request", "actionId": actionId, "prompt": prompt,
             "challengeId": challengeId, "sessionId": sessionId,

@@ -2152,6 +2152,132 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
         [longTapSentence, "Second paragraph spoken while holding touchpad cleanly."],
         "Saved QuickNote retains both tap-recorded and long-tap-recorded unfinalized paragraphs intact"
     )
+
+    // 7h. Raw speech-to-text while speaking -> clean ONLY after tap-to-stop / hold-release / Stage 1 tap-to-review!
+    expectEqual(
+        QuickNotes.cleanStoppedText("  we need to ship friday   and i'll tell sam i am ready  "),
+        "We need to ship friday and I'll tell sam I am ready",
+        "cleanStoppedText normalizes whitespace, sentence start, and standalone 'I' contractions without adding unsolicited punctuation"
+    )
+    brain.capabilities.open("QuickNotes", requestId: "req-qn-raw-stt", anchorMs: nil)
+    // Tap 1: "+ Create new note" -> opens QUICKNOTES · NEW NOTE (paused)
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "QUICKNOTES",
+                "selectedIndex": 0,
+                "requestId": "req-qn-raw-stt",
+                "traceId": "hud-qn-raw-new",
+            ],
+        ]
+    )
+    // Tap 2: toggle -> starts tap-to-record (`laneOpen == true`)
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "QUICKNOTES",
+                "selectedIndex": 0,
+                "requestId": "req-qn-raw-stt",
+                "traceId": "hud-qn-raw-rec",
+            ],
+        ]
+    )
+    brain.handle(.final("first raw clause while i'm still speaking", latencyMs: 12))
+    expectEqual(
+        brain.quickNotes.openVoiceNoteSnapshot?.paragraphs.first,
+        "first raw clause while i'm still speaking",
+        "While tap-recording is still active, QuickNotes stores pure raw STT words with ZERO live cleaning"
+    )
+    // Tap 3: toggle -> pauses tap-to-record; grace settles -> cleans the stopped paragraph once!
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capdata",
+                "selectedName": "QUICKNOTES",
+                "selectedIndex": 0,
+                "requestId": "req-qn-raw-stt",
+                "traceId": "hud-qn-raw-pause",
+            ],
+        ]
+    )
+    try? await Task.sleep(nanoseconds: 3_300_000_000)
+    expectEqual(
+        brain.quickNotes.openVoiceNoteSnapshot?.paragraphs.first,
+        "First raw clause while I'm still speaking",
+        "Only AFTER tap-to-stop recording settles does QuickNotes clean the raw paragraph"
+    )
+    // Long-press hold-to-talk: raw while held, cleaned only after release!
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capability-lifecycle",
+                "selectedName": "quicknotes-hold-start",
+                "requestId": "req-qn-raw-stt",
+            ],
+        ]
+    )
+    brain.handle(.final("second raw hold line and i agree", latencyMs: 10))
+    expectEqual(
+        brain.quickNotes.openVoiceNoteSnapshot?.paragraphs.last,
+        "second raw hold line and i agree",
+        "While touchpad is still held down, QuickNotes keeps raw STT words uncleaned"
+    )
+    brain.capabilities.handle(
+        kind: "input",
+        message: [
+            "kind": "input",
+            "event": [
+                "containerName": "capability-lifecycle",
+                "selectedName": "quicknotes-hold-end",
+                "requestId": "req-qn-raw-stt",
+            ],
+        ]
+    )
+    try? await Task.sleep(nanoseconds: 3_300_000_000)
+    expectEqual(
+        brain.quickNotes.openVoiceNoteSnapshot?.paragraphs.last,
+        "Second raw hold line and I agree",
+        "After releasing hold-to-talk, QuickNotes cleans the newly finished hold paragraph"
+    )
+    _ = brain.quickNotes.handle("discard voice note")
+    _ = brain.quickNotes.handle("confirm discard voice note")
+
+    // Stage 1 Prompts: raw while speaking (`prompt.partial`), cleaned ONLY on `prompt-commit` tap for body/instruction,
+    // and ConfirmGate uses a 60s window for `diagnosticKind == "messages"`:
+    expectEqual(ConfirmGate.windowSeconds(for: "messages"), 60.0, "Stage 2 message review gives 60s confirmation window")
+    expectEqual(ConfirmGate.windowSeconds(for: nil), 20.0, "Non-message confirmations keep 20s window")
+    link.clear()
+    var committedRawBody: String?
+    brain.prompts.ask("What should I say?", ownerKind: "messages", ownerId: "msg-raw-clean", field: "body") { ans in
+        committedRawBody = ans
+    }
+    let rawBodyPid = link.sent.last { $0.string("kind") == "prompt.present" }?.string("promptId") ?? ""
+    _ = brain.prompts.heard("hey alex   i'll be there in five", spokeUntil: Date())
+    let livePromptPartial = link.sent.last { $0.string("kind") == "prompt.partial" }?.string("text")
+    expectEqual(
+        livePromptPartial,
+        "hey alex   i'll be there in five",
+        "Stage 1 prompt.partial shows raw uncleaned speech while speaking"
+    )
+    brain.prompts.handle(
+        kind: "input",
+        message: ["kind": "input", "event": ["containerName": "prompt-commit", "selectedName": rawBodyPid]]
+    )
+    expectEqual(
+        committedRawBody,
+        "Hey alex I'll be there in five",
+        "Stage 1 cleans raw body text only when wearer taps prompt-commit to move to Stage 2 review"
+    )
 }
 
 // ============================================================================

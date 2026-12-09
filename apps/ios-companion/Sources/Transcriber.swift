@@ -14,10 +14,21 @@ final class Transcriber: ObservableObject {
     /// recognizer to close `results` after a single short phrase).
     static let dictationOmitsShortForm = true
 
+    /// Live reporting options: `.volatileResults` streams raw words live onto Stage 1 / QuickNotes,
+    /// while `.frequentFinalization` ensures Apple's `DictationTranscriber` emits `isFinal = true`
+    /// ~1.5–2 s after an utterance on a continuous open mic stream (without `.frequentFinalization`,
+    /// `progressiveLongDictation` holds open-mic speech in `.volatile` indefinitely and never fires wake!).
+    static let liveReportingOptions: Set<DictationTranscriber.ReportingOption> = [
+        .volatileResults,
+        .frequentFinalization,
+    ]
+
+    /// Live transcription options: intentionally empty (`[]`) so Apple's recognizer outputs pure raw
+    /// speech-to-text while the wearer is speaking instead of running live `.punctuation` retroactive
+    /// multi-sentence rewriting/cleaning mid-speech. Formatting runs only AFTER tap-to-stop / release.
+    static let liveTranscriptionOptions: Set<DictationTranscriber.TranscriptionOption> = []
+
     static func baseDictationPreset() -> DictationTranscriber.Preset {
-        // `progressiveLongDictation` keeps punctuation and `.volatileResults` while
-        // omitting `.shortForm` AND omitting `.frequentFinalization`, so speech is not
-        // chopped into premature `.final` fragments on brief thinking breaths.
         DictationTranscriber.Preset.progressiveLongDictation
     }
 
@@ -203,8 +214,8 @@ final class Transcriber: ObservableObject {
             let model = await NameModel.prepare()
             let hints = Self.configuredContentHints(for: preset, customModel: model)
             let t = DictationTranscriber(locale: locale, contentHints: hints,
-                                         transcriptionOptions: preset.transcriptionOptions,
-                                         reportingOptions: preset.reportingOptions,
+                                         transcriptionOptions: Self.liveTranscriptionOptions,
+                                         reportingOptions: Self.liveReportingOptions,
                                          attributeOptions: preset.attributeOptions.union([.audioTimeRange]))
             module = t; name = "DictationTranscriber (long, far-field)"
             if !words.isEmpty {

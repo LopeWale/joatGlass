@@ -5,7 +5,7 @@ import EventKit
 /// deterministic commands or streaming on-phone/Mac assistant → the glasses'
 /// native conversation page + optional spoken reply in headphones.
 final class Brain {
-    private let server: LoopbackServer
+    let server: LoopbackServer
     private let link: PluginLink
     private let stt: Transcriber
     /// Same audio, the other Apple engine: logged only, for the comparison.
@@ -238,10 +238,18 @@ final class Brain {
         }
         server.onPluginConnected = { [weak self, router, pomodoro] in
             router.pluginConnected()
-            DispatchQueue.main.async {
+            let finishConnect = { @MainActor in
+                if let self {
+                    BleDiagnostics.shared.syncPolicy(to: self.link)
+                }
                 self?.resetPttState()
                 self?.rotateCardConversation()
                 pomodoro.flushRecoveryCard()
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { finishConnect() }
+            } else {
+                DispatchQueue.main.async { finishConnect() }
             }
         }
         server.onAudio = { [weak stt, weak shadow, quickNotes] samples in

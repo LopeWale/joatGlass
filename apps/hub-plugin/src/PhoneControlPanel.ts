@@ -219,3 +219,23 @@ export function brainLabel(url: string): string {
     return `${device} · ${transport}${parsed.protocol === 'wss:' ? ' (secure)' : ''}`;
   } catch { return 'Approved JOAT connection'; }
 }
+
+export function formatTroubleshootingMicLabels(input: {
+  open: boolean;
+  source: 'glasses' | 'phone';
+  micMode: MicMode;
+  unavailable?: boolean;
+}): { pluginStatus: string; micStatus: string } {
+  if (input.open) {
+    return input.source === 'phone'
+      ? { pluginStatus: 'listening (phone mic)', micStatus: 'streaming (phone mic)' }
+      : { pluginStatus: 'listening', micStatus: 'streaming' };
+  }
+  if (input.micMode === 'on_demand') {
+    return { pluginStatus: 'hold to talk', micStatus: 'on-demand (R1-safe)' };
+  }
+  if (input.unavailable === true) {
+    return { pluginStatus: 'mic unavailable', micStatus: 'unavailable' };
+  }
+  return { pluginStatus: 'mic off', micStatus: 'off' };
+}

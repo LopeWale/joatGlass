@@ -269,6 +269,9 @@ final class LoopbackServer: ObservableObject, PluginLink {
             }
             let micMode = BleDiagnostics.currentMicModeRaw()
             let resumePolicy = BleDiagnostics.currentResumePolicyRaw()
+            DispatchQueue.main.async {
+                BleDiagnostics.shared.noteHandshakePolicySent(resume: resumePolicy, micMode: micMode)
+            }
             send(conn, text: #"{"kind":"policy.set","resume":"\#(resumePolicy)","micMode":"\#(micMode)"}"#)
             if micMode == "on_demand" {
                 send(conn, text: #"{"kind":"hud.text","containerId":1,"text":"JOAT · hold to talk"}"#)

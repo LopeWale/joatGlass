@@ -239,7 +239,14 @@ private func testWakeGate() {
     expectEqual(WakeGate.strip("Joats."), "", "standalone 'Joats.' wakes JOAT with Yes?")
     expectEqual(WakeGate.strip("Jode."), "", "standalone 'Jode.' wakes JOAT with Yes?")
     expectEqual(WakeGate.strip("Joke?"), "", "standalone 'Joke?' wakes JOAT with Yes?")
+    expectEqual(WakeGate.strip("Joke, thirty minutes on the clock"), "thirty minutes on the clock",
+                "'Joke, <non-verb lead>' anchored at sentence start wakes JOAT unconditionally like Jolt/JOAT")
+    expectEqual(WakeGate.strip("Joke status"), "status",
+                "'Joke status' anchored at sentence start wakes JOAT")
+    expectEqual(WakeGate.strip("Jokes, check my reminders"), "check my reminders",
+                "'Jokes, …' anchored at sentence start wakes JOAT")
     expect(WakeGate.strip("That's a joke") == nil, "casual 'That's a joke' never wakes JOAT")
+    expect(WakeGate.strip("He told a joke about Joe") == nil, "mid-sentence 'joke' never wakes JOAT")
 
     // Expanded openers & polite/hesitation lead-ins:
     expectEqual(WakeGate.strip("Joe, is it going to rain?"), "is it going to rain?", "'Joe, is…' wakes")
@@ -700,17 +707,55 @@ private func testJoatModalOverActiveFeatures(brain: Brain, link: RecordingPlugin
 
 @MainActor
 private func testZeroGapTranscriberPromptFenceAndAppleOnDeviceAI(brain: Brain, link: RecordingPluginLink) async {
-    // 9a. Transcriber MUST use `progressiveLongDictation` + `.farField` (omitting `.shortForm` and `.frequentFinalization`)
-    // and MUST restart in <= 0.1s on normal `results ended`:
+    // 9a. Transcriber MUST stream raw speech-to-text (`liveTranscriptionOptions == []`, zero live punctuation
+    // rewriting while speaking) with `[.volatileResults, .frequentFinalization]` + `.farField` (omitting `.shortForm`)
+    // so open-mic wake phrases ("JOAT", "Joke", "Jolt") finalize within ~1.5-2s AND restart in <= 0.1s on rollover:
     expect(Transcriber.dictationOmitsShortForm, "DictationTranscriber omits .shortForm so continuous G2 mic sessions do not auto-terminate")
     let sttPreset = Transcriber.baseDictationPreset()
     let sttHints = Transcriber.configuredContentHints(for: sttPreset)
     expect(sttHints.contains(.farField), "DictationTranscriber enables .farField for G2 4-mic temple array")
     expect(!sttHints.contains(.shortForm), "DictationTranscriber never sets .shortForm")
-    expect(!sttPreset.reportingOptions.contains(.frequentFinalization),
-           "DictationTranscriber uses progressiveLongDictation without .frequentFinalization micro-pause chopping")
-    expect(sttPreset.reportingOptions.contains(.volatileResults),
-           "DictationTranscriber streams live .volatileResults onto Stage 1 and QuickNotes")
+    expectEqual(
+        Transcriber.liveReportingOptions,
+        [.volatileResults, .frequentFinalization],
+        "DictationTranscriber enables .volatileResults + .frequentFinalization so open-mic wake calls finalize"
+    )
+    expectEqual(
+        Transcriber.liveTranscriptionOptions,
+        [],
+        "DictationTranscriber disables live punctuation/cleaning while the wearer is speaking (raw STT first)"
+    )
+
+    // Policy sync on plugin connect: JOAT Brain pushes policy.set (resume: auto) and ignores stale pre-handshake confirm echo:
+    let prevResumeChoice = BleDiagnostics.shared.resumeChoice
+    let prevMicChoice = BleDiagnostics.shared.micMode
+    let prevResumeRaw = UserDefaults.standard.string(forKey: BleDiagnostics.resumePolicyKey)
+    let prevMicRaw = UserDefaults.standard.string(forKey: BleDiagnostics.micModeKey)
+    defer {
+        BleDiagnostics.shared.resumeChoice = prevResumeChoice
+        BleDiagnostics.shared.micMode = prevMicChoice
+        if let prevResumeRaw { UserDefaults.standard.set(prevResumeRaw, forKey: BleDiagnostics.resumePolicyKey) }
+        else { UserDefaults.standard.removeObject(forKey: BleDiagnostics.resumePolicyKey) }
+        if let prevMicRaw { UserDefaults.standard.set(prevMicRaw, forKey: BleDiagnostics.micModeKey) }
+        else { UserDefaults.standard.removeObject(forKey: BleDiagnostics.micModeKey) }
+    }
+    BleDiagnostics.shared.micMode = .glasses
+    BleDiagnostics.shared.resumeChoice = .auto
+    link.clear()
+    brain.server.onPluginConnected?()
+    try? await Task.sleep(nanoseconds: 20_000_000)
+    let pushedPolicy = link.sent.last { ($0["kind"] as? String) == "policy.set" }
+    expectEqual(pushedPolicy?["resume"] as? String, "auto", "onPluginConnected pushes policy.set with resume='auto'")
+    // Simulate Even Hub's stale pre-policy.set announce() frame arriving right after connect:
+    BleDiagnostics.shared.observePolicy(["kind": "policy", "resume": "confirm", "micMode": "glasses"])
+    expectEqual(BleDiagnostics.shared.resumeChoice, .auto,
+                "Stale pre-ack announce() policy='confirm' must NEVER clobber JOAT Brain's Resume Automatically")
+    // Once Even Hub echoes the applied policy ('auto'), later deliberate dropdown changes in Even Hub DO sync:
+    BleDiagnostics.shared.observePolicy(["kind": "policy", "resume": "auto", "micMode": "glasses"])
+    BleDiagnostics.shared.observePolicy(["kind": "policy", "resume": "confirm", "micMode": "glasses"])
+    expectEqual(BleDiagnostics.shared.resumeChoice, .confirm,
+                "After handshake ack, deliberate user dropdown changes in Even Hub sync back to JOAT Brain")
+    BleDiagnostics.shared.resumeChoice = .auto
 
     // Voice headphone vs open-air echo gate: personal headphones (AirPods / BT HFP / A2DP) NEVER discard
     // the wearer's opening words as acoustic echo, whereas open-air `.carAudio` still guards against echo!

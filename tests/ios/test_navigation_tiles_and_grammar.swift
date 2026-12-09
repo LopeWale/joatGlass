@@ -418,6 +418,18 @@ private func testParsedQueryAndPolicies() {
         expect(false, "Expected match for 'bike to the park'")
     }
 
+    // Post-stop dictation cleaning preserves CLI flags (-i), file extensions (.ts), domains (.com), and emails:
+    expectEqual(
+        Prompts.cleanStoppedText("run grep -i error in main.ts and check github.com. i'll email alex@gmail.com"),
+        "Run grep -i error in main.ts and check github.com. I'll email alex@gmail.com",
+        "cleanStoppedText preserves -i flags, .ts/.com extensions, and capitalizes next sentence cleanly"
+    )
+    expectEqual(
+        Prompts.cleanStoppedText("alex@gmail.com"),
+        "alex@gmail.com",
+        "cleanStoppedText leaves leading email address lowercase"
+    )
+
     if let q4 = Navigation.parsedQuery("Hey JOAT, driving directions to 233 S Wacker Dr!") {
         expectEqual(q4.destination, "233 S Wacker Dr", "driving directions destination")
         expectEqual(q4.mode, "driving", "driving directions mode")

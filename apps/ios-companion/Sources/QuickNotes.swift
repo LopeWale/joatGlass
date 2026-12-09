@@ -306,6 +306,27 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             .trimmingCharacters(in: CharacterSet(charactersIn: ".,!?;:"))
     }
 
+    static func cleanStoppedText(_ raw: String) -> String {
+        Prompts.cleanStoppedText(raw)
+    }
+
+    private func cleanOpenSessionParagraphs() {
+        guard let i = openIndex, stored.voice.indices.contains(i), resumedTextSnapshot == nil else { return }
+        var didChange = false
+        let startIdx = max(0, min(resumedInitialParagraphCount, stored.voice[i].paragraphs.count))
+        for idx in startIdx..<stored.voice[i].paragraphs.count where !stored.voice[i].paragraphs[idx].isEmpty {
+            let cleaned = Self.cleanStoppedText(stored.voice[i].paragraphs[idx])
+            if cleaned != stored.voice[i].paragraphs[idx] {
+                stored.voice[i].paragraphs[idx] = cleaned
+                didChange = true
+            }
+        }
+        if didChange {
+            stored.voice[i].updated = Date()
+            persist()
+        }
+    }
+
     /// Commits any unfinalized volatile words into the note so tap-pause,
     /// long-tap release, or Save never silently loses spoken text if Apple
     /// Dictation never emits `.final` before the grace window closes.
@@ -565,6 +586,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             self.pauseGraceWork = nil
             guard self.active, self.rec == .paused, !self.holding, !self.finalizing else { return }
             self.commitPendingPartialIfNeeded()
+            self.cleanOpenSessionParagraphs()
             self.flushPendingCuesIfStopped()
             self.paintLive(force: false)
         }
@@ -578,8 +600,12 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         guard let n = note else { return "No Voice Note is paused." }
         if rec == .recording { return "Voice Note is already recording: \(n.title)." }
         if discardPending { return "Say confirm discard voice note or keep voice note first." }
-        pauseGraceWork?.cancel()
-        pauseGraceWork = nil
+        if pauseGraceWork != nil {
+            pauseGraceWork?.cancel()
+            pauseGraceWork = nil
+            commitPendingPartialIfNeeded()
+            cleanOpenSessionParagraphs()
+        }
         holdSettleWork?.cancel()
         holdSettleWork = nil
         settleHold()
@@ -596,6 +622,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         holdSettleWork?.cancel()
         holdSettleWork = nil
         commitPendingPartialIfNeeded()
+        cleanOpenSessionParagraphs()
         settleHold()
         pendingCueCountAtHoldStart = pendingCueWords.count
         stored.voice[i].paragraphs.append("")
@@ -666,6 +693,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         commitPendingPartialIfNeeded()
         holdInput = nil
         if stored.voice[i].paragraphs.indices.contains(hold.paragraph), !stored.voice[i].paragraphs[hold.paragraph].isEmpty {
+            stored.voice[i].paragraphs[hold.paragraph] = Self.cleanStoppedText(stored.voice[i].paragraphs[hold.paragraph])
             inputs.append(hold)
         }
         dropEmptyParagraphs()
@@ -697,6 +725,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         holdSettleWork?.cancel()
         holdSettleWork = nil
         commitPendingPartialIfNeeded()
+        cleanOpenSessionParagraphs()
         settleHold()
         guard let last = inputs.last,
               last.paragraph >= resumedInitialParagraphCount,
@@ -808,6 +837,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             guard let self, let i = self.openIndex else { return }
             self.commitPendingPartialIfNeeded()
             self.settleHold()
+            self.cleanOpenSessionParagraphs()
             let title = self.stored.voice[i].title
             var sections = self.stored.voice[i].paragraphs.filter { !$0.isEmpty }
             let snapshot = self.resumedSnapshot

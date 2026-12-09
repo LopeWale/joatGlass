@@ -19,7 +19,7 @@ enum WakeGate {
     /// Sentence-opening phonetic variants written by Apple's `DictationTranscriber`
     /// when the wearer says "Hey JOAT" or "JOAT, …".
     static let anchored: [[String]] = [
-        "hey joe", "hey jo", "yo joe", "yo jo", "jot", "jolt",
+        "hey joe", "hey jo", "yo joe", "yo jo", "jot", "jolt", "joke", "jokes",
     ].sorted { $0.count > $1.count }.map { $0.split(separator: " ").map(String.init) }
 
     /// Standalone 1-word phonetic renderings when the wearer calls "JOAT" / "JOAT?"
@@ -181,7 +181,7 @@ enum WakeGate {
         // 3. Sentence-opening "Joe/Jo <request-lead> …" (with optional hesitation lead-in):
         for idx in 0...leadOffset where idx + 1 < tokens.count {
             let head = tokens[idx]
-            if (head == "joe" || head == "jo" || head == "joke"),
+            if (head == "joe" || head == "jo"),
                joeRequestLeads.contains(tokens[idx + 1]) {
                 return removeLeadingTokens(count: idx + 1, wake: [head], from: text)
             }

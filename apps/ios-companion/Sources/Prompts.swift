@@ -18,6 +18,7 @@ final class Prompts: BrainFeature {
         let id: String
         let field: String
         let askedAt: Date
+        let timeoutSeconds: Int
         var listeningSince: Date?
         let answer: (String?) -> Void
         var segments: [String] = []
@@ -28,7 +29,7 @@ final class Prompts: BrainFeature {
         var heardAfterAck = false
         var commitRequested = false
         var commitRequestedAt: Date?
-        let timeout: DispatchWorkItem
+        var timeout: DispatchWorkItem
         var settleWorkItem: DispatchWorkItem?
         /// Answered, the card stays until the next question replaces it.
         let hold: Bool
@@ -83,6 +84,7 @@ final class Prompts: BrainFeature {
             id: id,
             field: field,
             askedAt: now,
+            timeoutSeconds: boundedSeconds,
             listeningSince: nil,
             answer: answer,
             timeout: timeout,
@@ -185,6 +187,7 @@ final class Prompts: BrainFeature {
             o.partialWorkItem = nil
             o.segments.append(words)
             o.partial = ""
+            refreshTimeout(&o)
             let combined = Self.combine(segments: o.segments, partial: "")
             o.lastSentPartial = combined
             o.lastPartialSentAt = Date()
@@ -206,8 +209,11 @@ final class Prompts: BrainFeature {
     func hearing(_ text: String) {
         guard var o = open else { return }
         o.partial = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !o.partial.isEmpty, o.listeningSince != nil {
-            o.heardAfterAck = true
+        if !o.partial.isEmpty {
+            if o.listeningSince != nil {
+                o.heardAfterAck = true
+            }
+            refreshTimeout(&o)
         }
         let combined = Self.combine(segments: o.segments, partial: o.partial)
         if o.commitRequested,
@@ -368,18 +374,74 @@ final class Prompts: BrainFeature {
             .joined(separator: " ")
     }
 
+    private func refreshTimeout(_ o: inout Open) {
+        o.timeout.cancel()
+        let promptId = o.id
+        let seconds = o.timeoutSeconds
+        let nextTimeout = DispatchWorkItem { [weak self] in
+            guard let self, let current = self.open, current.id == promptId else { return }
+            self.finish(nil, notify: true, why: "no answer in \(seconds) s")
+        }
+        o.timeout = nextTimeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(seconds), execute: nextTimeout)
+    }
+
+    /// Deterministic post-stop formatting applied ONLY after the wearer finishes speaking
+    /// (tap-to-pause, long-press release, Save, or Stage 1 `prompt-commit` tap) — never
+    /// while the wearer's mouth is still moving.
+    static func cleanStoppedText(_ raw: String) -> String {
+        var s = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !s.isEmpty else { return "" }
+        s = s.replacingOccurrences(of: "\\s+([,.;:!?])", with: "$1", options: .regularExpression)
+        s = s.replacingOccurrences(
+            of: "(?<![A-Za-z0-9./_-])i(?=(?:['’](?:m|ll|ve|d))?(?![A-Za-z0-9./_-]))",
+            with: "I",
+            options: .regularExpression
+        )
+        var chars = Array(s)
+        var capitalizeNext = true
+        for idx in chars.indices {
+            let ch = chars[idx]
+            if capitalizeNext {
+                if ch >= "a" && ch <= "z" {
+                    // Preserve leading email addresses, URLs, or slash commands (`alex@gmail.com`, `https://...`, `/review`):
+                    var tokenEnd = idx
+                    while tokenEnd < chars.count && !chars[tokenEnd].isWhitespace {
+                        tokenEnd += 1
+                    }
+                    let token = String(chars[idx..<tokenEnd])
+                    if !token.contains("@") && !token.contains("://") && !token.hasPrefix("/") {
+                        chars[idx] = Character(String(ch).uppercased())
+                    }
+                    capitalizeNext = false
+                } else if !ch.isWhitespace && ch != "\"" && ch != "“" && ch != "'" && ch != "‘" && ch != "(" {
+                    capitalizeNext = false
+                }
+            } else if (ch == "." || ch == "!" || ch == "?") && idx + 1 < chars.count && chars[idx + 1].isWhitespace {
+                capitalizeNext = true
+            }
+        }
+        return String(chars)
+    }
+
     private func finish(_ said: String?, notify: Bool, why: String) {
         guard let o = open else { return }
         open = nil
         o.timeout.cancel()
         o.settleWorkItem?.cancel()
         o.partialWorkItem?.cancel()
-        let hold = o.hold && said != nil
+        let finalSaid: String?
+        if let said, why == "tapped", (o.field == "body" || o.field == "instruction") {
+            finalSaid = Self.cleanStoppedText(said)
+        } else {
+            finalSaid = said
+        }
+        let hold = o.hold && finalSaid != nil
         if hold { held = o.id }
         if notify && !hold {
             link.send(["kind": "prompt.cancel", "promptId": o.id, "connectionGeneration": generation])
         }
-        if said == nil { Log.add("prompt \(o.id.prefix(6)) closed: \(why)") }
-        o.answer(said)
+        if finalSaid == nil { Log.add("prompt \(o.id.prefix(6)) closed: \(why)") }
+        o.answer(finalSaid)
     }
 }

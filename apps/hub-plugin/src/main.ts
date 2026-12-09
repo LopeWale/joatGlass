@@ -37,9 +37,13 @@ import { AudioStreamer } from './AudioStreamer';
 import { PromptedInputController } from './PromptedInputController';
 import { ImuMonitor, imuReportPaceFromMs } from './ImuMonitor';
 import { EventRouter, type LifecycleHandler } from './EventRouter';
-import { DeviceMonitor } from './DeviceMonitor';
+import {
+  DeviceMonitor,
+  isUnpopulatedSdkDefaultStatus,
+  shouldSkipBootAutoMic,
+} from './DeviceMonitor';
 import { Settings } from './Settings';
-import { PhoneControlPanel } from './PhoneControlPanel';
+import { PhoneControlPanel, formatTroubleshootingMicLabels } from './PhoneControlPanel';
 import {
   PENDING_NOTIFICATION_DISMISS_STORAGE_KEY,
   PendingNotificationDismissals,
@@ -576,8 +580,19 @@ async function boot(): Promise<void> {
   const settings = new Settings();
   settings.load();
   setPanel('p-policy', settings.resumePolicy);
+  let devicesRef: DeviceMonitor | undefined;
   let onDemandReleaseTimer: ReturnType<typeof setTimeout> | undefined;
   let ringTouchCount = 0;
+  const syncMicPanels = (unavailable = false): void => {
+    const labels = formatTroubleshootingMicLabels({
+      open: audio.isOpen,
+      source: audio.lastSource === AudioInputSource.Phone ? 'phone' : 'glasses',
+      micMode: settings.micMode,
+      unavailable,
+    });
+    setPanel('p-status', labels.pluginStatus);
+    setPanel('p-mic', labels.micStatus);
+  };
   const clearOnDemandTimer = (): void => {
     if (onDemandReleaseTimer !== undefined) {
       clearTimeout(onDemandReleaseTimer);
@@ -604,9 +619,7 @@ async function boot(): Promise<void> {
       && !audio.isOpen) {
       ok = await audio.start(AudioInputSource.Phone, signal);
     }
-    setPanel('p-mic', ok
-      ? 'streaming'
-      : (settings.micMode === 'on_demand' ? 'on-demand (R1-safe)' : 'unavailable'));
+    syncMicPanels(!ok && settings.micMode !== 'on_demand');
     return ok;
   };
   const applyLiveMicMode = (mode: Settings['micMode']): void => {
@@ -614,9 +627,13 @@ async function boot(): Promise<void> {
     if (exiting || displayYielded) return;
     if (mode === 'on_demand') {
       void audio.stop().then(() => {
-        setPanel('p-mic', 'on-demand (R1-safe)');
+        syncMicPanels(false);
         if (!exiting) void hud.setStatus('JOAT · hold to talk');
       });
+      return;
+    }
+    if (devicesRef?.isInCaseOrCharging() === true) {
+      syncMicPanels(false);
       return;
     }
     const targetSource = mode === 'phone' ? AudioInputSource.Phone : AudioInputSource.Glasses;
@@ -627,7 +644,7 @@ async function boot(): Promise<void> {
       ? (audio.isStale() ? audio.rearm('mode') : Promise.resolve(true))
       : audio.stop().then(() => audio.start(targetSource));
     void ensure.then((ok) => {
-      setPanel('p-mic', ok ? 'streaming' : 'unavailable');
+      syncMicPanels(!ok);
       if (!exiting) void hud.setStatus(ok ? label : 'JOAT · mic unavailable');
     });
   };
@@ -747,7 +764,7 @@ async function boot(): Promise<void> {
   // latch "streaming" at hello and never verify.
   audio.onState = (open, micPromptId) => {
     if (!open && micPromptId === undefined) promptedInput.cancel('microphone');
-    setPanel('p-mic', open ? 'streaming' : (settings.micMode === 'on_demand' ? 'on-demand (R1-safe)' : 'off'));
+    syncMicPanels(false);
     chromeRef?.setMic(open);
     link.send({ kind: 'device', connect: 'connected', mic: open,
       micSource: audio.lastSource === AudioInputSource.Phone ? 'phone' : 'glasses',
@@ -834,7 +851,11 @@ async function boot(): Promise<void> {
   );
   router.onRingTouch = () => {
     ringTouchCount += 1;
+    devicesRef?.noteWearerInteraction();
     link.send({ kind: 'device', connect: 'connected', ringTouches: ringTouchCount });
+  };
+  router.onWearerInteraction = () => {
+    devicesRef?.noteWearerInteraction();
   };
   router.onOverviewHold = (phase) => {
     if (exiting || displayYielded) return false;
@@ -913,6 +934,7 @@ async function boot(): Promise<void> {
   }
 
   const devices = new DeviceMonitor(client, link, audio, imu, hud, settings);
+  devicesRef = devices;
   devices.onBattery = (level, charging) => chromeRef?.setBattery(level, charging);
   devices.onAccessoryStatus = (count, connect, snTail) => {
     setPanel('p-ble-events', `${count} (${snTail ?? 'ring'}: ${connect})`);
@@ -1236,7 +1258,7 @@ async function boot(): Promise<void> {
           if (settings.micMode === 'on_demand'
             && msg.reason !== 'quicknotes'
             && !menu.isQuickNotesLive()) {
-            setPanel('p-mic', 'on-demand (R1-safe)');
+            syncMicPanels(false);
             break;
           }
           if (msg.reason === 'quicknotes') {
@@ -1252,7 +1274,7 @@ async function boot(): Promise<void> {
                 ? AudioInputSource.Glasses
                 : (audio.isOpen ? audio.lastSource : AudioInputSource.Glasses)));
           const ok = await awaitCurrent(audio.start(targetSource, context.signal));
-          setPanel('p-mic', ok ? 'streaming' : 'unavailable');
+          syncMicPanels(!ok);
         } else {
           if (msg.reason === 'quicknotes'
             && (settings.micMode !== 'on_demand' || promptedInput.isActive())) {
@@ -1260,7 +1282,7 @@ async function boot(): Promise<void> {
           }
           clearOnDemandTimer();
           await awaitCurrent(audio.stop());
-          setPanel('p-mic', settings.micMode === 'on_demand' ? 'on-demand (R1-safe)' : 'off');
+          syncMicPanels(false);
         }
         break;
       case 'imu.control':
@@ -1431,28 +1453,30 @@ async function boot(): Promise<void> {
   ]).catch(() => null);
   resolvedDevice = device;
   resolvedUser = user;
-  devices.setGlassesSn(device?.sn);
+  devices.setGlassesSn(device?.sn, device?.model);
   if (link.linkState === 'connected' && (Boolean(device?.sn) || Boolean(user?.name))) {
     sendHello();
   }
 
   // Both starts degrade to false on hosts missing the capability (the desktop
   // simulator has no IMU at all) — boot must survive either being absent.
-  // The boot-time device status was fetched and thrown away:
-  // glasses sitting in the case had their mic opened anyway. Only an
-  // EXPLICIT not-worn skips — unknown must not silence a working mic.
-  const worn = device?.status?.isWearing;
+  // Skip boot mic start ONLY when the glasses are physically in the charging
+  // case or charging — never merely because G2's temple capacitive wear sensor
+  // reads `isWearing: false` on the wearer's head or `getDeviceInfo()` returned
+  // an R1 ring snapshot.
+  const isRingDevice = typeof device?.model === 'string' && device.model.trim().toLowerCase() === 'ring1';
+  const skipBootAutoMic = !isRingDevice && shouldSkipBootAutoMic(device?.status);
   let micStatus: string;
+  let bootMicUnavailable = false;
   if (displayYielded || exiting) {
     micStatus = 'JOAT · mic off';
-  } else if (worn === false) {
-    micStatus = 'JOAT · mic off (glasses not worn)';
-    setPanel('p-mic', 'off (not worn)');
+  } else if (skipBootAutoMic) {
+    micStatus = 'JOAT · mic off (in case)';
   } else if (settings.micMode === 'on_demand') {
     micStatus = 'JOAT · hold to talk';
-    setPanel('p-mic', 'on-demand (R1-safe)');
   } else if (settings.micMode === 'phone') {
     const micOk = await audio.start(AudioInputSource.Phone);
+    bootMicUnavailable = !micOk;
     micStatus = micOk ? 'JOAT · listening (phone mic)' : 'JOAT · mic unavailable';
   } else {
     let micOk = await audio.start(AudioInputSource.Glasses);
@@ -1464,6 +1488,7 @@ async function boot(): Promise<void> {
       micOk = await audio.start(AudioInputSource.Phone);
       label = 'JOAT · listening (phone mic)';
     }
+    bootMicUnavailable = !micOk;
     micStatus = micOk ? label : 'JOAT · mic unavailable';
   }
   // No IMU at boot. Motion approves nothing (ImuMonitor: confirmation is a
@@ -1493,7 +1518,10 @@ async function boot(): Promise<void> {
   // constructor default of `connecting` for the rest of the session.
   chrome.setLink(link.linkState);
   chrome.setMic(audio.isOpen);
-  chrome.setBattery(device?.status?.batteryLevel, device?.status?.isCharging === true);
+  const bootStatusUnpopulated = device?.status ? isUnpopulatedSdkDefaultStatus(device.status) : false;
+  if (!isRingDevice && !bootStatusUnpopulated) {
+    chrome.setBattery(device?.status?.batteryLevel, device?.status?.isCharging === true);
+  }
   if (displayYielded) {
     chrome.stop();
     hud.suspendDisplay();
@@ -1522,15 +1550,14 @@ async function boot(): Promise<void> {
 
   if (micStatus.includes('phone mic')) {
     await hud.showText('Using the phone mic — glasses mic unavailable.', ContainerId.Main);
-  } else if (worn === false) {
-    await hud.showText('Put the glasses on to start listening.', ContainerId.Main);
+  } else if (skipBootAutoMic) {
+    await hud.showText('Take the glasses out of the case to start listening.', ContainerId.Main);
   }
 
   // Wearer position -> Mac: weather-without-asking, and the
   // brain stops answering timezone questions from the Mac's point of view.
   void location.start();
-  setPanel('p-status', audio.isOpen ? 'listening' : 'mic off');
-  setPanel('p-mic', audio.isOpen ? 'streaming' : 'off');
+  syncMicPanels(bootMicUnavailable);
 
   // The simulator cannot generate the physical left-double gesture. Open the
   // exact same menu only after the page, chrome, and Mac handshake have all

@@ -4,6 +4,7 @@ import type { LinkState } from './MacLink';
 import {
   PhoneControlPanel,
   brainLabel,
+  formatTroubleshootingMicLabels,
   isPhoneBrain,
 } from './PhoneControlPanel';
 
@@ -186,5 +187,32 @@ describe('PhoneControlPanel phone-first UI', () => {
     expect(els.get('p-mac-pinned-row')!.hidden).toBe(true);
     expect(els.get('p-mac-pinned')!.textContent).toBe('');
     expect(els.get('brain-help')!.textContent).toBe('Connect retries or switches to the brain you choose.');
+  });
+
+  it('keeps Plugin (#p-status) and Microphone (#p-mic) troubleshooting rows in 1:1 live agreement across glasses, phone fallback, and on-demand modes', () => {
+    expect(formatTroubleshootingMicLabels({ open: true, source: 'glasses', micMode: 'glasses' })).toEqual({
+      pluginStatus: 'listening',
+      micStatus: 'streaming',
+    });
+    expect(formatTroubleshootingMicLabels({ open: true, source: 'phone', micMode: 'glasses' })).toEqual({
+      pluginStatus: 'listening (phone mic)',
+      micStatus: 'streaming (phone mic)',
+    });
+    expect(formatTroubleshootingMicLabels({ open: false, source: 'glasses', micMode: 'on_demand' })).toEqual({
+      pluginStatus: 'hold to talk',
+      micStatus: 'on-demand (R1-safe)',
+    });
+    expect(formatTroubleshootingMicLabels({ open: true, source: 'glasses', micMode: 'on_demand' })).toEqual({
+      pluginStatus: 'listening',
+      micStatus: 'streaming',
+    });
+    expect(formatTroubleshootingMicLabels({ open: false, source: 'glasses', micMode: 'glasses', unavailable: true })).toEqual({
+      pluginStatus: 'mic unavailable',
+      micStatus: 'unavailable',
+    });
+    expect(formatTroubleshootingMicLabels({ open: false, source: 'glasses', micMode: 'glasses' })).toEqual({
+      pluginStatus: 'mic off',
+      micStatus: 'off',
+    });
   });
 });

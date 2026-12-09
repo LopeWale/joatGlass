@@ -46,7 +46,9 @@ final class FeatureRouter {
                     return
                 }
             } else if kind == "policy" {
-                BleDiagnostics.shared.observePolicy(message)
+                if !BleDiagnostics.shared.observePolicy(message) {
+                    return
+                }
             }
             let owners = self.features.filter { $0.uplinkKinds.contains(kind) }
             guard !owners.isEmpty else {
@@ -152,11 +154,16 @@ final class BleDiagnostics: ObservableObject {
     weak var activeLink: PluginLink?
     var isActiveLinkConnected: (() -> Bool)?
     private var suppressSync = false
+    private var awaitingPolicyAck: (resume: String, micMode: String, sentAt: Date)?
     private let stamp: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         return f
     }()
+
+    func noteHandshakePolicySent(resume: String, micMode: String) {
+        awaitingPolicyAck = (resume: resume, micMode: micMode, sentAt: Date())
+    }
 
     func pushPolicyToActiveServer() {
         guard let link = activeLink, isActiveLinkConnected?() ?? true else { return }
@@ -164,6 +171,7 @@ final class BleDiagnostics: ObservableObject {
     }
 
     func syncPolicy(to link: PluginLink) {
+        noteHandshakePolicySent(resume: resumeChoice.rawValue, micMode: micMode.rawValue)
         link.send([
             "kind": "policy.set",
             "resume": resumeChoice.rawValue,
@@ -172,17 +180,33 @@ final class BleDiagnostics: ObservableObject {
         Log.add("tx policy.set resume=\(resumeChoice.rawValue) micMode=\(micMode.rawValue)")
     }
 
-    func observePolicy(_ message: [String: Any]) {
+    @discardableResult
+    func observePolicy(_ message: [String: Any]) -> Bool {
+        if let pending = awaitingPolicyAck {
+            if Date().timeIntervalSince(pending.sentAt) < 3.0 {
+                let incomingResume = message.string("resume") ?? pending.resume
+                let incomingMic = message.string("micMode") ?? pending.micMode
+                if incomingResume == pending.resume && incomingMic == pending.micMode {
+                    awaitingPolicyAck = nil
+                } else {
+                    // Ignore Even Hub's stale pre-`policy.set` `announce()` echo so
+                    // WebView's default `confirm` never overwrites `Resume Automatically`.
+                    return false
+                }
+            } else {
+                awaitingPolicyAck = nil
+            }
+        }
         suppressSync = true
         defer { suppressSync = false }
         if let m = message.string("micMode"), let parsed = MicModeChoice(rawValue: m), parsed != micMode {
             micMode = parsed
         }
         if let r = message.string("resume"), let parsed = MicResumeChoice(rawValue: r),
-           UserDefaults.standard.object(forKey: Self.resumePolicyKey) != nil,
            parsed != resumeChoice {
             resumeChoice = parsed
         }
+        return true
     }
 
     func observeDevice(_ message: [String: Any]) {
