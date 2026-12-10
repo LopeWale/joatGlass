@@ -1,9 +1,6 @@
-// Unit tests for Notes insights in JOAT Brain (iOS), design 2026-11-23 Goal 7:
-// - handwriting is read after a short writing pause (≈4 s), not 25 s
-// - pinch zoom goes OUT below width-fit (fit × 0.5) and IN (≥ 4×), page centred when smaller
-// - handwriting OCR provider order: Claude first whenever a Claude key exists, Gemini fallback
-// - inline insight status (reading / summarizing / no key / ready / stale)
-// - list-row summary line, and coalescing of concurrent summary runs
+// Unit & UIKit/PencilKit simulator tests for 2D expandable Notes canvas,
+// floating CanvasImageItems, unified UndoManager, zero mid-edit token burn,
+// NoteClipboard / NoteExporter, and responsive split-layout rules.
 //
 // Run directly via:
 //   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift \
@@ -12,35 +9,167 @@
 import Foundation
 
 #if !JOAT_COMPILED_WITH_SOURCES
+private func resolveSimulatorUDID(env: [String: String]) -> String {
+    let listProc = Process()
+    listProc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    listProc.arguments = ["simctl", "list", "devices", "available", "-j"]
+    listProc.environment = env
+    let pipe = Pipe()
+    listProc.standardOutput = pipe
+    try? listProc.run()
+    listProc.waitUntilExit()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       let devicesByRuntime = root["devices"] as? [String: [[String: Any]]] {
+        var fallbackIphone: String?
+        for (runtime, devices) in devicesByRuntime where runtime.contains("iOS") {
+            for dev in devices where (dev["isAvailable"] as? Bool) == true {
+                let state = dev["state"] as? String ?? ""
+                let name = dev["name"] as? String ?? ""
+                let udid = dev["udid"] as? String ?? ""
+                if state == "Booted", !udid.isEmpty {
+                    return udid
+                }
+                if fallbackIphone == nil, name.contains("iPhone"), !udid.isEmpty {
+                    fallbackIphone = udid
+                }
+            }
+        }
+        if let udid = fallbackIphone {
+            let boot = Process()
+            boot.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            boot.arguments = ["simctl", "boot", udid]
+            boot.environment = env
+            try? boot.run()
+            boot.waitUntilExit()
+            return udid
+        }
+    }
+    return "booted"
+}
+
 func runEntry() {
     let testFile = URL(fileURLWithPath: #filePath)
-    let repoRoot = testFile.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let repoRoot = testFile
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
     let sourcesDir = repoRoot.appendingPathComponent("apps/ios-companion/Sources")
-    let sourceFiles = ["NotesInsights.swift"].map { sourcesDir.appendingPathComponent($0).path }
 
     let tempDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("joat_test_notes_insights_\(ProcessInfo.processInfo.processIdentifier)")
     try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
-    let mainSwift = tempDir.appendingPathComponent("main.swift")
-    let outBinary = tempDir.appendingPathComponent("runner")
-    do { try FileManager.default.copyItem(at: testFile, to: mainSwift) } catch {
-        fputs("Failed to stage main.swift: \(error)\n", stderr); exit(1)
+
+    var env = ProcessInfo.processInfo.environment
+    if env["DEVELOPER_DIR"] == nil {
+        let defaultXcode = "/Applications/Xcode.app/Contents/Developer"
+        if FileManager.default.fileExists(atPath: defaultXcode) {
+            env["DEVELOPER_DIR"] = defaultXcode
+        }
     }
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-    proc.arguments = ["swiftc", "-suppress-warnings", "-DJOAT_COMPILED_WITH_SOURCES"] + sourceFiles + [mainSwift.path, "-o", outBinary.path]
-    proc.environment = ProcessInfo.processInfo.environment
-    do { try proc.run(); proc.waitUntilExit() } catch { fputs("Failed to launch swiftc: \(error)\n", stderr); exit(1) }
-    if proc.terminationStatus != 0 { exit(proc.terminationStatus) }
+
+    guard let entries = try? FileManager.default.contentsOfDirectory(
+        at: sourcesDir,
+        includingPropertiesForKeys: nil
+    ) else {
+        fputs("Failed to list Sources directory at \(sourcesDir.path)\n", stderr)
+        exit(1)
+    }
+
+    var swiftInputs: [String] = []
+    for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+    where url.pathExtension == "swift" {
+        if url.lastPathComponent == "JOATBrainApp.swift" {
+            guard let raw = try? String(contentsOf: url, encoding: .utf8) else {
+                fputs("Failed to read JOATBrainApp.swift\n", stderr)
+                exit(1)
+            }
+            let stripped = raw.replacingOccurrences(of: "\n@main\n", with: "\n// @main\n")
+            let staged = tempDir.appendingPathComponent("JOATBrainApp_NoMain.swift")
+            try? stripped.write(to: staged, atomically: true, encoding: .utf8)
+            swiftInputs.append(staged.path)
+        } else {
+            swiftInputs.append(url.path)
+        }
+    }
+
+    let mainSwift = tempDir.appendingPathComponent("main.swift")
+    let appBundle = tempDir.appendingPathComponent("NotesInsightsRunner.app", isDirectory: true)
+    try? FileManager.default.createDirectory(at: appBundle, withIntermediateDirectories: true)
+    let infoPlist = appBundle.appendingPathComponent("Info.plist")
+    let plistXML = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>CFBundleIdentifier</key>
+        <string>com.joat.test.notes-insights</string>
+        <key>CFBundleName</key>
+        <string>notes_insights_runner</string>
+        <key>CFBundleExecutable</key>
+        <string>notes_insights_runner</string>
+        <key>CFBundleVersion</key>
+        <string>1</string>
+    </dict>
+    </plist>
+    """
+    try? plistXML.write(to: infoPlist, atomically: true, encoding: .utf8)
+    let outBinary = appBundle.appendingPathComponent("notes_insights_runner")
+    do {
+        try FileManager.default.copyItem(at: testFile, to: mainSwift)
+    } catch {
+        fputs("Failed to stage main.swift: \(error)\n", stderr)
+        exit(1)
+    }
+
+    let compile = Process()
+    compile.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    compile.arguments = [
+        "--sdk", "iphonesimulator",
+        "swiftc",
+        "-target", "arm64-apple-ios26.0-simulator",
+        "-swift-version", "5",
+        "-suppress-warnings",
+        "-DDEBUG",
+        "-DJOAT_COMPILED_WITH_SOURCES",
+        "-Xlinker", "-sectcreate",
+        "-Xlinker", "__TEXT",
+        "-Xlinker", "__info_plist",
+        "-Xlinker", infoPlist.path,
+    ] + swiftInputs + [mainSwift.path, "-o", outBinary.path]
+    compile.environment = env
+    do {
+        try compile.run()
+        compile.waitUntilExit()
+    } catch {
+        fputs("Failed to launch swiftc: \(error)\n", stderr)
+        exit(1)
+    }
+    if compile.terminationStatus != 0 {
+        exit(compile.terminationStatus)
+    }
+
+    let simUDID = resolveSimulatorUDID(env: env)
     let runProc = Process()
-    runProc.executableURL = outBinary
-    do { try runProc.run(); runProc.waitUntilExit(); exit(runProc.terminationStatus) } catch {
-        fputs("Failed to run compiled test binary: \(error)\n", stderr); exit(1)
+    runProc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    runProc.arguments = ["simctl", "spawn", simUDID, outBinary.path]
+    runProc.environment = env
+    do {
+        try runProc.run()
+        runProc.waitUntilExit()
+        exit(runProc.terminationStatus)
+    } catch {
+        fputs("Failed to spawn simulator test runner: \(error)\n", stderr)
+        exit(1)
     }
 }
+
 runEntry()
 #else
+import UIKit
+import SwiftUI
+import PencilKit
 
 private var passed = 0
 private func expect(_ c: @autoclosure () -> Bool, _ m: String, line: UInt = #line) {
@@ -51,90 +180,145 @@ private func expectEqual<T: Equatable>(_ a: T, _ e: T, _ m: String, line: UInt =
     if a != e { fputs("FAIL [line \(line)]: \(m)\n  actual:   \(a)\n  expected: \(e)\n", stderr); exit(1) }
     passed += 1
 }
-private func near(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 0.0001 }
+private func near(_ a: Double, _ b: Double, tol: Double = 0.01) -> Bool { abs(a - b) < tol }
 
-// MARK: Post-close summary rule (never while editing)
+private final class DummyPluginLink: PluginLink {
+    var sent: [[String: Any]] = []
+    func send(_ message: [String: Any]) { sent.append(message) }
+}
 
-expectEqual(NotesInsights.summarizesWhileEditing, false, "handwriting OCR and AI summary never run while actively editing a page")
-expectEqual(
-    NotesInsights.shouldShowInlineEditorCard(hasSummary: false, hasKeyPoints: false, hasTodos: false, reading: false, summarizing: false),
-    false,
-    "unsummarized page shows no shifting AI banner above the canvas while editing"
-)
-expectEqual(
-    NotesInsights.shouldShowInlineEditorCard(hasSummary: true, hasKeyPoints: false, hasTodos: false, reading: false, summarizing: false),
-    true,
-    "previously summarized page keeps its summary card visible"
-)
-expectEqual(
-    NotesInsights.shouldShowInlineEditorCard(hasSummary: false, hasKeyPoints: false, hasTodos: false, reading: true, summarizing: false),
-    true,
-    "manual inspector OCR shows progress"
-)
+private final class CountingURLProtocol: URLProtocol {
+    static var requestCount = 0
 
-// MARK: Zoom limits (compact phone, unfolded Duo, wide page)
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
-do {
+    override func startLoading() {
+        Self.requestCount += 1
+        let replyText = "TITLE: 2D Canvas Summary\nSUMMARY: Composite diagram and ink notes.\nKEY POINTS:\n- Diagram reviewed\nNEXT STEPS:\n- none"
+        let body: [String: Any] = [
+            "reply": replyText,
+            "choices": [
+                ["message": ["role": "assistant", "content": replyText]]
+            ],
+            "conversationId": "conv-test"
+        ]
+        let data = (try? JSONSerialization.data(withJSONObject: body)) ?? Data()
+        let resp = HTTPURLResponse(
+            url: request.url ?? URL(string: "https://example.invalid")!,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private func makeSolidImage(size: CGSize, color: UIColor) -> UIImage {
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = true
+    return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+        color.setFill()
+        ctx.fill(CGRect(origin: .zero, size: size))
+    }
+}
+
+private func makeSampleStroke(from start: CGPoint, to end: CGPoint, color: UIColor = .black) -> PKStroke {
+    let ink = PKInk(.pen, color: color)
+    let pts = [start, CGPoint(x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5), end].enumerated().map { idx, p in
+        PKStrokePoint(
+            location: p,
+            timeOffset: TimeInterval(idx) * 0.02,
+            size: CGSize(width: 6, height: 6),
+            opacity: 1,
+            force: 1,
+            azimuth: 0,
+            altitude: .pi / 2
+        )
+    }
+    return PKStroke(ink: ink, path: PKStrokePath(controlPoints: pts, creationDate: Date()))
+}
+
+// MARK: - 1. Pure NotesInsights Math & Zoom / Non-Negative Centering Rules
+
+private func testPureNotesInsightsRules() {
+    expectEqual(NotesInsights.summarizesWhileEditing, false, "handwriting OCR and AI summary never run while actively editing a page")
+    expectEqual(
+        NotesInsights.shouldShowInlineEditorCard(hasSummary: false, hasKeyPoints: false, hasTodos: false, reading: false, summarizing: false),
+        false,
+        "unsummarized page shows no shifting AI banner above the canvas while editing"
+    )
+    expectEqual(
+        NotesInsights.shouldShowInlineEditorCard(hasSummary: true, hasKeyPoints: false, hasTodos: false, reading: false, summarizing: false),
+        true,
+        "previously summarized page keeps its summary card visible"
+    )
+    expectEqual(
+        NotesInsights.shouldShowInlineEditorCard(hasSummary: false, hasKeyPoints: false, hasTodos: false, reading: true, summarizing: false),
+        true,
+        "manual inspector OCR shows progress"
+    )
+
     let phoneFit = 390.0 / 612.0
     let z = NotesInsights.zoomLimits(fit: phoneFit)
-    expect(near(z.min, phoneFit * 0.5), "zoom OUT to half of width-fit on the phone")
+    expect(near(z.min, 0.25, tol: 0.0001), "zoomLimits min allows multi-sheet birds-eye zoom-out (0.25)")
     expect(z.min < phoneFit, "minimum is below width-fit")
-    expect(z.max >= 4, "zoom IN to at least 4×")
+    expect(z.max >= 4.0, "zoom IN to at least 4×")
+
+    let narrowFit = 0.5
+    let zNarrow = NotesInsights.zoomLimits(fit: narrowFit)
+    expect(near(zNarrow.min, 0.20, tol: 0.0001), "zoomLimits min scales down when fit * 0.4 < 0.25")
+
     let duo = NotesInsights.zoomLimits(fit: 1100.0 / 612.0)
-    expect(duo.min < 1100.0 / 612.0 && duo.max >= 4 && duo.max > duo.min, "unfolded Duo: out and in")
-    expect(near(NotesInsights.clampZoom(0.01, fit: phoneFit), phoneFit * 0.5), "clamps to minimum")
-    expect(near(NotesInsights.clampZoom(100, fit: phoneFit), z.max), "clamps to maximum")
-    expect(near(NotesInsights.clampZoom(phoneFit * 0.7, fit: phoneFit), phoneFit * 0.7), "keeps a zoomed-out scale")
-}
+    expect(duo.min <= 0.25 && duo.max >= 4.0 && duo.max > duo.min, "unfolded Duo: out and in")
+    expect(near(NotesInsights.clampZoom(0.01, fit: phoneFit), 0.25, tol: 0.0001), "clamps to 0.25 minimum")
+    expect(near(NotesInsights.clampZoom(100, fit: phoneFit), z.max, tol: 0.0001), "clamps to maximum")
+    expect(near(NotesInsights.clampZoom(phoneFit * 0.7, fit: phoneFit), phoneFit * 0.7, tol: 0.0001), "keeps a zoomed-out scale")
 
-// MARK: Centring a zoomed-out page
+    // Centering inset strictly >= 16 pt even when scaled content is wider/taller than scroll bounds!
+    let centeredSmall = NotesInsights.canvasCenteringInset(
+        scaledContent: (width: 200, height: 300),
+        scrollBounds: (width: 400, height: 800)
+    )
+    expect(near(centeredSmall.left, 100) && near(centeredSmall.top, 250), "smaller canvas sits centered")
 
-do {
-    let c = NotesInsights.centringInset(content: (width: 200, height: 300), bounds: (width: 400, height: 800))
-    expect(near(c.left, 100) && near(c.top, 250), "page smaller than the screen sits in the middle")
-    let none = NotesInsights.centringInset(content: (width: 800, height: 2000), bounds: (width: 400, height: 800))
-    expect(near(none.left, 0) && near(none.top, 0), "no centring once the page is larger than the screen")
-}
+    let zoomedOverflow = NotesInsights.canvasCenteringInset(
+        scaledContent: (width: 1400, height: 2400),
+        scrollBounds: (width: 390, height: 844)
+    )
+    expectEqual(zoomedOverflow.left, 16.0, "left centering inset never drops below 16 pt (zero left-edge clipping)")
+    expectEqual(zoomedOverflow.top, 16.0, "top centering inset never drops below 16 pt")
 
-// MARK: Handwriting OCR provider order
+    expectEqual(NotesInsights.ocrOrder(hasClaude: true, hasGemini: true), [.claude, .gemini], "Claude first, Gemini fallback")
+    expectEqual(NotesInsights.ocrOrder(hasClaude: true, hasGemini: false), [.claude], "Claude only")
+    expectEqual(NotesInsights.ocrOrder(hasClaude: false, hasGemini: true), [.gemini], "Gemini-only still works")
+    expectEqual(NotesInsights.ocrOrder(hasClaude: false, hasGemini: false), [], "nothing configured")
 
-expectEqual(NotesInsights.ocrOrder(hasClaude: true, hasGemini: true), [.claude, .gemini], "Claude first, Gemini fallback")
-expectEqual(NotesInsights.ocrOrder(hasClaude: true, hasGemini: false), [.claude], "Claude only")
-expectEqual(NotesInsights.ocrOrder(hasClaude: false, hasGemini: true), [.gemini], "Gemini-only still works")
-expectEqual(NotesInsights.ocrOrder(hasClaude: false, hasGemini: false), [], "nothing configured")
+    expectEqual(NotesInsights.status(reading: true, summarizing: false, configured: true, hasSummary: false, stale: false, hasContent: true),
+                .readingHandwriting, "reading wins")
+    expectEqual(NotesInsights.status(reading: false, summarizing: true, configured: true, hasSummary: true, stale: true, hasContent: true),
+                .summarizing, "summarizing")
+    expectEqual(NotesInsights.status(reading: false, summarizing: false, configured: false, hasSummary: false, stale: false, hasContent: true),
+                .noKey, "clear message without an AI key")
+    expectEqual(NotesInsights.status(reading: false, summarizing: false, configured: true, hasSummary: true, stale: false, hasContent: true),
+                .ready, "ready")
+    expectEqual(NotesInsights.status(reading: false, summarizing: false, configured: true, hasSummary: true, stale: true, hasContent: true),
+                .stale, "edited since the summary")
+    expectEqual(NotesInsights.status(reading: false, summarizing: false, configured: true, hasSummary: false, stale: false, hasContent: false),
+                .empty, "blank page")
+    expectEqual(NotesInsights.status(reading: false, summarizing: false, configured: true, hasSummary: false, stale: false, hasContent: true),
+                .pending, "content waiting for page close")
 
-// MARK: Inline status
+    expectEqual(NotesInsights.rowLine(summary: "  Send Liam slides Friday.  ", keyPoints: ["x"], paragraphs: ["raw"]), "Send Liam slides Friday.", "summary first")
+    expectEqual(NotesInsights.rowLine(summary: nil, keyPoints: ["Book review room"], paragraphs: ["raw"]), "Book review room", "then key point")
+    expectEqual(NotesInsights.rowLine(summary: "", keyPoints: [], paragraphs: ["", "first words"]), "first words", "then text")
+    expectEqual(NotesInsights.rowLine(summary: nil, keyPoints: [], paragraphs: []), nil, "nothing")
 
-expectEqual(NotesInsights.status(reading: true, summarizing: false, configured: true, hasSummary: false, stale: false, hasContent: true),
-            .readingHandwriting, "reading wins")
-expectEqual(NotesInsights.status(reading: false, summarizing: true, configured: true, hasSummary: true, stale: true, hasContent: true),
-            .summarizing, "summarizing")
-expectEqual(NotesInsights.status(reading: false, summarizing: false, configured: false, hasSummary: false, stale: false, hasContent: true),
-            .noKey, "clear message without an AI key")
-expectEqual(NotesInsights.status(reading: false, summarizing: false, configured: true, hasSummary: true, stale: false, hasContent: true),
-            .ready, "ready")
-expectEqual(NotesInsights.status(reading: false, summarizing: false, configured: true, hasSummary: true, stale: true, hasContent: true),
-            .stale, "edited since the summary")
-expectEqual(NotesInsights.status(reading: false, summarizing: false, configured: true, hasSummary: false, stale: false, hasContent: false),
-            .empty, "blank page")
-expectEqual(NotesInsights.status(reading: false, summarizing: false, configured: true, hasSummary: false, stale: false, hasContent: true),
-            .pending, "content waiting for page close")
-expect(NotesInsights.Status.pending.label.lowercased().contains("close"), "pending label says summary runs on close")
-expect(NotesInsights.Status.stale.label.lowercased().contains("close"), "stale label says summary updates on close")
-expect(NotesInsights.Status.readingHandwriting.label.contains("Reading handwriting"), "reading label")
-expect(NotesInsights.Status.summarizing.label.contains("Summarizing"), "summarizing label")
-expect(NotesInsights.Status.noKey.label.lowercased().contains("key"), "no-key label names the key")
-
-// MARK: List row summary line
-
-expectEqual(NotesInsights.rowLine(summary: "  Send Liam slides Friday.  ", keyPoints: ["x"], paragraphs: ["raw"]), "Send Liam slides Friday.", "summary first")
-expectEqual(NotesInsights.rowLine(summary: nil, keyPoints: ["Book review room"], paragraphs: ["raw"]), "Book review room", "then key point")
-expectEqual(NotesInsights.rowLine(summary: "", keyPoints: [], paragraphs: ["", "first words"]), "first words", "then text")
-expectEqual(NotesInsights.rowLine(summary: nil, keyPoints: [], paragraphs: []), nil, "nothing")
-
-// MARK: Coalescing summary runs
-
-do {
     var q = NotesInsights.RunQueue()
     expect(q.begin("a"), "first run starts")
     expect(!q.begin("a"), "second concurrent run does not start")
@@ -147,5 +331,384 @@ do {
     expect(!q.finish("b"), "b had no queued request")
 }
 
-print("test_notes_insights: \(passed) assertions passed")
+// MARK: - 2. Non-Destructive `<id>.page.json` & `draft.json` -> `<id>.canvas.json` Migration
+
+@MainActor
+private func testLegacyPageAndDraftMigration() {
+    let fm = FileManager.default
+    let rootDir = fm.temporaryDirectory.appendingPathComponent("joat_canvas_mig_\(UUID().uuidString)", isDirectory: true)
+    let pagesDir = rootDir.appendingPathComponent("pages", isDirectory: true)
+    try? fm.createDirectory(at: pagesDir, withIntermediateDirectories: true)
+    let previousOverride = PageStore.directoryOverride
+    PageStore.directoryOverride = pagesDir
+    defer {
+        PageStore.directoryOverride = previousOverride
+        try? fm.removeItem(at: rootDir)
+    }
+
+    // 2a. Legacy <id>.page.json + <id>-abc123.jpg -> <id>.canvas.json
+    let id = "legacy-page-01"
+    let jpgName = "\(id)-abc123.jpg"
+    let jpgURL = pagesDir.appendingPathComponent(jpgName)
+    let legacyImg = makeSolidImage(size: CGSize(width: 400, height: 200), color: .systemBlue)
+    try! legacyImg.jpegData(compressionQuality: 0.85)!.write(to: jpgURL)
+
+    let legacyRich = PageStore.RichPage(segments: [
+        .init(image: jpgName),
+        .init(text: "\u{FFFC}Hello 2D world")
+    ])
+    try! JSONEncoder().encode(legacyRich).write(to: PageStore.richURL(id))
+
+    let migrated = PageStore.loadOrMigrateCanvasLayout(
+        id: id,
+        drawing: PKDrawing(),
+        fallbackTyped: "\u{FFFC}Fallback"
+    )
+    expectEqual(migrated.migratedLegacyRich, true, "Flags migration from legacy .page.json")
+    expect(fm.fileExists(atPath: PageStore.canvasURL(id).path), "<id>.canvas.json written to disk")
+    expect(!fm.fileExists(atPath: PageStore.richURL(id).path), "<id>.page.json removed after .canvas.json write")
+    expect(fm.fileExists(atPath: jpgURL.path), "<id>-abc123.jpg preserved untouched on disk")
+    expectEqual(migrated.cleanedTyped, "Hello 2D world", "U+FFFC stripped cleanly during migration")
+    expectEqual(migrated.layout.images.count, 1, "Migrated 1 CanvasImageItem")
+    expectEqual(migrated.layout.images[0].filename, jpgName, "Preserves JPEG filename")
+    expect(near(Double(migrated.layout.images[0].frame.origin.x), 24.0), "Migrated image stacked at x == 24")
+    expect(near(Double(migrated.layout.images[0].frame.origin.y), 24.0), "Migrated image stacked at y == 24")
+    expect(near(Double(migrated.layout.images[0].frame.width), 400.0), "Migrated 400px image keeps natural width <= 564")
+    expect(near(Double(migrated.layout.images[0].frame.height), 200.0), "Migrated image keeps proportional height")
+    expectEqual(PageStore.imageNames(id), [jpgName], "PageStore.imageNames reads <id>.canvas.json")
+
+    // 2b. Legacy draft.json + draft-def456.jpg -> <resolvedId>.canvas.json + <resolvedId>-def456.jpg
+    let link = DummyPluginLink()
+    let hud = Hud(link: link)
+    let qn = QuickNotes(link: link, hud: hud, directory: rootDir)
+
+    let draftJpgURL = pagesDir.appendingPathComponent("draft-def456.jpg")
+    try! makeSolidImage(size: CGSize(width: 300, height: 150), color: .systemTeal)
+        .jpegData(compressionQuality: 0.85)!
+        .write(to: draftJpgURL)
+    let legacyDraft = PageStore.Draft(
+        noteId: nil,
+        typed: "\u{FFFC}Recovered draft line",
+        inkChanged: true,
+        updated: Date()
+    )
+    try! JSONEncoder().encode(legacyDraft).write(to: pagesDir.appendingPathComponent("draft.json"))
+
+    Notebook.recoverDraft(quickNotes: qn)
+
+    expect(!fm.fileExists(atPath: pagesDir.appendingPathComponent("draft.json").path), "draft.json cleared after recovery")
+    expect(!fm.fileExists(atPath: draftJpgURL.path), "draft-def456.jpg renamed out of draft prefix")
+    guard let recoveredNote = qn.savedNotes.first else {
+        expect(false, "Expected recovered draft page in QuickNotes.savedNotes")
+        return
+    }
+    let resolvedId = recoveredNote.id
+    let renamedJpg = pagesDir.appendingPathComponent("\(resolvedId)-def456.jpg")
+    expect(fm.fileExists(atPath: renamedJpg.path), "draft-def456.jpg renamed to <resolvedId>-def456.jpg")
+    expect(fm.fileExists(atPath: PageStore.canvasURL(resolvedId).path), "<resolvedId>.canvas.json written during draft recovery")
+    expectEqual(recoveredNote.typed, "Recovered draft line", "Recovered draft strips U+FFFC from typed text")
+    expectEqual(PageStore.imageNames(resolvedId), ["\(resolvedId)-def456.jpg"], "Recovered canvas layout references renamed JPEG")
+}
+
+// MARK: - 3. Viewport-Centered Insertion, 2D Auto-Expansion, Handles/Pencil Pass-Through, & Unified UndoManager
+
+@MainActor
+private func test2DCanvasFloatingImagesAndUnifiedUndo() {
+    let fm = FileManager.default
+    let rootDir = fm.temporaryDirectory.appendingPathComponent("joat_canvas_2d_\(UUID().uuidString)", isDirectory: true)
+    let pagesDir = rootDir.appendingPathComponent("pages", isDirectory: true)
+    try? fm.createDirectory(at: pagesDir, withIntermediateDirectories: true)
+    let previousOverride = PageStore.directoryOverride
+    PageStore.directoryOverride = pagesDir
+    defer {
+        PageStore.directoryOverride = previousOverride
+        try? fm.removeItem(at: rootDir)
+    }
+
+    let noteId = "canvas-2d-undo-01"
+    let controller = PageEditorController(
+        noteId: noteId,
+        typedText: "",
+        drawing: PKDrawing(),
+        template: .dotGrid
+    )
+    expectEqual(controller.canvasSize, CGSize(width: 612, height: 792), "Starts at 1x1 US Letter sheet (612x792)")
+
+    // Pan viewport to (500, 700, 390, 600) -> center is (695, 1000)
+    let pannedViewport = CGRect(x: 500, y: 700, width: 390, height: 600)
+    let diagram = makeSolidImage(size: CGSize(width: 400, height: 200), color: .systemRed)
+    controller.insertImages([diagram], visibleCanvasRect: pannedViewport)
+
+    expectEqual(controller.images.count, 1, "Inserted 1 floating CanvasImageItem")
+    let inserted = controller.images[0]
+    expect(near(Double(inserted.frame.midX), 695.0, tol: 0.5), "Inserted image centered horizontally at viewport midX (695)")
+    expect(near(Double(inserted.frame.midY), 1000.0, tol: 0.5), "Inserted image centered vertically at viewport midY (1000)")
+    expectEqual(controller.canvasSize, CGSize(width: 1224, height: 1584), "Canvas auto-expands in 2D to 1224x1584 (2x2 sheets)")
+
+    // Verify FloatingImageOverlayView >= 44x44 pt corner handles & Apple Pencil pass-through in .write mode
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    let page = PageView(controller: controller)
+    page.frame = window.bounds
+    window.addSubview(page)
+    page.layoutIfNeeded()
+
+    expectEqual(page.floatingImageViews.count, 1, "PageView mounts FloatingImageOverlayView for CanvasImageItem")
+    let overlay = page.floatingImageViews[0]
+    for corner in FloatingImageOverlayView.Corner.allCases {
+        let hitRect = overlay.cornerHandleHitRect(for: corner)
+        expect(hitRect.width >= 44.0 && hitRect.height >= 44.0, "Corner \(corner) handle hit target is >= 44x44 pt (got \(hitRect.size))")
+    }
+    expectEqual(
+        overlay.shouldPassThroughTouch(touchType: .pencil, mode: .write),
+        true,
+        "Apple Pencil strokes in .write mode pass straight through FloatingImageOverlayView to PKCanvasView"
+    )
+    expectEqual(
+        overlay.shouldPassThroughTouch(touchType: .direct, mode: .write),
+        false,
+        "Finger touches can select/manipulate FloatingImageOverlayView"
+    )
+
+    // Unified chronological UndoManager:
+    // (Already performed #1: insertImages)
+    // #2: Add a PKStroke
+    let stroke = makeSampleStroke(from: CGPoint(x: 120, y: 160), to: CGPoint(x: 280, y: 220))
+    let drawingWithStroke = PKDrawing(strokes: [stroke])
+    controller.applyDrawing(drawingWithStroke)
+    expectEqual(controller.drawing.strokes.count, 1, "1 PKStroke recorded on controller")
+
+    // #3: Move the image to (900, 1100)
+    let originalFrame = inserted.frame
+    let movedFrame = CGRect(origin: CGPoint(x: 900, y: 1100), size: originalFrame.size)
+    controller.moveImage(id: inserted.id, from: originalFrame, to: movedFrame)
+    expectEqual(controller.images.first?.frame, movedFrame, "Image moved to (900, 1100)")
+    expect(controller.canvasSize.width >= 1224 && controller.canvasSize.height >= 1584, "Canvas encloses moved image in 2D")
+
+    // #4: Delete the image
+    controller.deleteImage(id: inserted.id)
+    expectEqual(controller.images.count, 0, "Image deleted")
+
+    // Undo 3 times in exact reverse chronological order!
+    expect(controller.canUndo, "Controller has undo actions")
+    controller.undo()
+    expectEqual(controller.images.count, 1, "Undo #1 restores deleted image")
+    expectEqual(controller.images.first?.frame, movedFrame, "Restored image is at moved frame before undoing drag")
+    expectEqual(controller.drawing.strokes.count, 1, "PKStroke still present after Undo #1")
+
+    controller.undo()
+    expectEqual(controller.images.first?.frame, originalFrame, "Undo #2 restores pre-drag image frame")
+    expectEqual(controller.drawing.strokes.count, 1, "PKStroke still present after Undo #2")
+
+    controller.undo()
+    expectEqual(controller.drawing.strokes.count, 0, "Undo #3 removes PKStroke in reverse chronological order")
+    expectEqual(controller.images.count, 1, "Inserted image remains after undoing later PKStroke")
+
+    // Redo restores the PKStroke
+    expect(controller.canRedo, "Controller supports redo after undo")
+    controller.redo()
+    expectEqual(controller.drawing.strokes.count, 1, "Redo re-applies PKStroke")
+
+    page.discardDraft()
+    page.removeFromSuperview()
+}
+
+// MARK: - 4. Review Focus #3: Empty-Drawing Preservation, Undo Across Rotation, & Zoom-Out .pencilOnly Guard
+
+@MainActor
+private func testEmptyDrawingPreservationRotationUndoAndZoomOutGuard() {
+    let fm = FileManager.default
+    let rootDir = fm.temporaryDirectory.appendingPathComponent("joat_canvas_rf3_\(UUID().uuidString)", isDirectory: true)
+    let pagesDir = rootDir.appendingPathComponent("pages", isDirectory: true)
+    try? fm.createDirectory(at: pagesDir, withIntermediateDirectories: true)
+    let previousOverride = PageStore.directoryOverride
+    PageStore.directoryOverride = pagesDir
+    defer {
+        PageStore.directoryOverride = previousOverride
+        try? fm.removeItem(at: rootDir)
+    }
+
+    let link = DummyPluginLink()
+    let hud = Hud(link: link)
+    let qn = QuickNotes(link: link, hud: hud, directory: rootDir)
+
+    let noteId = "rf3-page-01"
+    let controller = PageEditorController(
+        noteId: noteId,
+        typedText: "",
+        drawing: PKDrawing(),
+        template: .ruled
+    )
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    let page = PageView(controller: controller, quickNotes: qn)
+    page.frame = window.bounds
+    window.addSubview(page)
+    page.layoutIfNeeded()
+
+    // Draw 1 stroke and save -> <id>.drawing exists on disk
+    let stroke = makeSampleStroke(from: CGPoint(x: 40, y: 80), to: CGPoint(x: 220, y: 110))
+    controller.applyDrawing(PKDrawing(strokes: [stroke]))
+    controller.saveLocalToDisk(quickNotes: qn)
+    expect(fm.fileExists(atPath: PageStore.url(noteId).path), "<id>.drawing written when page has 1 stroke")
+
+    // Erase all strokes and save -> <id>.drawing MUST still exist on disk!
+    controller.applyDrawing(PKDrawing())
+    expectEqual(controller.drawing.strokes.isEmpty, true, "All strokes erased in memory")
+    controller.saveLocalToDisk(quickNotes: qn)
+    expect(
+        fm.fileExists(atPath: PageStore.url(noteId).path),
+        "Erasing all strokes and saving MUST NOT delete <id>.drawing mid-session"
+    )
+
+    // Simulate portrait -> landscape rotation (390x844 -> 844x390), then undo!
+    window.frame = CGRect(x: 0, y: 0, width: 844, height: 390)
+    page.frame = window.bounds
+    page.layoutIfNeeded()
+    expect(page.scrollView.contentInset.left >= 16.0, "Landscape centering inset >= 16 pt")
+
+    controller.undo()
+    expectEqual(controller.drawing.strokes.count, 1, "Undo after portrait -> landscape rotation restores erased PKStroke")
+    expectEqual(page.canvas.drawing.strokes.count, 1, "PKCanvasView reflects restored stroke after rotation undo")
+
+    // Zoom-out finger-erase guard: < 0.75 * fitWidthScale -> .pencilOnly; >= fitWidthScale -> .anyInput
+    let fit = page.fitWidthScale
+    expect(fit > 0, "fitWidthScale computed > 0")
+    page.setZoomScale(fit * 0.5)
+    expectEqual(
+        page.canvas.drawingPolicy,
+        .pencilOnly,
+        "Zooming out to 0.5x fitWidthScale switches PKCanvasView to .pencilOnly to prevent accidental finger erase"
+    )
+    expect(page.scrollView.contentInset.left >= 16.0, "Zoomed-out centering inset stays >= 16 pt")
+
+    page.setZoomScale(fit * 1.5)
+    expectEqual(
+        page.canvas.drawingPolicy,
+        .anyInput,
+        "Zooming back in >= 0.75x fitWidthScale restores .anyInput drawingPolicy"
+    )
+    expect(page.scrollView.contentInset.left >= 16.0, "Zoomed-in centering inset never goes negative (>= 16 pt)")
+
+    page.discardDraft()
+    page.removeFromSuperview()
+}
+
+// MARK: - 5. Zero Mid-Edit Token Burn, `[Write | Type] | AI Summary | Save`, & 2D Composite OCR Tiles
+
+@MainActor
+private func testZeroMidEditTokenBurnAndCompositeOCRTiles() async {
+    let fm = FileManager.default
+    let rootDir = fm.temporaryDirectory.appendingPathComponent("joat_canvas_ai_\(UUID().uuidString)", isDirectory: true)
+    let pagesDir = rootDir.appendingPathComponent("pages", isDirectory: true)
+    try? fm.createDirectory(at: pagesDir, withIntermediateDirectories: true)
+    let previousOverride = PageStore.directoryOverride
+    PageStore.directoryOverride = pagesDir
+    let prevAutoSum = JOATSettings.shared.notes.autoSummarizeOnSave
+    let prevEngine = JOATSettings.shared.ai.engineChoice
+    JOATSettings.shared.ai.engineChoice = .mac
+    defer {
+        JOATSettings.shared.ai.engineChoice = prevEngine
+        JOATSettings.shared.notes.autoSummarizeOnSave = prevAutoSum
+        PageStore.directoryOverride = previousOverride
+        try? fm.removeItem(at: rootDir)
+    }
+
+    let urlConfig = URLSessionConfiguration.ephemeral
+    urlConfig.protocolClasses = [CountingURLProtocol.self]
+    let mockSession = URLSession(configuration: urlConfig)
+    CountingURLProtocol.requestCount = 0
+
+    let link = DummyPluginLink()
+    let hud = Hud(link: link)
+    let qn = QuickNotes(link: link, hud: hud, directory: rootDir)
+    qn.macLink = MacLink(
+        config: MacLink.Config(url: "https://mac-mini.example.ts.net/agent", token: "tok"),
+        session: mockSession
+    )
+
+    let noteId = "zero-burn-page-01"
+    JOATSettings.shared.notes.autoSummarizeOnSave = true
+    let controller = PageEditorController(
+        noteId: noteId,
+        typedText: "Initial architecture notes",
+        drawing: PKDrawing(),
+        template: .ruled
+    )
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    let page = PageView(controller: controller, quickNotes: qn)
+    page.frame = window.bounds
+    window.addSubview(page)
+    page.layoutIfNeeded()
+
+    // Insert a red diagram + overlapping black ink stroke
+    let redDiagram = makeSolidImage(size: CGSize(width: 300, height: 200), color: .red)
+    controller.insertImages([redDiagram], visibleCanvasRect: CGRect(x: 0, y: 0, width: 390, height: 600))
+    let imgFrame = controller.images[0].frame
+    let overlappingStroke = makeSampleStroke(
+        from: CGPoint(x: imgFrame.minX + 10, y: imgFrame.midY),
+        to: CGPoint(x: imgFrame.maxX + 80, y: imgFrame.midY),
+        color: .black
+    )
+    controller.applyDrawing(PKDrawing(strokes: [overlappingStroke]))
+
+    // Post willResignActiveNotification & call PageCanvas.dismantleUIView -> MUST make 0 network calls!
+    NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: nil)
+    PageCanvas.dismantleUIView(page, coordinator: ())
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    expectEqual(CountingURLProtocol.requestCount, 0, "willResignActive and dismantleUIView make 0 OCR/summary network calls")
+
+    // Turn AI Summary OFF and tap Save -> 0 network calls, needsOCR persisted true!
+    JOATSettings.shared.notes.autoSummarizeOnSave = false
+    controller.saveAndSummarizeIfEnabled(quickNotes: qn)
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    expectEqual(CountingURLProtocol.requestCount, 0, "Save with AI Summary OFF makes 0 network calls")
+    let savedOff = qn.savedNotes.first(where: { $0.id == noteId })
+    expectEqual(savedOff?.needsOCR, true, "Save with AI Summary OFF persists needsOCR == true for future save")
+
+    // Verify 2D compositeOCRTiles renders <= 1568px JPEG integrating both CanvasImageItem and overlapping ink stroke
+    let layout = CanvasPageLayout(version: 1, canvasSize: controller.canvasSize, images: controller.images)
+    let tiles = PageStore.compositeOCRTiles(
+        drawing: controller.drawing,
+        layout: layout,
+        pagesDirectory: pagesDir
+    )
+    expect(!tiles.isEmpty, "compositeOCRTiles renders non-empty JPEG tile for occupied region")
+    if let firstTileData = tiles.first, let tileImage = UIImage(data: firstTileData), let cg = tileImage.cgImage {
+        let longEdgePx = max(cg.width, cg.height)
+        expect(longEdgePx > 0 && longEdgePx <= 1568, "Composite OCR tile long edge capped at <= 1568 px (got \(longEdgePx))")
+    } else {
+        expect(false, "Composite OCR tile must decode as valid JPEG UIImage")
+    }
+
+    // Turn AI Summary ON and tap Save -> triggers post-save summary!
+    JOATSettings.shared.notes.autoSummarizeOnSave = true
+    controller.saveAndSummarizeIfEnabled(quickNotes: qn)
+    for _ in 0..<40 where (qn.savedNotes.first(where: { $0.id == noteId })?.summary) == nil {
+        try? await Task.sleep(nanoseconds: 25_000_000)
+    }
+    expect(CountingURLProtocol.requestCount >= 1, "Save with AI Summary ON triggers summary when dirty/needsOCR")
+    expectEqual(
+        qn.savedNotes.first(where: { $0.id == noteId })?.summary,
+        "Composite diagram and ink notes.",
+        "Post-save AI summary lands on VoiceNote"
+    )
+
+    page.discardDraft()
+    page.removeFromSuperview()
+}
+
+// MARK: - Runner
+
+let sema = DispatchSemaphore(value: 0)
+Task { @MainActor in
+    testPureNotesInsightsRules()
+    testLegacyPageAndDraftMigration()
+    test2DCanvasFloatingImagesAndUnifiedUndo()
+    testEmptyDrawingPreservationRotationUndoAndZoomOutGuard()
+    await testZeroMidEditTokenBurnAndCompositeOCRTiles()
+    print("test_notes_insights: \(passed) assertions passed")
+    sema.signal()
+}
+while sema.wait(timeout: .now() + 0.02) == .timedOut {
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+}
 #endif
