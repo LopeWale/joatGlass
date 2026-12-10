@@ -203,6 +203,16 @@ final class Transcriber: ObservableObject {
     /// Maximum drain wait when fencing and finalizing a closing `.conversationalNote` session.
     static let finalizeDrainTimeoutSeconds: TimeInterval = 0.80
 
+    /// Inclusive timestamp of the final audio sample fed into a closing `SpeechAnalyzer` session.
+    /// Passing `sessionFramesFed` (one frame past the last yielded sample) or calling
+    /// `builder.finish()` before `SpeechAnalyzer.finalize(through:)` causes `SpeechAnalyzer`
+    /// to wait indefinitely for an out-of-range sample.
+    static func finalSampleFenceTime(sessionFramesFed: Int64, targetRate: Double) -> CMTime? {
+        guard sessionFramesFed > 0, targetRate.isFinite, targetRate > 0 else { return nil }
+        let scale = Int32(max(1, Int(targetRate.rounded())))
+        return CMTime(value: sessionFramesFed - 1, timescale: scale)
+    }
+
     static func restartDelaySeconds(isNormalRollover: Bool, retries: Int) -> Double {
         if isNormalRollover { return 0.05 }
         return min(5.0, max(1.0, pow(2.0, Double(min(max(0, retries), 3)))))
@@ -616,17 +626,20 @@ final class Transcriber: ObservableObject {
 
                 var fence: CMTime?
                 if let closing {
-                    if closing.sessionFramesFed > 0 {
-                        let scale = Int32(max(1, Int(closing.targetRate.rounded())))
-                        fence = CMTime(value: closing.sessionFramesFed, timescale: scale)
+                    fence = Self.finalSampleFenceTime(
+                        sessionFramesFed: closing.sessionFramesFed,
+                        targetRate: closing.targetRate
+                    )
+                    if !finalize || discard || fence == nil {
+                        closing.builder.finish()
                     }
-                    closing.builder.finish()
                 }
                 cont.resume(returning: (closing, fence))
             }
         }
 
         if let simStop = simulatedSessionStop {
+            detached.session?.builder.finish()
             simulatedSessionStop = nil
             await simStop()
             recordAnalyzerDeactivated()
@@ -638,21 +651,31 @@ final class Transcriber: ObservableObject {
         analyzer = nil
         resultsTask = nil
 
-        guard closingAnalyzer != nil || closingResultsTask != nil else { return }
+        guard closingAnalyzer != nil || closingResultsTask != nil else {
+            detached.session?.builder.finish()
+            return
+        }
 
         if finalize, !discard, let closingAnalyzer, let fence = detached.fenceTime {
+            let closingSession = detached.session
             let completedInTime = await Self.awaitWithTimeout(seconds: drainTimeout) {
                 try? await closingAnalyzer.finalize(through: fence)
+                closingSession?.builder.finish()
                 try? await closingAnalyzer.finalizeAndFinishThroughEndOfInput()
                 await closingResultsTask?.value
             }
             if !completedInTime {
+                closingSession?.builder.finish()
                 closingResultsTask?.cancel()
+                if let closingSession {
+                    self.flushRemainingVolatileOnClose(session: closingSession)
+                }
                 Task.detached { await closingAnalyzer.cancelAndFinishNow() }
-            } else if let session = detached.session {
-                self.flushRemainingVolatileOnClose(session: session)
+            } else if let closingSession {
+                self.flushRemainingVolatileOnClose(session: closingSession)
             }
         } else {
+            detached.session?.builder.finish()
             closingResultsTask?.cancel()
             if let closingAnalyzer {
                 let cancelledInTime = await Self.awaitWithTimeout(seconds: 0.50) {

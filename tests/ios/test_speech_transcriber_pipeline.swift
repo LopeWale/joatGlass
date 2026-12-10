@@ -288,6 +288,20 @@ private func testSpeechSegmentAssembler() {
 private func testPrerollSlicingAndArrivalsClock() {
     expectEqual(Transcriber.holdPrerollMaxSamples, 19_200, "Hold preroll ring buffer caps at 19,200 samples (1.20 s @ 16 kHz)")
     expectEqual(Transcriber.finalizeDrainTimeoutSeconds, 0.80, "Finalize drain timeout is 0.80 s")
+    expect(
+        Transcriber.finalSampleFenceTime(sessionFramesFed: 0, targetRate: 16_000) == nil,
+        "Zero-frame session returns nil finalize fence time"
+    )
+    expectEqual(
+        Transcriber.finalSampleFenceTime(sessionFramesFed: 1, targetRate: 16_000),
+        CMTime(value: 0, timescale: 16_000),
+        "1-sample session fences at inclusive last sample index 0"
+    )
+    expectEqual(
+        Transcriber.finalSampleFenceTime(sessionFramesFed: 720_000, targetRate: 16_000),
+        CMTime(value: 719_999, timescale: 16_000),
+        "45.0s session fences at inclusive last sample (719,999 / 16,000) so SpeechAnalyzer.finalize(through:) never waits past end-of-audio"
+    )
     expectEqual(
         Transcriber.analyzerOptions,
         SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .processLifetime),

@@ -1191,8 +1191,19 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
     let mockSession = URLSession(configuration: config)
 
     let prevEngineChoice = OnPhoneAI.shared.engineChoice
+    let prevCuesSetting = JOATSettings.shared.notes.aiCuesEnabled
+    let prevAutoSumSetting = JOATSettings.shared.notes.autoSummarizeOnSave
+    let prevMicSetting = JOATSettings.shared.mic.mode
     OnPhoneAI.shared.engineChoice = .mac
-    defer { OnPhoneAI.shared.engineChoice = prevEngineChoice }
+    JOATSettings.shared.notes.aiCuesEnabled = false
+    JOATSettings.shared.notes.autoSummarizeOnSave = true
+    JOATSettings.shared.mic.mode = .glasses
+    defer {
+        OnPhoneAI.shared.engineChoice = prevEngineChoice
+        JOATSettings.shared.notes.aiCuesEnabled = prevCuesSetting
+        JOATSettings.shared.notes.autoSummarizeOnSave = prevAutoSumSetting
+        JOATSettings.shared.mic.mode = prevMicSetting
+    }
 
     var summaryCallCount = 0
     var reminderExtractCallCount = 0
@@ -1324,14 +1335,6 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
 
     // 5c. Conversate Live `Cues` contract (Spec §5.1.4), Dynamic `QUICKNOTES · FINISH` menu (Spec §5.1.3),
     // 0.40s `paintLive` BLE throttle, and opt-in `autoSummarizeOnSave` / zero automatic `offerReminders`:
-    let prevCuesSetting = JOATSettings.shared.notes.aiCuesEnabled
-    let prevAutoSumSetting = JOATSettings.shared.notes.autoSummarizeOnSave
-    let prevMicSetting = JOATSettings.shared.mic.mode
-    defer {
-        JOATSettings.shared.notes.aiCuesEnabled = prevCuesSetting
-        JOATSettings.shared.notes.autoSummarizeOnSave = prevAutoSumSetting
-        JOATSettings.shared.mic.mode = prevMicSetting
-    }
     JOATSettings.shared.notes.aiCuesEnabled = false
     JOATSettings.shared.notes.autoSummarizeOnSave = true
     JOATSettings.shared.mic.mode = .glasses
