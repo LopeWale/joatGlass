@@ -57,6 +57,7 @@ func runEntry() {
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let sourcesDir = repoRoot.appendingPathComponent("apps/ios-companion/Sources")
+    let shareExtDir = repoRoot.appendingPathComponent("apps/ios-companion/ShareExtension")
 
     let tempDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("joat_test_nav_share_\(ProcessInfo.processInfo.processIdentifier)")
@@ -98,6 +99,58 @@ func runEntry() {
             swiftInputs.append(url.path)
         }
     }
+
+    // Verify ShareExtension/*.swift exists and compiles standalone under -application-extension
+    // with ONLY Sources/NavigationShared.swift (zero Brain/UIApplication.shared dependencies).
+    let expectedShareFiles = [
+        "ShareLocationResolver.swift",
+        "ShareNavigationView.swift",
+        "ShareViewController.swift",
+    ]
+    var shareSwiftFiles: [String] = []
+    if let shareEntries = try? FileManager.default.contentsOfDirectory(
+        at: shareExtDir,
+        includingPropertiesForKeys: nil
+    ) {
+        shareSwiftFiles = shareEntries
+            .filter { $0.pathExtension == "swift" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .map(\.path)
+    }
+    for requiredName in expectedShareFiles {
+        let candidatePath = shareExtDir.appendingPathComponent(requiredName).path
+        if !FileManager.default.fileExists(atPath: candidatePath) {
+            fputs("FAIL: missing required ShareExtension file: \(candidatePath)\n", stderr)
+            exit(1)
+        }
+    }
+
+    let navSharedPath = sourcesDir.appendingPathComponent("NavigationShared.swift").path
+    let extCheck = Process()
+    extCheck.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    extCheck.arguments = [
+        "--sdk", "iphonesimulator",
+        "swiftc",
+        "-application-extension",
+        "-target", "arm64-apple-ios26.0-simulator",
+        "-swift-version", "5",
+        "-typecheck",
+        navSharedPath,
+    ] + shareSwiftFiles
+    extCheck.environment = env
+    do {
+        try extCheck.run()
+        extCheck.waitUntilExit()
+    } catch {
+        fputs("Failed to launch swiftc -application-extension check: \(error)\n", stderr)
+        exit(1)
+    }
+    if extCheck.terminationStatus != 0 {
+        fputs("FAIL: JOATShareExtension failed standalone -application-extension typecheck\n", stderr)
+        exit(extCheck.terminationStatus)
+    }
+
+    swiftInputs.append(contentsOf: shareSwiftFiles)
 
     let mainSwift = tempDir.appendingPathComponent("main.swift")
     let outBinary = tempDir.appendingPathComponent("nav_share_runner")
@@ -153,6 +206,7 @@ func runEntry() {
 import UIKit
 import AppIntents
 import MapKit
+import UniformTypeIdentifiers
 
 private var passedAssertions = 0
 
@@ -476,6 +530,215 @@ private func testIncomingURLRoutingAndShortcuts() async throws {
     nav.stopFromPhone()
 }
 
+@MainActor
+private func testShareExtensionTargetIsolationAndResolver() async throws {
+    guard let repoRootPath = ProcessInfo.processInfo.environment["JOAT_REPO_ROOT"],
+          !repoRootPath.isEmpty else {
+        expect(false, "JOAT_REPO_ROOT passed into simulator test process")
+        return
+    }
+    let repoRoot = URL(fileURLWithPath: repoRootPath)
+    let iosDir = repoRoot.appendingPathComponent("apps/ios-companion")
+    let sourcesDir = iosDir.appendingPathComponent("Sources")
+    let shareDir = iosDir.appendingPathComponent("ShareExtension")
+
+    // 1. Sources/ MUST contain zero ShareExtension files (only NavigationShared.swift may contain "Share").
+    let sourceEntries = try FileManager.default.contentsOfDirectory(atPath: sourcesDir.path)
+    let leakedShareFiles = sourceEntries.filter {
+        $0 != "NavigationShared.swift" && $0.localizedCaseInsensitiveContains("share")
+    }
+    expectEqual(leakedShareFiles, [], "apps/ios-companion/Sources/ must contain zero ShareExtension files")
+
+    // 2. Parse apps/ios-companion/project.yml + entitlements + ShareExtension/Info.plist
+    let projectYml = try String(contentsOf: iosDir.appendingPathComponent("project.yml"), encoding: .utf8)
+    expect(projectYml.contains("com.apple.security.application-groups: [group.com.joat.brain]")
+           || projectYml.contains("group.com.joat.brain"),
+           "project.yml declares group.com.joat.brain App Group")
+    expect(projectYml.contains("com.apple.developer.navigation-app: true"),
+           "project.yml declares com.apple.developer.navigation-app: true for EU/Japan default navigation")
+    expect(projectYml.contains("[joatbrain]"), "project.yml registers joatbrain URL scheme")
+    expect(projectYml.contains("[geo]"), "project.yml registers geo URL scheme")
+    expect(projectYml.contains("[geo-navigation]"), "project.yml registers geo-navigation URL scheme")
+    expect(projectYml.contains("public.vcard"), "project.yml registers public.vcard document viewer")
+    expect(projectYml.contains("target: JOATShareExtension") && projectYml.contains("embed: true"),
+           "JOATBrain embeds JOATShareExtension target")
+
+    expect(projectYml.contains("PRODUCT_BUNDLE_IDENTIFIER: com.joat.brain.share"),
+           "JOATShareExtension uses com.joat.brain.share bundle ID")
+    expect(projectYml.contains("APPLICATION_EXTENSION_API_ONLY: YES")
+           || projectYml.contains("APPLICATION_EXTENSION_API_ONLY: true"),
+           "JOATShareExtension enforces APPLICATION_EXTENSION_API_ONLY: YES")
+    expect(projectYml.contains("NSExtensionPointIdentifier: com.apple.share-services"),
+           "JOATShareExtension uses com.apple.share-services extension point")
+    expect(projectYml.contains("SUBQUERY("), "JOATShareExtension uses strict SUBQUERY activation rule")
+    expect(!projectYml.contains("TRUEPREDICATE"), "JOATShareExtension NEVER uses App-Store-rejected TRUEPREDICATE")
+    expect(projectYml.contains("path: ShareExtension") && projectYml.contains("path: Sources/NavigationShared.swift"),
+           "JOATShareExtension compiles only ShareExtension and Sources/NavigationShared.swift")
+    expect(!projectYml.contains("Sources/Brain.swift") && !projectYml.contains("Sources/Navigation.swift"),
+           "JOATShareExtension does not pull main-app Brain/Navigation targets into <25MB extension")
+
+    // Ensure DEVELOPMENT_TEAM is never hardcoded (only ${JOAT_TEAM_ID}).
+    for rawLine in projectYml.components(separatedBy: .newlines) {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("DEVELOPMENT_TEAM:") {
+            expectEqual(trimmed, "DEVELOPMENT_TEAM: ${JOAT_TEAM_ID}", "DEVELOPMENT_TEAM must use ${JOAT_TEAM_ID} only")
+        }
+    }
+
+    let mainEntPlist = try PropertyListSerialization.propertyList(
+        from: Data(contentsOf: iosDir.appendingPathComponent("JOATBrain.entitlements")),
+        format: nil
+    ) as? [String: Any]
+    expectEqual(
+        mainEntPlist?["com.apple.security.application-groups"] as? [String],
+        ["group.com.joat.brain"],
+        "JOATBrain.entitlements declares group.com.joat.brain"
+    )
+    expectEqual(
+        mainEntPlist?["com.apple.developer.navigation-app"] as? Bool,
+        true,
+        "JOATBrain.entitlements declares com.apple.developer.navigation-app == true"
+    )
+
+    let shareEntPlist = try PropertyListSerialization.propertyList(
+        from: Data(contentsOf: shareDir.appendingPathComponent("JOATShareExtension.entitlements")),
+        format: nil
+    ) as? [String: Any]
+    expectEqual(
+        shareEntPlist?["com.apple.security.application-groups"] as? [String],
+        ["group.com.joat.brain"],
+        "JOATShareExtension.entitlements declares group.com.joat.brain"
+    )
+
+    let shareInfoPlist = try PropertyListSerialization.propertyList(
+        from: Data(contentsOf: shareDir.appendingPathComponent("Info.plist")),
+        format: nil
+    ) as? [String: Any]
+    expectEqual(shareInfoPlist?["CFBundleShortVersionString"] as? String, "$(MARKETING_VERSION)",
+                "ShareExtension Info.plist inherits $(MARKETING_VERSION)")
+    expectEqual(shareInfoPlist?["CFBundleVersion"] as? String, "$(CURRENT_PROJECT_VERSION)",
+                "ShareExtension Info.plist inherits $(CURRENT_PROJECT_VERSION)")
+    let nsExt = shareInfoPlist?["NSExtension"] as? [String: Any]
+    expectEqual(nsExt?["NSExtensionPointIdentifier"] as? String, "com.apple.share-services",
+                "ShareExtension Info.plist NSExtensionPointIdentifier")
+    let extRule = (nsExt?["NSExtensionAttributes"] as? [String: Any])?["NSExtensionActivationRule"] as? String ?? ""
+    expect(extRule.contains("SUBQUERY(") && !extRule.contains("TRUEPREDICATE"),
+           "ShareExtension Info.plist carries strict SUBQUERY activation rule")
+
+    // 3. Archive a real MKMapItem and verify ShareLocationResolver.extractFromMapItemData extracts
+    //    exact coordinates and name with 0 network geocoding!
+    let mapItem = MKMapItem(
+        location: CLLocation(latitude: 37.7955, longitude: -122.3937),
+        address: nil
+    )
+    mapItem.name = "Ferry Building"
+    let archived = try NSKeyedArchiver.archivedData(withRootObject: mapItem, requiringSecureCoding: true)
+    let extracted = ShareLocationResolver.extractFromMapItemData(archived)
+    expectEqual(extracted?.label, "Ferry Building", "extractFromMapItemData preserves MKMapItem.name")
+    expectEqual(extracted?.point, NavPoint(37.7955, -122.3937), "extractFromMapItemData extracts exact coordinates")
+
+    // 4. Priority resolution from NSExtensionItem attachments: map-item > url > vcard > plain-text
+    let mapProvider = NSItemProvider()
+    mapProvider.registerDataRepresentation(
+        forTypeIdentifier: "com.apple.mapkit.map-item",
+        visibility: .all
+    ) { completion in
+        completion(archived, nil)
+        return nil
+    }
+    let textProvider = NSItemProvider(object: "Some unrelated note text" as NSString)
+    let item1 = NSExtensionItem()
+    item1.attachments = [textProvider, mapProvider]
+    let resolvedFromMapItem = await ShareLocationResolver.resolve(from: [item1])
+    expectEqual(resolvedFromMapItem?.label, "Ferry Building", "resolve(from:) prioritizes com.apple.mapkit.map-item over plain text")
+    expectEqual(resolvedFromMapItem?.point, NavPoint(37.7955, -122.3937), "resolve(from:) returns exact MKMapItem coordinates")
+
+    let urlItem = NSExtensionItem()
+    urlItem.attachments = [
+        NSItemProvider(object: NSURL(string: "https://maps.apple.com/?ll=41.8789,-87.6359&q=Willis+Tower&address=233+S+Wacker+Dr")!)
+    ]
+    let resolvedFromURL = await ShareLocationResolver.resolve(from: [urlItem])
+    expectEqual(resolvedFromURL?.label, "Willis Tower", "resolve(from:) parses Apple Maps URL label")
+    expectEqual(resolvedFromURL?.address, "233 S Wacker Dr", "resolve(from:) parses Apple Maps URL address")
+    expectEqual(resolvedFromURL?.point, NavPoint(41.8789, -87.6359), "resolve(from:) parses Apple Maps URL coordinates")
+
+    // 5. ShareNavigationCoordinator offline Save Place + ~300ms Darwin ack vs disconnected fallback
+    let suiteName = "com.joat.test.share.coord.\(UUID().uuidString)"
+    guard let shareDefaults = UserDefaults(suiteName: suiteName) else {
+        expect(false, "Created isolated UserDefaults suite for ShareNavigationCoordinator")
+        return
+    }
+    defer { shareDefaults.removePersistentDomain(forName: suiteName) }
+
+    let dest = ResolvedShareDestination(
+        label: "Ferry Building",
+        address: "1 Ferry Building, San Francisco, CA",
+        point: NavPoint(37.7955, -122.3937),
+        rawQuery: "1 Ferry Building, San Francisco, CA"
+    )
+    let savedHome = ShareNavigationCoordinator.savePlace(
+        destination: dest,
+        name: "Home",
+        defaults: shareDefaults
+    )
+    expectEqual(savedHome?.name, "Home", "ShareNavigationCoordinator.savePlace writes Home directly to App Group defaults")
+    let decodedPlaces = try JSONDecoder().decode(
+        [SavedPlace].self,
+        from: shareDefaults.data(forKey: SharedNavConfig.placesKey) ?? Data()
+    )
+    expectEqual(decodedPlaces.count, 1, "SavedPlace persisted in SharedNavConfig.placesKey")
+    expectEqual(decodedPlaces.first?.point, NavPoint(37.7955, -122.3937), "SavedPlace persisted exact coordinates")
+
+    // Simulate background main app acknowledging PendingNavCommand within ~80ms
+    Task { @MainActor in
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        if let rawCmd = shareDefaults.data(forKey: SharedNavConfig.pendingCommandKey),
+           let cmd = try? JSONDecoder().decode(PendingNavCommand.self, from: rawCmd) {
+            let ack = NavCommandAck(
+                commandId: cmd.id,
+                startedOnGlasses: true,
+                message: "Routing on Even G2",
+                acknowledgedAt: Date()
+            )
+            shareDefaults.set(try! JSONEncoder().encode(ack), forKey: SharedNavConfig.commandAckKey)
+        }
+    }
+    let outcomeConnected = await ShareNavigationCoordinator.dispatchStartOnGlasses(
+        destination: dest,
+        mode: "walking",
+        alsoSavePlaceName: nil,
+        defaults: shareDefaults,
+        timeoutSeconds: 0.45
+    )
+    expectEqual(outcomeConnected, .startedInBackground("Routing on Even G2"),
+                "dispatchStartOnGlasses completes in-place when startedOnGlasses == true arrives within 450ms")
+
+    // Simulate disconnected ack (startedOnGlasses == false) -> immediately falls back to opening inbox
+    shareDefaults.removeObject(forKey: SharedNavConfig.commandAckKey)
+    Task { @MainActor in
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        if let rawCmd = shareDefaults.data(forKey: SharedNavConfig.pendingCommandKey),
+           let cmd = try? JSONDecoder().decode(PendingNavCommand.self, from: rawCmd) {
+            let ack = NavCommandAck(
+                commandId: cmd.id,
+                startedOnGlasses: false,
+                message: "Glasses disconnected — opening JOAT Brain",
+                acknowledgedAt: Date()
+            )
+            shareDefaults.set(try! JSONEncoder().encode(ack), forKey: SharedNavConfig.commandAckKey)
+        }
+    }
+    let outcomeDisconnected = await ShareNavigationCoordinator.dispatchStartOnGlasses(
+        destination: dest,
+        mode: "driving",
+        alsoSavePlaceName: nil,
+        defaults: shareDefaults,
+        timeoutSeconds: 0.45
+    )
+    expectEqual(outcomeDisconnected, .openHostAppInbox,
+                "dispatchStartOnGlasses triggers joatbrain://navigation/inbox fallback when glasses disconnected")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -483,6 +746,7 @@ func runEntry() {
             testPreferredModeFallbackWithoutBreakingGrammar()
             await testPendingNavCommandProcessingAndPlacesReload()
             try await testIncomingURLRoutingAndShortcuts()
+            try await testShareExtensionTargetIsolationAndResolver()
             JOATRuntime.shared.brain?.pomodoro.reset()
             JOATRuntime.shared.keepAlive.stop()
             print("PASS: all \(passedAssertions) Wave 2C navigation share, Darwin handoff, URL routing, and Shortcuts assertions succeeded.")
