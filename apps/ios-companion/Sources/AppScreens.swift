@@ -2015,9 +2015,20 @@ struct NotesView: View {
         }
     }
 
+    static func createBlankPageUsingDefaultTemplate(
+        quickNotes: QuickNotes,
+        notesSettings: JOATSettings.NotesSettings
+    ) -> String {
+        let resolvedTemplate = PaperTemplate.resolve(notesSettings.defaultPaperTemplate).rawValue
+        return quickNotes.createBlankPage(paperTemplate: resolvedTemplate)
+    }
+
     private func createAndSelectNewPageInSplit() {
         guard let quickNotes = JOATRuntime.shared.brain?.quickNotes else { return }
-        let newId = quickNotes.createBlankPage()
+        let newId = Self.createBlankPageUsingDefaultTemplate(
+            quickNotes: quickNotes,
+            notesSettings: notesSettings
+        )
         model.reload()
         selection = .page(newId)
     }

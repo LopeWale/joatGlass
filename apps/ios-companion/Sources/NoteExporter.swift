@@ -494,8 +494,9 @@ enum NoteExporter {
                 continue
             }
             validSegments += 1
-            if raw.count > 44 {
-                combinedPCM.append(raw.subdata(in: 44..<raw.count))
+            let alignedEnd = 44 + ((raw.count - 44) & ~1)
+            if alignedEnd > 44 {
+                combinedPCM.append(raw.subdata(in: 44..<alignedEnd))
             }
         }
 

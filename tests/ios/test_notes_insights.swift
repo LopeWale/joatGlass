@@ -995,6 +995,178 @@ private func testResponsiveSplitLayoutAndPendingNavConsumption() async throws {
     nav.stopFromPhone()
 }
 
+// MARK: - 8. Wave 2B Reviewer Regressions (#165): Responder Undo Forwarding, Split Template, Dismantled Settle, & Odd-Byte WAV Alignment
+
+@MainActor
+private func testReviewerRegressions165() async throws {
+    let fm = FileManager.default
+    let rootDir = fm.temporaryDirectory.appendingPathComponent("joat_rev165_\(UUID().uuidString)", isDirectory: true)
+    let pagesDir = rootDir.appendingPathComponent("pages", isDirectory: true)
+    let audioDir = rootDir.appendingPathComponent("audio", isDirectory: true)
+    try fm.createDirectory(at: pagesDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: audioDir, withIntermediateDirectories: true)
+    let prevOverride = PageStore.directoryOverride
+    let prevTemplate = JOATSettings.shared.notes.defaultPaperTemplate
+    let prevAutoSum = JOATSettings.shared.notes.autoSummarizeOnSave
+    let prevEngine = JOATSettings.shared.ai.engineChoice
+    PageStore.directoryOverride = pagesDir
+    defer {
+        JOATSettings.shared.ai.engineChoice = prevEngine
+        JOATSettings.shared.notes.autoSummarizeOnSave = prevAutoSum
+        JOATSettings.shared.notes.defaultPaperTemplate = prevTemplate
+        PageStore.directoryOverride = prevOverride
+        try? fm.removeItem(at: rootDir)
+    }
+
+    // 8a. Responder-chain & PKToolPicker Undo/Redo via page.canvas.undoManager and page.textView.undoManager
+    let controller = PageEditorController(noteId: "rev165-undo", typedText: "", drawing: PKDrawing(), template: .ruled)
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    let page = PageView(controller: controller)
+    page.frame = window.bounds
+    window.addSubview(page)
+    page.layoutIfNeeded()
+
+    // Chronological edits: 1. Type text -> 2. Draw PKStroke -> 3. Insert floating image
+    page.textView.text = "First typed line"
+    page.textViewDidChange(page.textView)
+    let stroke = makeSampleStroke(from: CGPoint(x: 50, y: 90), to: CGPoint(x: 200, y: 120))
+    page.canvas.drawing = PKDrawing(strokes: [stroke])
+    page.canvasViewDrawingDidChange(page.canvas)
+    controller.insertImages(
+        [makeSolidImage(size: CGSize(width: 240, height: 140), color: .systemPurple)],
+        visibleCanvasRect: CGRect(x: 0, y: 0, width: 390, height: 600)
+    )
+    expectEqual(controller.images.count, 1, "Image present before responder undo")
+    expectEqual(controller.drawing.strokes.count, 1, "Stroke present before responder undo")
+    expectEqual(controller.typedText, "First typed line", "Typed text present before responder undo")
+
+    // Undo via canvas.undoManager (as PKToolPicker / 3-finger swipe invokes while canvas is firstResponder)
+    expectEqual(page.canvas.undoManager?.canUndo, true, "canvas.undoManager exposes controller.canUndo")
+    page.canvas.undoManager?.undo()
+    expectEqual(controller.images.count, 0, "canvas.undoManager.undo() undoes newer floating image first in chronological order")
+    expectEqual(controller.drawing.strokes.count, 1, "Stroke untouched when newer image is undone")
+    expectEqual(controller.canRedo, true, "controller.canRedo preserved after canvas.undoManager.undo()")
+    expectEqual(page.canvas.undoManager?.canRedo, true, "canvas.undoManager.canRedo preserved")
+
+    // Undo #2 via textView.undoManager (as Cmd+Z / 3-finger swipe invokes while textView is firstResponder)
+    page.textView.undoManager?.undo()
+    expectEqual(controller.drawing.strokes.count, 0, "textView.undoManager.undo() undoes PKStroke second in chronological order")
+    expectEqual(page.canvas.drawing.strokes.count, 0, "PKCanvasView updated without re-registering forward edit")
+    expectEqual(controller.canRedo, true, "controller.canRedo still true after undoing stroke")
+
+    // Undo #3 via textView.undoManager -> reverts typed text
+    page.textView.undoManager?.undo()
+    expectEqual(controller.typedText, "", "Third responder undo reverts typed text")
+    expectEqual(page.textView.text, "", "UITextView reflects undone text")
+    expectEqual(controller.canRedo, true, "controller.canRedo still true after undoing text")
+
+    // Redo via canvas.undoManager -> restores typed text in forward chronological order
+    page.canvas.undoManager?.redo()
+    expectEqual(controller.typedText, "First typed line", "canvas.undoManager.redo() restores typed text")
+    expectEqual(page.textView.text, "First typed line", "UITextView reflects redone text")
+
+    page.discardDraft()
+    page.removeFromSuperview()
+
+    // 8b. Split-View "New Page" honors JOATSettings.shared.notes.defaultPaperTemplate
+    let link = DummyPluginLink()
+    let hud = Hud(link: link)
+    let qn = QuickNotes(link: link, hud: hud, directory: rootDir)
+    JOATSettings.shared.notes.defaultPaperTemplate = PaperTemplate.squareGrid.rawValue
+    let createdSplitPageId = NotesView.createBlankPageUsingDefaultTemplate(
+        quickNotes: qn,
+        notesSettings: JOATSettings.shared.notes
+    )
+    expectEqual(
+        qn.savedNotes.first(where: { $0.id == createdSplitPageId })?.paperTemplate,
+        PaperTemplate.squareGrid.rawValue,
+        "Split-View New Page honors JOATSettings.shared.notes.defaultPaperTemplate"
+    )
+
+    // 8c. Split-View page switch settle fallback when PageCanvas.dismantleUIView nil-outs weak handle.view
+    let emptyId = qn.createBlankPage(paperTemplate: PaperTemplate.dotGrid.rawValue)
+    let emptyController = PageEditorController(noteId: emptyId, typedText: "", drawing: PKDrawing(), template: .dotGrid, quickNotes: qn)
+    let weakHandle = PageHandle()
+    autoreleasepool {
+        let ephemeralView = PageView(controller: emptyController, quickNotes: qn)
+        ephemeralView.shouldCleanupEmptyOnClose = true
+        weakHandle.view = ephemeralView
+        PageCanvas.dismantleUIView(ephemeralView, coordinator: ())
+    }
+    expect(weakHandle.view == nil, "PageHandle.view is nil after PageView is dismantled and deallocated")
+    let emptySettleResult = emptyController.settleClose(
+        shouldCleanupEmpty: true,
+        userRenamedTitle: false,
+        quickNotes: qn
+    )
+    expect(emptySettleResult == nil, "Controller settleClose returns nil for untouched blank page")
+    expect(
+        !qn.savedNotes.contains(where: { $0.id == emptyId }),
+        "Controller settleClose deletes untouched blank page even after handle.view becomes nil"
+    )
+
+    let urlConfig = URLSessionConfiguration.ephemeral
+    urlConfig.protocolClasses = [CountingURLProtocol.self]
+    qn.macLink = MacLink(
+        config: MacLink.Config(url: "https://mac-mini.example.ts.net/agent", token: "tok"),
+        session: URLSession(configuration: urlConfig)
+    )
+    JOATSettings.shared.ai.engineChoice = .mac
+    JOATSettings.shared.notes.autoSummarizeOnSave = true
+    CountingURLProtocol.requestCount = 0
+
+    let dirtyId = qn.createBlankPage(paperTemplate: PaperTemplate.ruled.rawValue)
+    let dirtyController = PageEditorController(noteId: dirtyId, typedText: "", drawing: PKDrawing(), template: .ruled, quickNotes: qn)
+    let dirtyHandle = PageHandle()
+    autoreleasepool {
+        let ephemeralView = PageView(controller: dirtyController, quickNotes: qn)
+        dirtyHandle.view = ephemeralView
+        dirtyController.updateTypedText("Split-view notes typed before switching sidebar selection")
+        PageCanvas.dismantleUIView(ephemeralView, coordinator: ())
+    }
+    expect(dirtyHandle.view == nil, "Dirty PageView deallocated after dismantleUIView")
+    _ = dirtyController.settleClose(
+        shouldCleanupEmpty: true,
+        userRenamedTitle: false,
+        quickNotes: qn
+    )
+    for _ in 0..<40 where (qn.savedNotes.first(where: { $0.id == dirtyId })?.summary) == nil {
+        try? await Task.sleep(nanoseconds: 25_000_000)
+    }
+    expect(CountingURLProtocol.requestCount >= 1, "Controller settleClose triggers post-close AI summary when handle.view is nil")
+
+    // 8d. Odd-byte mid-sample truncated WAV segment preserves 2-byte Int16 alignment for subsequent segments
+    let oddSeg = audioDir.appendingPathComponent("odd.wav")
+    let alignedSeg = audioDir.appendingPathComponent("aligned.wav")
+
+    var oddBytes = AudioCheck.header(dataBytes: 17)
+    var sA = UInt16(0x1234).littleEndian
+    for _ in 0..<8 {
+        withUnsafeBytes(of: &sA) { oddBytes.append(contentsOf: $0) }
+    }
+    oddBytes.append(0xFF) // 17th dangling half-sample byte!
+    try oddBytes.write(to: oddSeg)
+
+    var alignedBytes = AudioCheck.header(dataBytes: 4)
+    var sB = UInt16(0x5678).littleEndian
+    for _ in 0..<2 {
+        withUnsafeBytes(of: &sB) { alignedBytes.append(contentsOf: $0) }
+    }
+    try alignedBytes.write(to: alignedSeg)
+
+    let alignedOutURL = try NoteExporter.exportConcatenatedWAV(
+        from: [oddSeg, alignedSeg],
+        title: "Odd Segment Alignment",
+        date: Date(timeIntervalSince1970: 1_765_300_000)
+    )
+    let outData = try Data(contentsOf: alignedOutURL)
+    expectEqual(outData.count, 44 + 16 + 4, "Odd trailing byte stripped so total WAV size is 44 + 16 + 4 == 64")
+    let secondSegSample0 = outData.subdata(in: 60..<62).withUnsafeBytes { $0.load(as: UInt16.self).littleEndian }
+    let secondSegSample1 = outData.subdata(in: 62..<64).withUnsafeBytes { $0.load(as: UInt16.self).littleEndian }
+    expectEqual(secondSegSample0, 0x5678, "First Int16 sample of segment 2 remains 2-byte aligned (0x5678)")
+    expectEqual(secondSegSample1, 0x5678, "Second Int16 sample of segment 2 remains 2-byte aligned (0x5678)")
+}
+
 // MARK: - Runner
 
 let sema = DispatchSemaphore(value: 0)
@@ -1007,8 +1179,9 @@ Task { @MainActor in
     do {
         try testNoteClipboardAndMultiFormatExporter()
         try await testResponsiveSplitLayoutAndPendingNavConsumption()
+        try await testReviewerRegressions165()
     } catch {
-        fputs("FAIL: unexpected error in Task 8/9 tests: \(error)\n", stderr)
+        fputs("FAIL: unexpected error in Task 8/9/165 tests: \(error)\n", stderr)
         exit(1)
     }
     print("test_notes_insights: \(passed) assertions passed")

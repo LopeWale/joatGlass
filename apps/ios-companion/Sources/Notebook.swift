@@ -692,17 +692,82 @@ enum PageStore {
 
 // MARK: - Plain-Text `PastingTextView` & Isolated `PKCanvasView`
 
-/// Isolates `PKCanvasView`'s internal `registerUndo` calls from `PageView.undoManager`
-/// (`controller.undoManager`, which uses explicit `groupsByEvent = false` grouping so
-/// ink, typed text, and floating images share one deterministic chronological stack).
+/// Forwards UIKit responder-chain & `PKToolPicker` undo/redo actions (`canUndo`, `canRedo`,
+/// `undo()`, `redo()`, `undoNestedGroup()`) directly to `PageEditorController`'s unified
+/// chronological stack while keeping `super.groupsByEvent = true` (`super.levelsOfUndo = 1`)
+/// so internal `PKCanvasView` / `NSTextStorage` `registerUndo` calls are harmlessly absorbed
+/// without clobbering `controller.undoManager` or throwing grouping exceptions.
+final class ResponderForwardingUndoManager: UndoManager {
+    fileprivate weak var controller: PageEditorController?
+
+    override init() {
+        super.init()
+        super.levelsOfUndo = 1
+    }
+
+    private func onMain<T>(_ fallback: T, _ body: @MainActor (PageEditorController) -> T) -> T {
+        guard Thread.isMainThread else { return fallback }
+        return MainActor.assumeIsolated {
+            guard let controller else { return fallback }
+            return body(controller)
+        }
+    }
+
+    override var canUndo: Bool {
+        onMain(false) { $0.undoManager.canUndo }
+    }
+
+    override var canRedo: Bool {
+        onMain(false) { $0.undoManager.canRedo }
+    }
+
+    override var isUndoing: Bool {
+        if super.isUndoing { return true }
+        return onMain(false) { $0.undoManager.isUndoing }
+    }
+
+    override var isRedoing: Bool {
+        if super.isRedoing { return true }
+        return onMain(false) { $0.undoManager.isRedoing }
+    }
+
+    override var undoActionName: String {
+        onMain("") { $0.undoManager.undoActionName }
+    }
+
+    override var redoActionName: String {
+        onMain("") { $0.undoManager.redoActionName }
+    }
+
+    override func undo() {
+        onMain(()) { $0.undo() }
+    }
+
+    override func undoNestedGroup() {
+        onMain(()) { $0.undo() }
+    }
+
+    override func redo() {
+        onMain(()) { $0.redo() }
+    }
+
+    override func removeAllActions() {
+        super.removeAllActions()
+    }
+
+    override func removeAllActions(withTarget target: Any) {
+        super.removeAllActions(withTarget: target)
+    }
+}
+
 private final class UnifiedInkCanvasView: PKCanvasView {
-    private let localCanvasUndoManager = UndoManager()
-    override var undoManager: UndoManager? { localCanvasUndoManager }
+    fileprivate var forwardingUndoManager = ResponderForwardingUndoManager()
+    override var undoManager: UndoManager? { forwardingUndoManager }
 }
 
 final class PastingTextView: UITextView, UITextPasteDelegate {
-    private let localTextUndoManager = UndoManager()
-    override var undoManager: UndoManager? { localTextUndoManager }
+    fileprivate var forwardingUndoManager = ResponderForwardingUndoManager()
+    override var undoManager: UndoManager? { forwardingUndoManager }
 
     var onPasteImages: (([UIImage]) -> Void)?
 
@@ -762,6 +827,7 @@ final class PastingTextView: UITextView, UITextPasteDelegate {
 final class PageEditorController: ObservableObject {
     let noteId: String
     let undoManager = UndoManager()
+    let responderUndoManager = ResponderForwardingUndoManager()
 
     @Published var drawing: PKDrawing
     @Published var typedText: String
@@ -787,6 +853,8 @@ final class PageEditorController: ObservableObject {
 
     fileprivate var localSaveDirty: Bool
     fileprivate var visualDirtyForAI: Bool
+    fileprivate var settledClose = false
+    private var lastSettleResult: String?
     fileprivate weak var boundQuickNotes: QuickNotes?
     private var isApplyingUndoRedo = false
 
@@ -852,6 +920,7 @@ final class PageEditorController: ObservableObject {
                 }
             }
         }
+        responderUndoManager.controller = self
     }
 
     var currentLayout: CanvasPageLayout {
@@ -867,7 +936,8 @@ final class PageEditorController: ObservableObject {
     // MARK: Unified Undo / Redo Registration
 
     private func registerDiscreteUndo(_ actionName: String, _ handler: @escaping (PageEditorController) -> Void) {
-        if undoManager.isUndoing || undoManager.isRedoing {
+        let wasUndoingOrRedoing = undoManager.isUndoing || undoManager.isRedoing
+        if wasUndoingOrRedoing {
             undoManager.registerUndo(withTarget: self, handler: handler)
             undoManager.setActionName(actionName)
         } else {
@@ -877,6 +947,10 @@ final class PageEditorController: ObservableObject {
             undoManager.endUndoGrouping()
         }
         refreshUndoFlags()
+        if !wasUndoingOrRedoing {
+            NotificationCenter.default.post(name: .NSUndoManagerCheckpoint, object: responderUndoManager)
+            NotificationCenter.default.post(name: .NSUndoManagerDidCloseUndoGroup, object: responderUndoManager)
+        }
     }
 
     private func notifyDidApply() {
@@ -893,16 +967,20 @@ final class PageEditorController: ObservableObject {
 
     func undo() {
         guard undoManager.canUndo else { return }
+        NotificationCenter.default.post(name: .NSUndoManagerWillUndoChange, object: responderUndoManager)
         undoManager.undo()
         refreshUndoFlags()
         notifyDidApply()
+        NotificationCenter.default.post(name: .NSUndoManagerDidUndoChange, object: responderUndoManager)
     }
 
     func redo() {
         guard undoManager.canRedo else { return }
+        NotificationCenter.default.post(name: .NSUndoManagerWillRedoChange, object: responderUndoManager)
         undoManager.redo()
         refreshUndoFlags()
         notifyDidApply()
+        NotificationCenter.default.post(name: .NSUndoManagerDidRedoChange, object: responderUndoManager)
     }
 
     // MARK: Ink & Text Mutations
@@ -1165,6 +1243,7 @@ final class PageEditorController: ObservableObject {
             margin: PageStore.edgeExpansionThreshold
         )
         if nextSize != canvasSize {
+            settledClose = false
             canvasSize = nextSize
             localSaveDirty = true
             if !suppressDidApply {
@@ -1174,6 +1253,7 @@ final class PageEditorController: ObservableObject {
     }
 
     fileprivate func markModified(visual: Bool) {
+        settledClose = false
         localSaveDirty = true
         isDirtySinceLastSummary = true
         if visual {
@@ -1252,6 +1332,35 @@ final class PageEditorController: ObservableObject {
         }
         qn.onStoreChange?()
         qn.publishPanel?()
+    }
+
+    /// Idempotent post-close settle shared by `PageView.closeAndSettle` and `PageEditorView`
+    /// fallback teardown (e.g. when Split-View `.id(noteId)` switches pages and
+    /// `PageCanvas.dismantleUIView` has already cleared weak `handle.view`).
+    @discardableResult
+    func settleClose(
+        shouldCleanupEmpty: Bool,
+        userRenamedTitle: Bool,
+        quickNotes explicitQuickNotes: QuickNotes? = nil
+    ) -> String? {
+        let qn = explicitQuickNotes ?? boundQuickNotes ?? JOATRuntime.shared.brain?.quickNotes
+        guard !settledClose else { return lastSettleResult }
+        settledClose = true
+
+        if !hasAnyContent && shouldCleanupEmpty && !userRenamedTitle {
+            localSaveDirty = false
+            visualDirtyForAI = false
+            isDirtySinceLastSummary = false
+            PageStore.clearDraft()
+            qn?.deleteEmptyPageIfUntouched(noteId)
+            lastSettleResult = nil
+            return nil
+        }
+
+        PageStore.clearDraft()
+        saveAndSummarizeIfEnabled(quickNotes: qn)
+        lastSettleResult = noteId
+        return noteId
     }
 }
 
@@ -1729,7 +1838,6 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
     private var saveTimer: Timer?
     private weak var quickNotesOverride: QuickNotes?
     private var didAcquireEditingLock = false
-    private var settledClose = false
     private var syncingFromController = false
     private var settingDrawing = false
     private var lastViewportBoundsSize: CGSize = .zero
@@ -1761,7 +1869,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
     var onUndoStateChange: ((_ canUndo: Bool, _ canRedo: Bool) -> Void)?
     var onZoomOutPencilOnlyChange: ((Bool) -> Void)?
 
-    override var undoManager: UndoManager? { controller.undoManager }
+    override var undoManager: UndoManager? { controller.responderUndoManager }
 
     var template: PaperTemplate {
         get { controller.template }
@@ -1824,6 +1932,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         sheetLines.template = controller.template
         contentContainer.addSubview(sheetLines)
 
+        textView.forwardingUndoManager = controller.responderUndoManager
         textView.font = .preferredFont(forTextStyle: .body)
         textView.adjustsFontForContentSizeCategory = true
         textView.text = controller.typedText
@@ -1842,6 +1951,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         imagesContainer.clipsToBounds = false
         contentContainer.addSubview(imagesContainer)
 
+        (canvas as? UnifiedInkCanvasView)?.forwardingUndoManager = controller.responderUndoManager
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
         canvas.isScrollEnabled = false
@@ -2027,7 +2137,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
-            settledClose = false
+            controller.settledClose = false
             acquireEditingLockIfNeeded()
             DispatchQueue.main.async { [weak self] in
                 self?.applyMode()
@@ -2058,7 +2168,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
 
     private func scheduleQuietAutoSave() {
         guard controller.localSaveDirty else { return }
-        settledClose = false
+        controller.settledClose = false
         saveTimer?.invalidate()
         saveTimer = Timer.scheduledTimer(withTimeInterval: Notebook.autoSaveDebounceSeconds, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -2108,23 +2218,13 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
     func closeAndSettle(quickNotes explicitQuickNotes: QuickNotes? = nil) -> String? {
         let qn = explicitQuickNotes ?? quickNotesOverride ?? JOATRuntime.shared.brain?.quickNotes
         releaseEditingLockIfNeeded()
-        guard !settledClose else { return hasAnyContent ? pageId : nil }
-        settledClose = true
         saveTimer?.invalidate()
         saveTimer = nil
-
-        if !hasAnyContent && shouldCleanupEmptyOnClose && !userRenamedTitle {
-            controller.localSaveDirty = false
-            controller.visualDirtyForAI = false
-            controller.isDirtySinceLastSummary = false
-            PageStore.clearDraft()
-            qn?.deleteEmptyPageIfUntouched(pageId)
-            return nil
-        }
-
-        PageStore.clearDraft()
-        controller.saveAndSummarizeIfEnabled(quickNotes: qn)
-        return pageId
+        return controller.settleClose(
+            shouldCleanupEmpty: shouldCleanupEmptyOnClose,
+            userRenamedTitle: userRenamedTitle,
+            quickNotes: qn
+        )
     }
 
     func save(quickNotes: QuickNotes) -> String? {
@@ -3056,7 +3156,19 @@ struct PageEditorView: View {
             refreshTitleFromStore()
         }
         .onDisappear {
-            _ = handle.view?.closeAndSettle()
+            let settledId: String?
+            if let view = handle.view {
+                settledId = view.closeAndSettle()
+            } else {
+                settledId = controller.settleClose(
+                    shouldCleanupEmpty: wasInitiallyEmpty,
+                    userRenamedTitle: userRenamedTitle
+                )
+            }
+            if embedded {
+                onDone(settledId)
+                JOATRuntime.shared.notes.reload()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: Notebook.readingChangedNotification)) { _ in
             isReadingHandwriting = Notebook.reading.contains(activeNoteId)
@@ -3563,7 +3675,15 @@ struct PageEditorView: View {
     private func closeModal() {
         let settledId: String?
         if let qn = JOATRuntime.shared.brain?.quickNotes {
-            settledId = handle.view?.closeAndSettle(quickNotes: qn)
+            if let view = handle.view {
+                settledId = view.closeAndSettle(quickNotes: qn)
+            } else {
+                settledId = controller.settleClose(
+                    shouldCleanupEmpty: wasInitiallyEmpty,
+                    userRenamedTitle: userRenamedTitle,
+                    quickNotes: qn
+                )
+            }
         } else {
             controller.saveLocalToDisk()
             settledId = activeNoteId
