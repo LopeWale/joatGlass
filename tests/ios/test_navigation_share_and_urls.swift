@@ -1,0 +1,501 @@
+// Wave 2C unit & integration test suite:
+// - Task 10: Navigation preferredMode fallback, App Group + Darwin PendingNavCommand -> NavCommandAck
+//   handoff (connected, disconnected unconsumed preservation, and >60s stale expiry),
+//   JOATRuntime.handleIncomingURL OAuth narrowing + geo:/geo-navigation:/joatbrain:///.vcf routing,
+//   and JOATShortcuts / NavigateOnGlassesIntent / SavePlaceIntent.
+//
+// Run directly via:
+//   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift \
+//     tests/ios/test_navigation_share_and_urls.swift
+
+import Foundation
+
+#if !JOAT_COMPILED_WITH_SOURCES
+private func resolveSimulatorUDID(env: [String: String]) -> String {
+    let listProc = Process()
+    listProc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    listProc.arguments = ["simctl", "list", "devices", "available", "-j"]
+    listProc.environment = env
+    let pipe = Pipe()
+    listProc.standardOutput = pipe
+    try? listProc.run()
+    listProc.waitUntilExit()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       let devicesByRuntime = root["devices"] as? [String: [[String: Any]]] {
+        var fallbackIphone: String?
+        for (runtime, devices) in devicesByRuntime where runtime.contains("iOS") {
+            for dev in devices where (dev["isAvailable"] as? Bool) == true {
+                let state = dev["state"] as? String ?? ""
+                let name = dev["name"] as? String ?? ""
+                let udid = dev["udid"] as? String ?? ""
+                if state == "Booted", !udid.isEmpty {
+                    return udid
+                }
+                if fallbackIphone == nil, name.contains("iPhone"), !udid.isEmpty {
+                    fallbackIphone = udid
+                }
+            }
+        }
+        if let udid = fallbackIphone {
+            let boot = Process()
+            boot.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            boot.arguments = ["simctl", "boot", udid]
+            boot.environment = env
+            try? boot.run()
+            boot.waitUntilExit()
+            return udid
+        }
+    }
+    return "booted"
+}
+
+func runEntry() {
+    let testFile = URL(fileURLWithPath: #filePath)
+    let repoRoot = testFile
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let sourcesDir = repoRoot.appendingPathComponent("apps/ios-companion/Sources")
+
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("joat_test_nav_share_\(ProcessInfo.processInfo.processIdentifier)")
+    try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    var env = ProcessInfo.processInfo.environment
+    if env["DEVELOPER_DIR"] == nil {
+        let defaultXcode = "/Applications/Xcode.app/Contents/Developer"
+        if FileManager.default.fileExists(atPath: defaultXcode) {
+            env["DEVELOPER_DIR"] = defaultXcode
+        }
+    }
+    env["JOAT_LOOPBACK_PORT"] = "0"
+    env["JOAT_SKIP_SIM_PROMPTS"] = "1"
+    env["JOAT_REPO_ROOT"] = repoRoot.path
+
+    guard let entries = try? FileManager.default.contentsOfDirectory(
+        at: sourcesDir,
+        includingPropertiesForKeys: nil
+    ) else {
+        fputs("Failed to list Sources directory at \(sourcesDir.path)\n", stderr)
+        exit(1)
+    }
+
+    var swiftInputs: [String] = []
+    for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+    where url.pathExtension == "swift" {
+        if url.lastPathComponent == "JOATBrainApp.swift" {
+            guard let raw = try? String(contentsOf: url, encoding: .utf8) else {
+                fputs("Failed to read JOATBrainApp.swift\n", stderr)
+                exit(1)
+            }
+            let stripped = raw.replacingOccurrences(of: "\n@main\n", with: "\n// @main\n")
+            let staged = tempDir.appendingPathComponent("JOATBrainApp_NoMain.swift")
+            try? stripped.write(to: staged, atomically: true, encoding: .utf8)
+            swiftInputs.append(staged.path)
+        } else {
+            swiftInputs.append(url.path)
+        }
+    }
+
+    let mainSwift = tempDir.appendingPathComponent("main.swift")
+    let outBinary = tempDir.appendingPathComponent("nav_share_runner")
+    do {
+        try FileManager.default.copyItem(at: testFile, to: mainSwift)
+    } catch {
+        fputs("Failed to stage main.swift: \(error)\n", stderr)
+        exit(1)
+    }
+
+    let compile = Process()
+    compile.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    compile.arguments = [
+        "--sdk", "iphonesimulator",
+        "swiftc",
+        "-target", "arm64-apple-ios26.0-simulator",
+        "-swift-version", "5",
+        "-suppress-warnings",
+        "-DDEBUG",
+        "-DJOAT_COMPILED_WITH_SOURCES",
+    ] + swiftInputs + [mainSwift.path, "-o", outBinary.path]
+    compile.environment = env
+    do {
+        try compile.run()
+        compile.waitUntilExit()
+    } catch {
+        fputs("Failed to launch swiftc: \(error)\n", stderr)
+        exit(1)
+    }
+    if compile.terminationStatus != 0 {
+        exit(compile.terminationStatus)
+    }
+
+    let simUDID = resolveSimulatorUDID(env: env)
+    var simEnv = env
+    for (k, v) in env where k.hasPrefix("JOAT_") || k == "DEVELOPER_DIR" {
+        simEnv["SIMCTL_CHILD_\(k)"] = v
+    }
+    let runProc = Process()
+    runProc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    runProc.arguments = ["simctl", "spawn", simUDID, outBinary.path]
+    runProc.environment = simEnv
+    do {
+        try runProc.run()
+        runProc.waitUntilExit()
+        exit(runProc.terminationStatus)
+    } catch {
+        fputs("Failed to spawn simulator test runner: \(error)\n", stderr)
+        exit(1)
+    }
+}
+#else
+import UIKit
+import AppIntents
+import MapKit
+
+private var passedAssertions = 0
+
+private func expect(
+    _ condition: @autoclosure () -> Bool,
+    _ message: String,
+    file: StaticString = #file,
+    line: UInt = #line
+) {
+    if !condition() {
+        fputs("FAIL [\(file):\(line)]: \(message)\n", stderr)
+        exit(1)
+    }
+    passedAssertions += 1
+}
+
+private func expectEqual<T: Equatable>(
+    _ actual: T,
+    _ expected: T,
+    _ message: String,
+    file: StaticString = #file,
+    line: UInt = #line
+) {
+    if actual != expected {
+        fputs("FAIL [\(file):\(line)]: \(message)\n  actual:   \(actual)\n  expected: \(expected)\n", stderr)
+        exit(1)
+    }
+    passedAssertions += 1
+}
+
+private final class TestPluginLink: PluginLink {
+    private let lock = NSLock()
+    private var frames: [[String: Any]] = []
+
+    var sent: [[String: Any]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return frames
+    }
+
+    func send(_ object: [String: Any]) {
+        lock.lock()
+        frames.append(object)
+        lock.unlock()
+    }
+}
+
+@MainActor
+private func testPreferredModeFallbackWithoutBreakingGrammar() {
+    let suiteName = "com.joat.test.nav.prefmode.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suiteName) else {
+        expect(false, "Created isolated UserDefaults suite for preferredMode test")
+        return
+    }
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let link = TestPluginLink()
+    let nav = Navigation(link: link, defaults: defaults)
+    nav.isPluginConnected = { true }
+
+    expectEqual(nav.effectivePreferredMode, "walking", "effectivePreferredMode defaults to walking")
+    defaults.set("driving", forKey: SharedNavConfig.preferredModeKey)
+    expectEqual(nav.effectivePreferredMode, "driving", "effectivePreferredMode reflects SharedNavConfig.preferredModeKey")
+
+    // Grammar contract MUST remain nil when no walk/bike/drive verb was spoken.
+    let parsed = Navigation.parsedQuery("navigate to Navy Pier")
+    expectEqual(parsed?.destination, "Navy Pier", "parsedQuery extracts Navy Pier")
+    expectEqual(parsed?.mode, nil, "parsedQuery keeps mode == nil for generic 'navigate to ...'")
+
+    // 1. Voice handle("navigate to Navy Pier") falls back to effectivePreferredMode ("driving")
+    let reply = nav.handle("navigate to Navy Pier")
+    expectEqual(reply?.activated, true, "nav.handle activates navigation session")
+    expectEqual(nav.session?.initialMode, "driving", "nav.handle uses effectivePreferredMode when verb omits mode")
+    nav.stopFromPhone()
+
+    // Explicit spoken mode still overrides effectivePreferredMode
+    _ = nav.handle("walk to Navy Pier")
+    expectEqual(nav.session?.initialMode, "walking", "Explicit spoken mode overrides effectivePreferredMode")
+    nav.stopFromPhone()
+
+    // 2. Saved place row selection on glasses menu falls back to effectivePreferredMode ("driving")
+    _ = nav.upsertPlace(
+        id: "place-work",
+        name: "Work",
+        address: "233 S Wacker Dr, Chicago, IL",
+        point: NavPoint(41.8789, -87.6359)
+    )
+    let rows = nav.pageRows()
+    guard let workRowIndex = rows.firstIndex(where: { $0.contains("Work") }) else {
+        expect(false, "Found Work row in navigation menu")
+        return
+    }
+    nav.selectPageRow(workRowIndex)
+    expectEqual(nav.session?.initialMode, "driving", "selectPageRow(savedPlace) uses effectivePreferredMode")
+    nav.stopFromPhone()
+
+    // 3. startFromPhone with empty mode falls back to effectivePreferredMode ("driving")
+    let startErr = nav.startFromPhone(destination: "Work", mode: "")
+    expectEqual(startErr, nil, "startFromPhone with empty mode succeeds")
+    expectEqual(nav.session?.initialMode, "driving", "startFromPhone(mode: \"\") uses effectivePreferredMode")
+    nav.stopFromPhone()
+}
+
+@MainActor
+private func testPendingNavCommandProcessingAndPlacesReload() async {
+    let suiteName = "com.joat.test.nav.handoff.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suiteName) else {
+        expect(false, "Created isolated UserDefaults suite for Darwin handoff test")
+        return
+    }
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let link = TestPluginLink()
+    let nav = Navigation(link: link, defaults: defaults)
+
+    // 1. Connected: consumes pendingCommandKey, upserts alsoSavePlaceName, starts session, writes startedOnGlasses == true
+    nav.isPluginConnected = { true }
+    let cmd1 = PendingNavCommand(
+        id: "cmd-1",
+        createdAt: Date(),
+        action: .startOnGlasses,
+        label: "Ferry Building",
+        address: "1 Ferry Building, San Francisco, CA",
+        point: NavPoint(37.7955, -122.3937),
+        rawQuery: "Ferry Building",
+        mode: "walking",
+        alsoSavePlaceName: "Ferry"
+    )
+    defaults.set(try! JSONEncoder().encode(cmd1), forKey: SharedNavConfig.pendingCommandKey)
+
+    await nav.processPendingCommandFromDefaults()
+
+    expect(nav.places.contains(where: { $0.name == "Ferry" && $0.point == NavPoint(37.7955, -122.3937) }),
+           "alsoSavePlaceName upserts Ferry into nav.places")
+    expect(nav.session != nil, "Connected PendingNavCommand starts active NavigationSession")
+    expectEqual(nav.session?.initialMode, "walking", "Connected PendingNavCommand launches requested mode")
+    expectEqual(defaults.data(forKey: SharedNavConfig.pendingCommandKey), nil,
+                "Connected PendingNavCommand clears pendingCommandKey upon consumption")
+
+    if let ackData1 = defaults.data(forKey: SharedNavConfig.commandAckKey),
+       let ack1 = try? JSONDecoder().decode(NavCommandAck.self, from: ackData1) {
+        expectEqual(ack1.commandId, "cmd-1", "Ack matches cmd-1")
+        expectEqual(ack1.startedOnGlasses, true, "Ack marks startedOnGlasses == true when connected")
+    } else {
+        expect(false, "Expected NavCommandAck written under SharedNavConfig.commandAckKey for cmd-1")
+    }
+    nav.stopFromPhone()
+
+    // 2. Disconnected: writes startedOnGlasses == false AND leaves pendingCommandKey unconsumed for inbox handoff!
+    nav.isPluginConnected = { false }
+    let cmd2 = PendingNavCommand(
+        id: "cmd-2",
+        createdAt: Date(),
+        action: .startOnGlasses,
+        label: "Millennium Park",
+        address: "201 E Randolph St, Chicago, IL",
+        point: NavPoint(41.8826, -87.6226),
+        rawQuery: "Millennium Park",
+        mode: "cycling",
+        alsoSavePlaceName: nil
+    )
+    defaults.set(try! JSONEncoder().encode(cmd2), forKey: SharedNavConfig.pendingCommandKey)
+
+    await nav.processPendingCommandFromDefaults()
+
+    expect(nav.session == nil, "Disconnected PendingNavCommand does not start glasses session")
+    expect(defaults.data(forKey: SharedNavConfig.pendingCommandKey) != nil,
+           "Disconnected PendingNavCommand preserves pendingCommandKey unconsumed for foreground inbox")
+    if let ackData2 = defaults.data(forKey: SharedNavConfig.commandAckKey),
+       let ack2 = try? JSONDecoder().decode(NavCommandAck.self, from: ackData2) {
+        expectEqual(ack2.commandId, "cmd-2", "Ack matches cmd-2")
+        expectEqual(ack2.startedOnGlasses, false, "Ack marks startedOnGlasses == false when disconnected")
+    } else {
+        expect(false, "Expected NavCommandAck written for disconnected cmd-2")
+    }
+
+    // 3. Review Focus #5 — Stale (> 60 s) command is ignored and cleared even when connected
+    nav.isPluginConnected = { true }
+    defaults.removeObject(forKey: SharedNavConfig.commandAckKey)
+    let staleCmd = PendingNavCommand(
+        id: "cmd-stale",
+        createdAt: Date().addingTimeInterval(-95),
+        action: .startOnGlasses,
+        label: "Navy Pier",
+        address: "600 E Grand Ave",
+        point: NavPoint(41.8917, -87.6086),
+        rawQuery: "Navy Pier",
+        mode: "walking",
+        alsoSavePlaceName: nil
+    )
+    defaults.set(try! JSONEncoder().encode(staleCmd), forKey: SharedNavConfig.pendingCommandKey)
+
+    await nav.processPendingCommandFromDefaults()
+
+    expect(nav.session == nil, "Expired (>60s) PendingNavCommand must NOT start a session")
+    expectEqual(defaults.data(forKey: SharedNavConfig.pendingCommandKey), nil,
+                "Expired (>60s) PendingNavCommand is cleared from defaults")
+
+    // 4. Cross-process reloadPlacesFromDefaults()
+    var menuChangedCount = 0
+    nav.onMenuChanged = { menuChangedCount += 1 }
+    let externalPlaces = [
+        SavedPlace(id: "ext-1", name: "Home", address: "333 W Wolf Point Plaza", latitude: 41.8885, longitude: -87.6354),
+        SavedPlace(id: "ext-2", name: "Studio", address: "111 S Michigan Ave", latitude: 41.8796, longitude: -87.6237),
+    ]
+    defaults.set(try! JSONEncoder().encode(externalPlaces), forKey: SharedNavConfig.placesKey)
+    nav.reloadPlacesFromDefaults()
+    expectEqual(nav.places, externalPlaces, "reloadPlacesFromDefaults loads updated SavedPlace list from defaults")
+    expectEqual(menuChangedCount, 1, "reloadPlacesFromDefaults fires onMenuChanged when places change")
+}
+
+@MainActor
+private func testIncomingURLRoutingAndShortcuts() async throws {
+    JOATRuntime.shared.start(reason: "test_navigation_share_and_urls")
+    guard let nav = JOATRuntime.shared.brain?.navigation else {
+        expect(false, "JOATRuntime.shared.brain?.navigation initialized")
+        return
+    }
+    nav.stopFromPhone()
+    let priorConnected = nav.isPluginConnected
+    defer {
+        nav.stopFromPhone()
+        nav.isPluginConnected = priorConnected
+    }
+
+    // 1. joatbrain://oauth/callback routes ONLY to MCPOAuthCoordinator without starting navigation
+    nav.isPluginConnected = { true }
+    let handledOAuth = JOATRuntime.handleIncomingURL(
+        URL(string: "joatbrain://oauth/callback?code=123&state=none")!
+    )
+    expectEqual(handledOAuth, true, "joatbrain://oauth/callback returns true")
+    expect(nav.session == nil, "joatbrain://oauth/callback must NOT start a navigation session")
+
+    // 2. joatbrain://place upserts into Navigation.places and NEVER falls through (false) to PrepTargetPicker
+    let handledPlace = JOATRuntime.handleIncomingURL(
+        URL(string: "joatbrain://place?name=Gym&address=50+E+Monroe&lat=41.8807&lon=-87.6258")!
+    )
+    expectEqual(handledPlace, true, "joatbrain://place returns true")
+    let savedGym = nav.places.first(where: { $0.name == "Gym" })
+    expect(savedGym != nil, "joatbrain://place upserted Gym into Navigation.places")
+    expectEqual(savedGym?.address, "50 E Monroe", "joatbrain://place stored decoded address")
+    expectEqual(savedGym?.point, NavPoint(41.8807, -87.6258), "joatbrain://place stored coordinates")
+    nav.removePlace(id: savedGym?.id ?? "")
+
+    // 3. geo: and geo-navigation: return true and start navigation when connected
+    let handledGeo = JOATRuntime.handleIncomingURL(
+        URL(string: "geo:41.8826,-87.6226?q=Millennium+Park")!
+    )
+    expectEqual(handledGeo, true, "geo: URL returns true")
+    expect(nav.session != nil, "geo: URL starts navigation when glasses connected")
+    nav.stopFromPhone()
+
+    let handledGeoNav = JOATRuntime.handleIncomingURL(
+        URL(string: "geo-navigation:///directions?destination=41.8826,-87.6226")!
+    )
+    expectEqual(handledGeoNav, true, "geo-navigation: URL returns true")
+    expect(nav.session != nil, "geo-navigation: URL starts navigation when glasses connected")
+    nav.stopFromPhone()
+
+    // 4. joatbrain://navigation/inbox posts .joatNavigationOpenUI and .joatNavigationConsumeInbox
+    var openUIFired = false
+    var consumeInboxFired = false
+    let obs1 = NotificationCenter.default.addObserver(forName: .joatNavigationOpenUI, object: nil, queue: nil) { _ in
+        openUIFired = true
+    }
+    let obs2 = NotificationCenter.default.addObserver(forName: .joatNavigationConsumeInbox, object: nil, queue: nil) { _ in
+        consumeInboxFired = true
+    }
+    defer {
+        NotificationCenter.default.removeObserver(obs1)
+        NotificationCenter.default.removeObserver(obs2)
+    }
+    let handledInbox = JOATRuntime.handleIncomingURL(URL(string: "joatbrain://navigation/inbox")!)
+    expectEqual(handledInbox, true, "joatbrain://navigation/inbox returns true")
+    expectEqual(openUIFired, true, "joatbrain://navigation/inbox posts .joatNavigationOpenUI")
+    expectEqual(consumeInboxFired, true, "joatbrain://navigation/inbox posts .joatNavigationConsumeInbox")
+
+    // 5. .vcf file URL returns true, whereas .pdf file URL returns false for PrepTargetPicker
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("joat_vcf_test_\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let vcfURL = tmpDir.appendingPathComponent("contact.vcf")
+    let vcfBody = """
+    BEGIN:VCARD
+    VERSION:3.0
+    FN:Art Institute
+    ADR;TYPE=WORK:;;111 S Michigan Ave;Chicago;IL;60603;USA
+    GEO:41.8796;-87.6237
+    END:VCARD
+    """
+    try vcfBody.write(to: vcfURL, atomically: true, encoding: .utf8)
+    let handledVCF = JOATRuntime.handleIncomingURL(vcfURL)
+    expectEqual(handledVCF, true, ".vcf contact card URL returns true before PrepTargetPicker")
+    expect(nav.session != nil, ".vcf contact card with GEO starts navigation when connected")
+    nav.stopFromPhone()
+
+    let pdfURL = tmpDir.appendingPathComponent("briefing.pdf")
+    try Data("PDF".utf8).write(to: pdfURL)
+    let handledPDF = JOATRuntime.handleIncomingURL(pdfURL)
+    expectEqual(handledPDF, false, ".pdf file URL still returns false so PrepTargetPicker handles it")
+
+    // 6. JOATShortcuts & AppIntents (NavigationModeAppEnum, NavigateOnGlassesIntent, SavePlaceIntent)
+    expectEqual(NavigationModeAppEnum.caseDisplayRepresentations.count, 4, "NavigationModeAppEnum exposes 4 mode choices")
+    expect(JOATShortcuts.appShortcuts.count >= 2, "JOATShortcuts registers Navigate and Save Place shortcuts")
+
+    var saveIntent = SavePlaceIntent()
+    saveIntent.address = "geo:37.7955,-122.3937?q=Ferry+Building"
+    saveIntent.label = "SF Ferry"
+    _ = try await saveIntent.perform()
+    let savedFerry = nav.places.first(where: { $0.name == "SF Ferry" })
+    expect(savedFerry != nil, "SavePlaceIntent upserts SF Ferry")
+    if let id = savedFerry?.id { nav.removePlace(id: id) }
+
+    var navIntent = NavigateOnGlassesIntent()
+    navIntent.destination = "geo:41.8917,-87.6086?q=Navy+Pier"
+    navIntent.mode = .cycling
+    _ = try await navIntent.perform()
+    expectEqual(nav.session?.initialMode, "cycling", "NavigateOnGlassesIntent launches session with requested mode")
+    nav.stopFromPhone()
+}
+
+func runEntry() {
+    let sema = DispatchSemaphore(value: 0)
+    Task { @MainActor in
+        do {
+            testPreferredModeFallbackWithoutBreakingGrammar()
+            await testPendingNavCommandProcessingAndPlacesReload()
+            try await testIncomingURLRoutingAndShortcuts()
+            JOATRuntime.shared.brain?.pomodoro.reset()
+            JOATRuntime.shared.keepAlive.stop()
+            print("PASS: all \(passedAssertions) Wave 2C navigation share, Darwin handoff, URL routing, and Shortcuts assertions succeeded.")
+        } catch {
+            fputs("FAIL: unexpected error thrown: \(error)\n", stderr)
+            exit(1)
+        }
+        sema.signal()
+    }
+    while sema.wait(timeout: .now()) == .timedOut {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+}
+#endif
+
+runEntry()

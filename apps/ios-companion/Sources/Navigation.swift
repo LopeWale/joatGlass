@@ -81,7 +81,7 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
     private var areaCache: (point: NavPoint, at: Date, value: (context: String, city: String?, country: String?))?
     private var lastAreaRefreshAt = Date.distantPast
 
-    init(link: PluginLink, defaults: UserDefaults = .standard) {
+    init(link: PluginLink, defaults: UserDefaults = JOATSettings.resolveDefaultStore()) {
         self.link = link
         self.defaults = defaults
         if let data = defaults.data(forKey: Self.placesKey),
@@ -91,6 +91,193 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
             places = []
         }
         spokenDirections = (defaults.object(forKey: Self.spokenDirectionsKey) as? Bool) ?? true
+        registerDarwinObservers()
+    }
+
+    deinit {
+        CFNotificationCenterRemoveEveryObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque()
+        )
+    }
+
+    var effectivePreferredMode: String {
+        JOATSettings.NavigationSettings.normalizeMode(
+            defaults.string(forKey: SharedNavConfig.preferredModeKey)
+        )
+    }
+
+    private func registerDarwinObservers() {
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+
+        CFNotificationCenterAddObserver(
+            center,
+            observer,
+            { _, rawObserver, _, _, _ in
+                guard let rawObserver else { return }
+                let nav = Unmanaged<Navigation>.fromOpaque(rawObserver).takeUnretainedValue()
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        nav.reloadPlacesFromDefaults()
+                    }
+                } else {
+                    DispatchQueue.main.async { [weak nav] in
+                        nav?.reloadPlacesFromDefaults()
+                    }
+                }
+            },
+            SharedNavConfig.placesChangedDarwinName as CFString,
+            nil,
+            .deliverImmediately
+        )
+
+        CFNotificationCenterAddObserver(
+            center,
+            observer,
+            { _, rawObserver, _, _, _ in
+                guard let rawObserver else { return }
+                let nav = Unmanaged<Navigation>.fromOpaque(rawObserver).takeUnretainedValue()
+                Task { @MainActor [weak nav] in
+                    await nav?.processPendingCommandFromDefaults()
+                }
+            },
+            SharedNavConfig.commandDarwinName as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+
+    static func postDarwinNotification(_ name: String) {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(name as CFString),
+            nil,
+            nil,
+            true
+        )
+    }
+
+    func reloadPlacesFromDefaults() {
+        guard let data = defaults.data(forKey: Self.placesKey),
+              let saved = try? JSONDecoder().decode([SavedPlace].self, from: data) else {
+            return
+        }
+        if places != saved {
+            places = saved
+            onMenuChanged?()
+            Log.add("navigation reloaded \(saved.count) places from shared defaults")
+        }
+    }
+
+    @MainActor
+    func processPendingCommandFromDefaults() async {
+        guard let data = defaults.data(forKey: SharedNavConfig.pendingCommandKey),
+              let cmd = try? JSONDecoder().decode(PendingNavCommand.self, from: data) else {
+            return
+        }
+
+        if cmd.isExpired() {
+            defaults.removeObject(forKey: SharedNavConfig.pendingCommandKey)
+            Log.add("navigation ignored expired pending command \(cmd.id)")
+            return
+        }
+
+        let trimmedSaveName = cmd.alsoSavePlaceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedAddress = cmd.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSaveName.isEmpty, cmd.point != nil || !trimmedAddress.isEmpty {
+            _ = upsertPlace(
+                name: trimmedSaveName,
+                address: trimmedAddress.isEmpty ? nil : trimmedAddress,
+                point: cmd.point
+            )
+        }
+
+        guard cmd.action == .startOnGlasses, isPluginConnected() else {
+            let ack = NavCommandAck(
+                commandId: cmd.id,
+                startedOnGlasses: false,
+                message: isPluginConnected()
+                    ? "Opening route preview in JOAT Brain"
+                    : "Glasses disconnected — opening JOAT Brain",
+                acknowledgedAt: Date()
+            )
+            writeCommandAck(ack)
+            return
+        }
+
+        // Consume pendingCommandKey immediately so foregrounding JOAT Brain later never re-triggers it.
+        defaults.removeObject(forKey: SharedNavConfig.pendingCommandKey)
+
+        let displayLabel = cmd.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackQuery = cmd.rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveQuery = !fallbackQuery.isEmpty
+            ? fallbackQuery
+            : (!trimmedAddress.isEmpty ? trimmedAddress : displayLabel)
+
+        var resolvedCandidate: NavCandidate?
+        if let pt = cmd.point, pt.isValid {
+            let candLabel = !displayLabel.isEmpty ? displayLabel : (!trimmedAddress.isEmpty ? trimmedAddress : effectiveQuery)
+            let candAddr = !trimmedAddress.isEmpty ? trimmedAddress : candLabel
+            resolvedCandidate = NavCandidate(
+                choiceId: "share-\(ConfirmGate.hex(8))",
+                label: candLabel.isEmpty ? "Pinned location" : candLabel,
+                address: candAddr.isEmpty ? String(format: "%.5f, %.5f", pt.latitude, pt.longitude) : candAddr,
+                point: pt
+            )
+        } else if !effectiveQuery.isEmpty {
+            if let saved = savedPlace(for: effectiveQuery), let pt = saved.point {
+                resolvedCandidate = NavCandidate(
+                    choiceId: "place:\(saved.id)",
+                    label: saved.name,
+                    address: saved.address ?? "Saved place",
+                    point: pt
+                )
+            } else {
+                let results = await NavigationMaps.search(
+                    effectiveQuery,
+                    near: recentFix(maxAge: Self.biasMaxAge)
+                )
+                resolvedCandidate = results.first
+                if let resolvedPt = resolvedCandidate?.point, !trimmedSaveName.isEmpty {
+                    _ = upsertPlace(
+                        name: trimmedSaveName,
+                        address: resolvedCandidate?.address ?? (trimmedAddress.isEmpty ? nil : trimmedAddress),
+                        point: resolvedPt
+                    )
+                }
+            }
+        }
+
+        let destinationText = resolvedCandidate?.label
+            ?? (!displayLabel.isEmpty ? displayLabel : effectiveQuery)
+        let err = startFromPhone(
+            destination: destinationText,
+            candidate: resolvedCandidate,
+            mode: cmd.mode
+        )
+        if let err {
+            writeCommandAck(NavCommandAck(
+                commandId: cmd.id,
+                startedOnGlasses: false,
+                message: err,
+                acknowledgedAt: Date()
+            ))
+        } else {
+            writeCommandAck(NavCommandAck(
+                commandId: cmd.id,
+                startedOnGlasses: true,
+                message: "Routing on Even G2",
+                acknowledgedAt: Date()
+            ))
+        }
+    }
+
+    private func writeCommandAck(_ ack: NavCommandAck) {
+        if let encoded = try? JSONEncoder().encode(ack) {
+            defaults.set(encoded, forKey: SharedNavConfig.commandAckKey)
+        }
+        Self.postDarwinNotification(SharedNavConfig.commandAckDarwinName)
     }
 
     var active: Bool { session != nil }
@@ -421,11 +608,14 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
     /// When `candidate` or a coordinate-backed `SavedPlace` is supplied with `mode`,
     /// skips destination confirmation & preview on the glasses (`installNow = true`).
     @discardableResult
-    func startFromPhone(destination: String, candidate: NavCandidate? = nil, mode: String) -> String? {
+    func startFromPhone(destination: String, candidate: NavCandidate? = nil, mode: String = "") -> String? {
         guard isPluginConnected() else {
             return "Connect Even G2 in Even Hub first."
         }
-        let cleanMode = ["walking", "cycling", "driving"].contains(mode) ? mode : "walking"
+        let normalizedMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMode = ["walking", "cycling", "driving"].contains(normalizedMode)
+            ? normalizedMode
+            : effectivePreferredMode
         let trimmed = destination.trimmingCharacters(in: .whitespacesAndNewlines)
         let queryText = trimmed.isEmpty ? (candidate?.label.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : trimmed
         guard !queryText.isEmpty, queryText.count <= Self.maxDestinationChars, !queryText.contains("\u{0}") else {
@@ -581,7 +771,7 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
                     let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return }
                     let parsed = Self.parsedAnswer(trimmed)
-                    if let why = self.start(parsed.destination, initialMode: parsed.mode) {
+                    if let why = self.start(parsed.destination, initialMode: parsed.mode ?? self.effectivePreferredMode) {
                         self.receipt?(why)
                     }
                 }
@@ -589,7 +779,7 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
                 ask("Where to?") { [weak self] answer in
                     guard let self else { return }
                     let parsed = Self.parsedAnswer(answer)
-                    if let why = self.start(parsed.destination, initialMode: parsed.mode) {
+                    if let why = self.start(parsed.destination, initialMode: parsed.mode ?? self.effectivePreferredMode) {
                         self.receipt?(why)
                     }
                 }
@@ -598,6 +788,7 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
             }
 
         case .startSavedPlace(let place):
+            let preferred = effectivePreferredMode
             if let pt = place.point {
                 let candidate = NavCandidate(
                     choiceId: "place:\(place.id)",
@@ -605,11 +796,11 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
                     address: place.address ?? "Saved place",
                     point: pt
                 )
-                if let why = start(place.name, initialCandidate: candidate, initialMode: nil, autoInstall: false) {
+                if let why = start(place.name, initialCandidate: candidate, initialMode: preferred, autoInstall: false) {
                     receipt?(why)
                 }
             } else {
-                if let why = start(place.name) {
+                if let why = start(place.name, initialMode: preferred) {
                     receipt?(why)
                 }
             }
@@ -625,7 +816,7 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
             return CommandReply(text: "", activated: false)
         }
         guard let parsed = Self.parsedQuery(request) else { return nil }
-        if let why = start(parsed.destination, initialMode: parsed.mode) {
+        if let why = start(parsed.destination, initialMode: parsed.mode ?? effectivePreferredMode) {
             return CommandReply(text: why, activated: false)
         }
         return CommandReply(text: "", activated: true)
@@ -830,7 +1021,7 @@ final class NavigationSession {
 
     private let initialQuery: String
     private let initialCandidate: NavCandidate?
-    private var initialMode: String?
+    private(set) var initialMode: String?
     private var autoInstall: Bool
     private var lastQuery: String
     private var proximity: NavPoint?
@@ -1054,7 +1245,7 @@ final class NavigationSession {
         guard !query.isEmpty, !ended else { return false }
         if let replacement = Navigation.parsedQuery(query) {
             awaitingDestination = false
-            initialMode = replacement.mode
+            initialMode = replacement.mode ?? owner?.effectivePreferredMode
             autoInstall = false
             replaceDestination(replacement.destination)
             return true
