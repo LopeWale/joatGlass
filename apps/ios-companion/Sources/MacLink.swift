@@ -24,7 +24,6 @@ final class MacLink {
     static let deltaThrottleSeconds: TimeInterval = 0.12
 
     let config: Config?
-    let claude = ClaudeLink()
     private let customSession: URLSession?
 
     init(config explicitConfig: Config? = nil, session customSession: URLSession? = nil) {
@@ -42,7 +41,7 @@ final class MacLink {
 
     var macConfigured: Bool { config != nil }
     var hostLabel: String? { config.flatMap { URL(string: $0.url)?.host } }
-    var configured: Bool { OnPhoneAI.shared.anyConfigured || claude.configured || config != nil }
+    var configured: Bool { OnPhoneAI.shared.anyConfigured || config != nil }
 
     private lazy var session: URLSession = {
         if let customSession { return customSession }
@@ -140,22 +139,16 @@ final class MacLink {
     /// Ask the Mac's assistant (or on-phone AI when configured and `!raw`).
     func ask(_ turns: [[String: String]], raw: Bool = false,
              completion: @escaping (Result<String, Failure>) -> Void) {
-        if !raw {
-            if claude.configured {
-                claude.ask(turns, completion: completion)
-                return
-            }
-            if OnPhoneAI.shared.anyConfigured {
-                OnPhoneAI.shared.streamChat(
-                    turns: turns,
-                    area: nil,
-                    macLink: self,
-                    search: nil,
-                    onDelta: { _ in },
-                    completion: { result in completion(result) }
-                )
-                return
-            }
+        if !raw && JOATSettings.currentEngineChoice() != .mac && OnPhoneAI.shared.anyConfigured {
+            OnPhoneAI.shared.streamChat(
+                turns: turns,
+                area: nil,
+                macLink: self,
+                search: nil,
+                onDelta: { _ in },
+                completion: { result in completion(result) }
+            )
+            return
         }
         askMacDirect(turns, raw: raw, completion: completion)
     }

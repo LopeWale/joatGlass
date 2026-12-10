@@ -30,7 +30,7 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
     let stt = Transcriber(kind: .dictation(words: ["JOAT", "Hey JOAT"]), label: "dictation")
     let voice = Voice()
     /// Prep notes for QuickNotes' AI cues (Prep.swift, Cues.swift).
-    let prep = Prep(claude: ClaudeLink())
+    let prep = Prep(claude: OnPhoneAI.shared.claude)
     /// The saved notes, for the Notes tab.
     let notes = NotesModel()
     /// The Mac's Agent Terminal controls over Tailscale, for the Agents tab.
@@ -47,6 +47,9 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func start(reason: String) {
+        AssistantRuntimeHooks.sharedVoice = { [weak self] in self?.voice }
+        AssistantRuntimeHooks.sharedPrep = { [weak self] in self?.prep }
+        AssistantRuntimeHooks.sharedMacTerminal = { [weak self] in self?.macTerminal }
         macTerminal.autoSyncLocalConnectors = true
         macTerminal.connectorsStore = ConnectorsStore.shared
         ConnectorsStore.shared.macTerminal = macTerminal
@@ -57,15 +60,22 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
             server.ensureListening(reason: reason, rebuildIfIdle: true)
             return
         }
-        Log.add("app launched (\(reason), \(UIApplication.shared.applicationState == .background ? "background" : "foreground"))")
-        UNUserNotificationCenter.current().delegate = self
+        let hasAppBundle = Bundle.main.bundleIdentifier != nil
+        let stateLabel: String = {
+            guard hasAppBundle else { return "headless" }
+            return UIApplication.shared.applicationState == .background ? "background" : "foreground"
+        }()
+        Log.add("app launched (\(reason), \(stateLabel))")
+        if hasAppBundle {
+            UNUserNotificationCenter.current().delegate = self
+        }
         BleDiagnostics.shared.activeLink = server
         BleDiagnostics.shared.isActiveLinkConnected = { [server] in server.authenticated && server.clients > 0 }
         server.start()
         keepAlive.start()
         let b = Brain(server: server, stt: stt, shadow: nil, voice: voice, macTerminal: macTerminal)
         brain = b
-        let cues = Cues(claude: ClaudeLink())
+        let cues = Cues(claude: OnPhoneAI.shared.claude)
         cues.prep = prep
         b.quickNotes.prep = prep
         b.quickNotes.cues = cues

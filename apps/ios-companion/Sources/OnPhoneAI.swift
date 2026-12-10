@@ -11,23 +11,6 @@ enum AssistantTurnResult: Equatable {
     case claimedLens(spokenReceipt: String?)
 }
 
-/// User-selectable assistant engine preference (`UserDefaults` `joat.ai.engine`).
-enum AssistantEngineChoice: String, CaseIterable, Identifiable {
-    case auto, apple, gemini, claude, mac
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .auto: return "Auto (Apple On-Device First)"
-        case .apple: return "Apple Intelligence (On-Device)"
-        case .gemini: return "Gemini (On-Phone API)"
-        case .claude: return "Claude (On-Phone API)"
-        case .mac: return "Mac (/agent Relay)"
-        }
-    }
-}
-
 /// Keychain storage for on-phone AI provider keys (`com.joat.brain.ai`).
 enum AIKeychain {
     static let service = "com.joat.brain.ai"
@@ -262,7 +245,7 @@ final class GeminiLink: @unchecked Sendable {
         if let explicit {
             return Config(key: explicit.key, model: normalizeModelId(explicit.model) ?? Self.defaultModel)
         }
-        let userSelected = normalizeModelId(UserDefaults.standard.string(forKey: selectedModelDefaultsKey))
+        let userSelected = normalizeModelId(JOATSettings.resolveDefaultStore().string(forKey: selectedModelDefaultsKey))
         let effectiveModel = userSelected ?? normalizeModelId(file?.model) ?? Self.defaultModel
         if let keychainKey = AIKeychain.load(account: "gemini") {
             return Config(key: keychainKey, model: effectiveModel)
@@ -1376,19 +1359,19 @@ final class OnPhoneAI: ObservableObject {
     }
 
     private nonisolated static func loadStoredChoice() -> AssistantEngineChoice {
-        UserDefaults.standard.string(forKey: engineDefaultsKey)
+        JOATSettings.resolveDefaultStore().string(forKey: engineDefaultsKey)
             .flatMap(AssistantEngineChoice.init(rawValue:)) ?? .auto
     }
 
     private nonisolated static func loadStoredGeminiModel() -> String {
         GeminiLink.normalizeModelId(
-            UserDefaults.standard.string(forKey: GeminiLink.selectedModelDefaultsKey)
+            JOATSettings.resolveDefaultStore().string(forKey: GeminiLink.selectedModelDefaultsKey)
         ) ?? GeminiLink.defaultModel
     }
 
     private nonisolated static func loadCachedGeminiModels(ensuring selected: String) -> [GeminiModelOption] {
         var list = GeminiLink.builtInModels
-        if let data = UserDefaults.standard.data(forKey: GeminiLink.cachedModelsDefaultsKey),
+        if let data = JOATSettings.resolveDefaultStore().data(forKey: GeminiLink.cachedModelsDefaultsKey),
            let decoded = try? JSONDecoder().decode([GeminiModelOption].self, from: data),
            !decoded.isEmpty {
             var seen = Set(list.map { $0.id.lowercased() })
@@ -1411,13 +1394,19 @@ final class OnPhoneAI: ObservableObject {
 
     private nonisolated let apple = AppleOnDeviceLink()
     private nonisolated let gemini: GeminiLink
-    private nonisolated let claude: ClaudeLink
+    nonisolated let claude: ClaudeLink
     private nonisolated let box: SnapshotBox
+    private var settingsCancellables: Set<AnyCancellable> = []
+    private var isSyncingSettings = false
 
     @Published var engineChoice: AssistantEngineChoice = OnPhoneAI.loadStoredChoice() {
         didSet {
-            UserDefaults.standard.set(engineChoice.rawValue, forKey: Self.engineDefaultsKey)
             box.update(choice: engineChoice)
+            guard !isSyncingSettings else { return }
+            JOATSettings.resolveDefaultStore().set(engineChoice.rawValue, forKey: Self.engineDefaultsKey)
+            if JOATSettings.shared.ai.engineChoice != engineChoice {
+                JOATSettings.shared.ai.engineChoice = engineChoice
+            }
         }
     }
     @Published var geminiModel: String = OnPhoneAI.loadStoredGeminiModel() {
@@ -1427,7 +1416,6 @@ final class OnPhoneAI: ObservableObject {
                 geminiModel = clean
                 return
             }
-            UserDefaults.standard.set(clean, forKey: GeminiLink.selectedModelDefaultsKey)
             if !geminiModels.contains(where: { $0.id.caseInsensitiveCompare(clean) == .orderedSame }) {
                 geminiModels.append(
                     GeminiModelOption(
@@ -1436,6 +1424,11 @@ final class OnPhoneAI: ObservableObject {
                         subtitle: "Custom model ID"
                     )
                 )
+            }
+            guard !isSyncingSettings else { return }
+            JOATSettings.resolveDefaultStore().set(clean, forKey: GeminiLink.selectedModelDefaultsKey)
+            if JOATSettings.shared.ai.geminiModel != clean {
+                JOATSettings.shared.ai.geminiModel = clean
             }
             Log.add("on-phone ai: Gemini model set to \(clean)")
         }
@@ -1495,8 +1488,12 @@ final class OnPhoneAI: ObservableObject {
         }
         geminiModels = updated
         if let encoded = try? JSONEncoder().encode(fetched) {
-            UserDefaults.standard.set(encoded, forKey: GeminiLink.cachedModelsDefaultsKey)
+            JOATSettings.resolveDefaultStore().set(encoded, forKey: GeminiLink.cachedModelsDefaultsKey)
         }
+    }
+
+    nonisolated func setAreaProvider(_ provider: @escaping () async -> (context: String, city: String?, country: String?)?) {
+        claude.area = provider
     }
 
     nonisolated var visionConfigured: Bool {
@@ -1516,6 +1513,39 @@ final class OnPhoneAI: ObservableObject {
         self.gemini = gLink
         self.claude = cLink
         self.box = SnapshotBox(choice: stored, gemini: gLink.configured, claude: cLink.configured)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.bindSettings()
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.bindSettings()
+            }
+        }
+    }
+
+    private func bindSettings() {
+        guard settingsCancellables.isEmpty else { return }
+        JOATSettings.shared.ai.$engineChoice
+            .dropFirst()
+            .sink { [weak self] next in
+                guard let self, self.engineChoice != next else { return }
+                self.isSyncingSettings = true
+                self.engineChoice = next
+                self.isSyncingSettings = false
+            }
+            .store(in: &settingsCancellables)
+
+        JOATSettings.shared.ai.$geminiModel
+            .dropFirst()
+            .sink { [weak self] next in
+                let clean = GeminiLink.normalizeModelId(next) ?? GeminiLink.defaultModel
+                guard let self, self.geminiModel != clean else { return }
+                self.isSyncingSettings = true
+                self.geminiModel = clean
+                self.isSyncingSettings = false
+            }
+            .store(in: &settingsCancellables)
     }
 
     private func refreshStatus() {

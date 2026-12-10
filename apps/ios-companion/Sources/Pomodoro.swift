@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// Three independent timekeeping clocks on one unified G2 & phone engine:
 /// 1. **Pomodoro** (`focus` / `break` / `long_break`, configurable block lengths & sessions per set)
@@ -91,6 +92,8 @@ final class Pomodoro: PanelProvider {
     private var timer: DispatchSourceTimer?
     private var recoveryNotice: String?
     private var recoveryCardPending = false
+    private var settingsCancellable: AnyCancellable?
+    private var isApplyingSettingsEdit = false
 
     /// Push the tab (`PanelPublisher.publish("pomodoro")`) after every change.
     var onChange: (() -> Void)?
@@ -98,7 +101,8 @@ final class Pomodoro: PanelProvider {
     var onCard: ((_ source: String, _ summary: String) -> Void)?
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: Self.storeKey),
+        let store = JOATSettings.resolveDefaultStore()
+        if let data = store.data(forKey: Self.storeKey),
            let saved = try? JSONDecoder().decode(Checkpoint.self, from: data) {
             c = saved
         } else {
@@ -107,6 +111,32 @@ final class Pomodoro: PanelProvider {
         migrateLegacyTimerIfNeeded()
         restoreAfterAbsence()
         arm()
+        let bindPomodoroSettings = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.settingsCancellable = JOATSettings.shared.pomodoro.didEditDurationsFromSettings
+                    .sink { [weak self] next in
+                        guard let self else { return }
+                        guard self.c.focusMs != next.focusMs
+                            || self.c.shortBreakMs != next.shortBreakMs
+                            || self.c.longBreakMs != next.longBreakMs
+                            || self.c.blocksPerSet != next.blocksPerSet else { return }
+                        var lengths = self.c
+                        lengths.focusMs = next.focusMs
+                        lengths.shortBreakMs = next.shortBreakMs
+                        lengths.longBreakMs = next.longBreakMs
+                        lengths.blocksPerSet = next.blocksPerSet
+                        self.isApplyingSettingsEdit = true
+                        self.applyLengths(lengths)
+                        self.isApplyingSettingsEdit = false
+                    }
+            }
+        }
+        if Thread.isMainThread {
+            bindPomodoroSettings()
+        } else {
+            DispatchQueue.main.async(execute: bindPomodoroSettings)
+        }
     }
 
     private func migrateLegacyTimerIfNeeded() {
@@ -787,7 +817,25 @@ final class Pomodoro: PanelProvider {
         c = n
         c.savedAtMs = Self.nowMs()
         recoveryNotice = nil
-        if let data = try? JSONEncoder().encode(c) { UserDefaults.standard.set(data, forKey: Self.storeKey) }
+        if let data = try? JSONEncoder().encode(c) {
+            JOATSettings.resolveDefaultStore().set(data, forKey: Self.storeKey)
+        }
+        if !isApplyingSettingsEdit {
+            let f = c.focusMs, s = c.shortBreakMs, l = c.longBreakMs, b = c.blocksPerSet
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    JOATSettings.shared.pomodoro.syncFromDurations(
+                        focusMs: f, shortBreakMs: s, longBreakMs: l, blocksPerSet: b
+                    )
+                }
+            } else {
+                Task { @MainActor in
+                    JOATSettings.shared.pomodoro.syncFromDurations(
+                        focusMs: f, shortBreakMs: s, longBreakMs: l, blocksPerSet: b
+                    )
+                }
+            }
+        }
         arm()
         onChange?()
     }
@@ -893,7 +941,9 @@ final class Pomodoro: PanelProvider {
         }
         if mutated {
             recoveryNotice = notices.joined(separator: " ")
-            if let data = try? JSONEncoder().encode(c) { UserDefaults.standard.set(data, forKey: Self.storeKey) }
+            if let data = try? JSONEncoder().encode(c) {
+                JOATSettings.resolveDefaultStore().set(data, forKey: Self.storeKey)
+            }
             recoveryCardPending = true
         }
     }

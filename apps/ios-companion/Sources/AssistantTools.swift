@@ -66,7 +66,7 @@ final class PhoneToolBelt {
         )
     }
 
-    private lazy var fallbackPrep = Prep(claude: ClaudeLink())
+    private lazy var fallbackPrep = Prep(claude: OnPhoneAI.shared.claude)
     private lazy var fallbackMacTerminal = MacTerminal()
 
     private let weatherSession: URLSession = {

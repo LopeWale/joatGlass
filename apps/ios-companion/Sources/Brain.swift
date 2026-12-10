@@ -35,7 +35,7 @@ final class Brain {
     /// (0 = off, 8 unless changed). Never hard-coded.
     static let followUpKey = "joat.followUpSeconds"
     static var conversationWindow: TimeInterval {
-        max(0, UserDefaults.standard.object(forKey: followUpKey) as? Double ?? 8)
+        JOATSettings.currentFollowUpSeconds()
     }
     private var conversationUntil = Date.distantPast
     /// Latched when the wearer begins speaking inside an open follow-up window
@@ -267,7 +267,7 @@ final class Brain {
         messages.clearVoiceFollowUp = { [weak self] in self?.clearFollowUp() }
         mail.askFollowUp = { [weak self] question, answer in self?.ask(question, answer: answer) }
         router.register(ConversationInput { [weak self] action in self?.conversationChoice(action) })
-        macLink.claude.area = { [navigation] in await navigation.area() }
+        OnPhoneAI.shared.setAreaProvider { [navigation] in await navigation.area() }
         navigation.onAsked = { [weak self] question in self?.publish(user: question, assistant: nil, state: "thinking") }
         navigation.onAnswer = { [weak self] answer in
             self?.publish(user: nil, assistant: answer, state: "ready")

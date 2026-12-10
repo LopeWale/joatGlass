@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Combine
 
 /// Spoken replies are the wearer's choice and OFF unless they turn them on
 /// (2026-10-23: "I could read it on the glass ... let me choose it"): every
@@ -8,9 +9,27 @@ import AVFoundation
 /// only into AirPods or other headphones, never out of the phone's speaker.
 final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     static let spokenRepliesKey = "joat.voice.spokenReplies"
-    @Published var spokenReplies: Bool = UserDefaults.standard.bool(forKey: Voice.spokenRepliesKey) {
+    private var isSyncingSettings = false
+    private var settingsCancellable: AnyCancellable?
+
+    @Published var spokenReplies: Bool = (JOATSettings.resolveDefaultStore().object(forKey: Voice.spokenRepliesKey) as? NSNumber)?.boolValue ?? false {
         didSet {
-            UserDefaults.standard.set(spokenReplies, forKey: Self.spokenRepliesKey)
+            guard !isSyncingSettings else { return }
+            JOATSettings.resolveDefaultStore().set(spokenReplies, forKey: Self.spokenRepliesKey)
+            let value = spokenReplies
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    if JOATSettings.shared.ai.spokenReplies != value {
+                        JOATSettings.shared.ai.spokenReplies = value
+                    }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    if JOATSettings.shared.ai.spokenReplies != value {
+                        JOATSettings.shared.ai.spokenReplies = value
+                    }
+                }
+            }
             Log.add("spoken replies \(spokenReplies ? "on" : "off")")
         }
     }
@@ -47,6 +66,30 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         super.init()
         synth.delegate = self
         synth.usesApplicationAudioSession = true
+        let bindSpokenReplies = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.spokenReplies != JOATSettings.shared.ai.spokenReplies {
+                    self.isSyncingSettings = true
+                    self.spokenReplies = JOATSettings.shared.ai.spokenReplies
+                    self.isSyncingSettings = false
+                }
+                self.settingsCancellable = JOATSettings.shared.ai.$spokenReplies
+                    .dropFirst()
+                    .sink { [weak self] next in
+                        guard let self, self.spokenReplies != next else { return }
+                        self.isSyncingSettings = true
+                        self.spokenReplies = next
+                        self.isSyncingSettings = false
+                        Log.add("spoken replies \(next ? "on" : "off")")
+                    }
+            }
+        }
+        if Thread.isMainThread {
+            bindSpokenReplies()
+        } else {
+            DispatchQueue.main.async(execute: bindSpokenReplies)
+        }
         // After a media-services reset the old synthesizer is dead: replies
         // went silent until a relaunch (review, 2026-10-30).
         NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,

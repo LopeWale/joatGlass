@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// The way back to the glasses: one downlink JSON object to every
 /// authenticated plugin. LoopbackServer implements it.
@@ -69,41 +70,6 @@ final class FeatureRouter {
     }
 }
 
-/// User-configurable microphone transport mode (`joat.mic.mode`), synced live
-/// with the Even Hub plugin so the wearer can eliminate 24/7 G2 BLE audio
-/// interference with the Even R1 ring, AirPods, or car Bluetooth in one tap.
-enum MicModeChoice: String, CaseIterable, Identifiable {
-    case glasses = "glasses"
-    case onDemand = "on_demand"
-    case phone = "phone"
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .glasses: return "Always On (Glasses Mic)"
-        case .onDemand: return "Hold to Talk (R1-Safe)"
-        case .phone: return "Phone Mic (R1-Safe)"
-        }
-    }
-}
-
-enum MicResumeChoice: String, CaseIterable, Identifiable {
-    case auto = "auto"
-    case confirm = "confirm"
-    case mac = "mac"
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .auto: return "Resume Automatically"
-        case .confirm: return "Ask on Glasses First"
-        case .mac: return "Brain Decides"
-        }
-    }
-}
-
 /// Live Bluetooth, R1 Ring, G2 Mic Re-arm, and Classic-BT A2DP telemetry +
 /// A/B isolation settings surfaced in `HomeView` and `DiagnosticsView`.
 @MainActor
@@ -113,29 +79,27 @@ final class BleDiagnostics: ObservableObject {
     static let resumePolicyKey = "joat.mic.resume"
 
     nonisolated static func currentMicModeRaw() -> String {
-        let raw = UserDefaults.standard.string(forKey: micModeKey) ?? "glasses"
-        return ["glasses", "phone", "on_demand"].contains(raw) ? raw : "glasses"
+        JOATSettings.currentMicModeRaw()
     }
 
     nonisolated static func currentResumePolicyRaw() -> String {
-        let raw = UserDefaults.standard.string(forKey: resumePolicyKey) ?? "auto"
-        return ["auto", "confirm", "mac"].contains(raw) ? raw : "auto"
+        JOATSettings.currentResumePolicyRaw()
     }
 
-    @Published var micMode: MicModeChoice = MicModeChoice(
-        rawValue: UserDefaults.standard.string(forKey: BleDiagnostics.micModeKey) ?? "glasses"
-    ) ?? .glasses {
+    @Published var micMode: MicModeChoice = JOATSettings.shared.mic.mode {
         didSet {
-            UserDefaults.standard.set(micMode.rawValue, forKey: Self.micModeKey)
+            if !isSyncingSettings, JOATSettings.shared.mic.mode != micMode {
+                JOATSettings.shared.mic.mode = micMode
+            }
             if !suppressSync { pushPolicyToActiveServer() }
         }
     }
 
-    @Published var resumeChoice: MicResumeChoice = MicResumeChoice(
-        rawValue: UserDefaults.standard.string(forKey: BleDiagnostics.resumePolicyKey) ?? "auto"
-    ) ?? .auto {
+    @Published var resumeChoice: MicResumeChoice = JOATSettings.shared.mic.resumePolicy {
         didSet {
-            UserDefaults.standard.set(resumeChoice.rawValue, forKey: Self.resumePolicyKey)
+            if !isSyncingSettings, JOATSettings.shared.mic.resumePolicy != resumeChoice {
+                JOATSettings.shared.mic.resumePolicy = resumeChoice
+            }
             if !suppressSync { pushPolicyToActiveServer() }
         }
     }
@@ -154,12 +118,36 @@ final class BleDiagnostics: ObservableObject {
     weak var activeLink: PluginLink?
     var isActiveLinkConnected: (() -> Bool)?
     private var suppressSync = false
+    private var isSyncingSettings = false
+    private var cancellables: Set<AnyCancellable> = []
     private var awaitingPolicyAck: (resume: String, micMode: String, sentAt: Date)?
     private let stamp: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         return f
     }()
+
+    private init() {
+        JOATSettings.shared.mic.$mode
+            .dropFirst()
+            .sink { [weak self] next in
+                guard let self, self.micMode != next else { return }
+                self.isSyncingSettings = true
+                self.micMode = next
+                self.isSyncingSettings = false
+            }
+            .store(in: &cancellables)
+
+        JOATSettings.shared.mic.$resumePolicy
+            .dropFirst()
+            .sink { [weak self] next in
+                guard let self, self.resumeChoice != next else { return }
+                self.isSyncingSettings = true
+                self.resumeChoice = next
+                self.isSyncingSettings = false
+            }
+            .store(in: &cancellables)
+    }
 
     func noteHandshakePolicySent(resume: String, micMode: String) {
         awaitingPolicyAck = (resume: resume, micMode: micMode, sentAt: Date())

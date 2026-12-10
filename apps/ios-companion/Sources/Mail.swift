@@ -67,7 +67,26 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
     @Published private(set) var syncing: Bool = false
     @Published private(set) var lastSyncAt: Date? = nil
     @Published private(set) var accountErrors: [String: String] = [:]
-    @AppStorage("joat.mail.directOnly") var directOnlyOnGlasses: Bool = true
+    private var isSyncingDirectOnly = false
+    @Published var directOnlyOnGlasses: Bool = JOATSettings.currentMailDirectOnly() {
+        didSet {
+            guard !isSyncingDirectOnly else { return }
+            let val = directOnlyOnGlasses
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    if JOATSettings.shared.mail.directOnly != val {
+                        JOATSettings.shared.mail.directOnly = val
+                    }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    if JOATSettings.shared.mail.directOnly != val {
+                        JOATSettings.shared.mail.directOnly = val
+                    }
+                }
+            }
+        }
+    }
 
     let accountStore: GmailAccountStore
     var link: PluginLink?
@@ -86,7 +105,6 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
     private let hud: Hud
     private let confirm: ConfirmGate
     private let cards: Cards
-    private let claude = ClaudeLink()
     private let cacheURL: URL
 
     private var messagesByAccount: [String: [MessageItem]] = [:]
@@ -108,6 +126,34 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         self.cacheURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("mail-cache.json")
         loadCache()
+        let bindMailSettings = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let initial = JOATSettings.shared.mail.directOnly
+                if self.directOnlyOnGlasses != initial {
+                    self.isSyncingDirectOnly = true
+                    self.directOnlyOnGlasses = initial
+                    self.isSyncingDirectOnly = false
+                }
+                JOATSettings.shared.mail.$directOnly
+                    .dropFirst()
+                    .sink { [weak self] next in
+                        guard let self else { return }
+                        if self.directOnlyOnGlasses != next {
+                            self.isSyncingDirectOnly = true
+                            self.directOnlyOnGlasses = next
+                            self.isSyncingDirectOnly = false
+                        }
+                        self.rebuildThreads(notify: true)
+                    }
+                    .store(in: &self.cancellables)
+            }
+        }
+        if Thread.isMainThread {
+            bindMailSettings()
+        } else {
+            DispatchQueue.main.async(execute: bindMailSettings)
+        }
         rebuildThreads(notify: false)
     }
 
@@ -311,8 +357,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
             SpamCheck.check(
                 from: item.fromName,
                 saved: isKnownSender,
-                body: checkText,
-                claude: claude
+                body: checkText
             ) { verdict in
                 cont.resume(returning: verdict)
             }
@@ -402,7 +447,9 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
     // MARK: - Glasses Capability Surfaces (`MAIL` & `MAIL · CONVERSATION`)
 
     func pageList() -> (list: [String: Any], threadIds: [String]) {
-        let enabled = accountStore.enabledAccounts
+        let enabled = accountStore.enabledAccounts + testSeededAccounts.filter { seeded in
+            seeded.enabled && !accountStore.enabledAccounts.contains(where: { $0.id == seeded.id })
+        }
         if enabled.isEmpty {
             return (
                 [
@@ -581,7 +628,8 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         fromName: String,
         fromEmail: String,
         subject: String,
-        body: String
+        body: String,
+        isBulk: Bool = false
     ) {
         let itemId = "\(account.id):\(uid)"
         let item = MessageItem(
@@ -604,7 +652,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
             at: Date(),
             unread: true,
             outgoing: false,
-            isBulk: false
+            isBulk: isBulk
         )
         if !testSeededAccounts.contains(where: { $0.id == account.id }) {
             testSeededAccounts.append(account)
