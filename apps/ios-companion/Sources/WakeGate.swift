@@ -60,9 +60,7 @@ enum WakeGate {
         "joat", "jote", "joats", "jotes", "jode", "joad", "choat",
     ].sorted { $0.count > $1.count }.map { $0.split(separator: " ").map(String.init) }
 
-    private static let explicitRecordingAnchored: [[String]] = [
-        "hey joe", "hey jo", "yo joe", "yo jo",
-    ].sorted { $0.count > $1.count }.map { $0.split(separator: " ").map(String.init) }
+    private static let explicitRecordingAnchored: [[String]] = []
 
     private static let explicitRecordingStandalone: Set<String> = [
         "joat", "jote", "joats", "jotes", "jode", "joad", "choat",
@@ -98,8 +96,23 @@ enum WakeGate {
                 return removeWakeTokens(wake, from: text)
             }
         }
-        if let allow = allowingControl, let soft = strip(text, maxStart: plausibleLeadTokens), allow(soft) {
-            return soft
+        if let allow = allowingControl {
+            if let soft = strip(text, maxStart: plausibleLeadTokens), allow(soft) {
+                return soft
+            }
+            let direct = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = direct
+                .split(whereSeparator: { $0.isWhitespace })
+                .joined(separator: " ")
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".,!?"))
+                .trimmingCharacters(in: .whitespaces)
+                .lowercased()
+            if normalized != "pause",
+               normalized != "resume",
+               normalized != "continue",
+               allow(direct) {
+                return direct
+            }
         }
         return nil
     }

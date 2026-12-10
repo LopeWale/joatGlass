@@ -416,6 +416,14 @@ private func testRapidTransitionChainSerialization() async {
     await stt.exitConversationalNoteModeAndFinalize(discard: true)
     expectEqual(stt.currentMode, .ambientWakeAndPrompts, "Exiting conversational mode returns to .ambientWakeAndPrompts")
     expectEqual(stt.activeAnalyzerCountForTesting, 1, "Exactly 1 ambient analyzer active after exit")
+
+    // Zero-frame conversational session finalize (discard: false with 0 audio frames fed) completes without hanging:
+    let sttZeroFrame = Transcriber(kind: .dictation(words: ["JOAT"]), label: "zero-frame-finalize")
+    let startZero = Date()
+    _ = await sttZeroFrame.enterConversationalNoteMode(includePrerollSince: nil)
+    await sttZeroFrame.exitConversationalNoteModeAndFinalize(discard: false)
+    let zeroElapsed = Date().timeIntervalSince(startZero)
+    expect(zeroElapsed < 3.0, "Zero-frame exitConversationalNoteModeAndFinalize(discard: false) completes without SpeechAnalyzer hang (\(zeroElapsed)s)")
 }
 
 // MARK: - 6. Conditional Real G2 WAV Regression Check
@@ -503,12 +511,109 @@ private func testConditionalRealG2WavBenchmark() async {
     expectEqual(joatHallucinations, 0, "Expected 0 'JOAT' wake-word hallucinations in conversationalNote mode")
 }
 
+// MARK: - 7. Brain Mode-Tagged Cutover Isolation (P8 Bleed & Pause/Resume Duplicate Prevention)
+
+private final class CutoverRecordingLink: PluginLink {
+    var sent: [[String: Any]] = []
+    func send(_ object: [String: Any]) { sent.append(object) }
+}
+
+@MainActor
+private func testBrainModeTaggedCutoverIsolation() async {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("joat_cutover_\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let link = CutoverRecordingLink()
+    let server = LoopbackServer(port: 0)
+    let stt = Transcriber(kind: .dictation(words: ["JOAT", "Hey JOAT"]), label: "cutover-test")
+    stt.simulatedSessionHookForTesting = { _, _ in
+        return {}
+    }
+    let voice = Voice()
+    voice.spokenReplies = false
+    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    brain.capabilities.handle(kind: "hello", message: ["kind": "hello", "handoff": true])
+
+    _ = brain.quickNotes.handle("start a voice note called Lecture Cutover")
+    expect(brain.quickNotes.laneOpen, "QuickNotes recording lane is open")
+
+    // Emit late pre-open .ambientWakeAndPrompts events arriving asynchronously after laneOpen:
+    stt.onTaggedEvent?(
+        Transcriber.TaggedEvent(
+            event: .volatile("pre-open ambient volatile"),
+            mode: .ambientWakeAndPrompts,
+            sessionGeneration: 1,
+            usedSpeechTranscriber: false
+        )
+    )
+    stt.onTaggedEvent?(
+        Transcriber.TaggedEvent(
+            event: .final("pre-open ambient lecture words", latencyMs: 25),
+            mode: .ambientWakeAndPrompts,
+            sessionGeneration: 1,
+            usedSpeechTranscriber: false
+        )
+    )
+    // Emit actual .conversationalNote final event from SpeechTranscriber:
+    stt.onTaggedEvent?(
+        Transcriber.TaggedEvent(
+            event: .final("Actual note sentence with Native Punctuation?", latencyMs: 40),
+            mode: .conversationalNote,
+            sessionGeneration: 2,
+            usedSpeechTranscriber: true
+        )
+    )
+    try? await Task.sleep(nanoseconds: 50_000_000)
+
+    let paragraphs1 = brain.quickNotes.openVoiceNoteSnapshot?.paragraphs ?? []
+    expect(
+        !paragraphs1.joined(separator: " ").contains("pre-open ambient"),
+        "Late .ambientWakeAndPrompts cutover speech NEVER bleeds into QuickNotes (\(paragraphs1))"
+    )
+    expectEqual(
+        paragraphs1,
+        ["Actual note sentence with Native Punctuation?"],
+        "SpeechTranscriber .conversationalNote sentence is captured cleanly"
+    )
+
+    // Rapid pause -> resume -> second sentence -> pause produces ZERO duplicate paragraphs and preserves SpeechTranscriber casing/punctuation:
+    _ = brain.quickNotes.handle("pause voice note")
+    try? await Task.sleep(nanoseconds: 60_000_000)
+    _ = brain.quickNotes.handle("resume voice note")
+    stt.onTaggedEvent?(
+        Transcriber.TaggedEvent(
+            event: .final("Second paragraph after pause and resume.", latencyMs: 30),
+            mode: .conversationalNote,
+            sessionGeneration: 4,
+            usedSpeechTranscriber: true
+        )
+    )
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    _ = brain.quickNotes.handle("pause voice note")
+    try? await Task.sleep(nanoseconds: 60_000_000)
+
+    let paragraphs2 = brain.quickNotes.openVoiceNoteSnapshot?.paragraphs ?? []
+    expectEqual(
+        paragraphs2,
+        [
+            "Actual note sentence with Native Punctuation?",
+            "Second paragraph after pause and resume.",
+        ],
+        "Rapid pause -> resume captures distinct paragraphs with zero duplication and preserves SpeechTranscriber punctuation"
+    )
+    _ = brain.quickNotes.handle("discard voice note")
+    _ = brain.quickNotes.handle("confirm discard voice note")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
         testSpeechSegmentAssembler()
         testPrerollSlicingAndArrivalsClock()
         await testRapidTransitionChainSerialization()
+        await testBrainModeTaggedCutoverIsolation()
         await testConditionalRealG2WavBenchmark()
         print("PASS: all \(passedAssertions) SpeechTranscriber pipeline assertions succeeded.")
         sema.signal()

@@ -236,6 +236,12 @@ final class Brain {
         quickNotes.onLaneOpened = { [weak self] in
             self?.clearResidualAssistantWindowsForNote()
         }
+        quickNotes.beginConversationalSTT = { [weak stt] prerollSince in
+            await stt?.enterConversationalNoteMode(includePrerollSince: prerollSince) ?? []
+        }
+        quickNotes.endConversationalSTT = { [weak stt] discard in
+            await stt?.exitConversationalNoteModeAndFinalize(discard: discard)
+        }
         server.onPluginConnected = { [weak self, router, pomodoro] in
             router.pluginConnected()
             let finishConnect = { @MainActor in
@@ -257,7 +263,9 @@ final class Brain {
             shadow?.feed(samples)
             DispatchQueue.main.async { quickNotes.audioFrame(samples) }
         }
-        stt.onEvent = { [weak self] event in DispatchQueue.main.async { self?.handle(event) } }
+        stt.onTaggedEvent = { [weak self] tagged in
+            DispatchQueue.main.async { self?.handleTagged(tagged) }
+        }
         voice.onFinishSpeaking = { [weak self] in self?.refreshFollowUpAfterSpeechIfNeeded() }
         reminders.askFollowUp = { [weak self] question, answer in self?.ask(question, answer: answer) }
         reminders.onListAnswered = { [weak self] req, ans in self?.publishAnsweredCommand(user: req, assistant: ans) }
@@ -463,6 +471,28 @@ final class Brain {
     }
 
     func handle(_ event: Transcriber.Event) {
+        let impliedMode: Transcriber.Mode = quickNotes.laneOpen ? .conversationalNote : .ambientWakeAndPrompts
+        handleTagged(
+            Transcriber.TaggedEvent(
+                event: event,
+                mode: impliedMode,
+                sessionGeneration: 0,
+                usedSpeechTranscriber: false
+            )
+        )
+    }
+
+    func handleTagged(_ tagged: Transcriber.TaggedEvent) {
+        // Cutover isolation (Spec §5.1.1.5): while a QuickNotes capture lane is open,
+        // drop any late pre-open `.ambientWakeAndPrompts` event so room speech spoken
+        // before opening the lane never bleeds into the note.
+        if quickNotes.laneOpen, tagged.mode == .ambientWakeAndPrompts {
+            return
+        }
+        if tagged.mode == .conversationalNote {
+            quickNotes.lastChunkUsedSpeechTranscriber = tagged.usedSpeechTranscriber
+        }
+        let event = tagged.event
         let text: String, latency: Int?
         switch event {
         case .volatile(let words):

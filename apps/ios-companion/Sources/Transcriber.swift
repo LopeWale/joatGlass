@@ -432,19 +432,27 @@ final class Transcriber: ObservableObject {
     ) async -> Bool {
         guard seconds > 0 else { return false }
         let nanos = UInt64(max(1.0, seconds * 1_000_000_000))
-        return await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                await operation()
-                return true
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: nanos)
-                return false
-            }
-            let finishedInTime = await group.next() ?? false
-            group.cancelAll()
-            return finishedInTime
+        let (stream, continuation) = AsyncStream<Bool>.makeStream()
+        let workTask = Task.detached {
+            await operation()
+            continuation.yield(true)
+            continuation.finish()
         }
+        let timerTask = Task.detached {
+            try? await Task.sleep(nanoseconds: nanos)
+            continuation.yield(false)
+            continuation.finish()
+        }
+        var finishedInTime = false
+        for await first in stream {
+            finishedInTime = first
+            break
+        }
+        timerTask.cancel()
+        if !finishedInTime {
+            workTask.cancel()
+        }
+        return finishedInTime
     }
 
     // MARK: - Startup & Mode Transitions
@@ -621,23 +629,26 @@ final class Transcriber: ObservableObject {
 
         guard closingAnalyzer != nil || closingResultsTask != nil else { return }
 
-        if finalize, !discard, let closingAnalyzer {
+        if finalize, !discard, let closingAnalyzer, let fence = detached.fenceTime {
             let completedInTime = await Self.awaitWithTimeout(seconds: drainTimeout) {
-                if let fence = detached.fenceTime {
-                    try? await closingAnalyzer.finalize(through: fence)
-                }
+                try? await closingAnalyzer.finalize(through: fence)
                 try? await closingAnalyzer.finalizeAndFinishThroughEndOfInput()
                 await closingResultsTask?.value
             }
             if !completedInTime {
                 closingResultsTask?.cancel()
-                await closingAnalyzer.cancelAndFinishNow()
+                Task.detached { await closingAnalyzer.cancelAndFinishNow() }
             } else if let session = detached.session {
                 self.flushRemainingVolatileOnClose(session: session)
             }
         } else {
             closingResultsTask?.cancel()
-            await closingAnalyzer?.cancelAndFinishNow()
+            if let closingAnalyzer {
+                let cancelledInTime = await Self.awaitWithTimeout(seconds: 0.50) {
+                    await closingAnalyzer.cancelAndFinishNow()
+                }
+                _ = cancelledInTime
+            }
         }
         recordAnalyzerDeactivated()
     }

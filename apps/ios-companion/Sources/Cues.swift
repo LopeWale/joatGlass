@@ -1,5 +1,17 @@
 import Foundation
 
+/// Pluggable on-phone AI cue completion contract (`OnPhoneAI.shared` in production).
+protocol CueCompletionProvider {
+    var anyConfigured: Bool { get }
+    func cue(
+        system: [[String: Any]],
+        text: String,
+        completion: @escaping (Result<String, MacLink.Failure>) -> Void
+    )
+}
+
+extension OnPhoneAI: CueCompletionProvider {}
+
 /// AI cues while a QuickNote records (Even's Conversate cues; the wearer
 /// picked all four kinds, 2026-10-29):
 ///   ANSWER      a question just asked that the prep material answers
@@ -8,11 +20,9 @@ import Foundation
 ///   CONCEPT     a term just used, in plain words
 ///   BIO         a person just named: a public figure, or one the prep
 ///               describes
-/// Claude Haiku reads what was just said (with what came before, the prep
-/// material and the cues already shown) and answers NONE or one cue. It is
-/// asked when the talk pauses with something new said, or every 8 s of
-/// steady talk, one request at a time; a cue for a note that has ended is
-/// dropped.
+/// Runs live off the audio/STT thread during `tap: record` whenever
+/// `JOATSettings.shared.notes.aiCuesEnabled == true` (`0` LLM calls when OFF),
+/// and suppresses during `hold: talk` until touchpad release.
 final class Cues {
     struct Cue: Codable, Equatable {
         let kind: String
@@ -42,7 +52,7 @@ final class Cues {
     static let titleChars = 28
     static let bodyChars = 120
 
-    private let claude: ClaudeLink
+    private let provider: any CueCompletionProvider
     private(set) var given: [Cue] = []
     /// The prep note in use (picked in JOAT Brain or on the glasses), read
     /// at every request: talking points that land mid-note are used.
@@ -58,17 +68,27 @@ final class Cues {
     private var generation = 0
     private var pauseTimer: DispatchWorkItem?
     private var running = false
-    private var recordingActive = false
+    private var holdSuppressed = false
 
     /// A cue for the open note, on the main queue.
     var onCue: ((Cue) -> Void)?
 
-    init(claude: ClaudeLink = ClaudeLink()) { self.claude = claude }
+    init(provider: any CueCompletionProvider = OnPhoneAI.shared) {
+        self.provider = provider
+    }
+
+    convenience init(claude: ClaudeLink) {
+        self.init(provider: OnPhoneAI.shared)
+    }
 
     var enabled: Bool {
-        UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool ?? false
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { JOATSettings.shared.notes.aiCuesEnabled }
+        }
+        return (JOATSettings.resolveDefaultStore().object(forKey: Self.enabledKey) as? NSNumber)?.boolValue ?? false
     }
-    var available: Bool { OnPhoneAI.shared.anyConfigured || claude.configured }
+
+    var available: Bool { provider.anyConfigured }
 
     /// A note opened: a clean slate, with the prep note it uses (none: Skip & start).
     func begin(usePrep: Bool = true) {
@@ -80,13 +100,14 @@ final class Cues {
         lastAsk = .distantPast
         inFlight = false
         running = true
-        recordingActive = false
+        holdSuppressed = false
         pauseTimer?.cancel()
+        pauseTimer = nil
         Log.add("cues: note opened\(prepNote.map { " with prep note “\($0.title)” (\($0.items.count) items)" } ?? " without prep")\(enabled ? "" : " (cues off)")")
     }
 
     #if DEBUG
-    /// DebugSeed: a cue as if Claude had given it.
+    /// DebugSeed: a cue as if the model had given it.
     func debugCue(_ cue: Cue) {
         guard enabled else { return }
         given.append(cue)
@@ -106,13 +127,23 @@ final class Cues {
         }
     }
 
-    /// Called by `QuickNotes` when the mic lane opens/closes so zero LLM cue
-    /// timers or requests can fire while the wearer is actively speaking.
-    func setRecordingActive(_ active: Bool) {
-        recordingActive = active
+    /// Suppresses live LLM cue calls ONLY while the touchpad is held down (`hold: talk`),
+    /// evaluating accumulated held speech once upon release. `tap: record` keeps `holdSuppressed == false`.
+    func setHoldSuppression(_ active: Bool) {
+        let wasSuppressed = holdSuppressed
+        holdSuppressed = active
         if active {
             pauseTimer?.cancel()
             pauseTimer = nil
+        } else if wasSuppressed, running, enabled {
+            consider(paused: true)
+        }
+    }
+
+    /// Backwards-compatible alias kept as hold-only release helper (no longer freezes `tap: record`).
+    func setRecordingActive(_ active: Bool) {
+        if !active {
+            setHoldSuppression(false)
         }
     }
 
@@ -120,20 +151,25 @@ final class Cues {
     func end() {
         generation += 1
         running = false
-        recordingActive = false
+        holdSuppressed = false
         inFlight = false
         pauseTimer?.cancel()
         pauseTimer = nil
     }
 
     /// Words that went into the note.
-    func heard(_ text: String) {
+    func heard(_ text: String, evaluateAsPausedBurst: Bool = false) {
         guard running, enabled else { return }
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty else { return }
         transcript += (transcript.isEmpty ? "" : " ") + words
-        guard !recordingActive else { return }
+        guard !holdSuppressed else { return }
         pauseTimer?.cancel()
+        pauseTimer = nil
+        if evaluateAsPausedBurst {
+            consider(paused: true)
+            return
+        }
         let t = DispatchWorkItem { [weak self] in self?.consider(paused: true) }
         pauseTimer = t
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.pause, execute: t)
@@ -146,7 +182,7 @@ final class Cues {
     }
 
     private func consider(paused: Bool) {
-        guard running, !recordingActive, enabled, available, !inFlight else { return }
+        guard running, !holdSuppressed, enabled, available, !inFlight else { return }
         let count = newPart.split(whereSeparator: { $0.isWhitespace }).count
         let wait = Self.minGap - Date().timeIntervalSince(lastAsk)
         if paused, count >= Self.pauseWords, wait <= 0 { ask(); return }
@@ -189,11 +225,7 @@ final class Cues {
             // Words that arrived while asking are judged next.
             self.consider(paused: false)
         }
-        if OnPhoneAI.shared.anyConfigured {
-            OnPhoneAI.shared.cue(system: systemBlocks, text: promptText, completion: handleReply)
-        } else {
-            claude.cue(system: systemBlocks, text: promptText, completion: handleReply)
-        }
+        provider.cue(system: systemBlocks, text: promptText, completion: handleReply)
     }
 
     // MARK: - The request

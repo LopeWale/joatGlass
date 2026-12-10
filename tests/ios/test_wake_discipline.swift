@@ -256,6 +256,46 @@ private func testWakeGate() {
                 "hesitation/polite lead-in before anchored wake phrase wakes JOAT")
     expectEqual(WakeGate.strip("Um, Joe, what time is it?"), "what time is it?",
                 "hesitation lead-in before 'Joe, <request>' wakes JOAT")
+
+    // Recording-mode WakeGate hardening (Spec §5.1.2): addressing a human named Joe during an open QuickNote
+    // MUST stay 100% inside the transcript, while explicit JOAT tokens and voice note controls still match:
+    expectEqual(
+        WakeGate.stripExplicit(
+            "Hey Joe, what do you think about the Q4 forecast?",
+            allowingControl: QuickNotes.isVoiceControlRequest
+        ),
+        nil,
+        "'Hey Joe, ...' must NEVER interrupt an actively recording QuickNote"
+    )
+    expectEqual(
+        WakeGate.stripExplicit(
+            "Yo Jo, pass the marker",
+            allowingControl: QuickNotes.isVoiceControlRequest
+        ),
+        nil,
+        "'Yo Jo, ...' must NEVER interrupt an actively recording QuickNote"
+    )
+    expectEqual(
+        WakeGate.stripExplicit(
+            "Hey JOAT, what's on my calendar?",
+            allowingControl: QuickNotes.isVoiceControlRequest
+        ),
+        "what's on my calendar?",
+        "Explicit 'Hey JOAT, ...' still interrupts an open QuickNote"
+    )
+    expectEqual(
+        WakeGate.stripExplicit(
+            "pause voice note",
+            allowingControl: QuickNotes.isVoiceControlRequest
+        ),
+        "pause voice note",
+        "Explicit voice note control command still matches via allowingControl"
+    )
+    expectEqual(
+        WakeGate.strip("Hey Joe, what's on my calendar?"),
+        "what's on my calendar?",
+        "Idle Home WakeGate.strip retains 'Hey Joe, ...' wake behavior"
+    )
 }
 
 // MARK: - 2. Zero volatile conversation spam + clean dismiss revision

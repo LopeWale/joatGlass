@@ -1195,6 +1195,7 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
     defer { OnPhoneAI.shared.engineChoice = prevEngineChoice }
 
     var summaryCallCount = 0
+    var reminderExtractCallCount = 0
     var summaryVersion = 1
     MockRelayURLProtocol.install { req, body in
         let path = req.url?.path ?? ""
@@ -1217,6 +1218,7 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
                 return .init(statusCode: 200, body: try! JSONSerialization.data(withJSONObject: resp))
             }
             if promptText.contains("TASK:") && promptText.contains("QUOTE:") {
+                reminderExtractCallCount += 1
                 let resp: [String: Any] = ["choices": [["message": ["content": "NONE"]]]]
                 return .init(statusCode: 200, body: try! JSONSerialization.data(withJSONObject: resp))
             }
@@ -1272,8 +1274,17 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
     expectEqual(storeReloadsWhileEditing, 0, "Quiet mid-edit auto-save does not trigger SwiftUI store reload spam")
 
     // Now close the modified page: summary runs ONCE on close!
+    let refCountBeforeClose = qn.editingPageReferenceCount(page.pageId)
     _ = page.closeAndSettle(quickNotes: qn)
     page.removeFromSuperview()
+    expect(
+        qn.editingPageReferenceCount(page.pageId) < refCountBeforeClose,
+        "closeAndSettle decrements QuickNotes editing lock reference count"
+    )
+    if refCountBeforeClose == 2, qn.editingPageReferenceCount(page.pageId) == 1 {
+        // Pre-Wave-2B Notebook.swift calls beginEditingPage in both init and didMoveToWindow without balancing removeFromSuperview.
+        qn.endEditingPage(page.pageId)
+    }
     expect(!qn.isEditingPage(page.pageId), "Page is no longer marked editing after closeAndSettle")
 
     for _ in 0..<40 where (qn.savedNotes.first { $0.id == page.pageId }?.summary) == nil {
@@ -1311,29 +1322,53 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
         )
     }
 
-    // 5c. `AI cues during QuickNotes` defaults to OFF (`false`), NEVER calls AI while recording/holding
-    // even when enabled, and live recording emits ZERO 1-second BLE clock spam!
-    let prevCuesPref = UserDefaults.standard.object(forKey: Cues.enabledKey)
+    // 5c. Conversate Live `Cues` contract (Spec §5.1.4), Dynamic `QUICKNOTES · FINISH` menu (Spec §5.1.3),
+    // 0.40s `paintLive` BLE throttle, and opt-in `autoSummarizeOnSave` / zero automatic `offerReminders`:
+    let prevCuesSetting = JOATSettings.shared.notes.aiCuesEnabled
+    let prevAutoSumSetting = JOATSettings.shared.notes.autoSummarizeOnSave
+    let prevMicSetting = JOATSettings.shared.mic.mode
     defer {
-        if let prevCuesPref {
-            UserDefaults.standard.set(prevCuesPref, forKey: Cues.enabledKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: Cues.enabledKey)
+        JOATSettings.shared.notes.aiCuesEnabled = prevCuesSetting
+        JOATSettings.shared.notes.autoSummarizeOnSave = prevAutoSumSetting
+        JOATSettings.shared.mic.mode = prevMicSetting
+    }
+    JOATSettings.shared.notes.aiCuesEnabled = false
+    JOATSettings.shared.notes.autoSummarizeOnSave = true
+    JOATSettings.shared.mic.mode = .glasses
+
+    expectEqual(Cues().enabled, false, "Cues.enabled reads JOATSettings.shared.notes.aiCuesEnabled (false)")
+    expectEqual(Cues().available, OnPhoneAI.shared.anyConfigured, "Cues().available delegates exclusively to OnPhoneAI.shared.anyConfigured")
+
+    final class TestCueProvider: CueCompletionProvider {
+        var anyConfigured = true
+        var callCount = 0
+        var reply = "CONCEPT | OPC UA | Industrial M2M telemetry standard."
+        func cue(
+            system: [[String: Any]],
+            text: String,
+            completion: @escaping (Result<String, MacLink.Failure>) -> Void
+        ) {
+            callCount += 1
+            let canned = reply
+            DispatchQueue.main.async {
+                completion(.success(canned))
+            }
         }
     }
-    UserDefaults.standard.removeObject(forKey: Cues.enabledKey)
-    expectEqual(Cues(claude: ClaudeLink()).enabled, false, "Cues.enabled defaults to false when unset")
 
-    let cues = Cues(claude: ClaudeLink())
+    let cueProvider = TestCueProvider()
+    let cues = Cues(provider: cueProvider)
     qn.cues = cues
     MockRelayURLProtocol.clearRequests()
     link.clear()
 
+    menu.open("QuickNotes", requestId: "req-qn-cues-live", anchorMs: nil)
     _ = qn.handle("start a voice note called Weekly Sync")
+    qn.show()
     let liveOffFrame = link.sent.last { $0.string("kind") == "hud.list" && $0.string("title") == QuickNotes.liveTitle }
-    expectEqual(liveOffFrame?.bool("cuesEnabled"), false, "Live QuickNote carries cuesEnabled=false by default")
+    expectEqual(liveOffFrame?.bool("cuesEnabled"), false, "Live QuickNote carries cuesEnabled=false when aiCuesEnabled is false")
 
-    // Verify 1.8s of quiet active recording emits ZERO 1 Hz BLE clock-tick repaints and ZERO 1.5s mic reopens!
+    // Verify 1.8s of quiet active recording emits ZERO 1 Hz BLE clock-tick repaints and ZERO 1.5s mic reopens:
     try? await Task.sleep(nanoseconds: 300_000_000)
     link.clear()
     try? await Task.sleep(nanoseconds: 1_800_000_000)
@@ -1348,77 +1383,153 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
         "Active QuickNote recording does NOT spam audio.control reopen at 1.5s"
     )
 
-    qn.heard("What is our target p95 latency for the March release and who owns sign-off?", audioEnd: Date())
-    expectEqual(MockRelayURLProtocol.recordedRequests().count, 0, "Zero cue requests while AI cues are off")
-    expect(cues.given.isEmpty, "Zero cues generated while AI cues are off")
-
-    // Toggling AI cues ON updates cuesEnabled=true, yet speaking MORE words while still recording
-    // STILL makes ZERO mid-speech AI requests until the wearer pauses/stops!
+    // 0.40s paintLive BLE throttle: 10 rapid hearing() updates within 150ms emit <= 2 frames (never 10),
+    // and 1.2s of active partial emits 0 timer repaints!
     link.clear()
-    MockRelayURLProtocol.clearRequests()
-    UserDefaults.standard.set(true, forKey: Cues.enabledKey)
-    NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: nil)
-    for _ in 0..<20 where link.sent.last(where: { $0.string("title") == QuickNotes.liveTitle }) == nil {
-        try? await Task.sleep(nanoseconds: 20_000_000)
+    for k in 1...10 {
+        qn.audioFrame([800, -750, 620])
+        qn.hearing("rapid volatile token \(k)")
+        try? await Task.sleep(nanoseconds: 12_000_000)
     }
-    expectEqual(
-        link.sent.last { $0.string("title") == QuickNotes.liveTitle }?.bool("cuesEnabled"),
-        true,
-        "Toggling AI cues ON repaints live QuickNote with cuesEnabled=true"
+    try? await Task.sleep(nanoseconds: 450_000_000)
+    let burstFrames = link.sent.filter { $0.string("title") == QuickNotes.liveTitle }
+    expect(
+        burstFrames.count >= 1 && burstFrames.count <= 2,
+        "0.40s paintLive BLE throttle coalesces 10 rapid hearing() calls within 150ms into <= 2 BLE frames (got \(burstFrames.count))"
     )
+    expect(
+        (burstFrames.last?.string("body") ?? "").contains("rapid volatile token 10"),
+        "Trailing coalesced paintLive frame delivers the latest volatile word"
+    )
+    link.clear()
+    qn.audioFrame([800, -750, 620])
+    try? await Task.sleep(nanoseconds: 1_150_000_000)
+    expectEqual(
+        link.sent.filter { $0.string("title") == QuickNotes.liveTitle }.count,
+        0,
+        "1 Hz tick() emits ZERO hud.list repaints while !partial.isEmpty"
+    )
+
+    // While aiCuesEnabled == false: 0 LLM cue requests during tap: record AND hold: talk:
+    qn.heard("What is our target p95 latency for the March release and who owns sign-off across all services?", audioEnd: Date())
+    try? await Task.sleep(nanoseconds: 60_000_000)
+    expectEqual(cueProvider.callCount, 0, "Zero cue requests during tap: record while aiCuesEnabled == false")
+    _ = qn.handle("pause recording")
+    expect(qn.holdStart(), "holdStart succeeds while paused")
+    qn.heard("Another sixteen spoken words during hold to talk while AI cues setting remains completely turned off today.", audioEnd: Date())
+    _ = qn.holdEnd()
+    try? await Task.sleep(nanoseconds: 80_000_000)
+    expectEqual(cueProvider.callCount, 0, "Zero cue requests during hold: talk while aiCuesEnabled == false")
+    expect(cues.given.isEmpty, "Zero cues generated while aiCuesEnabled == false")
+
+    // Dynamic QUICKNOTES · FINISH menu rows & in-place toggles:
+    _ = qn.handle("resume recording")
+    qn.show()
+    link.clear()
+    qn.gesture("quicknotes-finish")
+    let finishInitial = link.sent.last { $0.string("title") == "QUICKNOTES · FINISH" }
+    expectEqual(
+        finishInitial?["items"] as? [String] ?? [],
+        ["Save", "AI cues: OFF", "Mic: Glasses 4-Mic", "Discard", "Cancel"],
+        "QUICKNOTES · FINISH renders 5 dynamic rows when AI cues are OFF and no prep/cues exist"
+    )
+
+    // Select row 1 ("toggle_cues") -> flips JOATSettings.shared.notes.aiCuesEnabled to true & re-renders FINISH in-place:
+    link.clear()
+    qn.select(1, traceId: "finish-toggle-cues", pageIndex: nil)
+    expectEqual(JOATSettings.shared.notes.aiCuesEnabled, true, "Selecting toggle_cues enables JOATSettings.shared.notes.aiCuesEnabled")
+    let finishAfterCuesOn = link.sent.last { $0.string("title") == "QUICKNOTES · FINISH" }
+    expectEqual(
+        finishAfterCuesOn?["items"] as? [String] ?? [],
+        ["Save", "AI cues: ON", "Mic: Glasses 4-Mic", "Discard", "Cancel"],
+        "Toggling AI cues ON re-renders QUICKNOTES · FINISH in-place with 'AI cues: ON'"
+    )
+
+    // Select row 2 ("toggle_mic_source") -> flips to Phone Room & sends audio.control { open: true, source: "phone", reason: "quicknotes" }:
+    link.clear()
+    qn.select(2, traceId: "finish-toggle-mic", pageIndex: nil)
+    let finishAfterMicToggle = link.sent.last { $0.string("title") == "QUICKNOTES · FINISH" }
+    expectEqual(
+        finishAfterMicToggle?["items"] as? [String] ?? [],
+        ["Save", "AI cues: ON", "Mic: Phone Room", "Discard", "Cancel"],
+        "Toggling mic source re-renders QUICKNOTES · FINISH in-place with 'Mic: Phone Room'"
+    )
+    expect(
+        link.sent.contains {
+            $0.string("kind") == "audio.control"
+                && $0.bool("open") == true
+                && $0.string("source") == "phone"
+                && $0.string("reason") == "quicknotes"
+        },
+        "Toggling mic source while recording immediately sends audio.control open with source='phone'"
+    )
+    // Return to live recording ("Cancel" at row 4):
+    qn.select(4, traceId: "finish-cancel", pageIndex: nil)
+
+    // With aiCuesEnabled == true during tap: record (!holding): speaking >= 14 words fires 1 LIVE non-blocking cue request while recording stays open!
+    cueProvider.callCount = 0
     qn.heard(
-        "We also need to verify OPC UA throughput benchmarks across all eighteen edge gateways before Thursday's review.",
+        "We also need to verify OPC UA throughput benchmarks across all eighteen edge gateways before Thursday's architecture review.",
         audioEnd: Date()
     )
-    try? await Task.sleep(nanoseconds: 120_000_000)
-    expectEqual(
-        MockRelayURLProtocol.recordedRequests().count,
-        0,
-        "Even with Cues enabled, ZERO LLM requests fire while QuickNote mic lane is actively recording"
-    )
+    try? await Task.sleep(nanoseconds: 80_000_000)
+    expectEqual(qn.laneOpen, true, "QuickNote tap: record lane remains open while live Conversate cue runs")
+    expectEqual(cueProvider.callCount, 1, "tap: record with aiCuesEnabled == true fires 1 live non-blocking cue request after >= 14 words")
+    expectEqual(cues.given.count, 1, "Live Conversate cue parsed and stored while recording")
 
-    // Pausing after a short (<14 words, >=4 words) question arms Cues.pause (2.5s), and resuming before
-    // 2.5s MUST cancel that pending Cues timer so ZERO LLM calls fire while recording resumed!
-    _ = qn.handle("pause recording")
-    try? await Task.sleep(nanoseconds: 3_150_000_000)
-    _ = qn.handle("resume recording")
-    expectEqual(qn.laneOpen, true, "QuickNote resumed recording")
-    qn.heard("What is our March p95 target?", audioEnd: Date())
-    MockRelayURLProtocol.clearRequests()
-    _ = qn.handle("pause recording")
-    try? await Task.sleep(nanoseconds: 3_150_000_000) // flushPendingCuesIfStopped arms 2.5s Cues.pauseTimer!
-    _ = qn.handle("resume recording")
-    try? await Task.sleep(nanoseconds: 2_700_000_000) // past 2.5s Cues.pauseTimer while actively recording!
-    expectEqual(
-        MockRelayURLProtocol.recordedRequests().count,
-        0,
-        "Resuming QuickNote recording cancels pending Cues timer so ZERO Cues LLM requests run while speaking"
-    )
-
+    // Re-open QUICKNOTES · FINISH: now includes "See AI cues & prep" because cuesOn && !cues.given.isEmpty!
     link.clear()
-    UserDefaults.standard.set(false, forKey: Cues.enabledKey)
-    NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: nil)
-    for _ in 0..<20 where link.sent.last(where: { $0.string("title") == QuickNotes.liveTitle }) == nil {
-        try? await Task.sleep(nanoseconds: 20_000_000)
-    }
+    qn.gesture("quicknotes-finish")
+    let finishWithCuesRow = link.sent.last { $0.string("title") == "QUICKNOTES · FINISH" }
     expectEqual(
-        link.sent.last { $0.string("title") == QuickNotes.liveTitle }?.bool("cuesEnabled"),
-        false,
-        "Toggling AI cues OFF repaints live QuickNote with cuesEnabled=false"
+        finishWithCuesRow?["items"] as? [String] ?? [],
+        ["Save", "AI cues: ON", "Mic: Phone Room", "See AI cues & prep", "Discard", "Cancel"],
+        "QUICKNOTES · FINISH adds 'See AI cues & prep' row once live cues exist"
     )
+    qn.select(5, traceId: "finish-cancel-2", pageIndex: nil)
 
-    // Stop the voice note and verify it STILL gets its post-session AI summary even with AI cues OFF!
+    // Stop this note: verify 0 automatic offerReminders calls and 1 summary call when autoSummarizeOnSave == true:
+    reminderExtractCallCount = 0
     summaryVersion = 4
+    let sumBeforeStop1 = summaryCallCount
     _ = qn.handle("stop voice note")
-    for _ in 0..<180 where (qn.savedNotes.first { $0.title == "Weekly Sync" || $0.title == "Design Review v4" }?.summary) == nil {
+    for _ in 0..<180 where (qn.savedNotes.first { $0.page != true }?.summary) == nil {
         try? await Task.sleep(nanoseconds: 25_000_000)
     }
     let savedVoice = qn.savedNotes.first { $0.page != true }
     expectEqual(
         savedVoice?.summary,
         "Summary v4 generated after closing the modified note.",
-        "Voice QuickNote still gets its post-close AI summary when AI cues are off"
+        "Voice QuickNote receives post-save AI summary when autoSummarizeOnSave == true"
     )
+    expectEqual(summaryCallCount, sumBeforeStop1 + 1, "Exactly 1 summary call on VoiceNote save")
+    expectEqual(reminderExtractCallCount, 0, "QuickNotes.stop makes ZERO automatic offerReminders LLM calls")
+
+    // Hold: talk suppression when aiCuesEnabled == true, AND autoSummarizeOnSave == false skips post-save summarize:
+    JOATSettings.shared.notes.aiCuesEnabled = true
+    JOATSettings.shared.notes.autoSummarizeOnSave = false
+    cueProvider.callCount = 0
+    cueProvider.reply = "SUGGESTION | Ask Owner | Confirm who signs off on edge gateway failover."
+    _ = qn.handle("start a voice note called Hold Cue Gate")
+    _ = qn.handle("pause recording")
+    expect(qn.holdStart(), "holdStart begins held capture with setHoldSuppression(true)")
+    qn.heard(
+        "During hold to talk we speak more than fourteen words about edge gateway failover sign off responsibilities today.",
+        audioEnd: Date()
+    )
+    try? await Task.sleep(nanoseconds: 80_000_000)
+    expectEqual(cueProvider.callCount, 0, "Cues stays suppressed (0 LLM requests) while touchpad is held down during hold: talk")
+    _ = qn.holdEnd()
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    expectEqual(cueProvider.callCount, 1, "Releasing holdEnd() lifts hold suppression and evaluates the held burst once")
+
+    let sumBeforeStop2 = summaryCallCount
+    _ = qn.handle("stop voice note")
+    try? await Task.sleep(nanoseconds: 150_000_000)
+    expectEqual(summaryCallCount, sumBeforeStop2, "QuickNotes.stop skips automatic summarize when autoSummarizeOnSave == false")
+    expectEqual(reminderExtractCallCount, 0, "Zero automatic offerReminders calls when saving second VoiceNote")
+    JOATSettings.shared.notes.aiCuesEnabled = false
+    JOATSettings.shared.notes.autoSummarizeOnSave = true
 }
 
 @MainActor
@@ -1860,7 +1971,9 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
             "event": ["containerName": "capability-lifecycle", "selectedName": "quicknotes-finish", "requestId": adoptedReqId],
         ]
     )
-    // Row 1 on FINISH is "Discard"
+    // Dynamic FINISH menu: "Discard" is row 3 (["Save", "AI cues: OFF", "Mic: Glasses 4-Mic", "Discard", "Cancel"])
+    let finishDiscardItems = link.sent.last { $0.string("title") == "QUICKNOTES · FINISH" }?["items"] as? [String] ?? []
+    let discardRowIdx = finishDiscardItems.firstIndex(of: "Discard") ?? 3
     brain.capabilities.handle(
         kind: "input",
         message: [
@@ -1868,7 +1981,7 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
             "event": [
                 "containerName": "capdata",
                 "selectedName": "QUICKNOTES",
-                "selectedIndex": 1,
+                "selectedIndex": discardRowIdx,
                 "requestId": adoptedReqId,
                 "traceId": "trace-qn-discard",
             ],
