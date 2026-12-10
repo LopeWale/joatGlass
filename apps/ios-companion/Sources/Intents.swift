@@ -156,3 +156,218 @@ struct TextSentIntent: AppIntent {
         return .result()
     }
 }
+
+// MARK: - Glasses Navigation & Saved Places App Intents
+
+enum NavigationModeAppEnum: String, AppEnum {
+    case defaultMode = "default"
+    case walking = "walking"
+    case cycling = "cycling"
+    case driving = "driving"
+
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Navigation Mode"
+    static let caseDisplayRepresentations: [NavigationModeAppEnum: DisplayRepresentation] = [
+        .defaultMode: DisplayRepresentation(title: "Preferred Default"),
+        .walking: DisplayRepresentation(title: "Walking"),
+        .cycling: DisplayRepresentation(title: "Cycling"),
+        .driving: DisplayRepresentation(title: "Driving"),
+    ]
+}
+
+enum NavigationIntentError: Error, CustomLocalizedStringResourceConvertible {
+    case emptyDestination
+    case unavailable
+    case failed(String)
+
+    var localizedStringResource: LocalizedStringResource {
+        switch self {
+        case .emptyDestination:
+            "Enter an address, place name, or map link."
+        case .unavailable:
+            "Navigation is unavailable right now."
+        case .failed(let detail):
+            "\(detail)"
+        }
+    }
+}
+
+/// "Navigate on Glasses": starts turn-by-turn Even G2 navigation from Siri,
+/// Spotlight, Control Center, or an iPhone Action Button shortcut.
+struct NavigateOnGlassesIntent: AppIntent {
+    static let title: LocalizedStringResource = "Navigate on Glasses"
+    static let description = IntentDescription("Starts turn-by-turn directions to an address, saved place, or map link on Even G2 smart glasses.")
+    static let supportedModes: IntentModes = .background
+    static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+
+    @Parameter(title: "Destination") var destination: String
+    @Parameter(title: "Mode", default: .defaultMode) var mode: NavigationModeAppEnum
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Navigate to \(\.$destination) on glasses") {
+            \.$mode
+        }
+    }
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        JOATRuntime.shared.start(reason: "Shortcuts: Navigate on Glasses")
+        let trimmed = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NavigationIntentError.emptyDestination
+        }
+        guard let nav = JOATRuntime.shared.brain?.navigation else {
+            throw NavigationIntentError.unavailable
+        }
+
+        let parsed = SharedAddressParser.parse(plainText: trimmed)
+        let parsedMode: String? = {
+            if case .navigate(let m) = parsed?.intent { return m }
+            return nil
+        }()
+        let resolvedMode: String = (mode != .defaultMode)
+            ? mode.rawValue
+            : (parsedMode ?? nav.effectivePreferredMode)
+
+        var candidate: NavCandidate?
+        if let saved = nav.savedPlace(for: trimmed), let pt = saved.point {
+            candidate = NavCandidate(
+                choiceId: "place:\(saved.id)",
+                label: saved.name,
+                address: saved.address ?? "Saved place",
+                point: pt
+            )
+        } else if let pt = parsed?.point, pt.isValid {
+            let label = parsed?.label ?? parsed?.address ?? trimmed
+            let addr = parsed?.address ?? label
+            candidate = NavCandidate(
+                choiceId: "intent-\(ConfirmGate.hex(8))",
+                label: label,
+                address: addr,
+                point: pt
+            )
+        } else {
+            let searchQuery = parsed?.rawQuery ?? trimmed
+            let results = await NavigationMaps.search(
+                searchQuery,
+                near: nav.recentFix(maxAge: Navigation.biasMaxAge)
+            )
+            candidate = results.first
+        }
+
+        let targetLabel = candidate?.label ?? parsed?.label ?? parsed?.rawQuery ?? trimmed
+        if nav.isPluginConnected() {
+            if let err = nav.startFromPhone(
+                destination: targetLabel,
+                candidate: candidate,
+                mode: resolvedMode
+            ) {
+                throw NavigationIntentError.failed(err)
+            }
+            return .result(value: "Started \(resolvedMode) directions to \(targetLabel) on Even G2.")
+        } else {
+            let pending = PendingNavCommand(
+                id: UUID().uuidString.lowercased(),
+                createdAt: Date(),
+                action: .startOnGlasses,
+                label: targetLabel,
+                address: candidate?.address ?? parsed?.address ?? targetLabel,
+                point: candidate?.point ?? parsed?.point,
+                rawQuery: parsed?.rawQuery ?? trimmed,
+                mode: resolvedMode,
+                alsoSavePlaceName: nil
+            )
+            if let encoded = try? JSONEncoder().encode(pending) {
+                JOATSettings.shared.defaults.set(encoded, forKey: SharedNavConfig.pendingCommandKey)
+            }
+            return .result(value: "Queued \(targetLabel) in JOAT Brain — connect Even G2 in Even Hub to start guidance.")
+        }
+    }
+}
+
+/// "Save Place in JOAT": saves an address or place into JOAT Brain's Saved Places.
+struct SavePlaceIntent: AppIntent {
+    static let title: LocalizedStringResource = "Save Place in JOAT"
+    static let description = IntentDescription("Saves an address, map link, or place name to JOAT Brain for smart glasses navigation.")
+    static let supportedModes: IntentModes = .background
+    static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+
+    @Parameter(title: "Address") var address: String
+    @Parameter(title: "Label") var label: String?
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Save \(\.$address) in JOAT") {
+            \.$label
+        }
+    }
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        JOATRuntime.shared.start(reason: "Shortcuts: Save Place")
+        let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAddress.isEmpty else {
+            throw NavigationIntentError.emptyDestination
+        }
+        guard let nav = JOATRuntime.shared.brain?.navigation else {
+            throw NavigationIntentError.unavailable
+        }
+
+        let parsed = SharedAddressParser.parse(plainText: trimmedAddress)
+        var geocoded: NavCandidate?
+        if parsed?.point == nil {
+            let query = parsed?.rawQuery ?? trimmedAddress
+            let results = await NavigationMaps.search(
+                query,
+                near: nav.recentFix(maxAge: Navigation.biasMaxAge)
+            )
+            geocoded = results.first
+        }
+
+        let explicitLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedName = !explicitLabel.isEmpty
+            ? explicitLabel
+            : (parsed?.label ?? geocoded?.label ?? parsed?.address ?? trimmedAddress)
+        let resolvedAddress = geocoded?.address ?? parsed?.address ?? trimmedAddress
+        let resolvedPoint = parsed?.point ?? geocoded?.point
+
+        guard let saved = nav.upsertPlace(
+            name: resolvedName,
+            address: resolvedAddress,
+            point: resolvedPoint
+        ) else {
+            throw NavigationIntentError.failed("Could not save place in JOAT Brain.")
+        }
+        return .result(value: "Saved \(saved.name) in JOAT Brain.")
+    }
+}
+
+struct JOATShortcuts: AppShortcutsProvider {
+    static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: NavigateOnGlassesIntent(),
+            phrases: [
+                "Navigate with \(.applicationName)",
+                "Navigate on glasses with \(.applicationName)",
+                "Start glasses navigation in \(.applicationName)",
+            ],
+            shortTitle: "Navigate on Glasses",
+            systemImageName: "location.north.line.fill"
+        )
+        AppShortcut(
+            intent: SavePlaceIntent(),
+            phrases: [
+                "Save place in \(.applicationName)",
+                "Save address in \(.applicationName)",
+            ],
+            shortTitle: "Save Place",
+            systemImageName: "mappin.and.ellipse"
+        )
+        AppShortcut(
+            intent: StartBrainIntent(),
+            phrases: [
+                "Start \(.applicationName)",
+            ],
+            shortTitle: "Start JOAT Brain",
+            systemImageName: "eyeglasses"
+        )
+    }
+}

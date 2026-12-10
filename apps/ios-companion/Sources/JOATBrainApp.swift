@@ -105,11 +105,132 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
     }
 
     static func handleIncomingURL(_ url: URL) -> Bool {
-        if url.scheme?.lowercased() == MCPOAuthCoordinator.callbackScheme {
+        if url.scheme?.lowercased() == MCPOAuthCoordinator.callbackScheme,
+           url.host?.lowercased() == "oauth" {
             MCPOAuthCoordinator.shared.handleCallbackURL(url)
             return true
         }
+
+        if url.isFileURL && url.pathExtension.lowercased() == "vcf" {
+            let scoped = url.startAccessingSecurityScopedResource()
+            let data = try? Data(contentsOf: url)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            Prep.dropInboxCopy(url)
+            if let data, let parsed = SharedAddressParser.parse(vCardData: data) {
+                JOATRuntime.shared.handleParsedLocation(parsed)
+            } else {
+                NotificationCenter.default.post(name: .joatNavigationOpenUI, object: nil)
+            }
+            return true
+        }
+
+        if let parsed = SharedAddressParser.parse(url: url) {
+            JOATRuntime.shared.handleParsedLocation(parsed)
+            return true
+        }
+
         return false
+    }
+
+    func handleParsedLocation(_ parsed: ParsedSharedLocation) {
+        start(reason: "Incoming navigation URL")
+        let nav = brain?.navigation
+
+        switch parsed.intent {
+        case .openInbox:
+            NotificationCenter.default.post(name: .joatNavigationOpenUI, object: nil)
+            NotificationCenter.default.post(name: .joatNavigationConsumeInbox, object: nil)
+
+        case .savePlace:
+            let cleanLabel = parsed.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let cleanAddress = parsed.address?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let cleanQuery = parsed.rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = !cleanLabel.isEmpty
+                ? cleanLabel
+                : (!cleanAddress.isEmpty ? cleanAddress : cleanQuery)
+
+            if !resolvedName.isEmpty, parsed.point != nil || !cleanAddress.isEmpty {
+                _ = nav?.upsertPlace(
+                    name: resolvedName,
+                    address: cleanAddress.isEmpty ? nil : cleanAddress,
+                    point: parsed.point
+                )
+            }
+            if parsed.point == nil && !cleanQuery.isEmpty, let nav {
+                Task { @MainActor in
+                    let found = await NavigationMaps.search(
+                        cleanQuery,
+                        near: nav.recentFix(maxAge: Navigation.biasMaxAge)
+                    )
+                    if let first = found.first {
+                        _ = nav.upsertPlace(
+                            name: resolvedName.isEmpty ? first.label : resolvedName,
+                            address: cleanAddress.isEmpty ? first.address : cleanAddress,
+                            point: first.point
+                        )
+                    }
+                }
+            }
+            NotificationCenter.default.post(name: .joatNavigationOpenUI, object: nil)
+
+        case .navigate(let requestedMode):
+            let cleanLabel = parsed.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let cleanAddress = parsed.address?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let cleanQuery = parsed.rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedLabel = !cleanLabel.isEmpty
+                ? cleanLabel
+                : (!cleanAddress.isEmpty ? cleanAddress : cleanQuery)
+            let resolvedAddress = !cleanAddress.isEmpty ? cleanAddress : resolvedLabel
+            let resolvedMode = requestedMode.flatMap { ["walking", "cycling", "driving"].contains($0) ? $0 : nil }
+                ?? (nav?.effectivePreferredMode ?? JOATSettings.shared.navigation.preferredMode)
+
+            if let nav, nav.isPluginConnected() {
+                var directCandidate: NavCandidate?
+                if let pt = parsed.point, pt.isValid {
+                    directCandidate = NavCandidate(
+                        choiceId: "url-\(ConfirmGate.hex(8))",
+                        label: resolvedLabel.isEmpty ? "Destination" : resolvedLabel,
+                        address: resolvedAddress.isEmpty
+                            ? String(format: "%.5f, %.5f", pt.latitude, pt.longitude)
+                            : resolvedAddress,
+                        point: pt
+                    )
+                }
+                let destinationText: String
+                if directCandidate != nil {
+                    destinationText = !resolvedLabel.isEmpty ? resolvedLabel : cleanQuery
+                } else if !resolvedLabel.isEmpty, nav.savedPlace(for: resolvedLabel) != nil {
+                    destinationText = resolvedLabel
+                } else {
+                    destinationText = !cleanQuery.isEmpty
+                        ? cleanQuery
+                        : (!cleanAddress.isEmpty ? cleanAddress : resolvedLabel)
+                }
+                _ = nav.startFromPhone(
+                    destination: destinationText,
+                    candidate: directCandidate,
+                    mode: resolvedMode
+                )
+                NotificationCenter.default.post(name: .joatNavigationOpenUI, object: nil)
+            } else {
+                let pending = PendingNavCommand(
+                    id: UUID().uuidString.lowercased(),
+                    createdAt: Date(),
+                    action: .startOnGlasses,
+                    label: resolvedLabel,
+                    address: resolvedAddress,
+                    point: parsed.point,
+                    rawQuery: !cleanQuery.isEmpty ? cleanQuery : resolvedLabel,
+                    mode: resolvedMode,
+                    alsoSavePlaceName: nil
+                )
+                if let encoded = try? JSONEncoder().encode(pending) {
+                    JOATSettings.shared.defaults.set(encoded, forKey: SharedNavConfig.pendingCommandKey)
+                }
+                NotificationCenter.default.post(name: .joatNavigationOpenUI, object: nil)
+                NotificationCenter.default.post(name: .joatNavigationConsumeInbox, object: nil)
+            }
+        }
     }
 
     nonisolated func userNotificationCenter(
@@ -232,6 +353,10 @@ struct ContentView: View {
         .onOpenURL { url in
             if JOATRuntime.handleIncomingURL(url) { return }
             shared = SharedFile(url: url)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .joatNavigationOpenUI)) { _ in
+            tab = "home"
+            showNavigation = true
         }
         .sheet(item: $shared) { file in
             PrepTargetPicker(what: "“\(file.url.lastPathComponent)”", cancelled: { Prep.dropInboxCopy(file.url) }) { target in

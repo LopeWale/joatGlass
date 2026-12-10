@@ -36,6 +36,14 @@ targets:
       - path: Generated
         optional: true
         buildPhase: resources
+    entitlements:
+      path: JOATBrain.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.joat.brain]
+        com.apple.developer.navigation-app: true
+    dependencies:
+      - target: JOATShareExtension
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.joat.brain
@@ -73,7 +81,47 @@ targets:
             CFBundleTypeRole: Viewer
             LSHandlerRank: Alternate
             LSItemContentTypes: [com.adobe.pdf, public.plain-text, public.rtf, public.html, net.daringfireball.markdown, public.text]
+          - CFBundleTypeName: Address Card
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.vcard]
         CFBundleURLTypes:
           - CFBundleURLName: com.joat.brain.oauth
             CFBundleURLSchemes: [joatbrain]
+          - CFBundleURLName: com.joat.brain.geo
+            CFBundleURLSchemes: [geo]
+          - CFBundleURLName: com.joat.brain.geo-navigation
+            CFBundleURLSchemes: [geo-navigation]
         LSSupportsOpeningDocumentsInPlace: false
+
+  JOATShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShareExtension
+        excludes:
+          - Info.plist
+          - JOATShareExtension.entitlements
+      - path: Sources/NavigationShared.swift
+    entitlements:
+      path: ShareExtension/JOATShareExtension.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.joat.brain]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.joat.brain.share
+        TARGETED_DEVICE_FAMILY: "1"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: JOAT Brain
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule: 'SUBQUERY(extensionItems, $extensionItem, SUBQUERY($extensionItem.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.apple.mapkit.map-item" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.vcard" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text").@count >= 1).@count >= 1'
