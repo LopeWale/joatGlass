@@ -386,7 +386,7 @@ private func testJOATSettingsAndOOPConsolidation() async {
 }
 
 @MainActor
-private func testNoteAudioTrashAndEditingRefCountContracts() {
+private func testNoteAudioTrashAndEditingRefCountContracts() async {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("joat_contracts_\(UUID().uuidString)")
     try! FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tmp) }
@@ -537,13 +537,86 @@ private func testNoteAudioTrashAndEditingRefCountContracts() {
     expectEqual(qn.isEditingPage(pageId), false, "Page unlocks once ref-count reaches 0")
     qn.endEditingPage(pageId)   // extra end call clamps safely
     expectEqual(qn.isEditingPage(pageId), false, "Extra endEditingPage call never underflows")
+
+    // 6. Verifier #145 regression: purging / permanently deleting earlier trashed notes while a VoiceNote
+    // is open MUST rebind openIndex (never crash out of bounds or corrupt the active open note),
+    // and updateTextNote / proposeReminders ignore soft-deleted notes.
+    let olderTrashA = qn.createBlankPage(paperTemplate: "ruled")
+    _ = qn.savePage(id: olderTrashA, typed: "Older trashed page A", inkChanged: false)
+    let olderTrashB = qn.createBlankPage(paperTemplate: "ruled")
+    _ = qn.savePage(id: olderTrashB, typed: "Older trashed page B", inkChanged: false)
+    let olderTrashC = qn.createBlankPage(paperTemplate: "ruled")
+    _ = qn.savePage(id: olderTrashC, typed: "Older trashed page C", inkChanged: false)
+    qn.softDeleteNote(olderTrashA)
+    qn.softDeleteNote(olderTrashB)
+    qn.softDeleteNote(olderTrashC)
+
+    let softTextReply = qn.handle("take a note Soft deleted text check")
+    expect(softTextReply != nil, "Created text note via QuickNotes.handle")
+    let softTextId = qn.textNotes.first!.id
+    qn.softDeleteNote(softTextId)
+    qn.updateTextNote(softTextId, text: "Should not mutate trashed text note")
+    expectEqual(
+        qn.trashedTextNotes.first(where: { $0.id == softTextId })?.text,
+        "Soft deleted text check",
+        "updateTextNote ignores soft-deleted TextNote"
+    )
+
+    var remindersCompletionMsg = ""
+    let strongReminders = Reminders(link: link, hud: Hud(link: link), confirm: ConfirmGate(link: link))
+    qn.reminders = strongReminders
+    qn.macLink = MacLink(config: .init(url: "https://127.0.0.1:9/agent", token: "dummy"))
+    qn.proposeReminders(softTextId) { _, msg in
+        remindersCompletionMsg = msg
+    }
+    expectEqual(remindersCompletionMsg, "That note no longer exists.", "proposeReminders ignores soft-deleted TextNote")
+    qn.proposeReminders(olderTrashA) { _, msg in
+        remindersCompletionMsg = msg
+    }
+    expectEqual(remindersCompletionMsg, "That note no longer exists.", "proposeReminders ignores soft-deleted VoiceNote")
+    qn.macLink = nil
+
+    let startReply = qn.handle("start a voice note Live Capture")
+    expect(startReply != nil && qn.hasOpenNote, "Started open VoiceNote after earlier trashed items")
+    qn.permanentDeleteNote(olderTrashA)
+    expectEqual(qn.openVoiceNoteSnapshot?.title, "Live Capture", "openIndex rebound after permanentDeleteNote")
+    qn.purgeExpiredTrash(now: Date().addingTimeInterval(31 * 86_400))
+    expectEqual(qn.openVoiceNoteSnapshot?.title, "Live Capture", "openIndex rebound after purgeExpiredTrash")
+    qn.heard("captured before discard", audioEnd: Date())
+    expectEqual(qn.openVoiceNoteSnapshot?.paragraphs, ["captured before discard"], "heard() writes cleanly after permanentDelete & purgeExpiredTrash")
+    _ = qn.handle("discard voice note")
+    _ = qn.handle("confirm discard")
+    expectEqual(qn.hasOpenNote, false, "Closed first open VoiceNote")
+
+    let preOpenTrash = qn.createBlankPage(paperTemplate: "ruled")
+    _ = qn.savePage(id: preOpenTrash, typed: "Trash before second open note", inkChanged: false)
+    qn.softDeleteNote(preOpenTrash)
+    _ = qn.handle("start a voice note Live During EmptyTrash")
+    expectEqual(qn.hasOpenNote, true, "Second open VoiceNote active at end of stored.voice")
+    qn.emptyTrash()
+    qn.heard("Still open after emptyTrash", audioEnd: Date())
+    expectEqual(
+        qn.openVoiceNoteSnapshot?.paragraphs,
+        ["Still open after emptyTrash"],
+        "openIndex rebound cleanly on emptyTrash() and heard() writes to open note without out-of-bounds crash"
+    )
+    _ = qn.handle("pause voice note")
+    _ = qn.handle("save voice note")
+    for _ in 0..<80 where qn.hasOpenNote {
+        try? await Task.sleep(nanoseconds: 50_000_000)
+    }
+    expectEqual(
+        qn.savedNotes.first(where: { $0.title == "Live During EmptyTrash" })?.paragraphs,
+        ["Still open after emptyTrash"],
+        "Open VoiceNote saved intact after emptyTrash()"
+    )
 }
 
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
         await testJOATSettingsAndOOPConsolidation()
-        testNoteAudioTrashAndEditingRefCountContracts()
+        await testNoteAudioTrashAndEditingRefCountContracts()
         JOATRuntime.shared.brain?.pomodoro.reset()
         JOATRuntime.shared.keepAlive.stop()
         print("PASS: all \(passedAssertions) Wave 1 foundation contract assertions succeeded.")

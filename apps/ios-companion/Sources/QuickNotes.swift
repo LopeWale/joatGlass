@@ -294,7 +294,15 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     var active: Bool { openIndex != nil }
     var hasOpenNote: Bool { openIndex != nil }
     var openVoiceNoteSnapshot: VoiceNote? { note }
-    private var note: VoiceNote? { openIndex.map { stored.voice[$0] } }
+    private var note: VoiceNote? {
+        guard let i = openIndex, stored.voice.indices.contains(i) else { return nil }
+        return stored.voice[i]
+    }
+    private var currentOpenVoiceId: String? { note?.id }
+    private func rebindOpenIndex(preserving openId: String?) {
+        guard let openId else { return }
+        openIndex = stored.voice.firstIndex(where: { $0.id == openId })
+    }
 
     /// Silence this long inside a continuous recording starts a new paragraph
     /// (the Mac: a wholly silent chunk).
@@ -898,7 +906,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
                 let added = Array(sections.dropFirst(min(priorCount, sections.count)))
                 self.clearOpen()
                 guard !added.isEmpty,
-                      let tIdx = self.stored.text.firstIndex(where: { $0.id == textSnap.id && !$0.deleted }) else {
+                      let tIdx = self.stored.text.firstIndex(where: { $0.id == textSnap.id && !$0.deleted && $0.deletedAt == nil }) else {
                     self.persist()
                     self.changed()
                     completion("No new words recorded; kept “\(title)” unchanged.")
@@ -1538,9 +1546,9 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             }
             if page == .noteActions, !active {
                 if let v = viewedNote {
-                    if v.isTextNote, let t = stored.text.first(where: { $0.id == v.id && !$0.deleted }) {
+                    if v.isTextNote, let t = stored.text.first(where: { $0.id == v.id && !$0.deleted && $0.deletedAt == nil }) {
                         openTextReader(t, traceId: v.traceId)
-                    } else if !v.isTextNote, let n = stored.voice.first(where: { $0.id == v.id }) {
+                    } else if !v.isTextNote, let n = stored.voice.first(where: { $0.id == v.id && $0.deletedAt == nil }) {
                         openVoiceReader(n, traceId: v.traceId)
                     } else {
                         show()
@@ -1818,7 +1826,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     /// then refreshes its AI summary in the background.
     func updateTextNote(_ id: String, text rawText: String) {
         let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, let i = stored.text.firstIndex(where: { $0.id == id && !$0.deleted }) else { return }
+        guard !cleaned.isEmpty, let i = stored.text.firstIndex(where: { $0.id == id && !$0.deleted && $0.deletedAt == nil }) else { return }
         guard stored.text[i].text != cleaned else { return }
         stored.text[i].text = cleaned
         stored.text[i].summary = nil
@@ -2293,7 +2301,7 @@ extension QuickNotes {
                 completion(MacLink.explain(f))
                 return
             }
-            guard let parsed = Self.parseInsights(raw), let i = self.stored.voice.firstIndex(where: { $0.id == id }) else {
+            guard let parsed = Self.parseInsights(raw), let i = self.stored.voice.firstIndex(where: { $0.id == id && $0.deletedAt == nil }) else {
                 self.insightsGaveUp.insert(id)
                 self.insightProblems[id] = "The summarizer returned an unusable answer. Tap Re-summarize to retry."
                 completion("The summarizer returned an unusable answer. Say: summarize the last note, to retry.")
@@ -2778,12 +2786,12 @@ extension QuickNotes {
         let text: String
         let createdAt: Date
         let isWrittenPage: Bool
-        if let n = stored.voice.first(where: { $0.id == id }) {
+        if let n = stored.voice.first(where: { $0.id == id && $0.deletedAt == nil }) {
             title = n.title.isEmpty ? "Untitled" : n.title
             text = transcript(n)
             createdAt = n.created
             isWrittenPage = (n.page == true)
-        } else if let t = stored.text.first(where: { $0.id == id && !$0.deleted }) {
+        } else if let t = stored.text.first(where: { $0.id == id && !$0.deleted && $0.deletedAt == nil }) {
             let collapsed = t.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
             title = collapsed.isEmpty ? "QuickNote" : String(collapsed.prefix(36))
             text = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2939,11 +2947,11 @@ extension QuickNotes {
     private func returnFromReminderPickerAfterSettle() {
         guard current, !active else { return }
         if let v = viewedNote {
-            if v.isTextNote, let t = stored.text.first(where: { $0.id == v.id && !$0.deleted }) {
+            if v.isTextNote, let t = stored.text.first(where: { $0.id == v.id && !$0.deleted && $0.deletedAt == nil }) {
                 openTextReader(t, traceId: v.traceId)
                 return
             }
-            if !v.isTextNote, let n = stored.voice.first(where: { $0.id == v.id }) {
+            if !v.isTextNote, let n = stored.voice.first(where: { $0.id == v.id && $0.deletedAt == nil }) {
                 openVoiceReader(n, traceId: v.traceId)
                 return
             }
@@ -3190,7 +3198,9 @@ extension QuickNotes {
     func permanentDeleteNote(_ id: String) {
         var changed = false
         if let i = stored.voice.firstIndex(where: { $0.id == id && $0.state != "open" }) {
+            let openId = currentOpenVoiceId
             let removed = stored.voice.remove(at: i)
+            rebindOpenIndex(preserving: openId)
             purgeAssociatedFiles(for: removed)
             changed = true
         } else if let t = stored.text.firstIndex(where: { $0.id == id }) {
@@ -3209,10 +3219,12 @@ extension QuickNotes {
         let toPurgeVoice = stored.voice.filter { $0.state != "open" && $0.deletedAt != nil }
         let hadText = stored.text.contains { $0.deletedAt != nil }
         guard !toPurgeVoice.isEmpty || hadText else { return }
+        let openId = currentOpenVoiceId
         for v in toPurgeVoice {
             purgeAssociatedFiles(for: v)
         }
         stored.voice.removeAll { $0.state != "open" && $0.deletedAt != nil }
+        rebindOpenIndex(preserving: openId)
         stored.text.removeAll { $0.deletedAt != nil }
         persist()
         publishPanel?()
@@ -3229,11 +3241,13 @@ extension QuickNotes {
             return now.timeIntervalSince(deletedAt) > Self.trashRetentionSeconds
         }
         guard !expiredVoice.isEmpty || hasExpiredText else { return }
+        let openId = currentOpenVoiceId
         for v in expiredVoice {
             purgeAssociatedFiles(for: v)
         }
         let expiredVoiceIds = Set(expiredVoice.map(\.id))
         stored.voice.removeAll { expiredVoiceIds.contains($0.id) }
+        rebindOpenIndex(preserving: openId)
         stored.text.removeAll { note in
             guard let deletedAt = note.deletedAt else { return false }
             return now.timeIntervalSince(deletedAt) > Self.trashRetentionSeconds
@@ -3317,7 +3331,7 @@ extension QuickNotes {
     /// The summary, a title and the reminders offer, as after a voice note.
     /// `offerReminders` defaults to `false` (opt-in reminder extraction).
     func pageReady(_ id: String, offerReminders offer: Bool = false) {
-        guard insightsAvailable, let n = stored.voice.first(where: { $0.id == id }) else { return }
+        guard insightsAvailable, let n = stored.voice.first(where: { $0.id == id && $0.deletedAt == nil }) else { return }
         guard !transcript(n).isEmpty else {
             // Everything erased: no summary of words that are gone.
             if n.summary != nil, let i = stored.voice.firstIndex(where: { $0.id == id }) {
