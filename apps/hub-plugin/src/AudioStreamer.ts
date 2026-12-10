@@ -478,7 +478,7 @@ export class AudioStreamer {
       || this.carry.epoch !== epoch
     )) this.carry = null;
     if (this.carry !== null && bytes.length > 0) {
-      const sampleSpeaker = combinedSpeaker(this.carry.speaker, speaker);
+      const sampleSpeaker = mergeSegmentSpeaker(this.carry.speaker, speaker);
       this.segment(actualSource, sourceKnown, sampleSpeaker, epoch).samples.push(
         toSigned16(this.carry.byte, bytes[0] as number),
       );
@@ -501,7 +501,8 @@ export class AudioStreamer {
   ): AudioSegment {
     const last = this.buffer[this.buffer.length - 1];
     if (last && last.source === source && last.sourceKnown === sourceKnown
-      && last.speaker === speaker && last.epoch === epoch) {
+      && last.epoch === epoch) {
+      last.speaker = mergeSegmentSpeaker(last.speaker, speaker);
       return last;
     }
     const segment: AudioSegment = { source, sourceKnown, speaker, epoch, samples: [] };
@@ -543,10 +544,15 @@ function normalizeSpeaker(role: string | null | undefined): string | undefined {
   return ['self', 'other', 'unknown'].includes(role) ? role : 'unknown';
 }
 
-/** A sample spanning two SDK roles retains any explicit other-speaker evidence. */
-function combinedSpeaker(first: string | undefined, second: string | undefined): string | undefined {
+/** Coalesced 200ms audio segments preserve explicit room/wearer attribution across SDK speakerRole flickers. */
+export function mergeSegmentSpeaker(
+  first: string | undefined,
+  second: string | undefined,
+): string | undefined {
   if (first === 'other' || second === 'other') return 'other';
-  return first === second ? first : 'unknown';
+  if (first === 'self' || second === 'self') return 'self';
+  if (first === 'unknown' || second === 'unknown') return 'unknown';
+  return first ?? second;
 }
 
 /** Two little-endian bytes → one signed 16-bit sample. */

@@ -1,6 +1,6 @@
 import { AudioInputSource } from '@evenrealities/even_hub_sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AudioStreamer, type PromptAudioEpoch } from './AudioStreamer';
+import { AudioStreamer, mergeSegmentSpeaker, type PromptAudioEpoch } from './AudioStreamer';
 import type { BridgeClient } from './BridgeClient';
 import type { MacLink } from './MacLink';
 import type { UplinkMessage } from './types';
@@ -100,24 +100,21 @@ describe('AudioStreamer byte decoding', () => {
     expect(messages.flatMap((message) => message.pcm)).toEqual(sourceSamples);
   });
 
-  it('preserves explicit other-speaker evidence beside self speech without changing PCM', async () => {
+  it('coalesces self and explicit other speech within 200ms while preserving other-speaker evidence without changing PCM', async () => {
     const { audio, sent } = make();
     await audio.start();
 
-    // Keep homogeneous attribution segments. Collapsing both roles to
-    // "unknown" erases evidence needed by the host's prompted-input gate.
     audio.ingest(new Uint8Array([0x02, 0x01]), 'self', AudioInputSource.Glasses);
     audio.ingest(new Uint8Array([0xff, 0xff]), 'other', AudioInputSource.Glasses);
     vi.advanceTimersByTime(200);
 
     const messages = sent.filter((message) => message.kind === 'audio');
-    expect(messages.flatMap((message) => message.pcm)).toEqual([258, -1]);
-    expect(messages.map((message) => [message.speaker, message.pcm])).toEqual([
-      ['self', [258]], ['other', [-1]],
-    ]);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.pcm).toEqual([258, -1]);
+    expect(messages[0]?.speaker).toBe('other');
   });
 
-  it('preserves an unlabeled segment and the following explicit other-speaker segment', async () => {
+  it('coalesces unlabeled and explicit other-speaker events within 200ms while keeping distinct windows separate', async () => {
     const { audio, sent } = make();
     await audio.start();
 
@@ -125,11 +122,51 @@ describe('AudioStreamer byte decoding', () => {
     audio.ingest(new Uint8Array([0xff, 0xff]), 'other', AudioInputSource.Glasses);
     vi.advanceTimersByTime(200);
 
+    audio.ingest(new Uint8Array([0x03, 0x00]), undefined, AudioInputSource.Glasses);
+    vi.advanceTimersByTime(200);
+
     const messages = sent.filter((message) => message.kind === 'audio');
-    expect(messages.flatMap((message) => message.pcm)).toEqual([258, -1]);
     expect(messages.map((message) => [message.speaker, message.pcm])).toEqual([
-      [undefined, [258]], ['other', [-1]],
+      ['other', [258, -1]],
+      [undefined, [3]],
     ]);
+  });
+
+  it('coalesces 10 rapid self/other/unknown speakerRole flickers within 200ms into 1 WebSocket audio frame preserving other attribution', async () => {
+    const { audio, sent } = make();
+    await audio.start(AudioInputSource.Glasses);
+    const roles = ['self', 'unknown', 'other', 'unknown', 'self', 'other', 'unknown', 'self', 'unknown', 'self'];
+    for (let i = 0; i < roles.length; i++) {
+      const chunk = new Uint8Array(320 * 2); // 20ms = 320 samples each -> 3,200 samples total
+      const view = new DataView(chunk.buffer);
+      for (let s = 0; s < 320; s++) view.setInt16(s * 2, i + 1, true);
+      audio.ingest(chunk, roles[i], AudioInputSource.Glasses);
+    }
+    vi.advanceTimersByTime(200);
+    const messages = sent.filter((m) => m.kind === 'audio');
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.pcm).toHaveLength(3_200);
+    expect(messages[0]?.speaker).toBe('other');
+  });
+
+  it('coalesces self and unknown speakerRole flickers within 200ms into 1 frame preserving self attribution', async () => {
+    const { audio, sent } = make();
+    await audio.start(AudioInputSource.Glasses);
+    audio.ingest(new Uint8Array([0x01, 0x00]), 'unknown', AudioInputSource.Glasses);
+    audio.ingest(new Uint8Array([0x02, 0x00]), 'self', AudioInputSource.Glasses);
+    audio.ingest(new Uint8Array([0x03, 0x00]), 'unknown', AudioInputSource.Glasses);
+    vi.advanceTimersByTime(200);
+
+    const messages = sent.filter((m) => m.kind === 'audio');
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.pcm).toEqual([1, 2, 3]);
+    expect(messages[0]?.speaker).toBe('self');
+    expect(mergeSegmentSpeaker('other', 'unknown')).toBe('other');
+    expect(mergeSegmentSpeaker('self', 'other')).toBe('other');
+    expect(mergeSegmentSpeaker('self', 'unknown')).toBe('self');
+    expect(mergeSegmentSpeaker('self', undefined)).toBe('self');
+    expect(mergeSegmentSpeaker('unknown', 'unknown')).toBe('unknown');
+    expect(mergeSegmentSpeaker(undefined, undefined)).toBeUndefined();
   });
 
   it('retains unanimous other-speaker attribution for the Mac admission gate', async () => {
@@ -193,7 +230,7 @@ describe('AudioStreamer byte decoding', () => {
     ]);
   });
 
-  it('retains explicit other segments across a sample-bounded delayed flush', async () => {
+  it('coalesces self and other chunks across a sample-bounded delayed flush while retaining other attribution', async () => {
     const { audio, sent } = make();
     await audio.start();
     const selfBytes = new Uint8Array(3_201 * 2);
@@ -206,14 +243,11 @@ describe('AudioStreamer byte decoding', () => {
     vi.advanceTimersByTime(200);
 
     const messages = sent.filter((message) => message.kind === 'audio');
-    expect(messages.every((message) => message.pcm.length <= 3_200)).toBe(true);
+    expect(messages.map((message) => message.pcm.length)).toEqual([3_200, 3_200, 3]);
+    expect(messages.every((message) => message.speaker === 'other')).toBe(true);
     expect(messages.flatMap((message) => message.pcm)).toEqual([
       ...Array<number>(3_201).fill(7), ...Array<number>(3_202).fill(9),
     ]);
-    expect(messages.filter((message) => message.speaker === 'self')
-      .flatMap((message) => message.pcm)).toEqual(Array<number>(3_201).fill(7));
-    expect(messages.filter((message) => message.speaker === 'other')
-      .flatMap((message) => message.pcm)).toEqual(Array<number>(3_202).fill(9));
   });
 
   it('a new stop invalidates and compensates an older pending start', async () => {

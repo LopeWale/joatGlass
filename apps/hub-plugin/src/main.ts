@@ -34,6 +34,7 @@ import { onBackgroundRestore, setBackgroundState } from './BackgroundState';
 import { LocationSessionManager } from './LocationSessionManager';
 import { MacLink } from './MacLink';
 import { AudioStreamer } from './AudioStreamer';
+import { QuickNotesMicController, resolveQuickNotesAudioSource } from './QuickNotesMicPolicy';
 import { PromptedInputController } from './PromptedInputController';
 import { ImuMonitor, imuReportPaceFromMs } from './ImuMonitor';
 import { EventRouter, type LifecycleHandler } from './EventRouter';
@@ -360,6 +361,7 @@ async function boot(): Promise<void> {
   let promptedInputRef: PromptedInputController | undefined;
   let menuRef: CapabilityMenu | undefined;
   let activeCapabilityPromptId: string | undefined;
+  const quickNotesMic = new QuickNotesMicController();
   // The open reply draft's "say it again", while its consent is up.
   let confirmationRetry: { actionId: string; run: () => boolean } | undefined;
   const cancelledConfirmations = new Set<string>();
@@ -432,6 +434,7 @@ async function boot(): Promise<void> {
     else {
       reconciledReadNotifications.clear();
       activeCapabilityPromptId = undefined;
+      quickNotesMic.reset();
       promptedInputRef?.cancel('connection', false);
       confirmationRetry = undefined;
       cancelledConfirmations.clear();
@@ -605,16 +608,20 @@ async function boot(): Promise<void> {
   ): Promise<boolean> => {
     clearOnDemandTimer();
     if (exiting || displayYielded || signal?.aborted) return false;
-    const targetSource = settings.micMode === 'phone'
-      ? AudioInputSource.Phone
-      : (preferredSource === 'phone'
-        ? AudioInputSource.Phone
-        : (preferredSource === 'glasses'
-          ? AudioInputSource.Glasses
-          : (audio.isOpen ? audio.lastSource : AudioInputSource.Glasses)));
+    const effectivePref = preferredSource ?? quickNotesMic.preferredSource;
+    const targetSource = resolveQuickNotesAudioSource(
+      settings.micMode,
+      preferredSource,
+      quickNotesMic.preferredSource,
+      audio.isOpen ? audio.lastSource : undefined,
+    );
+    if (audio.isOpen && audio.lastSource !== targetSource) {
+      await audio.stop();
+      if (exiting || displayYielded || signal?.aborted) return false;
+    }
     let ok = await audio.start(targetSource, signal);
     if (!ok && !signal?.aborted && !exiting && !displayYielded
-      && settings.micMode !== 'phone'
+      && effectivePref !== 'phone'
       && targetSource === AudioInputSource.Glasses
       && !audio.isOpen) {
       ok = await audio.start(AudioInputSource.Phone, signal);
@@ -917,8 +924,8 @@ async function boot(): Promise<void> {
     if (exiting || displayYielded) return;
     if (phase === 'start') {
       clearOnDemandTimer();
-      if (!audio.isOpen || audio.isStale()) {
-        void openQuickNotesMic();
+      if (quickNotesMic.shouldOpenOnHold(audio.isOpen, audio.isStale(), audio.lastSource)) {
+        void openQuickNotesMic(quickNotesMic.preferredSource);
       }
     }
   };
@@ -1262,6 +1269,7 @@ async function boot(): Promise<void> {
             break;
           }
           if (msg.reason === 'quicknotes') {
+            quickNotesMic.recordControlOpen(msg.source);
             await awaitCurrent(openQuickNotesMic(msg.source, context.signal));
             break;
           }
@@ -1276,8 +1284,24 @@ async function boot(): Promise<void> {
           const ok = await awaitCurrent(audio.start(targetSource, context.signal));
           syncMicPanels(!ok);
         } else {
-          if (msg.reason === 'quicknotes'
-            && (settings.micMode !== 'on_demand' || promptedInput.isActive())) {
+          if (msg.reason === 'quicknotes') {
+            const postAction = quickNotesMic.handleControlClose({
+              micMode: settings.micMode,
+              promptActive: promptedInput.isActive(),
+              audioOpen: audio.isOpen,
+              lastSource: audio.lastSource,
+            });
+            if (postAction.action === 'keep') {
+              break;
+            }
+            clearOnDemandTimer();
+            await awaitCurrent(audio.stop());
+            if (postAction.action === 'switch') {
+              const ok = await awaitCurrent(audio.start(postAction.target, context.signal));
+              syncMicPanels(!ok);
+            } else {
+              syncMicPanels(false);
+            }
             break;
           }
           clearOnDemandTimer();
