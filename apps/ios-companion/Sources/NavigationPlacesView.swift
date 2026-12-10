@@ -319,13 +319,33 @@ enum NavFormatters {
 // MARK: - Navigation & Places Hub (Adaptive Duo Split + Compact Stack)
 
 struct NavigationPlacesView: View {
+    struct PendingNavConsumptionOutcome: Equatable {
+        let wasExpired: Bool
+        let command: PendingNavCommand?
+        let candidate: NavCandidate?
+        let mode: String
+        let attemptedGlassesStart: Bool
+        let startError: String?
+    }
+
     @ObservedObject var navigation: Navigation
     @ObservedObject private var phoneLocation = PhoneLocation.shared
     @ObservedObject private var server = JOATRuntime.shared.server
+    @ObservedObject private var settings = JOATSettings.shared
+    @ObservedObject private var navSettings = JOATSettings.shared.navigation
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @StateObject private var searchModel = PlaceSearchModel()
-    @AppStorage("joat.navigation.preferredMode") private var selectedMode = "walking"
+
+    private var usesSplitLayout: Bool {
+        Self.shouldUseSplitLayout(horizontal: horizontalSizeClass, vertical: verticalSizeClass)
+    }
+
+    private var selectedMode: String {
+        get { navSettings.preferredMode }
+        nonmutating set { navSettings.preferredMode = newValue }
+    }
 
     @State private var searchText = ""
     @State private var suppressSearchUpdate = false
@@ -380,7 +400,7 @@ struct NavigationPlacesView: View {
 
     var body: some View {
         Group {
-            if horizontalSizeClass == .regular {
+            if usesSplitLayout {
                 duoSplitLayout
             } else {
                 compactLayout
@@ -412,6 +432,10 @@ struct NavigationPlacesView: View {
         }
         .onAppear {
             syncInitialCamera(animated: false)
+            consumePendingCommand()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .joatNavigationConsumeInbox)) { _ in
+            consumePendingCommand()
         }
         .onChange(of: navigation.activeSummary?.sessionId) { _, _ in
             syncInitialCamera(animated: true)
@@ -453,21 +477,26 @@ struct NavigationPlacesView: View {
     }
 
     private var compactLayout: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                interactiveMapPane(isFullHeight: false)
-                    .frame(height: 220)
-                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .strokeBorder(JoatTheme.heroBorder, lineWidth: 1)
-                    )
+        GeometryReader { geometry in
+            let mapHeaderHeight: CGFloat = verticalSizeClass == .compact
+                ? min(140, max(96, geometry.size.height * 0.36))
+                : 220
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    interactiveMapPane(isFullHeight: false)
+                        .frame(height: mapHeaderHeight)
+                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .strokeBorder(JoatTheme.heroBorder, lineWidth: 1)
+                        )
 
-                controlsColumn
+                    controlsColumn
+                }
+                .padding(16)
             }
-            .padding(16)
+            .background(JoatTheme.surface.ignoresSafeArea())
         }
-        .background(JoatTheme.surface.ignoresSafeArea())
     }
 
     private var controlsColumn: some View {
@@ -1314,7 +1343,17 @@ struct NavigationPlacesView: View {
 
     private var guidanceAudioCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: $navigation.spokenDirections) {
+            Toggle(
+                isOn: Binding(
+                    get: { navSettings.spokenDirections },
+                    set: { enabled in
+                        navSettings.spokenDirections = enabled
+                        if navigation.spokenDirections != enabled {
+                            navigation.spokenDirections = enabled
+                        }
+                    }
+                )
+            ) {
                 VStack(alignment: .leading, spacing: 3) {
                     Label("Spoken directions in headphones", systemImage: "headphones")
                         .font(.subheadline.weight(.semibold))
@@ -1328,6 +1367,144 @@ struct NavigationPlacesView: View {
             .tint(JoatTheme.accent)
         }
         .joatCardContainer(cornerRadius: 16, padding: 14)
+    }
+
+    // MARK: - Pending Share / URL Command Inbox Consumption
+
+    @MainActor
+    static func consumePendingCommand(
+        from defaults: UserDefaults,
+        navigation: Navigation,
+        resolveFallbackQuery: ((String) async -> NavCandidate?)? = nil,
+        now: Date = Date()
+    ) async -> PendingNavConsumptionOutcome? {
+        guard let rawData = defaults.data(forKey: SharedNavConfig.pendingCommandKey) else {
+            return nil
+        }
+        defaults.removeObject(forKey: SharedNavConfig.pendingCommandKey)
+
+        guard let cmd = try? JSONDecoder().decode(PendingNavCommand.self, from: rawData) else {
+            return PendingNavConsumptionOutcome(
+                wasExpired: true,
+                command: nil,
+                candidate: nil,
+                mode: "walking",
+                attemptedGlassesStart: false,
+                startError: nil
+            )
+        }
+
+        if cmd.isExpired(now: now) {
+            return PendingNavConsumptionOutcome(
+                wasExpired: true,
+                command: cmd,
+                candidate: nil,
+                mode: cmd.mode,
+                attemptedGlassesStart: false,
+                startError: nil
+            )
+        }
+
+        let normalizedMode = JOATSettings.NavigationSettings.normalizeMode(cmd.mode)
+        defaults.set(normalizedMode, forKey: SharedNavConfig.preferredModeKey)
+
+        var candidate: NavCandidate?
+        if let pt = cmd.point, pt.isValid {
+            let resolvedLabel = cmd.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedAddr = cmd.address.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayLabel = !resolvedLabel.isEmpty
+                ? resolvedLabel
+                : (!resolvedAddr.isEmpty ? resolvedAddr : "Shared Destination")
+            candidate = NavCandidate(
+                choiceId: "share-\(cmd.id)",
+                label: displayLabel,
+                address: resolvedAddr.isEmpty ? displayLabel : resolvedAddr,
+                point: pt
+            )
+        } else {
+            let fallback = cmd.rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !fallback.isEmpty, let resolver = resolveFallbackQuery {
+                candidate = await resolver(fallback)
+            }
+        }
+
+        if let saveName = cmd.alsoSavePlaceName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !saveName.isEmpty {
+            let addr = candidate?.address ?? (cmd.address.isEmpty ? nil : cmd.address)
+            _ = navigation.upsertPlace(
+                id: nil,
+                name: saveName,
+                address: addr,
+                point: candidate?.point ?? cmd.point
+            )
+        }
+
+        if cmd.action == .startOnGlasses && navigation.isPluginConnected(), let candidate {
+            let err = navigation.startFromPhone(
+                destination: candidate.label,
+                candidate: candidate,
+                mode: normalizedMode
+            )
+            return PendingNavConsumptionOutcome(
+                wasExpired: false,
+                command: cmd,
+                candidate: candidate,
+                mode: normalizedMode,
+                attemptedGlassesStart: true,
+                startError: err
+            )
+        }
+
+        return PendingNavConsumptionOutcome(
+            wasExpired: false,
+            command: cmd,
+            candidate: candidate,
+            mode: normalizedMode,
+            attemptedGlassesStart: false,
+            startError: nil
+        )
+    }
+
+    private func consumePendingCommand() {
+        Task { @MainActor in
+            let bias = searchBiasPoint
+            guard let outcome = await Self.consumePendingCommand(
+                from: settings.defaults,
+                navigation: navigation,
+                resolveFallbackQuery: { query in
+                    await searchModel.resolveQuery(query, near: bias)
+                }
+            ), !outcome.wasExpired else {
+                return
+            }
+
+            selectedMode = outcome.mode
+            if let candidate = outcome.candidate {
+                suppressSearchUpdate = true
+                searchText = candidate.label
+                selectedCandidate = candidate
+                focusCamera(on: candidate.point, meters: 900)
+            } else if let raw = outcome.command?.rawQuery, !raw.isEmpty {
+                suppressSearchUpdate = true
+                searchText = raw
+            }
+
+            if outcome.attemptedGlassesStart {
+                if let err = outcome.startError {
+                    statusBanner = StatusBanner(text: err, isError: true)
+                } else if let label = outcome.candidate?.label {
+                    statusBanner = StatusBanner(
+                        text: "Starting \(NavFormatters.modeDisplayTitle(outcome.mode).lowercased()) directions to \(label) on Even G2.",
+                        isError: false
+                    )
+                }
+            } else if let label = outcome.candidate?.label {
+                statusBanner = StatusBanner(
+                    text: "Destination “\(label)” ready — connect Even G2 or tap Start to launch guidance.",
+                    isError: false
+                )
+            }
+        }
     }
 
     // MARK: - Actions & Camera Management

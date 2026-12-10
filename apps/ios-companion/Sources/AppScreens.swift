@@ -16,6 +16,18 @@ import PencilKit
 extension QuickNotes.VoiceNote: Identifiable {}
 extension QuickNotes.TextNote: Identifiable {}
 
+extension View {
+    /// Inhibits `NavigationSplitView` on Plus/Pro Max landscape (`horizontal == .regular`
+    /// with `vertical == .compact`) so open editors and `PageEditorController.undoManager`
+    /// are never unmounted on rotation; genuine `regular × regular` displays use split view.
+    static func shouldUseSplitLayout(
+        horizontal: UserInterfaceSizeClass?,
+        vertical: UserInterfaceSizeClass?
+    ) -> Bool {
+        horizontal == .regular && vertical != .compact
+    }
+}
+
 /// Segmented filter in the `Notes` tab (`All | Pages | Voice | Prep`).
 enum NotesFilter: String, CaseIterable, Identifiable {
     case all = "All"
@@ -31,11 +43,15 @@ enum NotesFilter: String, CaseIterable, Identifiable {
 final class NotesModel: ObservableObject {
     @Published private(set) var voice: [QuickNotes.VoiceNote] = []
     @Published private(set) var text: [QuickNotes.TextNote] = []
+    @Published private(set) var trashedVoice: [QuickNotes.VoiceNote] = []
+    @Published private(set) var trashedText: [QuickNotes.TextNote] = []
 
     func reload() {
         guard let q = JOATRuntime.shared.brain?.quickNotes else { return }
         voice = q.savedNotes
         text = q.textNotes
+        trashedVoice = q.trashedVoiceNotes
+        trashedText = q.trashedTextNotes
     }
 }
 
@@ -51,11 +67,7 @@ final class Permissions: ObservableObject {
     }
     @Published private(set) var items: [Item] = []
 
-    init() {
-        AssistantRuntimeHooks.sharedVoice = { JOATRuntime.shared.voice }
-        AssistantRuntimeHooks.sharedPrep = { JOATRuntime.shared.prep }
-        AssistantRuntimeHooks.sharedMacTerminal = { JOATRuntime.shared.macTerminal }
-    }
+    init() {}
 
     func refresh() async {
         let speech: State = switch SFSpeechRecognizer.authorizationStatus() {
@@ -140,8 +152,12 @@ struct HomeView: View {
     @Binding var showNavigation: Bool
     @Binding var showConnectors: Bool
 
-    @AppStorage(Brain.followUpKey) private var followUpSeconds: Double = 8
-    @AppStorage(Cues.enabledKey) private var cuesOn = false
+    @ObservedObject private var settings = JOATSettings.shared
+    @ObservedObject private var aiSettings = JOATSettings.shared.ai
+    @ObservedObject private var micSettings = JOATSettings.shared.mic
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
+    @ObservedObject private var navSettings = JOATSettings.shared.navigation
+    @ObservedObject private var pomodoroSettings = JOATSettings.shared.pomodoro
 
     @State private var keySheetTarget: OnPhoneKeyKind?
     @State private var showingQuickAISheet = false
@@ -206,6 +222,8 @@ struct HomeView: View {
                     }
 
                     aiAndVoiceSettingsCard
+
+                    notesNavigationAndPomodoroSettingsCard
                 }
                 .padding(16)
                 .frame(maxWidth: 860)
@@ -506,23 +524,48 @@ struct HomeView: View {
 
                 Divider()
 
-                Toggle(isOn: $voice.spokenReplies) {
+                Toggle(
+                    isOn: Binding(
+                        get: { aiSettings.spokenReplies },
+                        set: { val in
+                            aiSettings.spokenReplies = val
+                            if voice.spokenReplies != val { voice.spokenReplies = val }
+                        }
+                    )
+                ) {
                     Label("Speak replies in headphones", systemImage: "headphones")
                         .font(.subheadline)
                 }
                 .padding(.vertical, 10)
 
-                if let navigation = JOATRuntime.shared.brain?.navigation {
-                    Divider()
+                Divider()
 
-                    HomeNavigationVoiceToggleRow(navigation: navigation)
+                Toggle(
+                    isOn: Binding(
+                        get: { navSettings.spokenDirections },
+                        set: { val in
+                            navSettings.spokenDirections = val
+                            JOATRuntime.shared.brain?.navigation.spokenDirections = val
+                        }
+                    )
+                ) {
+                    Label("Spoken turn-by-turn cues", systemImage: "location.fill.viewfinder")
+                        .font(.subheadline)
                 }
+                .padding(.vertical, 10)
 
                 Divider()
 
-                Toggle(isOn: $cuesOn) {
-                    Label("AI cues during QuickNotes", systemImage: "sparkles")
+                HStack {
+                    Label("Default Travel Mode", systemImage: "figure.walk")
                         .font(.subheadline)
+                    Spacer()
+                    Picker("Default Travel Mode", selection: $navSettings.preferredMode) {
+                        ForEach(NavFormatters.modeOrder, id: \.self) { mode in
+                            Text(NavFormatters.modeDisplayTitle(mode)).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
                 }
                 .padding(.vertical, 10)
 
@@ -532,7 +575,16 @@ struct HomeView: View {
                     Label("Glasses Mic Mode", systemImage: "antenna.radiowaves.left.and.right")
                         .font(.subheadline)
                     Spacer()
-                    Picker("Glasses Mic Mode", selection: $bleDiag.micMode) {
+                    Picker(
+                        "Glasses Mic Mode",
+                        selection: Binding(
+                            get: { micSettings.mode },
+                            set: { next in
+                                micSettings.mode = next
+                                if bleDiag.micMode != next { bleDiag.micMode = next }
+                            }
+                        )
+                    ) {
                         ForEach(MicModeChoice.allCases) { mode in
                             Text(mode.title).tag(mode)
                         }
@@ -543,12 +595,36 @@ struct HomeView: View {
 
                 Divider()
 
-                Stepper(value: $followUpSeconds, in: 0...30, step: 1) {
+                HStack {
+                    Label("After Glasses Off/On", systemImage: "eyeglasses")
+                        .font(.subheadline)
+                    Spacer()
+                    Picker(
+                        "After Glasses Off/On",
+                        selection: Binding(
+                            get: { micSettings.resumePolicy },
+                            set: { next in
+                                micSettings.resumePolicy = next
+                                if bleDiag.resumeChoice != next { bleDiag.resumeChoice = next }
+                            }
+                        )
+                    ) {
+                        ForEach(MicResumeChoice.allCases) { choice in
+                            Text(choice.title).tag(choice)
+                        }
+                    }
+                    .labelsHidden()
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Stepper(value: $aiSettings.followUpSeconds, in: 0...30, step: 1) {
                     HStack {
                         Label("Follow-up without “Hey JOAT”", systemImage: "waveform")
                             .font(.subheadline)
                         Spacer()
-                        Text(followUpSeconds == 0 ? "Off" : "\(Int(followUpSeconds)) s")
+                        Text(aiSettings.followUpSeconds == 0 ? "Off" : "\(Int(aiSettings.followUpSeconds)) s")
                             .font(.subheadline.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -567,17 +643,118 @@ struct HomeView: View {
             )
         }
     }
-}
 
-private struct HomeNavigationVoiceToggleRow: View {
-    @ObservedObject var navigation: Navigation
+    private var notesNavigationAndPomodoroSettingsCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Notes & Focus Timer Settings")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
 
-    var body: some View {
-        Toggle(isOn: $navigation.spokenDirections) {
-            Label("Spoken turn-by-turn cues", systemImage: "location.fill.viewfinder")
-                .font(.subheadline)
+            VStack(spacing: 0) {
+                Toggle(isOn: $notesSettings.autoSummarizeOnSave) {
+                    Label("AI Summary on note/page save", systemImage: "sparkles.rectangle.stack")
+                        .font(.subheadline)
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Toggle(isOn: $notesSettings.aiCuesEnabled) {
+                    Label("Live AI cues during QuickNotes", systemImage: "sparkles")
+                        .font(.subheadline)
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Toggle(isOn: $notesSettings.saveNoteAudio) {
+                    Label("Save QuickNote 16 kHz WAV audio", systemImage: "waveform.circle")
+                        .font(.subheadline)
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                HStack {
+                    Label("Default Paper Template", systemImage: "doc.richtext")
+                        .font(.subheadline)
+                    Spacer()
+                    Picker("Default Paper Template", selection: $notesSettings.defaultPaperTemplate) {
+                        ForEach(PaperTemplate.allCases) { tmpl in
+                            Text(tmpl.title).tag(tmpl.rawValue)
+                        }
+                    }
+                    .labelsHidden()
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Stepper(value: $pomodoroSettings.focusMinutes, in: 1...120, step: 5) {
+                    HStack {
+                        Label("Pomodoro Focus", systemImage: "timer")
+                            .font(.subheadline)
+                        Spacer()
+                        Text("\(pomodoroSettings.focusMinutes) min")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Stepper(value: $pomodoroSettings.shortBreakMinutes, in: 1...60, step: 1) {
+                    HStack {
+                        Label("Short Break", systemImage: "cup.and.saucer")
+                            .font(.subheadline)
+                        Spacer()
+                        Text("\(pomodoroSettings.shortBreakMinutes) min")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Stepper(value: $pomodoroSettings.longBreakMinutes, in: 5...90, step: 5) {
+                    HStack {
+                        Label("Long Break", systemImage: "figure.cooldown")
+                            .font(.subheadline)
+                        Spacer()
+                        Text("\(pomodoroSettings.longBreakMinutes) min")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Stepper(value: $pomodoroSettings.blocksPerSet, in: 1...12, step: 1) {
+                    HStack {
+                        Label("Focus Blocks per Set", systemImage: "square.grid.2x2")
+                            .font(.subheadline)
+                        Spacer()
+                        Text("\(pomodoroSettings.blocksPerSet)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 10)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(JoatTheme.card)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(JoatTheme.cardBorder, lineWidth: 1)
+            )
         }
-        .padding(.vertical, 10)
     }
 }
 
@@ -716,8 +893,10 @@ struct HomeNavigationCard: View {
     @ObservedObject var navigation: Navigation
     let openNavigation: () -> Void
 
-    @AppStorage("joat.navigation.preferredMode") private var preferredMode = "walking"
+    @ObservedObject private var navSettings = JOATSettings.shared.navigation
     @State private var launchFeedback: String?
+
+    private var preferredMode: String { navSettings.preferredMode }
 
     var body: some View {
         if let active = navigation.activeSummary {
@@ -1243,9 +1422,14 @@ private enum PageThumbnailCache {
 struct NotesView: View {
     @ObservedObject var model: NotesModel
     @ObservedObject private var prep = JOATRuntime.shared.prep
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
     @Binding var filter: NotesFilter
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @AppStorage(Cues.enabledKey) private var cuesOn = false
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    private var usesSplitLayout: Bool {
+        Self.shouldUseSplitLayout(horizontal: horizontalSizeClass, vertical: verticalSizeClass)
+    }
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var searchQuery = ""
@@ -1253,6 +1437,22 @@ struct NotesView: View {
     @State private var compactPath: [NotesSelection] = []
     @State private var compactPageTarget: CompactPageTarget?
     @State private var editingTextNote: QuickNotes.TextNote?
+    @State private var showingRecentlyDeleted = false
+    @State private var trashUndoToast: TrashUndoToast?
+
+    private struct TrashUndoToast: Identifiable, Equatable {
+        enum Kind: Equatable {
+            case quickNote(String)
+            case prepNote(String)
+        }
+        let id = UUID()
+        let title: String
+        let kind: Kind
+    }
+
+    private var totalTrashedCount: Int {
+        model.trashedVoice.count + model.trashedText.count + prep.trashedNotes.count
+    }
 
     init(model: NotesModel, filter: Binding<NotesFilter> = .constant(.all)) {
         self.model = model
@@ -1302,7 +1502,7 @@ struct NotesView: View {
 
     var body: some View {
         Group {
-            if horizontalSizeClass == .regular {
+            if usesSplitLayout {
                 splitLayout
             } else {
                 compactLayout
@@ -1327,11 +1527,44 @@ struct NotesView: View {
                 model.reload()
             }
         }
+        .sheet(isPresented: $showingRecentlyDeleted) {
+            RecentlyDeletedNotesSheet(model: model, prep: prep)
+        }
+        .overlay(alignment: .bottom) {
+            if let toast = trashUndoToast {
+                HStack(spacing: 12) {
+                    Image(systemName: "trash")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text("Moved “\(toast.title)” to Recently Deleted")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("Undo") {
+                        undoSoftDelete(toast)
+                    }
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(JoatTheme.accent)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(JoatTheme.cardBorder, lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+                .padding(.horizontal, 18)
+                .padding(.bottom, 16)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
         #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: Notebook.debugOpen)) { note in
             let requestedId = note.object as? String
             let existingTyped = requestedId.flatMap { id in model.voice.first(where: { $0.id == id })?.typed } ?? ""
-            if horizontalSizeClass == .regular, let requestedId {
+            if usesSplitLayout, let requestedId {
                 selection = .page(requestedId)
             } else {
                 compactPageTarget = CompactPageTarget(noteId: requestedId, typed: existingTyped)
@@ -1357,8 +1590,8 @@ struct NotesView: View {
         .onChange(of: prep.notes.count) { _, _ in
             syncRegularSelectionIfNeeded()
         }
-        .onChange(of: horizontalSizeClass) { _, newSize in
-            if newSize == .regular {
+        .onChange(of: usesSplitLayout) { _, isSplit in
+            if isSplit {
                 if selection == nil, let last = compactPath.last {
                     selection = last
                 }
@@ -1503,6 +1736,31 @@ struct NotesView: View {
             } else {
                 notesAndPagesSections(isSplit: isSplit)
             }
+
+            if totalTrashedCount > 0 {
+                Section {
+                    Button {
+                        showingRecentlyDeleted = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "trash")
+                                .foregroundStyle(.secondary)
+                            Text("Recently Deleted")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text("\(totalTrashedCount)")
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .listRowBackground(JoatTheme.card)
+                } footer: {
+                    Text("Deleted notes, pages, and prep folders remain recoverable here for 30 days.")
+                }
+            }
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
@@ -1557,9 +1815,9 @@ struct NotesView: View {
                                 ? JoatTheme.accent.opacity(0.12)
                                 : JoatTheme.card
                         )
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
-                                deleteVoiceNote(n.id)
+                                deleteVoiceNote(n.id, title: n.title)
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
@@ -1576,9 +1834,9 @@ struct NotesView: View {
                                 ? JoatTheme.accent.opacity(0.12)
                                 : JoatTheme.card
                         )
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
-                                deleteVoiceNote(n.id)
+                                deleteVoiceNote(n.id, title: n.title)
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
@@ -1588,9 +1846,9 @@ struct NotesView: View {
                             VoiceNoteRowView(note: n)
                         }
                         .listRowBackground(JoatTheme.card)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
-                                deleteVoiceNote(n.id)
+                                deleteVoiceNote(n.id, title: n.title)
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
@@ -1610,10 +1868,9 @@ struct NotesView: View {
                     }
                     .buttonStyle(.plain)
                     .listRowBackground(JoatTheme.card)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
-                            JOATRuntime.shared.brain?.quickNotes.deleteNote(t.id)
-                            model.reload()
+                            deleteTextNote(t)
                         } label: {
                             Label("Delete", systemImage: "trash")
                         }
@@ -1682,10 +1939,9 @@ struct NotesView: View {
                             ? JoatTheme.accent.opacity(0.12)
                             : JoatTheme.card
                     )
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
-                            if selection == .prep(note.id) { selection = nil }
-                            prep.remove(note.id)
+                            deletePrepNote(note)
                         } label: {
                             Label("Delete", systemImage: "trash")
                         }
@@ -1696,11 +1952,6 @@ struct NotesView: View {
             } footer: {
                 Text("When a QuickNote starts on the glasses, JOAT uses the active prep folder to surface live talking-point cues.")
             }
-        }
-
-        Section {
-            Toggle("AI cues during QuickNotes", isOn: $cuesOn)
-                .listRowBackground(JoatTheme.card)
         }
     }
 
@@ -1764,23 +2015,80 @@ struct NotesView: View {
         }
     }
 
+    static func createBlankPageUsingDefaultTemplate(
+        quickNotes: QuickNotes,
+        notesSettings: JOATSettings.NotesSettings
+    ) -> String {
+        let resolvedTemplate = PaperTemplate.resolve(notesSettings.defaultPaperTemplate).rawValue
+        return quickNotes.createBlankPage(paperTemplate: resolvedTemplate)
+    }
+
     private func createAndSelectNewPageInSplit() {
         guard let quickNotes = JOATRuntime.shared.brain?.quickNotes else { return }
-        let newId = quickNotes.createBlankPage()
+        let newId = Self.createBlankPageUsingDefaultTemplate(
+            quickNotes: quickNotes,
+            notesSettings: notesSettings
+        )
         model.reload()
         selection = .page(newId)
     }
 
-    private func deleteVoiceNote(_ id: String) {
+    private func deleteVoiceNote(_ id: String, title: String = "") {
         if selection == .page(id) || selection == .voice(id) {
             selection = nil
         }
-        JOATRuntime.shared.brain?.quickNotes.deleteNote(id)
+        JOATRuntime.shared.brain?.quickNotes.softDeleteNote(id)
         model.reload()
+        presentTrashToast(
+            title: title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Note" : title,
+            kind: .quickNote(id)
+        )
+    }
+
+    private func deleteTextNote(_ note: QuickNotes.TextNote) {
+        JOATRuntime.shared.brain?.quickNotes.softDeleteNote(note.id)
+        model.reload()
+        let preview = note.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let label = preview.isEmpty ? "Text Note" : String(preview.prefix(32))
+        presentTrashToast(title: label, kind: .quickNote(note.id))
+    }
+
+    private func deletePrepNote(_ note: Prep.Note) {
+        if selection == .prep(note.id) { selection = nil }
+        prep.softDelete(note.id)
+        let label = note.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Prep Note" : note.title
+        presentTrashToast(title: label, kind: .prepNote(note.id))
+    }
+
+    private func presentTrashToast(title: String, kind: TrashUndoToast.Kind) {
+        let toast = TrashUndoToast(title: title, kind: kind)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            trashUndoToast = toast
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
+            if trashUndoToast?.id == toast.id {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    trashUndoToast = nil
+                }
+            }
+        }
+    }
+
+    private func undoSoftDelete(_ toast: TrashUndoToast) {
+        switch toast.kind {
+        case .quickNote(let id):
+            JOATRuntime.shared.brain?.quickNotes.restoreNote(id)
+            model.reload()
+        case .prepNote(let id):
+            prep.restore(id)
+        }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            trashUndoToast = nil
+        }
     }
 
     private func syncRegularSelectionIfNeeded() {
-        guard horizontalSizeClass == .regular else { return }
+        guard usesSplitLayout else { return }
         if filter == .prep {
             if case .prep(let id) = selection, prep.notes.contains(where: { $0.id == id }) {
                 return
@@ -1876,6 +2184,8 @@ private struct TextNoteEditorSheet: View {
     let onCommit: (String) -> Void
 
     @State private var draft: String
+    @State private var exportItem: ExportShareItem?
+    @State private var copiedBanner: String?
     @Environment(\.dismiss) private var dismiss
 
     init(note: QuickNotes.TextNote, onCommit: @escaping (String) -> Void) {
@@ -1895,6 +2205,7 @@ private struct TextNoteEditorSheet: View {
                         Text(summary)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1909,11 +2220,44 @@ private struct TextNoteEditorSheet: View {
             .background(JoatTheme.surface.ignoresSafeArea())
             .navigationTitle("Quick Text Note")
             .navigationBarTitleDisplayMode(.inline)
+            .overlay(alignment: .bottom) {
+                if let copiedBanner {
+                    CopiedToastBanner(message: copiedBanner)
+                        .padding(.bottom, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .sheet(item: $exportItem) { item in
+                ExportActivitySheet(url: item.url)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showCopied(NoteClipboard.copy(draft, label: "Note"))
+                    } label: {
+                        Label("Copy Note", systemImage: "doc.on.doc")
+                    }
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Menu {
+                        ForEach([NoteExportFormat.markdown, .plainText, .pdf]) { fmt in
+                            Button {
+                                var current = note
+                                current.text = draft
+                                if let url = try? NoteExporter.exportTextNote(current, format: fmt) {
+                                    exportItem = ExportShareItem(url: url)
+                                }
+                            } label: {
+                                Label(fmt.menuTitle, systemImage: fmt.icon)
+                            }
+                        }
+                    } label: {
+                        Label("Share / Export", systemImage: "square.and.arrow.up")
+                    }
+
                     Button("Done") {
                         onCommit(draft)
                         dismiss()
@@ -1924,12 +2268,27 @@ private struct TextNoteEditorSheet: View {
             }
         }
     }
+
+    private func showCopied(_ text: String) {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            copiedBanner = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copiedBanner == text {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    copiedBanner = nil
+                }
+            }
+        }
+    }
 }
 
 private struct NotebookPageCardView: View {
     let note: QuickNotes.VoiceNote
     let isSelected: Bool
-    @AppStorage(Cues.enabledKey) private var cuesOn = false
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
+
+    private var cuesOn: Bool { notesSettings.aiCuesEnabled }
 
     private var templateInfo: (label: String, icon: String) {
         switch note.paperTemplate {
@@ -2122,7 +2481,9 @@ private struct NoteSummaryLine: View {
 
 private struct VoiceNoteRowView: View {
     let note: QuickNotes.VoiceNote
-    @AppStorage(Cues.enabledKey) private var cuesOn = false
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
+
+    private var cuesOn: Bool { notesSettings.aiCuesEnabled }
 
     var body: some View {
         let cueCount = cuesOn ? (note.cues?.count ?? 0) : 0
@@ -2183,21 +2544,41 @@ struct OfferSheet: Identifiable {
 struct NoteDetailView: View {
     let noteId: String
     @ObservedObject var model: NotesModel
-    @AppStorage(Cues.enabledKey) private var cuesOn = false
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
+
+    private var cuesOn: Bool { notesSettings.aiCuesEnabled }
     @State private var sheet: OfferSheet?
     @State private var finding = false
     @State private var summarizing = false
     @State private var message = ""
     @State private var editing = false
     @State private var choosingPrep = false
+    @State private var exportItem: ExportShareItem?
+    @State private var copiedBanner: String?
 
     private var note: QuickNotes.VoiceNote? { model.voice.first { $0.id == noteId } }
     private var quickNotes: QuickNotes? { JOATRuntime.shared.brain?.quickNotes }
 
     var body: some View {
         if let n = note {
+            let matchingAudio = AudioCheck.matchingAudioURLs(for: n)
+            let joinedTranscript = n.paragraphs.filter { !$0.isEmpty }.joined(separator: "\n\n")
+
             List {
                 if n.page == true { pageSection(n) }
+
+                if !matchingAudio.isEmpty {
+                    Section("Recording Audio") {
+                        NoteAudioPlaybackBar(
+                            urls: matchingAudio,
+                            title: n.title.isEmpty ? "Voice-Note" : n.title,
+                            date: n.created
+                        ) {
+                            exportNote(n, format: .wav)
+                        }
+                    }
+                }
+
                 Section {
                     Text(n.created.formatted(date: .complete, time: .shortened))
                         .font(.caption)
@@ -2209,11 +2590,21 @@ struct NoteDetailView: View {
                     }
                     .disabled(finding)
                     if !message.isEmpty {
-                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                        Text(message)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
                 }
-                if let summary = n.summary {
-                    Section("Overview") { Text(summary) }
+                if let summary = n.summary, !summary.isEmpty {
+                    Section {
+                        Text(summary)
+                            .textSelection(.enabled)
+                    } header: {
+                        sectionHeaderWithCopy("Overview") {
+                            showCopied(NoteClipboard.copy(summary, label: "Overview"))
+                        }
+                    }
                 } else {
                     Section {
                         Button(summarizing ? "Summarizing…" : "Summarize this note") {
@@ -2228,25 +2619,119 @@ struct NoteDetailView: View {
                     }
                 }
                 if !n.keyPoints.isEmpty {
-                    Section("Key points") { ForEach(n.keyPoints, id: \.self) { Text("• \($0)") } }
+                    Section {
+                        ForEach(n.keyPoints, id: \.self) {
+                            Text("• \($0)")
+                                .textSelection(.enabled)
+                        }
+                    } header: {
+                        sectionHeaderWithCopy("Key points") {
+                            let bullets = n.keyPoints.map { "• \($0)" }.joined(separator: "\n")
+                            showCopied(NoteClipboard.copy(bullets, label: "Key Points"))
+                        }
+                    }
                 }
                 if !n.todos.isEmpty {
-                    Section("Next steps") { ForEach(n.todos, id: \.self) { Text("□ \($0)") } }
+                    Section {
+                        ForEach(n.todos, id: \.self) {
+                            Text("□ \($0)")
+                                .textSelection(.enabled)
+                        }
+                    } header: {
+                        sectionHeaderWithCopy("Next steps") {
+                            let items = n.todos.map { "□ \($0)" }.joined(separator: "\n")
+                            showCopied(NoteClipboard.copy(items, label: "To-Dos"))
+                        }
+                    }
                 }
                 if cuesOn, let cues = n.cues, !cues.isEmpty {
-                    Section("AI cues") { ForEach(cues, id: \.self) { Text($0).font(.callout) } }
+                    Section {
+                        ForEach(cues, id: \.self) {
+                            Text($0)
+                                .font(.callout)
+                                .textSelection(.enabled)
+                        }
+                    } header: {
+                        sectionHeaderWithCopy("AI cues") {
+                            showCopied(NoteClipboard.copy(cues.joined(separator: "\n"), label: "Cues"))
+                        }
+                    }
                 }
-                Section(n.page == true ? "Text" : "Transcript") {
-                    if n.paragraphs.isEmpty {
+                Section {
+                    if joinedTranscript.isEmpty {
                         Text("No transcript text yet.")
                             .foregroundStyle(.secondary)
+                    } else if joinedTranscript.count > 4_000 {
+                        SelectableTranscriptTextView(text: joinedTranscript)
                     } else {
-                        ForEach(Array(n.paragraphs.enumerated()), id: \.offset) { Text($0.element) }
+                        Text(joinedTranscript)
+                            .textSelection(.enabled)
+                    }
+                } header: {
+                    HStack {
+                        Text(n.page == true ? "Text" : "Transcript")
+                        Spacer()
+                        if !joinedTranscript.isEmpty {
+                            Button("Copy") {
+                                showCopied(NoteClipboard.copy(
+                                    joinedTranscript,
+                                    label: n.page == true ? "Text" : "Transcript"
+                                ))
+                            }
+                            .font(.caption.weight(.semibold))
+                            .textCase(nil)
+                        }
                     }
                 }
             }
             .navigationTitle(n.title.isEmpty ? "Untitled" : n.title)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        let md = NoteExporter.markdown(for: n, includeCues: cuesOn)
+                        showCopied(NoteClipboard.copy(md, label: "All"))
+                    } label: {
+                        Label("Copy All", systemImage: "doc.on.doc")
+                    }
+
+                    Menu {
+                        Button {
+                            let md = NoteExporter.markdown(for: n, includeCues: cuesOn)
+                            showCopied(NoteClipboard.copy(md, label: "All"))
+                        } label: {
+                            Label("Copy All (Markdown)", systemImage: "doc.on.doc")
+                        }
+                        Divider()
+                        ForEach([NoteExportFormat.markdown, .plainText, .pdf]) { fmt in
+                            Button {
+                                exportNote(n, format: fmt)
+                            } label: {
+                                Label(fmt.menuTitle, systemImage: fmt.icon)
+                            }
+                        }
+                        if !matchingAudio.isEmpty {
+                            Button {
+                                exportNote(n, format: .wav)
+                            } label: {
+                                Label(NoteExportFormat.wav.menuTitle, systemImage: NoteExportFormat.wav.icon)
+                            }
+                        }
+                    } label: {
+                        Label("Share / Export", systemImage: "square.and.arrow.up")
+                    }
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let copiedBanner {
+                    CopiedToastBanner(message: copiedBanner)
+                        .padding(.bottom, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .sheet(item: $exportItem) { item in
+                ExportActivitySheet(url: item.url)
+            }
             .sheet(item: $sheet) { s in
                 ReminderReviewSheet(offer: s.offer) { result in message = result }
             }
@@ -2260,6 +2745,38 @@ struct NoteDetailView: View {
             }
         } else {
             ContentUnavailableView("This note is gone", systemImage: "note.text")
+        }
+    }
+
+    private func sectionHeaderWithCopy(_ title: String, action: @escaping () -> Void) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Button("Copy", action: action)
+                .font(.caption.weight(.semibold))
+                .textCase(nil)
+        }
+    }
+
+    private func exportNote(_ n: QuickNotes.VoiceNote, format: NoteExportFormat) {
+        do {
+            let url = try NoteExporter.exportVoiceNote(n, format: format, includeCues: cuesOn)
+            exportItem = ExportShareItem(url: url)
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+
+    private func showCopied(_ text: String) {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            copiedBanner = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copiedBanner == text {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    copiedBanner = nil
+                }
+            }
         }
     }
 
@@ -2388,7 +2905,7 @@ struct ReminderReviewSheet: View {
 /// Standalone Prep view kept accessible for compatibility; inline Prep lives inside `NotesView`.
 struct PrepView: View {
     @ObservedObject private var prep = JOATRuntime.shared.prep
-    @AppStorage(Cues.enabledKey) private var cuesOn = false
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
     @State private var path: [String] = []
 
     var body: some View {
@@ -2430,7 +2947,7 @@ struct PrepView: View {
                              + "On an open QuickNote, new AI cues pop up for a few seconds; tap the note to see the prep and every cue.")
                     }
                 }
-                Section { Toggle("AI cues during QuickNotes", isOn: $cuesOn) }
+                Section { Toggle("AI cues during QuickNotes", isOn: $notesSettings.aiCuesEnabled) }
             }
             .navigationTitle("Prep")
             .navigationDestination(for: String.self) { id in PrepNoteView(noteId: id) }
@@ -2446,6 +2963,8 @@ struct PrepNoteView: View {
     @State private var typing = false
     @State private var typed = ""
     @State private var name = ""
+    @State private var exportItem: ExportShareItem?
+    @State private var copiedBanner: String?
 
     private var note: Prep.Note? { prep.notes.first { $0.id == noteId } }
 
@@ -2471,7 +2990,10 @@ struct PrepNoteView: View {
                     }
                     Button { typing = true } label: { Label("Type notes…", systemImage: "square.and.pencil") }
                     if !prep.status.isEmpty {
-                        Text(prep.status).font(.caption).foregroundStyle(.secondary)
+                        Text(prep.status)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
                 } footer: {
                     Text("Paste takes a link (the page is read) or text. Notebook pages: open the page in Notes › AI Insights › Add to Prep.")
@@ -2483,6 +3005,7 @@ struct PrepNoteView: View {
                     ForEach(note.items) { item in
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.title)
+                                .textSelection(.enabled)
                             Text("\(item.source) · \(item.text.count.formatted()) characters")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -2491,8 +3014,23 @@ struct PrepNoteView: View {
                     .onDelete { offsets in offsets.map { note.items[$0].id }.forEach { prep.removeItem($0, from: noteId) } }
                 }
                 if !note.points.isEmpty {
-                    Section("Talking points, from all of it") {
-                        ForEach(note.points, id: \.self) { Text("– \($0)").font(.callout) }
+                    Section {
+                        ForEach(note.points, id: \.self) {
+                            Text("– \($0)")
+                                .font(.callout)
+                                .textSelection(.enabled)
+                        }
+                    } header: {
+                        HStack {
+                            Text("Talking points, from all of it")
+                            Spacer()
+                            Button("Copy Talking Points") {
+                                let bullets = note.points.map { "• \($0)" }.joined(separator: "\n")
+                                showCopied(NoteClipboard.copy(bullets, label: "Talking Points"))
+                            }
+                            .font(.caption.weight(.semibold))
+                            .textCase(nil)
+                        }
                     }
                 }
             }
@@ -2500,6 +3038,45 @@ struct PrepNoteView: View {
             .background(JoatTheme.surface.ignoresSafeArea())
             .navigationTitle(note.title)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        let copyPayload = !note.points.isEmpty
+                            ? note.points.map { "• \($0)" }.joined(separator: "\n")
+                            : NoteExporter.plainText(for: note)
+                        showCopied(NoteClipboard.copy(
+                            copyPayload,
+                            label: !note.points.isEmpty ? "Talking Points" : "Prep Note"
+                        ))
+                    } label: {
+                        Label("Copy Talking Points", systemImage: "doc.on.doc")
+                    }
+
+                    Menu {
+                        ForEach([NoteExportFormat.markdown, .plainText, .pdf]) { fmt in
+                            Button {
+                                if let url = try? NoteExporter.exportPrepNote(note, format: fmt) {
+                                    exportItem = ExportShareItem(url: url)
+                                }
+                            } label: {
+                                Label(fmt.menuTitle, systemImage: fmt.icon)
+                            }
+                        }
+                    } label: {
+                        Label("Share / Export", systemImage: "square.and.arrow.up")
+                    }
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let copiedBanner {
+                    CopiedToastBanner(message: copiedBanner)
+                        .padding(.bottom, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .sheet(item: $exportItem) { item in
+                ExportActivitySheet(url: item.url)
+            }
             .onAppear { name = note.named ? note.title : "" }
             .onChange(of: note.title) { _, new in if note.named { name = new } }
             .onDisappear { if !name.isEmpty, name != note.title { prep.rename(noteId, to: name) } }
@@ -2525,6 +3102,218 @@ struct PrepNoteView: View {
         } else {
             ContentUnavailableView("This prep note is gone", systemImage: "folder")
         }
+    }
+
+    private func showCopied(_ text: String) {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            copiedBanner = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copiedBanner == text {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    copiedBanner = nil
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 30-Day `Recently Deleted` Trash Sheet (`RecentlyDeletedNotesSheet`)
+
+struct RecentlyDeletedNotesSheet: View {
+    @ObservedObject var model: NotesModel
+    @ObservedObject var prep: Prep
+
+    private enum PendingPurge: Identifiable {
+        case quickNote(id: String, title: String)
+        case prepNote(id: String, title: String)
+        case emptyAll
+
+        var id: String {
+            switch self {
+            case .quickNote(let id, _): return "qn:\(id)"
+            case .prepNote(let id, _): return "prep:\(id)"
+            case .emptyAll: return "emptyAll"
+            }
+        }
+    }
+
+    @State private var pendingPurge: PendingPurge?
+    @Environment(\.dismiss) private var dismiss
+
+    private var totalCount: Int {
+        model.trashedVoice.count + model.trashedText.count + prep.trashedNotes.count
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if totalCount == 0 {
+                    ContentUnavailableView(
+                        "No Recently Deleted Items",
+                        systemImage: "trash",
+                        description: Text("Deleted notes, pages, and prep folders appear here for 30 days before permanent removal.")
+                    )
+                } else {
+                    List {
+                        if !model.trashedVoice.isEmpty {
+                            Section("Notes & Notebook Pages") {
+                                ForEach(model.trashedVoice) { item in
+                                    trashedRow(
+                                        title: item.title.isEmpty ? "Untitled" : item.title,
+                                        icon: item.page == true ? "doc.richtext" : "waveform",
+                                        deletedAt: item.deletedAt,
+                                        onRestore: {
+                                            JOATRuntime.shared.brain?.quickNotes.restoreNote(item.id)
+                                            model.reload()
+                                        },
+                                        onPurge: {
+                                            pendingPurge = .quickNote(
+                                                id: item.id,
+                                                title: item.title.isEmpty ? "Untitled" : item.title
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        if !model.trashedText.isEmpty {
+                            Section("Quick Text Notes") {
+                                ForEach(model.trashedText) { item in
+                                    let preview = item.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                                    let label = preview.isEmpty ? "Quick Text Note" : String(preview.prefix(48))
+                                    trashedRow(
+                                        title: label,
+                                        icon: "note.text",
+                                        deletedAt: item.deletedAt,
+                                        onRestore: {
+                                            JOATRuntime.shared.brain?.quickNotes.restoreNote(item.id)
+                                            model.reload()
+                                        },
+                                        onPurge: {
+                                            pendingPurge = .quickNote(id: item.id, title: label)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        if !prep.trashedNotes.isEmpty {
+                            Section("Prep Folders") {
+                                ForEach(prep.trashedNotes) { item in
+                                    trashedRow(
+                                        title: item.title.isEmpty ? "Prep Folder" : item.title,
+                                        icon: "folder",
+                                        deletedAt: item.deletedAt,
+                                        onRestore: {
+                                            prep.restore(item.id)
+                                        },
+                                        onPurge: {
+                                            pendingPurge = .prepNote(
+                                                id: item.id,
+                                                title: item.title.isEmpty ? "Prep Folder" : item.title
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Recently Deleted")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if totalCount > 0 {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Empty Recently Deleted", role: .destructive) {
+                            pendingPurge = .emptyAll
+                        }
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .alert(item: $pendingPurge) { target in
+                switch target {
+                case .quickNote(let id, let title):
+                    return Alert(
+                        title: Text("Delete “\(title)” Permanently?"),
+                        message: Text("This immediately deletes the note and any associated handwriting, images, or recorded audio. This action cannot be undone."),
+                        primaryButton: .destructive(Text("Delete Permanently")) {
+                            JOATRuntime.shared.brain?.quickNotes.permanentDeleteNote(id)
+                            model.reload()
+                        },
+                        secondaryButton: .cancel()
+                    )
+                case .prepNote(let id, let title):
+                    return Alert(
+                        title: Text("Delete “\(title)” Permanently?"),
+                        message: Text("This permanently removes the prep folder and its talking points."),
+                        primaryButton: .destructive(Text("Delete Permanently")) {
+                            prep.permanentDelete(id)
+                        },
+                        secondaryButton: .cancel()
+                    )
+                case .emptyAll:
+                    return Alert(
+                        title: Text("Empty Recently Deleted?"),
+                        message: Text("Permanently delete all \(totalCount) items and their ink, image, and audio files? This cannot be undone."),
+                        primaryButton: .destructive(Text("Delete All")) {
+                            JOATRuntime.shared.brain?.quickNotes.emptyTrash()
+                            prep.emptyTrash()
+                            model.reload()
+                        },
+                        secondaryButton: .cancel()
+                    )
+                }
+            }
+            .onAppear {
+                model.reload()
+            }
+        }
+    }
+
+    private func trashedRow(
+        title: String,
+        icon: String,
+        deletedAt: Date?,
+        onRestore: @escaping () -> Void,
+        onPurge: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Text(remainingDaysLabel(deletedAt))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            Button("Restore", action: onRestore)
+                .buttonStyle(.bordered)
+                .tint(JoatTheme.accent)
+                .controlSize(.small)
+            Button(role: .destructive, action: onPurge) {
+                Image(systemName: "trash.slash")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityLabel("Delete \(title) permanently")
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func remainingDaysLabel(_ deletedAt: Date?) -> String {
+        guard let deletedAt else { return "30 days remaining" }
+        let elapsed = max(0, Date().timeIntervalSince(deletedAt))
+        let remaining = max(1, Int(ceil((QuickNotes.trashRetentionSeconds - elapsed) / 86_400)))
+        return "Deleted \(deletedAt.formatted(date: .abbreviated, time: .shortened)) · \(remaining)d left"
     }
 }
 
@@ -2579,8 +3368,9 @@ struct DiagnosticsView: View {
     @ObservedObject private var endurance = JOATRuntime.shared.endurance
     @ObservedObject private var voice = JOATRuntime.shared.voice
     @ObservedObject private var bleDiag = BleDiagnostics.shared
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
+    @ObservedObject private var micSettings = JOATSettings.shared.mic
     @StateObject private var selfTest = SelfTest()
-    @AppStorage(AudioCheck.keepKey) private var keepNoteAudio = false
     @State private var noteAudio: [URL] = []
     @State private var shareLogURL: URL = Log.exportShareURL()
     @State private var copiedLogToast = false
@@ -2598,7 +3388,7 @@ struct DiagnosticsView: View {
     private var diagnosticsList: some View {
         List {
             Section {
-                Toggle("Save note audio", isOn: $keepNoteAudio)
+                Toggle("Save note audio", isOn: $notesSettings.saveNoteAudio)
                 ForEach(noteAudio, id: \.self) { url in
                     ShareLink(item: url) {
                         Label(url.deletingPathExtension().lastPathComponent, systemImage: "waveform")
@@ -2631,12 +3421,30 @@ struct DiagnosticsView: View {
             }
 
             Section {
-                Picker("Mic mode (A/B isolation)", selection: $bleDiag.micMode) {
+                Picker(
+                    "Mic mode (A/B isolation)",
+                    selection: Binding(
+                        get: { micSettings.mode },
+                        set: { next in
+                            micSettings.mode = next
+                            if bleDiag.micMode != next { bleDiag.micMode = next }
+                        }
+                    )
+                ) {
                     ForEach(MicModeChoice.allCases) { mode in
                         Text(mode.title).tag(mode)
                     }
                 }
-                Picker("After glasses off/on", selection: $bleDiag.resumeChoice) {
+                Picker(
+                    "After glasses off/on",
+                    selection: Binding(
+                        get: { micSettings.resumePolicy },
+                        set: { next in
+                            micSettings.resumePolicy = next
+                            if bleDiag.resumeChoice != next { bleDiag.resumeChoice = next }
+                        }
+                    )
+                ) {
                     ForEach(MicResumeChoice.allCases) { choice in
                         Text(choice.title).tag(choice)
                     }

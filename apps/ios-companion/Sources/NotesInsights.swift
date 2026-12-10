@@ -24,9 +24,9 @@ enum NotesInsights {
 
     // MARK: Zoom
 
-    /// Out to half of width-fit, in to at least 4×.
+    /// Multi-sheet birds-eye zoom-out down to `min(0.25, fit * 0.4)`, zoom-in to at least `4×`.
     static func zoomLimits(fit: Double) -> (min: Double, max: Double) {
-        let lo = fit * 0.5
+        let lo = min(0.25, fit * 0.4)
         return (lo, max(4.0, fit * 4.0))
     }
 
@@ -35,7 +35,19 @@ enum NotesInsights {
         return min(max(zoom, z.min), z.max)
     }
 
-    /// Insets that keep a page smaller than the screen in its middle.
+    /// Non-clipping 2D centering insets strictly clamped to `>= minInset` (`16 pt`),
+    /// preventing negative horizontal insets when zoomed in.
+    static func canvasCenteringInset(
+        scaledContent: (width: Double, height: Double),
+        scrollBounds: (width: Double, height: Double),
+        minInset: Double = 16.0
+    ) -> (left: Double, top: Double) {
+        let left = max(minInset, (scrollBounds.width - scaledContent.width) * 0.5)
+        let top = max(minInset, (scrollBounds.height - scaledContent.height) * 0.5)
+        return (left, top)
+    }
+
+    /// Legacy helper preserved for backwards compatibility.
     static func centringInset(content: (width: Double, height: Double),
                               bounds: (width: Double, height: Double)) -> (left: Double, top: Double) {
         (max(0, (bounds.width - content.width) / 2), max(0, (bounds.height - content.height) / 2))
