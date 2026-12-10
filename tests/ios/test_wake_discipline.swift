@@ -426,7 +426,7 @@ private func testSpeechLatchAndFillerResistance(brain: Brain, link: RecordingPlu
 // MARK: - 5. Instant (<50ms) local deterministic capabilities (Time, Date, Calendar, Reminders, QuickNote)
 
 @MainActor
-private func testFastLocalCapabilities(brain: Brain, link: RecordingPluginLink) {
+private func testFastLocalCapabilities(brain: Brain, link: RecordingPluginLink) async {
     brain.conversationChoice("exit")
     link.clear()
 
@@ -481,7 +481,7 @@ private func testReplyArbitrationAndTools(brain: Brain, link: RecordingPluginLin
 // MARK: - 7. Split Dictation Call ("Joe." -> question), R1 Ring Isolation, & Log Export .txt
 
 @MainActor
-private func testSplitCallAndBleIsolation(brain: Brain, link: RecordingPluginLink) {
+private func testSplitCallAndBleIsolation(brain: Brain, link: RecordingPluginLink) async {
     brain.conversationChoice("exit")
     link.clear()
 
@@ -545,6 +545,11 @@ private func testSplitCallAndBleIsolation(brain: Brain, link: RecordingPluginLin
     expect(brain.quickNotes.wantsSpeech(audioEnd: Date()), "voice note is actively recording")
     brain.handle(.final("First line of the note", latencyMs: 10))
     brain.handle(.final("Hey JOAT, pause voice note", latencyMs: 10))
+    for _ in 0..<60 where brain.quickNotes.laneOpen {
+        try? await Task.sleep(nanoseconds: 25_000_000)
+    }
+    expect(!brain.quickNotes.wantsSpeech(audioEnd: Date()),
+           "'Hey JOAT, pause voice note' pauses recording and closes lane after drain instead of appending to note")
     expect(!brain.quickNotes.wantsSpeech(audioEnd: Date().addingTimeInterval(2)),
            "'Hey JOAT, pause voice note' pauses recording instead of appending to note")
     let latestBody = (brain.quickNotes.openVoiceNoteSnapshot?.paragraphs ?? []).joined(separator: " ")
@@ -937,9 +942,9 @@ func runEntry() {
         testNoVolatileConversationSpam(brain: brain, link: link)
         testMultiTurnAfterExitAndTool(brain: brain, link: link)
         testSpeechLatchAndFillerResistance(brain: brain, link: link)
-        testFastLocalCapabilities(brain: brain, link: link)
+        await testFastLocalCapabilities(brain: brain, link: link)
         await testReplyArbitrationAndTools(brain: brain, link: link)
-        testSplitCallAndBleIsolation(brain: brain, link: link)
+        await testSplitCallAndBleIsolation(brain: brain, link: link)
         testJoatModalOverActiveFeatures(brain: brain, link: link)
         await testZeroGapTranscriberPromptFenceAndAppleOnDeviceAI(brain: brain, link: link)
         brain.pomodoro.reset()

@@ -356,14 +356,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     /// (recording or draining `SpeechAnalyzer.finalize(through:)`), the sentence belongs to the note.
     func wantsSpeech(audioEnd: Date) -> Bool {
         guard active else { return false }
-        if rec == .recording { return true }
-        if isDrainingLane || finalizing {
-            if let closedAt = laneClosedAt {
-                return audioEnd <= closedAt.addingTimeInterval(Self.releaseTolerance)
-            }
-            return true
-        }
-        return false
+        return rec == .recording || isDrainingLane || finalizing
     }
 
     /// Whether live volatile hypotheses belong to the open note right now.
@@ -470,7 +463,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         stored.voice[i].updated = Date()
         persist()
         changed()
-        if holding {
+        if holding || holdInput != nil {
             pendingCueWords.append(words)
         } else {
             cues?.heard(words)
@@ -550,7 +543,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             cues?.setHoldSuppression(false)
         }
         scheduleOnDemandMicCloseIfNeeded(delay: 0.25)
-        if current, page == .live {
+        if current, page == .live, !discardPending {
             paintLive(force: true)
         } else {
             changed()
@@ -914,16 +907,25 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         guard let n = note else { return "No Voice Note is active." }
         if !discardPending {
             resumeAfterKeep = rec == .recording && !holding
+            discardPending = true
             if rec == .recording {
                 holding = false
-                isDrainingLane = false
-                laneDrainGeneration += 1
                 closeLaneImmediateState(discardPartial: false)
+                pauseGraceWork?.cancel()
+                pauseGraceWork = nil
                 if let endSTT = endConversationalSTT {
-                    Task { @MainActor in await endSTT(false) }
+                    isDrainingLane = true
+                    laneDrainGeneration += 1
+                    let drainGen = laneDrainGeneration
+                    Task { @MainActor [weak self] in
+                        await endSTT(false)
+                        guard let self, self.laneDrainGeneration == drainGen else { return }
+                        self.finishLaneCloseAfterDrain()
+                    }
+                } else {
+                    finishLaneCloseAfterDrain()
                 }
             }
-            discardPending = true
             changed()
         }
         return "Discard Voice Note \(n.title)? Say confirm discard voice note or keep voice note."
@@ -943,6 +945,12 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         discardPending = false
         if resumeAfterKeep {
             resumeAfterKeep = false
+            if isDrainingLane {
+                isDrainingLane = false
+                laneDrainGeneration += 1
+                commitPendingPartialIfNeeded()
+                cleanOpenSessionParagraphs()
+            }
             openLane()
             changed()
             return "Kept and resumed Voice Note: \(n.title)."

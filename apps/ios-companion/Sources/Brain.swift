@@ -485,8 +485,13 @@ final class Brain {
     func handleTagged(_ tagged: Transcriber.TaggedEvent) {
         // Cutover isolation (Spec §5.1.1.5): while a QuickNotes capture lane is open,
         // drop any late pre-open `.ambientWakeAndPrompts` event so room speech spoken
-        // before opening the lane never bleeds into the note.
+        // before opening the lane never bleeds into the note; conversely, once the lane
+        // is closed, drop any stale post-cancel/post-timeout `.conversationalNote` event
+        // so it never falls through to idle `WakeGate.strip`.
         if quickNotes.laneOpen, tagged.mode == .ambientWakeAndPrompts {
+            return
+        }
+        if !quickNotes.laneOpen, tagged.mode == .conversationalNote {
             return
         }
         if tagged.mode == .conversationalNote {

@@ -1342,6 +1342,7 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
     final class TestCueProvider: CueCompletionProvider {
         var anyConfigured = true
         var callCount = 0
+        var lastPromptText = ""
         var reply = "CONCEPT | OPC UA | Industrial M2M telemetry standard."
         func cue(
             system: [[String: Any]],
@@ -1349,6 +1350,7 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
             completion: @escaping (Result<String, MacLink.Failure>) -> Void
         ) {
             callCount += 1
+            lastPromptText = text
             let canned = reply
             DispatchQueue.main.async {
                 completion(.success(canned))
@@ -1514,14 +1516,25 @@ private func testNotesCloseOnlySummaryAllNoteTypesAndCuesOff() async {
     _ = qn.handle("pause recording")
     expect(qn.holdStart(), "holdStart begins held capture with setHoldSuppression(true)")
     qn.heard(
-        "During hold to talk we speak more than fourteen words about edge gateway failover sign off responsibilities today.",
+        "During hold to talk we speak more than fourteen words",
         audioEnd: Date()
     )
     try? await Task.sleep(nanoseconds: 80_000_000)
     expectEqual(cueProvider.callCount, 0, "Cues stays suppressed (0 LLM requests) while touchpad is held down during hold: talk")
+    // Simulate a second clause finalizing during holdEnd()'s async finalize(through:) drain (after holding == false):
+    qn.endConversationalSTT = { [weak qn] _ in
+        qn?.heard("about edge gateway failover sign off responsibilities today.", audioEnd: Date())
+    }
     _ = qn.holdEnd()
     try? await Task.sleep(nanoseconds: 100_000_000)
-    expectEqual(cueProvider.callCount, 1, "Releasing holdEnd() lifts hold suppression and evaluates the held burst once")
+    qn.endConversationalSTT = nil
+    expectEqual(cueProvider.callCount, 1, "Releasing holdEnd() lifts hold suppression and evaluates the entire held burst once")
+    expect(
+        cueProvider.lastPromptText.contains(
+            "During hold to talk we speak more than fourteen words about edge gateway failover sign off responsibilities today."
+        ),
+        "Held clause + holdEnd()-drained clause reach Cues in chronological order without scrambling (\(cueProvider.lastPromptText))"
+    )
 
     let sumBeforeStop2 = summaryCallCount
     _ = qn.handle("stop voice note")

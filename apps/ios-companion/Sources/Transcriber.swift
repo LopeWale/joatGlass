@@ -179,6 +179,15 @@ final class Transcriber: ObservableObject {
         return hints
     }
 
+    static func conversationalSpeechPreset() -> SpeechTranscriber.Preset {
+        let base = SpeechTranscriber.Preset.timeIndexedProgressiveTranscription
+        return SpeechTranscriber.Preset(
+            transcriptionOptions: [],
+            reportingOptions: base.reportingOptions.subtracting([.fastResults]).union([.volatileResults]),
+            attributeOptions: base.attributeOptions.union([.audioTimeRange])
+        )
+    }
+
     static func conversationalFallbackContentHints(
         for preset: DictationTranscriber.Preset = .timeIndexedLongDictation
     ) -> Set<DictationTranscriber.ContentHint> {
@@ -600,7 +609,9 @@ final class Transcriber: ObservableObject {
                         closing.discarded = true
                     }
                 }
-                self.pendingChunks.removeAll(keepingCapacity: true)
+                if discard {
+                    self.pendingChunks.removeAll(keepingCapacity: true)
+                }
                 self.lock.unlock()
 
                 var fence: CMTime?
@@ -821,7 +832,7 @@ final class Transcriber: ObservableObject {
                let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
                 let t = SpeechTranscriber(
                     locale: supported,
-                    preset: .timeIndexedProgressiveTranscription
+                    preset: Self.conversationalSpeechPreset()
                 )
                 module = t
                 usesSpeechTranscriber = true
@@ -904,7 +915,7 @@ final class Transcriber: ObservableObject {
                 if mode == .ambientWakeAndPrompts,
                    SpeechTranscriber.isAvailable,
                    let stLocale = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
-                    let warmST = SpeechTranscriber(locale: stLocale, preset: .timeIndexedProgressiveTranscription)
+                    let warmST = SpeechTranscriber(locale: stLocale, preset: Self.conversationalSpeechPreset())
                     modulesToPrepare.append(warmST)
                 }
             }

@@ -293,6 +293,11 @@ private func testPrerollSlicingAndArrivalsClock() {
         SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .processLifetime),
         "SpeechAnalyzer retains models warm for processLifetime at .userInitiated priority"
     )
+    let speechPreset = Transcriber.conversationalSpeechPreset()
+    expect(!speechPreset.reportingOptions.contains(.fastResults), "Conversational SpeechTranscriber preset MUST strip .fastResults")
+    expectEqual(speechPreset.reportingOptions, [.volatileResults], "Conversational SpeechTranscriber preset reports [.volatileResults] only")
+    expectEqual(speechPreset.transcriptionOptions, [], "Conversational SpeechTranscriber preset keeps transcriptionOptions == []")
+    expect(speechPreset.attributeOptions.contains(.audioTimeRange), "Conversational SpeechTranscriber preset includes .audioTimeRange")
     let fallbackHints = Transcriber.conversationalFallbackContentHints()
     expect(!fallbackHints.contains(.farField), "Conversational fallback DictationTranscriber removes .farField")
     expect(!fallbackHints.contains(.shortForm), "Conversational fallback DictationTranscriber removes .shortForm")
@@ -424,6 +429,18 @@ private func testRapidTransitionChainSerialization() async {
     await sttZeroFrame.exitConversationalNoteModeAndFinalize(discard: false)
     let zeroElapsed = Date().timeIntervalSince(startZero)
     expect(zeroElapsed < 3.0, "Zero-frame exitConversationalNoteModeAndFinalize(discard: false) completes without SpeechAnalyzer hang (\(zeroElapsed)s)")
+
+    // Reviewer #163 Fix 4: tearDown with discard == false MUST preserve prebuffered pendingChunks:
+    let sttPrebuf = Transcriber(kind: .dictation(words: ["JOAT"]), label: "preserve-prebuffer")
+    sttPrebuf.simulatedSessionHookForTesting = { _, _ in return {} }
+    sttPrebuf.bufferSamplesForTesting(Array(repeating: 42, count: 3_200))
+    expectEqual(sttPrebuf.bufferedSampleCountForTesting, 3_200, "3,200 prebuffered samples queued while activeSession == nil")
+    await sttPrebuf.exitConversationalNoteModeAndFinalize(discard: false)
+    expectEqual(
+        sttPrebuf.bufferedSampleCountForTesting,
+        3_200,
+        "tearDownActiveSessionInTransition(discard: false) preserves prebuffered pendingChunks across session transitions/restarts"
+    )
 }
 
 // MARK: - 6. Conditional Real G2 WAV Regression Check
@@ -459,7 +476,7 @@ private func testConditionalRealG2WavBenchmark() async {
         print("SKIP: SpeechTranscriber en-US not available in this Simulator runtime; skipping real WAV benchmark.")
         return
     }
-    let probeModule = SpeechTranscriber(locale: supported, preset: .timeIndexedProgressiveTranscription)
+    let probeModule = SpeechTranscriber(locale: supported, preset: Transcriber.conversationalSpeechPreset())
     let assetStatus = await AssetInventory.status(forModules: [probeModule])
     guard assetStatus == .installed else {
         print("SKIP: SpeechTranscriber assets not installed in Simulator runtime (status=\(assetStatus)); skipping real WAV benchmark.")
@@ -603,6 +620,74 @@ private func testBrainModeTaggedCutoverIsolation() async {
         ],
         "Rapid pause -> resume captures distinct paragraphs with zero duplication and preserves SpeechTranscriber punctuation"
     )
+
+    // Reviewer #163 Fix 2c: Reverse post-close cutover guard — when quickNotes.laneOpen == false,
+    // any stale .conversationalNote event MUST be dropped (never routed to idle WakeGate.strip):
+    expectEqual(brain.quickNotes.laneOpen, false, "QuickNotes lane is closed after pause drain completes")
+    link.sent.removeAll()
+    stt.onTaggedEvent?(
+        Transcriber.TaggedEvent(
+            event: .final("Hey JOAT, what time is it?", latencyMs: 10),
+            mode: .conversationalNote,
+            sessionGeneration: 4,
+            usedSpeechTranscriber: true
+        )
+    )
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    expect(
+        !link.sent.contains { ($0["kind"] as? String) == "assistant.conversation" },
+        "Stale .conversationalNote event after lane close is dropped and never triggers idle WakeGate assistant turn"
+    )
+
+    // Reviewer #163 Fix 2a: While isDrainingLane == true, wantsSpeech(audioEnd:) accepts fenced speech
+    // unconditionally (even when audioEnd > closedAt + 1.0s due to nil latency or >5s clause):
+    var releaseDrainGate: (() -> Void)?
+    brain.quickNotes.endConversationalSTT = { _ in
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            releaseDrainGate = { cont.resume() }
+        }
+    }
+    _ = brain.quickNotes.handle("resume voice note")
+    _ = brain.quickNotes.handle("pause voice note")
+    expect(brain.quickNotes.laneOpen, "QuickNotes lane remains open while draining finalize(through:)")
+    expect(
+        brain.quickNotes.wantsSpeech(audioEnd: Date().addingTimeInterval(2.0)),
+        "Draining QuickNotes lane accepts fenced speech unconditionally without 1.0s releaseTolerance drop"
+    )
+    for _ in 0..<20 where releaseDrainGate == nil {
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    releaseDrainGate?()
+    try? await Task.sleep(nanoseconds: 40_000_000)
+
+    // Reviewer #163 Fix 2b: requestDiscard() while recording drains in-flight speech via finishLaneCloseAfterDrain()
+    // so choosing 'keep voice note' retains the drained speech:
+    var emitDuringDiscardDrain: (() -> Void)?
+    brain.quickNotes.endConversationalSTT = { [weak brain] _ in
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            emitDuringDiscardDrain = {
+                brain?.quickNotes.heard("Drained sentence preserved when keeping note.", audioEnd: Date())
+                cont.resume()
+            }
+        }
+    }
+    _ = brain.quickNotes.handle("resume voice note")
+    _ = brain.quickNotes.handle("discard voice note")
+    expect(brain.quickNotes.laneOpen, "requestDiscard() keeps lane draining until endConversationalSTT finishes")
+    for _ in 0..<20 where emitDuringDiscardDrain == nil {
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    emitDuringDiscardDrain?()
+    try? await Task.sleep(nanoseconds: 40_000_000)
+    _ = brain.quickNotes.handle("keep voice note")
+    expect(
+        (brain.quickNotes.openVoiceNoteSnapshot?.paragraphs ?? []).contains("Drained sentence preserved when keeping note."),
+        "Speech drained during discard confirmation is preserved when user says 'keep voice note'"
+    )
+
+    brain.quickNotes.endConversationalSTT = { [weak stt] discard in
+        await stt?.exitConversationalNoteModeAndFinalize(discard: discard)
+    }
     _ = brain.quickNotes.handle("discard voice note")
     _ = brain.quickNotes.handle("confirm discard voice note")
 }
