@@ -13,6 +13,8 @@ import Foundation
 /// JOAT Brain's Prep tab, or on the glasses when a QuickNote starts. Kept in
 /// Documents/prep.json.
 final class Prep: ObservableObject {
+    static let trashRetentionSeconds: TimeInterval = 30 * 86_400
+
     /// One thing in a prep note: a file, a link, typed notes, a notebook page.
     struct Item: Codable, Identifiable, Equatable {
         let id: String
@@ -33,6 +35,7 @@ final class Prep: ObservableObject {
         var points: [String]
         var added: Date
         var updated: Date
+        var deletedAt: Date? = nil
 
         /// Everything in it for Claude, each item under its own heading. Each
         /// gets an even share of the cap; a short one leaves its share to the rest.
@@ -75,7 +78,9 @@ final class Prep: ObservableObject {
         var activeId: String?
     }
 
+    private var allNotes: [Note] = []
     @Published private(set) var notes: [Note] = []
+    @Published private(set) var trashedNotes: [Note] = []
     @Published private(set) var activeId: String?
     /// What JOAT Brain is doing ("Reading budget.pdf…", "Making talking points…").
     @Published private(set) var status = ""
@@ -84,13 +89,20 @@ final class Prep: ObservableObject {
     var active: Note? { notes.first { $0.id == activeId } ?? notes.first }
 
     private let file: URL
-    private let claude: ClaudeLink
+    private let aiEnabled: Bool
     /// Talking points being made, by prep note (made again if it changed meanwhile).
     private var making: [String: Int] = [:]
     private var changes: [String: Int] = [:]
 
-    init(claude: ClaudeLink, directory: URL? = nil) {
-        self.claude = claude
+    convenience init(claude: ClaudeLink, directory: URL? = nil) {
+        self.init(
+            directory: directory,
+            aiEnabled: (claude === OnPhoneAI.shared.claude) ? true : claude.configured
+        )
+    }
+
+    init(directory: URL? = nil, aiEnabled: Bool = true) {
+        self.aiEnabled = aiEnabled
         file = (directory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
             .appendingPathComponent("prep.json")
         guard let data = try? Data(contentsOf: file) else { return }
@@ -100,27 +112,40 @@ final class Prep: ObservableObject {
             let s = try d.decode(Stored.self, from: data)
             activeId = s.activeId
             if let saved = s.notes {
-                notes = saved
+                allNotes = saved
+                syncPublishedNotes()
             } else if let docs = s.docs {
                 // Each earlier prep becomes a prep note holding it (the
                 // wearer's choice), with the same id, so the one in use stays.
-                notes = docs.map { doc in
+                allNotes = docs.map { doc in
                     Note(id: doc.id, title: doc.title, named: false,
                          items: [Item(id: UUID().uuidString.lowercased(), title: doc.title, source: doc.source,
                                       text: doc.text, added: doc.added)],
                          points: doc.points, added: doc.added, updated: doc.added)
                 }
+                syncPublishedNotes()
                 persist()
                 Log.add("prep: \(docs.count) earlier prep\(docs.count == 1 ? "" : "s") became prep notes")
             }
+            purgeExpiredTrash()
         } catch { SafeStore.quarantine(file, error) }
+    }
+
+    private func syncPublishedNotes() {
+        notes = allNotes.filter { $0.deletedAt == nil }
+        trashedNotes = allNotes
+            .filter { $0.deletedAt != nil }
+            .sorted { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
+        if let aid = activeId, !notes.contains(where: { $0.id == aid }) {
+            activeId = notes.first?.id
+        }
     }
 
     private func persist() {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601
         do {
-            try e.encode(Stored(notes: notes, docs: nil, activeId: activeId))
+            try e.encode(Stored(notes: allNotes, docs: nil, activeId: activeId))
                 .write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         } catch { Log.add("prep save failed: \(error)") }
     }
@@ -134,8 +159,9 @@ final class Prep: ObservableObject {
         let now = Date()
         let note = Note(id: UUID().uuidString.lowercased(), title: name.isEmpty ? Self.untitled(now) : String(name.prefix(60)),
                         named: !name.isEmpty, items: [], points: [], added: now, updated: now)
-        notes.insert(note, at: 0)
+        allNotes.insert(note, at: 0)
         activeId = note.id
+        syncPublishedNotes()
         persist()
         Log.add("prep: new prep note “\(note.title)”")
         return note.id
@@ -147,27 +173,72 @@ final class Prep: ObservableObject {
 
     func rename(_ id: String, to title: String) {
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, let i = notes.firstIndex(where: { $0.id == id }) else { return }
-        notes[i].title = String(name.prefix(60))
-        notes[i].named = true
+        guard !name.isEmpty, let i = allNotes.firstIndex(where: { $0.id == id && $0.deletedAt == nil }) else { return }
+        allNotes[i].title = String(name.prefix(60))
+        allNotes[i].named = true
+        syncPublishedNotes()
         persist()
     }
 
     func select(_ id: String) {
+        guard notes.contains(where: { $0.id == id }) else { return }
         activeId = id
         persist()
     }
 
-    func remove(_ id: String) {
-        notes.removeAll { $0.id == id }
-        if activeId == id { activeId = notes.first?.id }
+    func softDelete(_ id: String) {
+        guard let i = allNotes.firstIndex(where: { $0.id == id && $0.deletedAt == nil }) else { return }
+        allNotes[i].deletedAt = Date()
+        syncPublishedNotes()
         persist()
     }
 
+    func remove(_ id: String) {
+        softDelete(id)
+    }
+
+    func restore(_ id: String) {
+        guard let i = allNotes.firstIndex(where: { $0.id == id && $0.deletedAt != nil }) else { return }
+        allNotes[i].deletedAt = nil
+        allNotes[i].updated = Date()
+        if activeId == nil { activeId = id }
+        syncPublishedNotes()
+        persist()
+    }
+
+    func permanentDelete(_ id: String) {
+        let before = allNotes.count
+        allNotes.removeAll { $0.id == id }
+        guard allNotes.count != before else { return }
+        syncPublishedNotes()
+        persist()
+    }
+
+    func emptyTrash() {
+        let before = allNotes.count
+        allNotes.removeAll { $0.deletedAt != nil }
+        guard allNotes.count != before else { return }
+        syncPublishedNotes()
+        persist()
+    }
+
+    func purgeExpiredTrash(now: Date = Date()) {
+        let before = allNotes.count
+        allNotes.removeAll { note in
+            guard let deletedAt = note.deletedAt else { return false }
+            return now.timeIntervalSince(deletedAt) > Self.trashRetentionSeconds
+        }
+        syncPublishedNotes()
+        if allNotes.count != before {
+            persist()
+        }
+    }
+
     func removeItem(_ itemId: String, from noteId: String) {
-        guard let i = notes.firstIndex(where: { $0.id == noteId }) else { return }
-        notes[i].items.removeAll { $0.id == itemId }
-        notes[i].updated = Date()
+        guard let i = allNotes.firstIndex(where: { $0.id == noteId && $0.deletedAt == nil }) else { return }
+        allNotes[i].items.removeAll { $0.id == itemId }
+        allNotes[i].updated = Date()
+        syncPublishedNotes()
         persist()
         makePoints(noteId)
     }
@@ -234,18 +305,19 @@ final class Prep: ObservableObject {
 
     private func add(_ item: Item, to noteId: String?) {
         let id: String
-        if let noteId, notes.contains(where: { $0.id == noteId }) {
+        if let noteId, allNotes.contains(where: { $0.id == noteId && $0.deletedAt == nil }) {
             id = noteId
         } else {
-            // A new prep note, named after its first item until Claude names it.
+            // A new prep note, named after its first item until AI names it.
             id = create()
-            if let i = notes.firstIndex(where: { $0.id == id }) { notes[i].title = item.title }
+            if let i = allNotes.firstIndex(where: { $0.id == id }) { allNotes[i].title = item.title }
         }
-        guard let i = notes.firstIndex(where: { $0.id == id }) else { return }
-        notes[i].items.append(item)
-        notes[i].updated = Date()
+        guard let i = allNotes.firstIndex(where: { $0.id == id && $0.deletedAt == nil }) else { return }
+        allNotes[i].items.append(item)
+        allNotes[i].updated = Date()
+        syncPublishedNotes()
         persist()
-        Log.add("prep: added \(item.source) (\(item.text.count) chars) to “\(notes[i].title)”")
+        Log.add("prep: added \(item.source) (\(item.text.count) chars) to “\(allNotes[i].title)”")
         makePoints(id)
     }
 
@@ -255,31 +327,38 @@ final class Prep: ObservableObject {
     /// made, they're made again.
     private func makePoints(_ id: String) {
         changes[id, default: 0] += 1
-        guard let note = notes.first(where: { $0.id == id }) else { return }
+        guard let note = allNotes.first(where: { $0.id == id && $0.deletedAt == nil }) else { return }
         guard !note.items.isEmpty else {
-            if let i = notes.firstIndex(where: { $0.id == id }) { notes[i].points = [] }
+            if let i = allNotes.firstIndex(where: { $0.id == id }) {
+                allNotes[i].points = []
+                syncPublishedNotes()
+            }
             persist()
             return
         }
-        guard claude.configured else { status = "Added. Talking points need Claude on this phone."; return }
+        guard aiEnabled && OnPhoneAI.shared.anyConfigured else {
+            status = "Added. Talking points need Apple Intelligence, Gemini, or Claude on this phone."
+            return
+        }
         guard making[id] == nil else { return }
         let asked = changes[id] ?? 0
         making[id] = asked
         status = "Making talking points…"
-        claude.complete(instructions: Self.pointsInstructions, text: note.material) { [weak self] result in
+        OnPhoneAI.shared.complete(instructions: Self.pointsInstructions, text: note.material) { [weak self] result in
             guard let self else { return }
             self.making[id] = nil
-            guard let i = self.notes.firstIndex(where: { $0.id == id }) else { return }
+            guard let i = self.allNotes.firstIndex(where: { $0.id == id && $0.deletedAt == nil }) else { return }
             switch result {
             case .success(let reply):
                 let parsed = Self.parsePoints(reply)
-                if let t = parsed.title, !self.notes[i].named { self.notes[i].title = t }
-                self.notes[i].points = parsed.points
-                self.status = "Ready: \(self.notes[i].title), \(parsed.points.count) talking points."
-                Log.add("prep points: \(parsed.points.count) for “\(self.notes[i].title)” from \(self.notes[i].items.count) items")
+                if let t = parsed.title, !self.allNotes[i].named { self.allNotes[i].title = t }
+                self.allNotes[i].points = parsed.points
+                self.status = "Ready: \(self.allNotes[i].title), \(parsed.points.count) talking points."
+                Log.add("prep points: \(parsed.points.count) for “\(self.allNotes[i].title)” from \(self.allNotes[i].items.count) items")
             case .failure(let error):
                 self.status = "Added without talking points: \(error)"
             }
+            self.syncPublishedNotes()
             self.persist()
             if (self.changes[id] ?? 0) != asked { self.makePoints(id) }
         }

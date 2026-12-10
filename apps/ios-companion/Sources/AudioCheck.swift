@@ -16,7 +16,8 @@ import Foundation
 /// Called on the main queue.
 final class AudioCheck {
     static let keepKey = "joat.diagnostics.keepNoteAudio"
-    static var keepAudio: Bool { UserDefaults.standard.bool(forKey: keepKey) }
+    static var keepAudio: Bool { JOATSettings.keepNoteAudioEnabled() }
+    var onFileOpened: ((_ noteId: String, _ fileName: String) -> Void)?
 
     /// Documents/Note audio: the saved WAVs (16 kHz, 16-bit, mono).
     static var folder: URL {
@@ -106,8 +107,9 @@ final class AudioCheck {
         try? fm.createDirectory(at: Self.folder, withIntermediateDirectories: true)
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        let url = Self.folder.appendingPathComponent("Note \(f.string(from: Date())).wav")
+        f.dateFormat = "yyyy-MM-dd_HH.mm.ss"
+        let prefix = String(note.prefix(6))
+        let url = Self.folder.appendingPathComponent("Note-\(f.string(from: Date()))-\(prefix).wav")
         fm.createFile(atPath: url.path, contents: Self.header(dataBytes: 0))
         guard let h = try? FileHandle(forWritingTo: url) else { return }
         _ = try? h.seekToEnd()
@@ -115,6 +117,7 @@ final class AudioCheck {
         fileNote = note
         fileBytes = 0
         Log.add("quicknotes audio: saving to \(url.lastPathComponent)")
+        onFileOpened?(note, url.lastPathComponent)
     }
 
     private func finishFile(close: Bool) {
@@ -135,7 +138,7 @@ final class AudioCheck {
     }
 
     /// A 44-byte WAV header: PCM, 16 kHz, 16-bit, mono.
-    private static func header(dataBytes: Int) -> Data {
+    static func header(dataBytes: Int) -> Data {
         var d = Data()
         func u32(_ v: Int) { var x = UInt32(v).littleEndian; d.append(Data(bytes: &x, count: 4)) }
         func u16(_ v: Int) { var x = UInt16(v).littleEndian; d.append(Data(bytes: &x, count: 2)) }
@@ -144,6 +147,73 @@ final class AudioCheck {
         d.append(contentsOf: Array("fmt ".utf8)); u32(16); u16(1); u16(1); u32(16_000); u32(32_000); u16(2); u16(16)
         d.append(contentsOf: Array("data".utf8)); u32(dataBytes)
         return d
+    }
+
+    /// Resolves linked WAV files for `note` inside `folder`: explicit `note.audioFiles`
+    /// first, or legacy timestamp fallback `[note.created - 5s, note.updated + 15s]`
+    /// sorted chronologically oldest-first when `note.audioFiles == nil`.
+    static func matchingAudioURLs(
+        for note: QuickNotes.VoiceNote,
+        folder: URL = AudioCheck.folder
+    ) -> [URL] {
+        let fm = FileManager.default
+        if let explicit = note.audioFiles {
+            return explicit.compactMap { fileName -> URL? in
+                let trimmed = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                let candidate = folder.appendingPathComponent(trimmed)
+                return fm.fileExists(atPath: candidate.path) ? candidate : nil
+            }
+        }
+
+        let windowStart = note.created.addingTimeInterval(-5)
+        let windowEnd = note.updated.addingTimeInterval(15)
+        guard windowEnd >= windowStart else { return [] }
+
+        let urls = (try? fm.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: [.creationDateKey]
+        )) ?? []
+
+        var matched: [(url: URL, date: Date)] = []
+        for url in urls where url.pathExtension.lowercased() == "wav" {
+            let name = url.lastPathComponent
+            guard name.hasPrefix("Note") else { continue }
+            let attrDate = ((try? fm.attributesOfItem(atPath: url.path))?[.creationDate] as? Date)
+                ?? (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+            if let attrDate, attrDate >= windowStart && attrDate <= windowEnd {
+                matched.append((url, attrDate))
+            } else if let parsedDate = parseFilenameTimestamp(name),
+                      parsedDate >= windowStart && parsedDate <= windowEnd {
+                matched.append((url, parsedDate))
+            }
+        }
+
+        matched.sort { a, b in
+            if a.date != b.date { return a.date < b.date }
+            return a.url.lastPathComponent < b.url.lastPathComponent
+        }
+        return matched.map(\.url)
+    }
+
+    private static func parseFilenameTimestamp(_ fileName: String) -> Date? {
+        let stem = (fileName as NSString).deletingPathExtension
+        let candidates: [(prefix: String, format: String)] = [
+            ("Note ", "yyyy-MM-dd HH.mm.ss"),
+            ("Note_", "yyyy-MM-dd_HH.mm.ss"),
+            ("Note-", "yyyy-MM-dd_HH.mm.ss"),
+        ]
+        for (prefix, format) in candidates where stem.hasPrefix(prefix) {
+            let rest = String(stem.dropFirst(prefix.count))
+            let stampSlice = String(rest.prefix(19))
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = format
+            if let d = f.date(from: stampSlice) {
+                return d
+            }
+        }
+        return nil
     }
 
     /// The saved WAVs, newest first.

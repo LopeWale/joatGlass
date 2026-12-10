@@ -385,10 +385,165 @@ private func testJOATSettingsAndOOPConsolidation() async {
     expect(AssistantRuntimeHooks.sharedVoice?() != nil, "Repeated JOATRuntime.start re-wires hooks idempotently")
 }
 
+@MainActor
+private func testNoteAudioTrashAndEditingRefCountContracts() {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("joat_contracts_\(UUID().uuidString)")
+    try! FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    // 1. AudioCheck.keepAudio backed by JOATSettings + AudioCheck.header(dataBytes:) + legacy WAV fallback
+    let priorKeepAudio = JOATSettings.shared.notes.saveNoteAudio
+    defer { JOATSettings.shared.notes.saveNoteAudio = priorKeepAudio }
+    JOATSettings.shared.notes.saveNoteAudio = true
+    expectEqual(AudioCheck.keepAudio, true, "AudioCheck.keepAudio reflects JOATSettings.shared.notes.saveNoteAudio")
+    JOATSettings.shared.notes.saveNoteAudio = false
+    expectEqual(AudioCheck.keepAudio, false, "AudioCheck.keepAudio turns false when setting disabled")
+
+    let hdr = AudioCheck.header(dataBytes: 320)
+    expectEqual(hdr.count, 44, "WAV RIFF header is 44 bytes")
+
+    let audioDir = tmp.appendingPathComponent("Note audio", isDirectory: true)
+    try! FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
+    let baseDate = Date(timeIntervalSince1970: 1_796_800_000)
+
+    let legacyWav1 = audioDir.appendingPathComponent("Note 2026-12-08 19.24.33.wav")
+    let legacyWav2 = audioDir.appendingPathComponent("Note_2026-12-08_19.28.10.wav")
+    let unrelatedWav = audioDir.appendingPathComponent("Note 2026-12-07 08.00.00.wav")
+    for u in [legacyWav1, legacyWav2, unrelatedWav] {
+        try! AudioCheck.header(dataBytes: 0).write(to: u)
+    }
+    try! FileManager.default.setAttributes([.creationDate: baseDate.addingTimeInterval(2)], ofItemAtPath: legacyWav1.path)
+    try! FileManager.default.setAttributes([.creationDate: baseDate.addingTimeInterval(120)], ofItemAtPath: legacyWav2.path)
+    try! FileManager.default.setAttributes([.creationDate: baseDate.addingTimeInterval(-3600)], ofItemAtPath: unrelatedWav.path)
+
+    let legacyNote = QuickNotes.VoiceNote(
+        id: "legacy-v1", title: "Monte Carlo", state: "saved",
+        created: baseDate, updated: baseDate.addingTimeInterval(600), paragraphs: ["Hello"]
+    )
+    expectEqual(
+        AudioCheck.matchingAudioURLs(for: legacyNote, folder: audioDir).map(\.lastPathComponent),
+        ["Note 2026-12-08 19.24.33.wav", "Note_2026-12-08_19.28.10.wav"],
+        "Legacy VoiceNote with audioFiles == nil matches WAVs in [created - 5s, updated + 15s] sorted oldest-first"
+    )
+
+    // 2. Legacy quicknotes.json decoding + legacy TextNote(deleted: true) -> deletedAt migration
+    let iso = ISO8601DateFormatter()
+    let legacyUpdated = Date(timeIntervalSince1970: 1_796_850_000)
+    let legacyJSON = """
+    {
+      "voice": [
+        {
+          "id": "old-voice-1",
+          "title": "Old Lecture",
+          "state": "saved",
+          "created": "\(iso.string(from: legacyUpdated))",
+          "updated": "\(iso.string(from: legacyUpdated))",
+          "paragraphs": ["First sentence."]
+        }
+      ],
+      "text": [
+        {
+          "id": "old-deleted-text-1",
+          "text": "Migrated legacy deleted text note",
+          "created": "\(iso.string(from: legacyUpdated))",
+          "updated": "\(iso.string(from: legacyUpdated))",
+          "deleted": true
+        }
+      ]
+    }
+    """.data(using: .utf8)!
+    try! legacyJSON.write(to: tmp.appendingPathComponent("quicknotes.json"))
+
+    let link = DummyContractLink()
+    let qn = QuickNotes(link: link, hud: Hud(link: link), directory: tmp)
+    expectEqual(qn.savedNotes.map(\.id), ["old-voice-1"], "Decoded legacy VoiceNote without optional keys")
+    expect(qn.textNotes.isEmpty, "Legacy deleted TextNote excluded from active textNotes")
+    expectEqual(qn.trashedTextNotes.map(\.id), ["old-deleted-text-1"], "Legacy deleted == true TextNote migrated into trashedTextNotes")
+    expectEqual(qn.trashedTextNotes.first?.deletedAt, legacyUpdated, "Migrated TextNote.deletedAt equals updated timestamp")
+
+    // 3. Untouched blank page permanent cleanup vs user soft-delete, needsOCR, audioFiles, custom init(from:) reload, restore, and 30-day purge
+    let untouchedId = qn.createBlankPage(paperTemplate: "ruled")
+    qn.deleteEmptyPageIfUntouched(untouchedId)
+    expect(!qn.savedNotes.contains(where: { $0.id == untouchedId }), "Untouched blank page removed from savedNotes")
+    expect(!qn.trashedVoiceNotes.contains(where: { $0.id == untouchedId }), "Untouched blank page never clutters Recently Deleted")
+
+    let pageId = qn.createBlankPage(paperTemplate: "dotGrid")
+    _ = qn.savePage(id: pageId, typed: "Diagram notes", inkChanged: true, paperTemplate: "dotGrid")
+    expectEqual(qn.savedNotes.first(where: { $0.id == pageId })?.needsOCR, true, "savePage(inkChanged: true) sets needsOCR = true")
+
+    qn.recordAudioFile("Note-2026-12-09_18.30.00-123456.wav", for: pageId)
+    qn.recordAudioFile("Note-2026-12-09_18.30.00-123456.wav", for: pageId) // deduplicated
+    let explicitWav = audioDir.appendingPathComponent("Note-2026-12-09_18.30.00-123456.wav")
+    try! AudioCheck.header(dataBytes: 0).write(to: explicitWav)
+    let savedPage = qn.savedNotes.first(where: { $0.id == pageId })!
+    expectEqual(savedPage.audioFiles, ["Note-2026-12-09_18.30.00-123456.wav"], "recordAudioFile deduplicates filenames")
+    expectEqual(
+        AudioCheck.matchingAudioURLs(for: savedPage, folder: audioDir).map(\.lastPathComponent),
+        ["Note-2026-12-09_18.30.00-123456.wav"],
+        "matchingAudioURLs resolves explicit audioFiles first"
+    )
+
+    qn.softDeleteNote(pageId)
+    expect(qn.savedNotes.first(where: { $0.id == pageId }) == nil, "Soft-deleted page hidden from savedNotes")
+    expectEqual(qn.trashedVoiceNotes.map(\.id), [pageId], "Soft-deleted page appears in trashedVoiceNotes")
+    expectEqual(qn.totalTrashedCount, 2, "totalTrashedCount counts trashed voice + trashed text notes")
+
+    // Reload from disk to prove custom VoiceNote/TextNote init(from:) decodes deletedAt, needsOCR, and audioFiles
+    let qnReloaded = QuickNotes(link: link, hud: Hud(link: link), directory: tmp)
+    expectEqual(qnReloaded.trashedVoiceNotes.map(\.id), [pageId], "Reloaded QuickNotes decodes VoiceNote.deletedAt")
+    expectEqual(qnReloaded.trashedVoiceNotes.first?.needsOCR, true, "Reloaded QuickNotes decodes VoiceNote.needsOCR")
+    expectEqual(qnReloaded.trashedVoiceNotes.first?.audioFiles, ["Note-2026-12-09_18.30.00-123456.wav"], "Reloaded QuickNotes decodes VoiceNote.audioFiles")
+
+    qn.restoreNote(pageId)
+    expect(qn.savedNotes.contains(where: { $0.id == pageId }), "Restored page returns to savedNotes")
+    expect(qn.trashedVoiceNotes.isEmpty, "Trash voice notes empty after restore")
+
+    // pageRead clears needsOCR = false and defaults offerReminders to false
+    qn.pageRead(pageId, handwriting: "Handwritten architecture flow", summarize: false)
+    expectEqual(qn.savedNotes.first(where: { $0.id == pageId })?.needsOCR, false, "pageRead sets needsOCR = false")
+    qn.pageReady(pageId) // default offerReminders: Bool = false compiles cleanly
+
+    // 30-day expiry purge removes items older than 30 * 86_400s while keeping fresh trash items
+    qn.softDeleteNote(pageId)
+    let future31Days = Date().addingTimeInterval(31 * 86_400)
+    qn.purgeExpiredTrash(now: future31Days)
+    expect(qn.trashedVoiceNotes.isEmpty, "purgeExpiredTrash purges >30d trashed VoiceNote")
+
+    // 4. Prep.allNotes persistence across reload (soft-deleted Prep.Note is NOT dropped by persist())
+    let prep = Prep(directory: tmp, aiEnabled: false)
+    let prepId = prep.create(title: "Board Review")
+    let prepKeepId = prep.create(title: "Active Prep")
+    prep.softDelete(prepId)
+    expectEqual(prep.notes.map(\.id), [prepKeepId], "Prep soft-delete hides note from active notes")
+    expectEqual(prep.trashedNotes.map(\.id), [prepId], "Prep soft-delete exposes note in trashedNotes")
+
+    let prepReloaded = Prep(directory: tmp, aiEnabled: false)
+    expectEqual(prepReloaded.notes.map(\.id), [prepKeepId], "Reloaded Prep keeps active note")
+    expectEqual(prepReloaded.trashedNotes.map(\.id), [prepId], "Reloaded Prep preserves soft-deleted note in prep.json")
+
+    prep.restore(prepId)
+    expect(prep.notes.contains(where: { $0.id == prepId }) && prep.trashedNotes.isEmpty, "Prep.restore restores soft-deleted note")
+    prep.remove(prepId) // remove delegates to softDelete
+    expectEqual(prep.trashedNotes.map(\.id), [prepId], "Prep.remove delegates to softDelete")
+    prep.purgeExpiredTrash(now: Date().addingTimeInterval(31 * 86_400))
+    expect(prep.trashedNotes.isEmpty, "Prep.purgeExpiredTrash purges >30d trashed Prep.Note")
+
+    // 5. Reference-counted editingPageCounts across overlapping split/compact view transitions
+    qn.beginEditingPage(pageId) // compact PageView appears
+    qn.beginEditingPage(pageId) // split PageView mounts before compact dismantles
+    qn.endEditingPage(pageId)   // compact PageView dismantles
+    expectEqual(qn.isEditingPage(pageId), true, "Page remains locked while second host is still mounted")
+    qn.endEditingPage(pageId)
+    expectEqual(qn.isEditingPage(pageId), false, "Page unlocks once ref-count reaches 0")
+    qn.endEditingPage(pageId)   // extra end call clamps safely
+    expectEqual(qn.isEditingPage(pageId), false, "Extra endEditingPage call never underflows")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
         await testJOATSettingsAndOOPConsolidation()
+        testNoteAudioTrashAndEditingRefCountContracts()
         JOATRuntime.shared.brain?.pomodoro.reset()
         JOATRuntime.shared.keepAlive.stop()
         print("PASS: all \(passedAssertions) Wave 1 foundation contract assertions succeeded.")
