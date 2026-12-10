@@ -21,8 +21,29 @@ func runEntry() {
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let sourcesDir = repoRoot.appendingPathComponent("apps/ios-companion/Sources")
+    let navSharedFile = sourcesDir.appendingPathComponent("NavigationShared.swift")
+    if FileManager.default.fileExists(atPath: navSharedFile.path) {
+        let tc = Process()
+        tc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        tc.arguments = ["swiftc", "-typecheck", navSharedFile.path]
+        tc.environment = ProcessInfo.processInfo.environment
+        do {
+            try tc.run()
+            tc.waitUntilExit()
+        } catch {
+            fputs("Failed to launch standalone swiftc -typecheck for NavigationShared.swift: \(error)\n", stderr)
+            exit(1)
+        }
+        if tc.terminationStatus != 0 {
+            fputs("FAIL: NavigationShared.swift failed standalone macOS swiftc -typecheck (must use Foundation + CoreLocation only)\n", stderr)
+            exit(tc.terminationStatus)
+        }
+    }
+
     let sourceFiles = [
         "Log.swift",
+        "JOATSettings.swift",
+        "NavigationShared.swift",
         "Features.swift",
         "Confirm.swift",
         "Prompts.swift",
@@ -703,6 +724,131 @@ private func testSpokenTurnByTurnCues() {
     nav.stopFromPhone()
 }
 
+private func testSharedAddressParserAndHandoffModels() {
+    // 1. geo: with real coordinates vs Review Focus #5 geo:0,0?q=... Null-Island guard
+    let geoCoord = SharedAddressParser.parse(url: URL(string: "geo:37.7955,-122.3937?q=Ferry+Building")!)
+    expectEqual(geoCoord?.point, NavPoint(37.7955, -122.3937), "geo: parses lat,lon")
+    expectEqual(geoCoord?.label, "Ferry Building", "geo: decodes + in q=")
+    expectEqual(geoCoord?.intent, .navigate(mode: nil), "geo: defaults to navigate intent")
+
+    let geoZero = SharedAddressParser.parse(url: URL(string: "geo:0,0?q=1600+Amphitheatre+Pkwy%2C+Mountain+View")!)
+    expectEqual(geoZero?.point, nil, "geo:0,0?q=... MUST NOT route to Null Island (0,0)")
+    expectEqual(geoZero?.rawQuery, "1600 Amphitheatre Pkwy, Mountain View", "geo:0,0 extracts decoded address query")
+
+    // 2. EU/Japan Apple Default Navigation geo-navigation:///directions & /place
+    let geoNavDir = SharedAddressParser.parse(
+        url: URL(string: "geo-navigation:///directions?destination=41.8826,-87.6226")!
+    )
+    expectEqual(geoNavDir?.point, NavPoint(41.8826, -87.6226), "geo-navigation directions coordinate")
+
+    let geoNavDirAddr = SharedAddressParser.parse(
+        url: URL(string: "geo-navigation:///directions?destination=201+E+Randolph+St%2C+Chicago")!
+    )
+    expectEqual(geoNavDirAddr?.point, nil, "geo-navigation directions address leaves point nil for geocoding")
+    expectEqual(geoNavDirAddr?.rawQuery, "201 E Randolph St, Chicago", "geo-navigation directions address query")
+
+    let geoNavPlace = SharedAddressParser.parse(
+        url: URL(string: "geo-navigation:///place?coordinate=35.6812,139.7671&address=Tokyo%20Station")!
+    )
+    expectEqual(geoNavPlace?.point, NavPoint(35.6812, 139.7671), "geo-navigation place coordinate")
+    expectEqual(geoNavPlace?.address, "Tokyo Station", "geo-navigation place address")
+
+    // 3. Apple Maps & Google Maps URLs
+    let appleURL = SharedAddressParser.parse(
+        url: URL(string: "https://maps.apple.com/?ll=41.8789,-87.6359&q=Willis+Tower&address=233+S+Wacker+Dr")!
+    )
+    expectEqual(appleURL?.point, NavPoint(41.8789, -87.6359), "Apple Maps ll=")
+    expectEqual(appleURL?.label, "Willis Tower", "Apple Maps q=")
+    expectEqual(appleURL?.address, "233 S Wacker Dr", "Apple Maps address=")
+
+    let googleURL = SharedAddressParser.parse(
+        url: URL(string: "https://www.google.com/maps/place/Navy+Pier/@41.8917,-87.6086,17z/data=!3m1!4b1")!
+    )
+    expectEqual(googleURL?.point, NavPoint(41.8917, -87.6086), "Google Maps @lat,lon")
+    expectEqual(googleURL?.label, "Navy Pier", "Google Maps /place/<Name>")
+
+    let googleSearchURL = SharedAddressParser.parse(
+        url: URL(string: "https://www.google.com/maps/search/?api=1&query=313+W+Wolf+Point+Plaza")!
+    )
+    expectEqual(googleSearchURL?.rawQuery, "313 W Wolf Point Plaza", "Google Maps query= decodes +")
+
+    // 4. joatbrain://navigate, joatbrain://place, joatbrain://navigation/inbox, and OAuth exclusion
+    let jbNav = SharedAddressParser.parse(
+        url: URL(string: "joatbrain://navigate?q=201+E+Randolph+St&lat=41.8826&lon=-87.6226&label=Millennium+Park&mode=cycling")!
+    )
+    expectEqual(jbNav?.intent, .navigate(mode: "cycling"), "joatbrain://navigate mode")
+    expectEqual(jbNav?.point, NavPoint(41.8826, -87.6226), "joatbrain://navigate point")
+    expectEqual(jbNav?.label, "Millennium Park", "joatbrain://navigate label")
+
+    let jbPlace = SharedAddressParser.parse(
+        url: URL(string: "joatbrain://place?name=Office&address=313+W+Wolf+Point+Plaza&lat=41.8881&lon=-87.6375")!
+    )
+    expectEqual(jbPlace?.intent, .savePlace, "joatbrain://place intent")
+    expectEqual(jbPlace?.label, "Office", "joatbrain://place name")
+    expectEqual(jbPlace?.address, "313 W Wolf Point Plaza", "joatbrain://place address")
+    expectEqual(jbPlace?.point, NavPoint(41.8881, -87.6375), "joatbrain://place point")
+
+    expectEqual(
+        SharedAddressParser.parse(url: URL(string: "joatbrain://oauth/callback?code=abc&state=xyz")!),
+        nil,
+        "SharedAddressParser NEVER claims joatbrain://oauth/*"
+    )
+    expectEqual(
+        SharedAddressParser.parse(url: URL(string: "joatbrain://navigation/inbox")!)?.intent,
+        .openInbox,
+        "joatbrain://navigation/inbox parses to .openInbox"
+    )
+
+    // 5. RFC 6350 / 2426 vCard ADR / FN / ORG parsing
+    let vcf = """
+    BEGIN:VCARD
+    VERSION:3.0
+    FN:Blue Bottle Coffee
+    ADR;TYPE=WORK:;;313 W Wolf Point Plaza;Chicago;IL;60654;USA
+    END:VCARD
+    """.data(using: .utf8)!
+    let parsedVCF = SharedAddressParser.parse(vCardData: vcf)
+    expectEqual(parsedVCF?.label, "Blue Bottle Coffee", "vCard FN label")
+    expect(parsedVCF?.rawQuery.contains("313 W Wolf Point Plaza") == true && parsedVCF?.rawQuery.contains("Chicago") == true, "vCard street + city")
+
+    let vcfOrg = """
+    BEGIN:VCARD
+    VERSION:3.0
+    ORG:Art Institute of Chicago
+    item1.ADR;type=WORK;type=pref:;;111 S Michigan Ave;Chicago;IL;60603;United States
+    GEO:41.8796;-87.6237
+    END:VCARD
+    """.data(using: .utf8)!
+    let parsedOrgVCF = SharedAddressParser.parse(vCardData: vcfOrg)
+    expectEqual(parsedOrgVCF?.label, "Art Institute of Chicago", "vCard ORG fallback label")
+    expectEqual(parsedOrgVCF?.point, NavPoint(41.8796, -87.6237), "vCard GEO lat;lon")
+
+    // 6. Plain street address extraction
+    let parsedPlain = SharedAddressParser.parse(plainText: "Meet me at 233 S Wacker Dr, Chicago, IL 60606 at 5pm")
+    expect(parsedPlain?.rawQuery.contains("233 S Wacker Dr") == true && parsedPlain?.rawQuery.contains("Chicago") == true, "Plain street address detected via NSDataDetector")
+
+    // 7. PendingNavCommand expiry & NavCommandAck Codable + Notification.Name constants
+    let baseNow = Date(timeIntervalSince1970: 1_796_800_000)
+    let cmd = PendingNavCommand(
+        id: "cmd-1",
+        createdAt: baseNow,
+        action: .startOnGlasses,
+        label: "Navy Pier",
+        address: "600 E Grand Ave, Chicago, IL",
+        point: NavPoint(41.8917, -87.6086),
+        rawQuery: "600 E Grand Ave, Chicago, IL",
+        mode: "walking",
+        alsoSavePlaceName: nil
+    )
+    expectEqual(cmd.isExpired(now: baseNow.addingTimeInterval(59)), false, "59s command is fresh")
+    expectEqual(cmd.isExpired(now: baseNow.addingTimeInterval(61)), true, "61s command (> SharedNavConfig.maxCommandAgeSeconds) is expired")
+    let ack = NavCommandAck(commandId: "cmd-1", startedOnGlasses: true, message: "Routing on Even G2", acknowledgedAt: baseNow)
+    let decodedAck = try! JSONDecoder().decode(NavCommandAck.self, from: JSONEncoder().encode(ack))
+    expectEqual(decodedAck, ack, "NavCommandAck round-trip Codable")
+    expectEqual(Notification.Name.joatNavigationOpenUI.rawValue, "joat.navigation.openUI", "joatNavigationOpenUI notification name")
+    expectEqual(Notification.Name.joatNavigationConsumeInbox.rawValue, "joat.navigation.consumeInbox", "joatNavigationConsumeInbox notification name")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -713,6 +859,7 @@ func runEntry() {
         testParsedQueryAndPolicies()
         testPlaceMigrationMenuAndSessionLifecycle()
         testSpokenTurnByTurnCues()
+        testSharedAddressParserAndHandoffModels()
         print("PASS: all \(passedAssertions) iOS navigation tile, Mercator, tone-curve, grammar, and place-migration assertions succeeded.")
         sema.signal()
     }

@@ -16,26 +16,6 @@ import CryptoKit
 // the route (Apple Developer Forums thread 836096 reports the same), so it is
 // logged, not trusted.
 
-/// protocol.py NavigationCoordinate / core/navigation.py NavigationPoint.
-struct NavPoint: Equatable, Hashable, Codable {
-    let latitude: Double
-    let longitude: Double
-
-    init(_ latitude: Double, _ longitude: Double) {
-        self.latitude = latitude
-        self.longitude = longitude
-    }
-
-    init(_ c: CLLocationCoordinate2D) { self.init(c.latitude, c.longitude) }
-
-    var coordinate: CLLocationCoordinate2D { .init(latitude: latitude, longitude: longitude) }
-    var wire: [String: Any] { ["latitude": latitude, "longitude": longitude] }
-
-    var isValid: Bool {
-        latitude.isFinite && longitude.isFinite && (-90...90).contains(latitude) && (-180...180).contains(longitude)
-    }
-}
-
 /// core/navigation.py NavigationCandidate: one place the wearer may confirm.
 struct NavCandidate: Equatable, Hashable, Identifiable {
     let choiceId: String

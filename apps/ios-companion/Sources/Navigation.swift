@@ -1,28 +1,5 @@
 import Foundation
 
-/// One place the wearer saved in JOAT Brain (or migrated once from Even Hub).
-struct SavedPlace: Identifiable, Codable, Equatable, Hashable {
-    let id: String
-    let name: String
-    let address: String?
-    let latitude: Double?
-    let longitude: Double?
-
-    init(id: String, name: String, address: String?, latitude: Double?, longitude: Double?) {
-        self.id = id
-        self.name = name
-        self.address = address
-        self.latitude = latitude
-        self.longitude = longitude
-    }
-
-    var point: NavPoint? {
-        guard let latitude, let longitude else { return nil }
-        let p = NavPoint(latitude, longitude)
-        return p.isValid ? p : nil
-    }
-}
-
 /// Navigation on the phone: voice commands, Saved Places CRUD, selectable
 /// `NAVIGATION` glasses list, `PhoneLocation` GPS streaming, `NavigationMapTiles`
 /// 4-bit street tile prefetch, spoken headphone cues, and live phone state.
