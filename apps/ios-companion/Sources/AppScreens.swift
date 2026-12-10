@@ -16,6 +16,18 @@ import PencilKit
 extension QuickNotes.VoiceNote: Identifiable {}
 extension QuickNotes.TextNote: Identifiable {}
 
+extension View {
+    /// Inhibits `NavigationSplitView` on Plus/Pro Max landscape (`horizontal == .regular`
+    /// with `vertical == .compact`) so open editors and `PageEditorController.undoManager`
+    /// are never unmounted on rotation; genuine `regular × regular` displays use split view.
+    static func shouldUseSplitLayout(
+        horizontal: UserInterfaceSizeClass?,
+        vertical: UserInterfaceSizeClass?
+    ) -> Bool {
+        horizontal == .regular && vertical != .compact
+    }
+}
+
 /// Segmented filter in the `Notes` tab (`All | Pages | Voice | Prep`).
 enum NotesFilter: String, CaseIterable, Identifiable {
     case all = "All"
@@ -55,11 +67,7 @@ final class Permissions: ObservableObject {
     }
     @Published private(set) var items: [Item] = []
 
-    init() {
-        AssistantRuntimeHooks.sharedVoice = { JOATRuntime.shared.voice }
-        AssistantRuntimeHooks.sharedPrep = { JOATRuntime.shared.prep }
-        AssistantRuntimeHooks.sharedMacTerminal = { JOATRuntime.shared.macTerminal }
-    }
+    init() {}
 
     func refresh() async {
         let speech: State = switch SFSpeechRecognizer.authorizationStatus() {
@@ -144,8 +152,12 @@ struct HomeView: View {
     @Binding var showNavigation: Bool
     @Binding var showConnectors: Bool
 
-    @AppStorage(Brain.followUpKey) private var followUpSeconds: Double = 8
-    @AppStorage(Cues.enabledKey) private var cuesOn = false
+    @ObservedObject private var settings = JOATSettings.shared
+    @ObservedObject private var aiSettings = JOATSettings.shared.ai
+    @ObservedObject private var micSettings = JOATSettings.shared.mic
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
+    @ObservedObject private var navSettings = JOATSettings.shared.navigation
+    @ObservedObject private var pomodoroSettings = JOATSettings.shared.pomodoro
 
     @State private var keySheetTarget: OnPhoneKeyKind?
     @State private var showingQuickAISheet = false
@@ -210,6 +222,8 @@ struct HomeView: View {
                     }
 
                     aiAndVoiceSettingsCard
+
+                    notesNavigationAndPomodoroSettingsCard
                 }
                 .padding(16)
                 .frame(maxWidth: 860)
@@ -510,23 +524,48 @@ struct HomeView: View {
 
                 Divider()
 
-                Toggle(isOn: $voice.spokenReplies) {
+                Toggle(
+                    isOn: Binding(
+                        get: { aiSettings.spokenReplies },
+                        set: { val in
+                            aiSettings.spokenReplies = val
+                            if voice.spokenReplies != val { voice.spokenReplies = val }
+                        }
+                    )
+                ) {
                     Label("Speak replies in headphones", systemImage: "headphones")
                         .font(.subheadline)
                 }
                 .padding(.vertical, 10)
 
-                if let navigation = JOATRuntime.shared.brain?.navigation {
-                    Divider()
+                Divider()
 
-                    HomeNavigationVoiceToggleRow(navigation: navigation)
+                Toggle(
+                    isOn: Binding(
+                        get: { navSettings.spokenDirections },
+                        set: { val in
+                            navSettings.spokenDirections = val
+                            JOATRuntime.shared.brain?.navigation.spokenDirections = val
+                        }
+                    )
+                ) {
+                    Label("Spoken turn-by-turn cues", systemImage: "location.fill.viewfinder")
+                        .font(.subheadline)
                 }
+                .padding(.vertical, 10)
 
                 Divider()
 
-                Toggle(isOn: $cuesOn) {
-                    Label("AI cues during QuickNotes", systemImage: "sparkles")
+                HStack {
+                    Label("Default Travel Mode", systemImage: "figure.walk")
                         .font(.subheadline)
+                    Spacer()
+                    Picker("Default Travel Mode", selection: $navSettings.preferredMode) {
+                        ForEach(NavFormatters.modeOrder, id: \.self) { mode in
+                            Text(NavFormatters.modeDisplayTitle(mode)).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
                 }
                 .padding(.vertical, 10)
 
@@ -536,7 +575,16 @@ struct HomeView: View {
                     Label("Glasses Mic Mode", systemImage: "antenna.radiowaves.left.and.right")
                         .font(.subheadline)
                     Spacer()
-                    Picker("Glasses Mic Mode", selection: $bleDiag.micMode) {
+                    Picker(
+                        "Glasses Mic Mode",
+                        selection: Binding(
+                            get: { micSettings.mode },
+                            set: { next in
+                                micSettings.mode = next
+                                if bleDiag.micMode != next { bleDiag.micMode = next }
+                            }
+                        )
+                    ) {
                         ForEach(MicModeChoice.allCases) { mode in
                             Text(mode.title).tag(mode)
                         }
@@ -547,12 +595,36 @@ struct HomeView: View {
 
                 Divider()
 
-                Stepper(value: $followUpSeconds, in: 0...30, step: 1) {
+                HStack {
+                    Label("After Glasses Off/On", systemImage: "eyeglasses")
+                        .font(.subheadline)
+                    Spacer()
+                    Picker(
+                        "After Glasses Off/On",
+                        selection: Binding(
+                            get: { micSettings.resumePolicy },
+                            set: { next in
+                                micSettings.resumePolicy = next
+                                if bleDiag.resumeChoice != next { bleDiag.resumeChoice = next }
+                            }
+                        )
+                    ) {
+                        ForEach(MicResumeChoice.allCases) { choice in
+                            Text(choice.title).tag(choice)
+                        }
+                    }
+                    .labelsHidden()
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Stepper(value: $aiSettings.followUpSeconds, in: 0...30, step: 1) {
                     HStack {
                         Label("Follow-up without “Hey JOAT”", systemImage: "waveform")
                             .font(.subheadline)
                         Spacer()
-                        Text(followUpSeconds == 0 ? "Off" : "\(Int(followUpSeconds)) s")
+                        Text(aiSettings.followUpSeconds == 0 ? "Off" : "\(Int(aiSettings.followUpSeconds)) s")
                             .font(.subheadline.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -571,17 +643,118 @@ struct HomeView: View {
             )
         }
     }
-}
 
-private struct HomeNavigationVoiceToggleRow: View {
-    @ObservedObject var navigation: Navigation
+    private var notesNavigationAndPomodoroSettingsCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Notes & Focus Timer Settings")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
 
-    var body: some View {
-        Toggle(isOn: $navigation.spokenDirections) {
-            Label("Spoken turn-by-turn cues", systemImage: "location.fill.viewfinder")
-                .font(.subheadline)
+            VStack(spacing: 0) {
+                Toggle(isOn: $notesSettings.autoSummarizeOnSave) {
+                    Label("AI Summary on note/page save", systemImage: "sparkles.rectangle.stack")
+                        .font(.subheadline)
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Toggle(isOn: $notesSettings.aiCuesEnabled) {
+                    Label("Live AI cues during QuickNotes", systemImage: "sparkles")
+                        .font(.subheadline)
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Toggle(isOn: $notesSettings.saveNoteAudio) {
+                    Label("Save QuickNote 16 kHz WAV audio", systemImage: "waveform.circle")
+                        .font(.subheadline)
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                HStack {
+                    Label("Default Paper Template", systemImage: "doc.richtext")
+                        .font(.subheadline)
+                    Spacer()
+                    Picker("Default Paper Template", selection: $notesSettings.defaultPaperTemplate) {
+                        ForEach(PaperTemplate.allCases) { tmpl in
+                            Text(tmpl.title).tag(tmpl.rawValue)
+                        }
+                    }
+                    .labelsHidden()
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Stepper(value: $pomodoroSettings.focusMinutes, in: 1...120, step: 5) {
+                    HStack {
+                        Label("Pomodoro Focus", systemImage: "timer")
+                            .font(.subheadline)
+                        Spacer()
+                        Text("\(pomodoroSettings.focusMinutes) min")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Stepper(value: $pomodoroSettings.shortBreakMinutes, in: 1...60, step: 1) {
+                    HStack {
+                        Label("Short Break", systemImage: "cup.and.saucer")
+                            .font(.subheadline)
+                        Spacer()
+                        Text("\(pomodoroSettings.shortBreakMinutes) min")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Stepper(value: $pomodoroSettings.longBreakMinutes, in: 5...90, step: 5) {
+                    HStack {
+                        Label("Long Break", systemImage: "figure.cooldown")
+                            .font(.subheadline)
+                        Spacer()
+                        Text("\(pomodoroSettings.longBreakMinutes) min")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
+                Stepper(value: $pomodoroSettings.blocksPerSet, in: 1...12, step: 1) {
+                    HStack {
+                        Label("Focus Blocks per Set", systemImage: "square.grid.2x2")
+                            .font(.subheadline)
+                        Spacer()
+                        Text("\(pomodoroSettings.blocksPerSet)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 10)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(JoatTheme.card)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(JoatTheme.cardBorder, lineWidth: 1)
+            )
         }
-        .padding(.vertical, 10)
     }
 }
 
@@ -720,8 +893,10 @@ struct HomeNavigationCard: View {
     @ObservedObject var navigation: Navigation
     let openNavigation: () -> Void
 
-    @AppStorage("joat.navigation.preferredMode") private var preferredMode = "walking"
+    @ObservedObject private var navSettings = JOATSettings.shared.navigation
     @State private var launchFeedback: String?
+
+    private var preferredMode: String { navSettings.preferredMode }
 
     var body: some View {
         if let active = navigation.activeSummary {
@@ -1247,9 +1422,14 @@ private enum PageThumbnailCache {
 struct NotesView: View {
     @ObservedObject var model: NotesModel
     @ObservedObject private var prep = JOATRuntime.shared.prep
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
     @Binding var filter: NotesFilter
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @AppStorage(Cues.enabledKey) private var cuesOn = false
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    private var usesSplitLayout: Bool {
+        Self.shouldUseSplitLayout(horizontal: horizontalSizeClass, vertical: verticalSizeClass)
+    }
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var searchQuery = ""
@@ -1322,7 +1502,7 @@ struct NotesView: View {
 
     var body: some View {
         Group {
-            if horizontalSizeClass == .regular {
+            if usesSplitLayout {
                 splitLayout
             } else {
                 compactLayout
@@ -1384,7 +1564,7 @@ struct NotesView: View {
         .onReceive(NotificationCenter.default.publisher(for: Notebook.debugOpen)) { note in
             let requestedId = note.object as? String
             let existingTyped = requestedId.flatMap { id in model.voice.first(where: { $0.id == id })?.typed } ?? ""
-            if horizontalSizeClass == .regular, let requestedId {
+            if usesSplitLayout, let requestedId {
                 selection = .page(requestedId)
             } else {
                 compactPageTarget = CompactPageTarget(noteId: requestedId, typed: existingTyped)
@@ -1410,8 +1590,8 @@ struct NotesView: View {
         .onChange(of: prep.notes.count) { _, _ in
             syncRegularSelectionIfNeeded()
         }
-        .onChange(of: horizontalSizeClass) { _, newSize in
-            if newSize == .regular {
+        .onChange(of: usesSplitLayout) { _, isSplit in
+            if isSplit {
                 if selection == nil, let last = compactPath.last {
                     selection = last
                 }
@@ -1773,11 +1953,6 @@ struct NotesView: View {
                 Text("When a QuickNote starts on the glasses, JOAT uses the active prep folder to surface live talking-point cues.")
             }
         }
-
-        Section {
-            Toggle("AI cues during QuickNotes", isOn: $cuesOn)
-                .listRowBackground(JoatTheme.card)
-        }
     }
 
     private func prepRowContent(_ note: Prep.Note) -> some View {
@@ -1902,7 +2077,7 @@ struct NotesView: View {
     }
 
     private func syncRegularSelectionIfNeeded() {
-        guard horizontalSizeClass == .regular else { return }
+        guard usesSplitLayout else { return }
         if filter == .prep {
             if case .prep(let id) = selection, prep.notes.contains(where: { $0.id == id }) {
                 return
@@ -2100,7 +2275,9 @@ private struct TextNoteEditorSheet: View {
 private struct NotebookPageCardView: View {
     let note: QuickNotes.VoiceNote
     let isSelected: Bool
-    @AppStorage(Cues.enabledKey) private var cuesOn = false
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
+
+    private var cuesOn: Bool { notesSettings.aiCuesEnabled }
 
     private var templateInfo: (label: String, icon: String) {
         switch note.paperTemplate {
@@ -2293,7 +2470,9 @@ private struct NoteSummaryLine: View {
 
 private struct VoiceNoteRowView: View {
     let note: QuickNotes.VoiceNote
-    @AppStorage(Cues.enabledKey) private var cuesOn = false
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
+
+    private var cuesOn: Bool { notesSettings.aiCuesEnabled }
 
     var body: some View {
         let cueCount = cuesOn ? (note.cues?.count ?? 0) : 0
@@ -2354,7 +2533,9 @@ struct OfferSheet: Identifiable {
 struct NoteDetailView: View {
     let noteId: String
     @ObservedObject var model: NotesModel
-    @AppStorage(Cues.enabledKey) private var cuesOn = false
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
+
+    private var cuesOn: Bool { notesSettings.aiCuesEnabled }
     @State private var sheet: OfferSheet?
     @State private var finding = false
     @State private var summarizing = false
@@ -2713,7 +2894,7 @@ struct ReminderReviewSheet: View {
 /// Standalone Prep view kept accessible for compatibility; inline Prep lives inside `NotesView`.
 struct PrepView: View {
     @ObservedObject private var prep = JOATRuntime.shared.prep
-    @AppStorage(Cues.enabledKey) private var cuesOn = false
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
     @State private var path: [String] = []
 
     var body: some View {
@@ -2755,7 +2936,7 @@ struct PrepView: View {
                              + "On an open QuickNote, new AI cues pop up for a few seconds; tap the note to see the prep and every cue.")
                     }
                 }
-                Section { Toggle("AI cues during QuickNotes", isOn: $cuesOn) }
+                Section { Toggle("AI cues during QuickNotes", isOn: $notesSettings.aiCuesEnabled) }
             }
             .navigationTitle("Prep")
             .navigationDestination(for: String.self) { id in PrepNoteView(noteId: id) }
@@ -3176,8 +3357,9 @@ struct DiagnosticsView: View {
     @ObservedObject private var endurance = JOATRuntime.shared.endurance
     @ObservedObject private var voice = JOATRuntime.shared.voice
     @ObservedObject private var bleDiag = BleDiagnostics.shared
+    @ObservedObject private var notesSettings = JOATSettings.shared.notes
+    @ObservedObject private var micSettings = JOATSettings.shared.mic
     @StateObject private var selfTest = SelfTest()
-    @AppStorage(AudioCheck.keepKey) private var keepNoteAudio = false
     @State private var noteAudio: [URL] = []
     @State private var shareLogURL: URL = Log.exportShareURL()
     @State private var copiedLogToast = false
@@ -3195,7 +3377,7 @@ struct DiagnosticsView: View {
     private var diagnosticsList: some View {
         List {
             Section {
-                Toggle("Save note audio", isOn: $keepNoteAudio)
+                Toggle("Save note audio", isOn: $notesSettings.saveNoteAudio)
                 ForEach(noteAudio, id: \.self) { url in
                     ShareLink(item: url) {
                         Label(url.deletingPathExtension().lastPathComponent, systemImage: "waveform")
@@ -3228,12 +3410,30 @@ struct DiagnosticsView: View {
             }
 
             Section {
-                Picker("Mic mode (A/B isolation)", selection: $bleDiag.micMode) {
+                Picker(
+                    "Mic mode (A/B isolation)",
+                    selection: Binding(
+                        get: { micSettings.mode },
+                        set: { next in
+                            micSettings.mode = next
+                            if bleDiag.micMode != next { bleDiag.micMode = next }
+                        }
+                    )
+                ) {
                     ForEach(MicModeChoice.allCases) { mode in
                         Text(mode.title).tag(mode)
                     }
                 }
-                Picker("After glasses off/on", selection: $bleDiag.resumeChoice) {
+                Picker(
+                    "After glasses off/on",
+                    selection: Binding(
+                        get: { micSettings.resumePolicy },
+                        set: { next in
+                            micSettings.resumePolicy = next
+                            if bleDiag.resumeChoice != next { bleDiag.resumeChoice = next }
+                        }
+                    )
+                ) {
                     ForEach(MicResumeChoice.allCases) { choice in
                         Text(choice.title).tag(choice)
                     }

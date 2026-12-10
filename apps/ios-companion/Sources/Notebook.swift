@@ -2932,6 +2932,7 @@ struct PageEditorView: View {
 
     @StateObject private var controller: PageEditorController
     @ObservedObject private var settings = JOATSettings.shared
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var pageTitle: String
     @State private var titleDraft: String
@@ -3072,13 +3073,23 @@ struct PageEditorView: View {
         #endif
     }
 
+    private var isCompactLandscape: Bool { verticalSizeClass == .compact }
+
     private var editorSurface: some View {
         VStack(spacing: 0) {
-            primaryActionTopBar
+            if isCompactLandscape {
+                compactLandscapeTopBar
+            } else {
+                primaryActionTopBar
+                Divider()
+                stationeryControlStrip
+            }
             Divider()
-            stationeryControlStrip
-            Divider()
-            PageInsightCard(noteId: activeNoteId, handle: handle) {
+            PageInsightCard(
+                noteId: activeNoteId,
+                handle: handle,
+                isCompactLandscape: isCompactLandscape
+            ) {
                 controller.saveLocalToDisk()
                 showingInspector = true
             }
@@ -3192,6 +3203,107 @@ struct PageEditorView: View {
                 }
             }
         }
+    }
+
+    /// Compact `40 pt` landscape bar merging mode, stationery, photo, paste, `AI Summary`, and `Save`
+    /// inside horizontal safe-area margins so the Dynamic Island never clips controls.
+    private var compactLandscapeTopBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Picker("Input Mode", selection: $controller.mode) {
+                    Text("Write").tag(PageInputMode.write)
+                    Text("Type").tag(PageInputMode.type)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 118)
+
+                Menu {
+                    Section("Paper Template") {
+                        ForEach(PaperTemplate.allCases) { option in
+                            Button {
+                                applyTemplate(option)
+                            } label: {
+                                Label(
+                                    option.title,
+                                    systemImage: controller.template == option ? "checkmark" : option.icon
+                                )
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: controller.template.icon)
+                            .font(.caption.weight(.semibold))
+                        Text(controller.template.shortTitle)
+                            .font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(.quaternary.opacity(0.6), in: Capsule())
+                }
+
+                PhotosPicker(
+                    selection: $pickedPhotos,
+                    maxSelectionCount: 6,
+                    matching: .images
+                ) {
+                    Image(systemName: "photo.badge.plus")
+                        .font(.subheadline.weight(.medium))
+                        .padding(6)
+                        .background(.quaternary.opacity(0.6), in: Circle())
+                }
+                .accessibilityLabel("Insert photo")
+
+                PasteButton(supportedContentTypes: [.image, .plainText]) { providers in
+                    handle.view?.pasteItems(providers)
+                }
+                .labelStyle(.iconOnly)
+
+                Button {
+                    settings.notes.autoSummarizeOnSave.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.caption2.weight(.bold))
+                        Text("AI Summary")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(settings.notes.autoSummarizeOnSave ? .white : .secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule().fill(
+                            settings.notes.autoSummarizeOnSave
+                                ? JoatTheme.accent
+                                : Color.secondary.opacity(0.16)
+                        )
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    performExplicitSave()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: savedConfirmationFlash ? "checkmark" : "arrow.down.doc.fill")
+                            .font(.caption2.weight(.bold))
+                        Text(savedConfirmationFlash ? "Saved" : "Save")
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(JoatTheme.accent))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+        }
+        .frame(height: 40)
+        .safeAreaPadding(.horizontal)
+        .background(.ultraThinMaterial)
     }
 
     /// Unified Top Row: `[Write | Type] | AI Summary (emerald toggle) | Save`
@@ -3466,15 +3578,21 @@ struct PageEditorView: View {
 struct PageInsightCard: View {
     let noteId: String
     let handle: PageHandle
+    var isCompactLandscape: Bool = false
     let openInspector: () -> Void
 
     @ObservedObject private var notesModel = JOATRuntime.shared.notes
     @ObservedObject private var ai = OnPhoneAI.shared
-    @AppStorage("joat.notes.insightCardExpanded") private var expanded = true
+    @State private var portraitExpanded = true
+    @State private var landscapeUserExpanded = false
     @State private var reading = false
     @State private var summarizing = false
     @State private var problem: String?
     @State private var copiedBanner: String?
+
+    private var expanded: Bool {
+        isCompactLandscape ? landscapeUserExpanded : portraitExpanded
+    }
 
     private var quickNotes: QuickNotes? { JOATRuntime.shared.brain?.quickNotes }
     private var note: QuickNotes.VoiceNote? { notesModel.voice.first(where: { $0.id == noteId }) }
@@ -3587,7 +3705,13 @@ struct PageInsightCard: View {
                         .accessibilityLabel("AI Insights & Prep")
                         if hasInsights || s == .noKey {
                             Button {
-                                withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    if isCompactLandscape {
+                                        landscapeUserExpanded.toggle()
+                                    } else {
+                                        portraitExpanded.toggle()
+                                    }
+                                }
                             } label: {
                                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
                                     .font(.footnote.weight(.semibold))

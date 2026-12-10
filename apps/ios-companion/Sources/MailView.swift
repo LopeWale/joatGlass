@@ -28,6 +28,11 @@ private struct MailAdaptiveView: View {
     @ObservedObject var mail: Mail
     @ObservedObject private var accountStore = GmailAccountStore.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    private var usesSplitLayout: Bool {
+        Self.shouldUseSplitLayout(horizontal: horizontalSizeClass, vertical: verticalSizeClass)
+    }
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var accountFilter: String? = nil // nil == All
@@ -70,7 +75,7 @@ private struct MailAdaptiveView: View {
 
     var body: some View {
         Group {
-            if horizontalSizeClass == .regular {
+            if usesSplitLayout {
                 splitLayout
             } else {
                 compactLayout
@@ -98,8 +103,8 @@ private struct MailAdaptiveView: View {
         .onChange(of: mail.threads) { _, _ in
             syncRegularSelectionIfNeeded()
         }
-        .onChange(of: horizontalSizeClass) { _, newSize in
-            if newSize == .regular {
+        .onChange(of: usesSplitLayout) { _, isSplit in
+            if isSplit {
                 if selectedThreadId == nil, let pushed = compactPath.last {
                     selectedThreadId = pushed
                 }
@@ -114,7 +119,7 @@ private struct MailAdaptiveView: View {
     }
 
     private func syncRegularSelectionIfNeeded() {
-        guard horizontalSizeClass == .regular else { return }
+        guard usesSplitLayout else { return }
         if let current = selectedThreadId,
            filteredThreads.contains(where: { $0.id == current }) {
             return
@@ -559,6 +564,7 @@ private struct MailThreadRowView: View {
 struct MailThreadDetailView: View {
     let threadId: String
     @ObservedObject var mail: Mail
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var expandedMessageIds: Set<String> = []
     @State private var didSeedExpansion = false
@@ -638,28 +644,44 @@ struct MailThreadDetailView: View {
         }
     }
 
+    @ViewBuilder
     private func threadHeader(_ summary: Mail.ThreadSummary) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(summary.subject)
-                .font(.title3.weight(.bold))
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
-
+        if verticalSizeClass == .compact && replyFocused {
             HStack(spacing: 8) {
-                JoatStatusPill(
-                    label: "via \(summary.accountLabel) · \(summary.accountEmail)",
-                    color: JoatTheme.accent,
-                    icon: "envelope.fill"
-                )
-                if summary.messages.count > 1 {
-                    Text("\(summary.messages.count) messages")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                Text(summary.subject)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("via \(summary.accountLabel)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(summary.subject)
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+
+                HStack(spacing: 8) {
+                    JoatStatusPill(
+                        label: "via \(summary.accountLabel) · \(summary.accountEmail)",
+                        color: JoatTheme.accent,
+                        icon: "envelope.fill"
+                    )
+                    if summary.messages.count > 1 {
+                        Text("\(summary.messages.count) messages")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.bottom, 4)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, 4)
     }
 
     private func quickReplyBar(_ summary: Mail.ThreadSummary, scrollProxy: ScrollViewProxy) -> some View {
@@ -994,6 +1016,7 @@ struct ComposeEmailSheet: View {
 struct GmailAccountsSheet: View {
     @ObservedObject var mail: Mail
     @ObservedObject var accountStore: GmailAccountStore
+    @ObservedObject private var mailSettings = JOATSettings.shared.mail
 
     @State private var showingAddSheet = false
     @State private var editingAccount: GmailAccount?
@@ -1083,7 +1106,7 @@ struct GmailAccountsSheet: View {
                 }
 
                 Section {
-                    Toggle("Only show direct emails on glasses", isOn: $mail.directOnlyOnGlasses)
+                    Toggle("Only show direct emails on glasses", isOn: $mailSettings.directOnly)
                     if !accountStore.enabledAccounts.isEmpty {
                         Button {
                             Task { await mail.syncNow() }

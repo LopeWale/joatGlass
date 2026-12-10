@@ -878,6 +878,123 @@ private func testNoteClipboardAndMultiFormatExporter() throws {
     expectEqual(dataSize, 960, "WAV data chunk size at byte offset 40 equals 960")
 }
 
+// MARK: - 7. Task 9: Responsive `shouldUseSplitLayout` Trait Matrix & `PendingNavCommand` Consumption
+
+@MainActor
+private func testResponsiveSplitLayoutAndPendingNavConsumption() async throws {
+    // 7a. All 4 (horizontal, vertical) trait pairs
+    // iPhone portrait (compact x regular) -> false
+    expectEqual(
+        ContentView.shouldUseSplitLayout(horizontal: .compact, vertical: .regular),
+        false,
+        "Portrait iPhone uses compact stack"
+    )
+    // iPhone standard landscape (compact x compact) -> false
+    expectEqual(
+        ContentView.shouldUseSplitLayout(horizontal: .compact, vertical: .compact),
+        false,
+        "Landscape iPhone uses compact stack"
+    )
+    // iPhone Plus / Pro Max landscape (regular x compact) -> MUST BE FALSE so open editors & UndoManager never unmount!
+    expectEqual(
+        ContentView.shouldUseSplitLayout(horizontal: .regular, vertical: .compact),
+        false,
+        "Pro Max landscape stays on compact hierarchy"
+    )
+    // Unfolded Duo / iPad (regular x regular) -> true
+    expectEqual(
+        ContentView.shouldUseSplitLayout(horizontal: .regular, vertical: .regular),
+        true,
+        "Unfolded Duo uses NavigationSplitView"
+    )
+
+    expectEqual(NotesView.shouldUseSplitLayout(horizontal: .regular, vertical: .compact), false, "NotesView inhibits split on Pro Max landscape")
+    expectEqual(MailView.shouldUseSplitLayout(horizontal: .regular, vertical: .compact), false, "MailView inhibits split on Pro Max landscape")
+    expectEqual(NavigationPlacesView.shouldUseSplitLayout(horizontal: .regular, vertical: .compact), false, "NavigationPlacesView inhibits split on Pro Max landscape")
+
+    // 7b. NavigationPlacesView PendingNavCommand inbox consumption (expired vs connected vs preview/disconnected)
+    let suiteName = "joat.test.nav.inbox.\(UUID().uuidString)"
+    let suite = UserDefaults(suiteName: suiteName)!
+    defer { suite.removePersistentDomain(forName: suiteName) }
+
+    let link = DummyPluginLink()
+    let nav = Navigation(link: link, defaults: suite)
+    let now = Date()
+
+    // Case 1: Expired (> 60 s) command -> cleared, 0 places saved, 0 routes started
+    let expiredCmd = PendingNavCommand(
+        id: "cmd-expired-01",
+        createdAt: now.addingTimeInterval(-75),
+        action: .startOnGlasses,
+        label: "Ferry Building",
+        address: "1 Ferry Building, San Francisco, CA",
+        point: NavPoint(37.7955, -122.3937),
+        rawQuery: "Ferry Building",
+        mode: "walking",
+        alsoSavePlaceName: "ShouldNotSave"
+    )
+    suite.set(try JSONEncoder().encode(expiredCmd), forKey: SharedNavConfig.pendingCommandKey)
+    let expiredOutcome = await NavigationPlacesView.consumePendingCommand(from: suite, navigation: nav, now: now)
+    expectEqual(expiredOutcome?.wasExpired, true, "Expired >60s PendingNavCommand flagged expired")
+    expect(suite.data(forKey: SharedNavConfig.pendingCommandKey) == nil, "Expired PendingNavCommand removed from defaults")
+    expectEqual(nav.places.count, 0, "Expired PendingNavCommand does not upsert saved place")
+    expectEqual(nav.active, false, "Expired PendingNavCommand does not start navigation")
+
+    // Case 2: Disconnected glasses -> clears pendingCommandKey, saves optional place, selects candidate for preview without failing
+    nav.isPluginConnected = { false }
+    let previewCmd = PendingNavCommand(
+        id: "cmd-preview-02",
+        createdAt: now.addingTimeInterval(-5),
+        action: .startOnGlasses,
+        label: "Blue Bottle Coffee",
+        address: "66 Mint St, San Francisco, CA",
+        point: NavPoint(37.7825, -122.4077),
+        rawQuery: "Blue Bottle Coffee",
+        mode: "cycling",
+        alsoSavePlaceName: "Coffee HQ"
+    )
+    suite.set(try JSONEncoder().encode(previewCmd), forKey: SharedNavConfig.pendingCommandKey)
+    let previewOutcome = await NavigationPlacesView.consumePendingCommand(from: suite, navigation: nav, now: now)
+    expectEqual(previewOutcome?.wasExpired, false, "Fresh PendingNavCommand consumed")
+    expect(suite.data(forKey: SharedNavConfig.pendingCommandKey) == nil, "Consumed PendingNavCommand cleared from defaults")
+    expectEqual(nav.places.first?.name, "Coffee HQ", "alsoSavePlaceName upserts SavedPlace on consumption")
+    expectEqual(previewOutcome?.mode, "cycling", "Consumed command normalizes mode to cycling")
+    expectEqual(previewOutcome?.candidate?.label, "Blue Bottle Coffee", "Consumed command resolves NavCandidate from pre-geocoded point")
+    expectEqual(previewOutcome?.attemptedGlassesStart, false, "Does not call startFromPhone when glasses are disconnected")
+
+    // Case 3: Connected glasses + fallback query resolver when cmd.point == nil
+    nav.isPluginConnected = { true }
+    let connectedCmd = PendingNavCommand(
+        id: "cmd-live-03",
+        createdAt: now.addingTimeInterval(-2),
+        action: .startOnGlasses,
+        label: "",
+        address: "",
+        point: nil,
+        rawQuery: "Coit Tower, San Francisco",
+        mode: "driving",
+        alsoSavePlaceName: nil
+    )
+    suite.set(try JSONEncoder().encode(connectedCmd), forKey: SharedNavConfig.pendingCommandKey)
+    let connectedOutcome = await NavigationPlacesView.consumePendingCommand(
+        from: suite,
+        navigation: nav,
+        resolveFallbackQuery: { query in
+            NavCandidate(
+                choiceId: "resolved-coit",
+                label: "Coit Tower",
+                address: query,
+                point: NavPoint(37.8024, -122.4058)
+            )
+        },
+        now: now
+    )
+    expectEqual(connectedOutcome?.candidate?.label, "Coit Tower", "Fallback query resolver populates NavCandidate when cmd.point is nil")
+    expectEqual(connectedOutcome?.mode, "driving", "Connected command sets driving mode")
+    expectEqual(connectedOutcome?.attemptedGlassesStart, true, "Connected .startOnGlasses command invokes navigation.startFromPhone")
+    nav.stopFromPhone()
+}
+
 // MARK: - Runner
 
 let sema = DispatchSemaphore(value: 0)
@@ -889,8 +1006,9 @@ Task { @MainActor in
     await testZeroMidEditTokenBurnAndCompositeOCRTiles()
     do {
         try testNoteClipboardAndMultiFormatExporter()
+        try await testResponsiveSplitLayoutAndPendingNavConsumption()
     } catch {
-        fputs("FAIL: unexpected error in testNoteClipboardAndMultiFormatExporter: \(error)\n", stderr)
+        fputs("FAIL: unexpected error in Task 8/9 tests: \(error)\n", stderr)
         exit(1)
     }
     print("test_notes_insights: \(passed) assertions passed")
