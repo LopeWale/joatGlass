@@ -170,6 +170,7 @@ runEntry()
 import UIKit
 import SwiftUI
 import PencilKit
+import CoreGraphics
 
 private var passed = 0
 private func expect(_ c: @autoclosure () -> Bool, _ m: String, line: UInt = #line) {
@@ -696,6 +697,187 @@ private func testZeroMidEditTokenBurnAndCompositeOCRTiles() async {
     page.removeFromSuperview()
 }
 
+// MARK: - 6. Task 8: `NoteClipboard`, `.md`/`.txt`/`.pdf`/`.wav` `NoteExporter`, & Truncated WAV Resilience
+
+@MainActor
+private func testNoteClipboardAndMultiFormatExporter() throws {
+    let fm = FileManager.default
+    let rootDir = fm.temporaryDirectory.appendingPathComponent("joat_exporter_test_\(UUID().uuidString)", isDirectory: true)
+    let pagesDir = rootDir.appendingPathComponent("pages", isDirectory: true)
+    let audioDir = rootDir.appendingPathComponent("audio", isDirectory: true)
+    try fm.createDirectory(at: pagesDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: audioDir, withIntermediateDirectories: true)
+    let previousOverride = PageStore.directoryOverride
+    PageStore.directoryOverride = pagesDir
+    defer {
+        PageStore.directoryOverride = previousOverride
+        try? fm.removeItem(at: rootDir)
+    }
+
+    // 6a. NoteClipboard one-tap copy + receipt string
+    // (`simctl spawn` CLI binaries have no foreground scene for pboardd XPC, so verify both
+    // the default UIPasteboard.general entry point and pasteboard string mutation.)
+    final class TestPasteboard: NotePasteboardWriting {
+        var string: String?
+    }
+    let defaultReceipt = NoteClipboard.copy("Action item: ship G2 build", label: "Overview")
+    expectEqual(defaultReceipt, "Copied Overview", "NoteClipboard default UIPasteboard.general call returns confirmation label")
+    let testBoard = TestPasteboard()
+    let receipt = NoteClipboard.copy("Action item: ship G2 build", label: "Overview", pasteboard: testBoard)
+    expectEqual(receipt, "Copied Overview", "NoteClipboard returns human-readable confirmation label")
+    expectEqual(testBoard.string, "Action item: ship G2 build", "NoteClipboard writes exact text to pasteboard.string")
+
+    // 6b. Markdown vs Plain Text export formatting
+    let fixedDate = Date(timeIntervalSince1970: 1_765_300_000)
+    let sampleVoiceNote = QuickNotes.VoiceNote(
+        id: "vn-export-01",
+        title: "Quarterly Review",
+        state: "saved",
+        created: fixedDate,
+        updated: fixedDate,
+        paragraphs: ["First paragraph from room speaker.", "Second paragraph with Q1 metrics."],
+        summary: "Reviewed Q4 goals and finalized Q1 hardware schedule.",
+        keyPoints: ["Hardware uplink loss is 0.00%", "SpeechTranscriber captures 1.95x words"],
+        todos: ["Send slides by Friday", "Tag release candidate"],
+        cues: ["Concept: SpeechTranscriber — Conversational progressive preset"]
+    )
+
+    let md = NoteExporter.markdown(for: sampleVoiceNote, includeCues: true)
+    expect(md.contains("# Quarterly Review"), "Markdown includes H1 title")
+    expect(md.contains("## Overview"), "Markdown includes ## Overview section")
+    expect(md.contains("## Key Points"), "Markdown includes ## Key Points section")
+    expect(md.contains("## Action Items"), "Markdown includes ## Action Items section")
+    expect(md.contains("## AI Cues"), "Markdown includes ## AI Cues section")
+    expect(md.contains("## Transcript"), "Markdown includes ## Transcript section")
+
+    let txt = NoteExporter.plainText(for: sampleVoiceNote, includeCues: true)
+    expect(!txt.contains("## "), "Plain text contains zero '## ' Markdown prefixes")
+    expect(txt.contains("Quarterly Review") && txt.contains("First paragraph from room speaker."), "Plain text preserves content")
+
+    let mdURL = try NoteExporter.exportVoiceNote(sampleVoiceNote, format: .markdown, includeCues: true)
+    expect(mdURL.path.contains("/JOATExports/"), "Exports written under temporaryDirectory/JOATExports/")
+    expectEqual(mdURL.pathExtension, "md", "Markdown export uses .md extension")
+
+    let txtURL = try NoteExporter.exportVoiceNote(sampleVoiceNote, format: .plainText, includeCues: false)
+    expectEqual(txtURL.pathExtension, "txt", "Plain text export uses .txt extension")
+
+    // 6c. 2D Freeform Notebook Page PDF (1224x1584 canvasSize + cover/summary page) & US Letter Text/Prep PDFs
+    let pageId = "page-2d-pdf-01"
+    let imgFile = PageStore.storeImage(makeSolidImage(size: CGSize(width: 320, height: 180), color: .systemGreen), for: pageId)!
+    let pageLayout = CanvasPageLayout(
+        version: 1,
+        canvasSize: CGSize(width: 1224, height: 1584),
+        images: [CanvasImageItem(filename: imgFile, frame: CGRect(x: 640, y: 820, width: 280, height: 160), zIndex: 0)]
+    )
+    PageStore.saveCanvasLayout(pageLayout, pageId)
+    let stroke = makeSampleStroke(from: CGPoint(x: 80, y: 120), to: CGPoint(x: 700, y: 900))
+    PageStore.save(PKDrawing(strokes: [stroke]), pageId)
+
+    let sample2DPageNote = QuickNotes.VoiceNote(
+        id: pageId,
+        title: "2D Architecture Board",
+        state: "saved",
+        created: fixedDate,
+        updated: fixedDate,
+        paragraphs: ["System diagram notes"],
+        summary: "2D multi-sheet architecture overview.",
+        keyPoints: ["2x2 sheet layout"],
+        todos: ["Share PDF"],
+        page: true,
+        typed: "System diagram notes",
+        handwriting: "Arrow to G2 HUD",
+        paperTemplate: PaperTemplate.dotGrid.rawValue
+    )
+
+    let pagePDFURL = try NoteExporter.exportVoiceNote(sample2DPageNote, format: .pdf)
+    let pagePDFData = try Data(contentsOf: pagePDFURL)
+    expect(pagePDFData.starts(with: Data("%PDF-".utf8)), "Notebook page PDF begins with %PDF- header")
+    if let pdfDoc = CGPDFDocument(pagePDFURL as CFURL) {
+        expectEqual(pdfDoc.numberOfPages, 2, "Summarized 2D page PDF includes AI summary cover sheet + 2D canvas sheet")
+        if let coverPage = pdfDoc.page(at: 1), let canvasPage = pdfDoc.page(at: 2) {
+            let coverBox = coverPage.getBoxRect(.mediaBox)
+            let canvasBox = canvasPage.getBoxRect(.mediaBox)
+            expect(near(Double(coverBox.width), 612.0) && near(Double(coverBox.height), 792.0), "Cover page is US Letter (612x792)")
+            expect(near(Double(canvasBox.width), 1224.0) && near(Double(canvasBox.height), 1584.0), "Canvas PDF page matches 2D canvasSize (1224x1584)")
+        } else {
+            expect(false, "Expected 2 readable CGPDFPages")
+        }
+    } else {
+        expect(false, "CGPDFDocument failed to open exported 2D page PDF")
+    }
+
+    let sampleTextNote = QuickNotes.TextNote(
+        id: "tn-pdf-01",
+        text: "Quick text note for US Letter PDF export verification.",
+        created: fixedDate,
+        updated: fixedDate,
+        deleted: false,
+        summary: "Short text note summary."
+    )
+    let textPDFURL = try NoteExporter.exportTextNote(sampleTextNote, format: .pdf)
+    if let textDoc = CGPDFDocument(textPDFURL as CFURL), let p1 = textDoc.page(at: 1) {
+        let box = p1.getBoxRect(.mediaBox)
+        expect(near(Double(box.width), 612.0) && near(Double(box.height), 792.0), "TextNote PDF uses US Letter (612x792)")
+    } else {
+        expect(false, "Expected valid US Letter PDF for TextNote")
+    }
+
+    let samplePrepNote = Prep.Note(
+        id: "prep-pdf-01",
+        title: "Board Prep",
+        named: true,
+        items: [Prep.Item(id: "i1", title: "Deck", source: "PDF · deck.pdf", text: "Slide 1 metrics", added: fixedDate)],
+        points: ["Highlight 1.95x STT gain"],
+        added: fixedDate,
+        updated: fixedDate
+    )
+    let prepPDFURL = try NoteExporter.exportPrepNote(samplePrepNote, format: .pdf)
+    if let prepDoc = CGPDFDocument(prepPDFURL as CFURL), let p1 = prepDoc.page(at: 1) {
+        let box = p1.getBoxRect(.mediaBox)
+        expect(near(Double(box.width), 612.0) && near(Double(box.height), 792.0), "Prep.Note PDF uses US Letter (612x792)")
+    } else {
+        expect(false, "Expected valid US Letter PDF for Prep.Note")
+    }
+
+    // 6d. Review Focus #4 — Multi-segment .wav concatenation skipping missing & <44-byte truncated files
+    let seg1 = audioDir.appendingPathComponent("seg1.wav")
+    let missing = audioDir.appendingPathComponent("missing.wav")
+    let truncated = audioDir.appendingPathComponent("truncated.wav")
+    let seg2 = audioDir.appendingPathComponent("seg2.wav")
+
+    var seg1Data = AudioCheck.header(dataBytes: 640)
+    var sample1 = UInt16(0x0100).littleEndian
+    for _ in 0..<(640 / 2) {
+        withUnsafeBytes(of: &sample1) { seg1Data.append(contentsOf: $0) }
+    }
+    try seg1Data.write(to: seg1)
+
+    try Data(repeating: 0xAA, count: 12).write(to: truncated)
+
+    var seg2Data = AudioCheck.header(dataBytes: 320)
+    var sample2 = UInt16(0x0200).littleEndian
+    for _ in 0..<(320 / 2) {
+        withUnsafeBytes(of: &sample2) { seg2Data.append(contentsOf: $0) }
+    }
+    try seg2Data.write(to: seg2)
+
+    let outWAV = try NoteExporter.exportConcatenatedWAV(
+        from: [seg1, missing, truncated, seg2],
+        title: "Lecture / Part 1:2",
+        date: fixedDate
+    )
+    expect(!outWAV.lastPathComponent.contains("/") && !outWAV.lastPathComponent.contains(":"), "WAV filename sanitizes '/' and ':' cleanly")
+    expectEqual(outWAV.pathExtension, "wav", "Concatenated WAV has .wav extension")
+
+    let wavBytes = try Data(contentsOf: outWAV)
+    expectEqual(wavBytes.count, 44 + 640 + 320, "Concatenated WAV byte count equals 44 + 640 + 320 == 1004")
+
+    let riffSize = wavBytes.subdata(in: 4..<8).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+    let dataSize = wavBytes.subdata(in: 40..<44).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+    expectEqual(riffSize, 996, "WAV RIFF chunk size at byte offset 4 equals 36 + 960 == 996")
+    expectEqual(dataSize, 960, "WAV data chunk size at byte offset 40 equals 960")
+}
+
 // MARK: - Runner
 
 let sema = DispatchSemaphore(value: 0)
@@ -705,6 +887,12 @@ Task { @MainActor in
     test2DCanvasFloatingImagesAndUnifiedUndo()
     testEmptyDrawingPreservationRotationUndoAndZoomOutGuard()
     await testZeroMidEditTokenBurnAndCompositeOCRTiles()
+    do {
+        try testNoteClipboardAndMultiFormatExporter()
+    } catch {
+        fputs("FAIL: unexpected error in testNoteClipboardAndMultiFormatExporter: \(error)\n", stderr)
+        exit(1)
+    }
     print("test_notes_insights: \(passed) assertions passed")
     sema.signal()
 }

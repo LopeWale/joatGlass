@@ -2943,6 +2943,8 @@ struct PageEditorView: View {
     @State private var isReadingHandwriting = false
     @State private var isZoomedOutPencilOnly = false
     @State private var savedConfirmationFlash = false
+    @State private var exportItem: ExportShareItem?
+    @State private var copiedBanner: String?
     @State private var debugWidth: CGFloat?
     @Environment(\.dismiss) private var dismiss
 
@@ -3030,6 +3032,16 @@ struct PageEditorView: View {
         }
         .sheet(isPresented: $showingInspector) {
             PageInspectorSheet(noteId: activeNoteId, handle: handle)
+        }
+        .sheet(item: $exportItem) { item in
+            ExportActivitySheet(url: item.url)
+        }
+        .overlay(alignment: .bottom) {
+            if let copiedBanner {
+                CopiedToastBanner(message: copiedBanner)
+                    .padding(.bottom, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
         .onChange(of: pickedPhotos) { _, newItems in
             guard !newItems.isEmpty else { return }
@@ -3152,6 +3164,31 @@ struct PageEditorView: View {
                 } label: {
                     Label("AI Insights & Prep", systemImage: isReadingHandwriting ? "sparkles.rectangle.stack" : "sparkles")
                         .symbolEffect(.pulse, isActive: isReadingHandwriting)
+                }
+
+                Menu {
+                    Button {
+                        copyPageAll()
+                    } label: {
+                        Label("Copy All", systemImage: "doc.on.doc")
+                    }
+                    if !controller.typedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            showCopiedBanner(NoteClipboard.copy(controller.typedText, label: "Typed Text"))
+                        } label: {
+                            Label("Copy Typed Text", systemImage: "text.alignleft")
+                        }
+                    }
+                    Divider()
+                    ForEach([NoteExportFormat.markdown, .plainText, .pdf]) { fmt in
+                        Button {
+                            exportCurrentPage(format: fmt)
+                        } label: {
+                            Label(fmt.menuTitle, systemImage: fmt.icon)
+                        }
+                    }
+                } label: {
+                    Label("Share / Export", systemImage: "square.and.arrow.up")
                 }
             }
         }
@@ -3308,6 +3345,56 @@ struct PageEditorView: View {
         }
     }
 
+    private func currentVoiceNoteSnapshot() -> QuickNotes.VoiceNote {
+        controller.saveLocalToDisk()
+        JOATRuntime.shared.notes.reload()
+        if let stored = JOATRuntime.shared.brain?.quickNotes.savedNotes.first(where: { $0.id == activeNoteId }) {
+            return stored
+        }
+        let now = Date()
+        return QuickNotes.VoiceNote(
+            id: activeNoteId,
+            title: pageTitle,
+            state: "saved",
+            created: now,
+            updated: now,
+            paragraphs: QuickNotes.pageParagraphs(typed: controller.typedText, handwriting: nil),
+            page: true,
+            typed: controller.typedText,
+            paperTemplate: controller.template.rawValue
+        )
+    }
+
+    private func copyPageAll() {
+        let snap = currentVoiceNoteSnapshot()
+        let md = NoteExporter.markdown(for: snap, includeCues: settings.notes.aiCuesEnabled)
+        showCopiedBanner(NoteClipboard.copy(md, label: "All"))
+    }
+
+    private func exportCurrentPage(format: NoteExportFormat) {
+        let snap = currentVoiceNoteSnapshot()
+        if let url = try? NoteExporter.exportVoiceNote(
+            snap,
+            format: format,
+            includeCues: settings.notes.aiCuesEnabled
+        ) {
+            exportItem = ExportShareItem(url: url)
+        }
+    }
+
+    private func showCopiedBanner(_ text: String) {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            copiedBanner = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copiedBanner == text {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    copiedBanner = nil
+                }
+            }
+        }
+    }
+
     private func commitRename() {
         let cleaned = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
@@ -3387,6 +3474,7 @@ struct PageInsightCard: View {
     @State private var reading = false
     @State private var summarizing = false
     @State private var problem: String?
+    @State private var copiedBanner: String?
 
     private var quickNotes: QuickNotes? { JOATRuntime.shared.brain?.quickNotes }
     private var note: QuickNotes.VoiceNote? { notesModel.voice.first(where: { $0.id == noteId }) }
@@ -3436,6 +3524,60 @@ struct PageInsightCard: View {
                             .foregroundStyle(s == .noKey ? Color.orange : .primary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
+                        if let copiedBanner {
+                            Text(copiedBanner)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(JoatTheme.accent)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(JoatTheme.accent.opacity(0.14), in: Capsule())
+                        }
+                        if hasInsights, let n {
+                            Menu {
+                                if !summary.isEmpty {
+                                    Button {
+                                        flashCopied(NoteClipboard.copy(summary, label: "Summary"))
+                                    } label: {
+                                        Label("Copy Summary", systemImage: "doc.on.doc")
+                                    }
+                                }
+                                if !points.isEmpty {
+                                    Button {
+                                        let bullets = points.map { "• \($0)" }.joined(separator: "\n")
+                                        flashCopied(NoteClipboard.copy(bullets, label: "Key Points"))
+                                    } label: {
+                                        Label("Copy Key Points", systemImage: "list.bullet")
+                                    }
+                                }
+                                if let hw = n.handwriting?.trimmingCharacters(in: .whitespacesAndNewlines), !hw.isEmpty {
+                                    Button {
+                                        flashCopied(NoteClipboard.copy(hw, label: "Handwriting Text"))
+                                    } label: {
+                                        Label("Copy Handwriting Text", systemImage: "pencil.and.outline")
+                                    }
+                                }
+                                if let typed = n.typed?.trimmingCharacters(in: .whitespacesAndNewlines), !typed.isEmpty {
+                                    Button {
+                                        flashCopied(NoteClipboard.copy(typed, label: "Typed Text"))
+                                    } label: {
+                                        Label("Copy Typed Text", systemImage: "text.alignleft")
+                                    }
+                                }
+                                Button {
+                                    let all = NoteExporter.markdown(for: n, includeCues: JOATSettings.shared.notes.aiCuesEnabled)
+                                    flashCopied(NoteClipboard.copy(all, label: "All"))
+                                } label: {
+                                    Label("Copy All", systemImage: "square.on.square")
+                                }
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.footnote.weight(.semibold))
+                                    .padding(4)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Copy insights")
+                        }
                         Button(action: openInspector) {
                             Image(systemName: "ellipsis.circle")
                                 .font(.body)
@@ -3465,12 +3607,16 @@ struct PageInsightCard: View {
                                         .font(.callout)
                                         .foregroundStyle(n?.summaryStale == true ? .secondary : .primary)
                                         .fixedSize(horizontal: false, vertical: true)
+                                        .textSelection(.enabled)
                                 }
                                 if !points.isEmpty {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text("KEY POINTS").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
                                         ForEach(points, id: \.self) { p in
-                                            Text("•  \(p)").font(.footnote).fixedSize(horizontal: false, vertical: true)
+                                            Text("•  \(p)")
+                                                .font(.footnote)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                                .textSelection(.enabled)
                                         }
                                     }
                                 }
@@ -3478,7 +3624,10 @@ struct PageInsightCard: View {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text("NEXT STEPS").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
                                         ForEach(todos, id: \.self) { t in
-                                            Text("☐  \(t)").font(.footnote).fixedSize(horizontal: false, vertical: true)
+                                            Text("☐  \(t)")
+                                                .font(.footnote)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                                .textSelection(.enabled)
                                         }
                                     }
                                 }
@@ -3492,6 +3641,7 @@ struct PageInsightCard: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .textSelection(.enabled)
                     }
 
                     if expanded, s == .noKey {
@@ -3534,6 +3684,15 @@ struct PageInsightCard: View {
         problem = Notebook.readProblems[noteId] ?? quickNotes?.insightProblems[noteId]
         notesModel.reload()
     }
+
+    private func flashCopied(_ text: String) {
+        copiedBanner = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copiedBanner == text {
+                copiedBanner = nil
+            }
+        }
+    }
 }
 
 // MARK: - Sparkles AI Insights & Prep Inspector (`PageInspectorSheet`)
@@ -3555,6 +3714,8 @@ struct PageInspectorSheet: View {
     @State private var statusMessage = ""
     @State private var reminderOfferItem: InspectorOfferItem?
     @State private var choosingPrep = false
+    @State private var exportItem: ExportShareItem?
+    @State private var copiedBanner: String?
     @Environment(\.dismiss) private var dismiss
 
     private var quickNotes: QuickNotes? { JOATRuntime.shared.brain?.quickNotes }
@@ -3577,13 +3738,26 @@ struct PageInspectorSheet: View {
         NavigationStack {
             List {
                 handwritingSection
+                typedTextSection
                 overviewSection
                 if let pts = note?.keyPoints, !pts.isEmpty {
-                    Section("Key Points") {
+                    Section {
                         ForEach(pts, id: \.self) { point in
                             Label(point, systemImage: "circle.fill")
                                 .font(.callout)
                                 .labelStyle(.titleOnly)
+                                .textSelection(.enabled)
+                        }
+                    } header: {
+                        HStack {
+                            Text("Key Points")
+                            Spacer()
+                            Button("Copy Key Points") {
+                                let bullets = pts.map { "• \($0)" }.joined(separator: "\n")
+                                showCopied(NoteClipboard.copy(bullets, label: "Key Points"))
+                            }
+                            .font(.caption.weight(.semibold))
+                            .textCase(nil)
                         }
                     }
                 }
@@ -3594,14 +3768,51 @@ struct PageInspectorSheet: View {
                         Text(statusMessage)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
                 }
             }
             .navigationTitle("Page Insights & Prep")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if let n = note {
+                        Menu {
+                            Button {
+                                let md = NoteExporter.markdown(for: n, includeCues: JOATSettings.shared.notes.aiCuesEnabled)
+                                showCopied(NoteClipboard.copy(md, label: "All"))
+                            } label: {
+                                Label("Copy All", systemImage: "doc.on.doc")
+                            }
+                            Divider()
+                            ForEach([NoteExportFormat.markdown, .plainText, .pdf]) { fmt in
+                                Button {
+                                    _ = handle.view?.flushAutoSave(triggerOCR: false)
+                                    if let url = try? NoteExporter.exportVoiceNote(
+                                        n,
+                                        format: fmt,
+                                        includeCues: JOATSettings.shared.notes.aiCuesEnabled
+                                    ) {
+                                        exportItem = ExportShareItem(url: url)
+                                    }
+                                } label: {
+                                    Label(fmt.menuTitle, systemImage: fmt.icon)
+                                }
+                            }
+                        } label: {
+                            Label("Share / Export", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let copiedBanner {
+                    CopiedToastBanner(message: copiedBanner)
+                        .padding(.bottom, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .onAppear {
@@ -3611,6 +3822,9 @@ struct PageInspectorSheet: View {
             .onReceive(NotificationCenter.default.publisher(for: Notebook.readingChangedNotification)) { _ in
                 isReading = Notebook.reading.contains(noteId)
                 notesModel.reload()
+            }
+            .sheet(item: $exportItem) { item in
+                ExportActivitySheet(url: item.url)
             }
             .sheet(item: $reminderOfferItem) { item in
                 ReminderReviewSheet(offer: item.offer) { receipt in
@@ -3628,7 +3842,7 @@ struct PageInspectorSheet: View {
 
     @ViewBuilder
     private var handwritingSection: some View {
-        Section("Handwriting & Slide OCR") {
+        Section {
             if isReading {
                 HStack(spacing: 10) {
                     ProgressView()
@@ -3643,6 +3857,7 @@ struct PageInspectorSheet: View {
                     Text(hw)
                         .font(.callout)
                         .foregroundStyle(.primary)
+                        .textSelection(.enabled)
                 }
             } else if note?.handwriting == "" {
                 Text("Last scan found no handwritten or slide words.")
@@ -3673,15 +3888,50 @@ struct PageInspectorSheet: View {
                 )
             }
             .disabled(isReading || (!hasInk && !hasImages) || !ai.visionConfigured)
+        } header: {
+            HStack {
+                Text("Handwriting & Slide OCR")
+                Spacer()
+                if let hw = note?.handwriting, !hw.isEmpty {
+                    Button("Copy Handwriting Text") {
+                        showCopied(NoteClipboard.copy(hw, label: "Handwriting Text"))
+                    }
+                    .font(.caption.weight(.semibold))
+                    .textCase(nil)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var typedTextSection: some View {
+        let currentTyped = (handle.view?.typedText ?? note?.typed ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !currentTyped.isEmpty {
+            Section {
+                Text(currentTyped)
+                    .font(.callout)
+                    .textSelection(.enabled)
+            } header: {
+                HStack {
+                    Text("Typed Notes")
+                    Spacer()
+                    Button("Copy Typed Text") {
+                        showCopied(NoteClipboard.copy(currentTyped, label: "Typed Text"))
+                    }
+                    .font(.caption.weight(.semibold))
+                    .textCase(nil)
+                }
+            }
         }
     }
 
     @ViewBuilder
     private var overviewSection: some View {
-        Section("AI Overview") {
+        Section {
             if let summary = note?.summary, !summary.isEmpty {
                 Text(summary)
                     .font(.callout)
+                    .textSelection(.enabled)
             }
             Button {
                 triggerSummary()
@@ -3699,6 +3949,18 @@ struct PageInspectorSheet: View {
                 }
             }
             .disabled(isSummarizing)
+        } header: {
+            HStack {
+                Text("AI Overview")
+                Spacer()
+                if let summary = note?.summary, !summary.isEmpty {
+                    Button("Copy Summary") {
+                        showCopied(NoteClipboard.copy(summary, label: "Summary"))
+                    }
+                    .font(.caption.weight(.semibold))
+                    .textCase(nil)
+                }
+            }
         }
     }
 
@@ -3709,6 +3971,7 @@ struct PageInspectorSheet: View {
                 ForEach(todos, id: \.self) { todo in
                     Text("□ \(todo)")
                         .font(.callout)
+                        .textSelection(.enabled)
                 }
             }
             Button {
@@ -3808,6 +4071,19 @@ struct PageInspectorSheet: View {
         )
         let targetName = target.flatMap { id in prep.notes.first(where: { $0.id == id })?.title } ?? "a new prep note"
         statusMessage = "Added to \(targetName)."
+    }
+
+    private func showCopied(_ text: String) {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            copiedBanner = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copiedBanner == text {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    copiedBanner = nil
+                }
+            }
+        }
     }
 }
 
