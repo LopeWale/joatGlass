@@ -196,7 +196,16 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
                         point: pt
                     )
                 }
-                let destinationText = !resolvedLabel.isEmpty ? resolvedLabel : cleanQuery
+                let destinationText: String
+                if directCandidate != nil {
+                    destinationText = !resolvedLabel.isEmpty ? resolvedLabel : cleanQuery
+                } else if !resolvedLabel.isEmpty, nav.savedPlace(for: resolvedLabel) != nil {
+                    destinationText = resolvedLabel
+                } else {
+                    destinationText = !cleanQuery.isEmpty
+                        ? cleanQuery
+                        : (!cleanAddress.isEmpty ? cleanAddress : resolvedLabel)
+                }
                 _ = nav.startFromPhone(
                     destination: destinationText,
                     candidate: directCandidate,

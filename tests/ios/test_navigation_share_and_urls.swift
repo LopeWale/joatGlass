@@ -739,6 +739,105 @@ private func testShareExtensionTargetIsolationAndResolver() async throws {
                 "dispatchStartOnGlasses triggers joatbrain://navigation/inbox fallback when glasses disconnected")
 }
 
+@MainActor
+private func testReviewerRegressions() async {
+    // 1. Navigation.spokenDirections two-way syncs when defaults / JOATSettings.shared.navigation.spokenDirections changes
+    let suiteName = "com.joat.test.nav.review164.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suiteName) else {
+        expect(false, "Created isolated UserDefaults suite for review #164 regressions")
+        return
+    }
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let link = TestPluginLink()
+    let nav = Navigation(link: link, defaults: defaults)
+    expectEqual(nav.spokenDirections, true, "spokenDirections initially true")
+
+    defaults.set(false, forKey: Navigation.spokenDirectionsKey)
+    expectEqual(nav.spokenDirections, false, "External defaults mutation updates nav.spokenDirections to false")
+
+    defaults.set(true, forKey: Navigation.spokenDirectionsKey)
+    expectEqual(nav.spokenDirections, true, "External defaults mutation updates nav.spokenDirections back to true")
+
+    if let runtimeNav = JOATRuntime.shared.brain?.navigation {
+        let priorSetting = JOATSettings.shared.navigation.spokenDirections
+        defer { JOATSettings.shared.navigation.spokenDirections = priorSetting }
+        JOATSettings.shared.navigation.spokenDirections = false
+        expectEqual(runtimeNav.spokenDirections, false,
+                    "Toggling JOATSettings.shared.navigation.spokenDirections = false updates runtime Navigation.spokenDirections")
+        JOATSettings.shared.navigation.spokenDirections = true
+        expectEqual(runtimeNav.spokenDirections, true,
+                    "Toggling JOATSettings.shared.navigation.spokenDirections = true updates runtime Navigation.spokenDirections")
+    }
+
+    // 2. Mid-flight disconnect / startFromPhone error MUST leave pendingCommandKey unconsumed when startedOnGlasses == false
+    var connectionChecks = 0
+    nav.isPluginConnected = {
+        connectionChecks += 1
+        // Connected on initial processPendingCommandFromDefaults gate, drops before startFromPhone completes
+        return connectionChecks == 1
+    }
+    let midFlightDropCmd = PendingNavCommand(
+        id: "cmd-midflight-drop",
+        createdAt: Date(),
+        action: .startOnGlasses,
+        label: "Ferry Building",
+        address: "1 Ferry Building, San Francisco, CA",
+        point: NavPoint(37.7955, -122.3937),
+        rawQuery: "1 Ferry Building, San Francisco, CA",
+        mode: "walking",
+        alsoSavePlaceName: nil
+    )
+    defaults.set(try! JSONEncoder().encode(midFlightDropCmd), forKey: SharedNavConfig.pendingCommandKey)
+    defaults.removeObject(forKey: SharedNavConfig.commandAckKey)
+
+    await nav.processPendingCommandFromDefaults()
+
+    if let ackData = defaults.data(forKey: SharedNavConfig.commandAckKey),
+       let ack = try? JSONDecoder().decode(NavCommandAck.self, from: ackData) {
+        expectEqual(ack.commandId, "cmd-midflight-drop", "Mid-flight drop writes ack for cmd-midflight-drop")
+        expectEqual(ack.startedOnGlasses, false, "Mid-flight drop ack reports startedOnGlasses == false")
+    } else {
+        expect(false, "Expected NavCommandAck on mid-flight connection drop")
+    }
+    expect(defaults.data(forKey: SharedNavConfig.pendingCommandKey) != nil,
+           "Mid-flight failure MUST leave pendingCommandKey unconsumed for joatbrain://navigation/inbox handoff")
+
+    // 3. Ungeocoded incoming URLs with both label and q/address search MapKit for the address/query instead of label
+    guard let runtimeNav = JOATRuntime.shared.brain?.navigation else {
+        expect(false, "Runtime navigation available")
+        return
+    }
+    let priorConnected = runtimeNav.isPluginConnected
+    runtimeNav.isPluginConnected = { true }
+    defer {
+        runtimeNav.stopFromPhone()
+        runtimeNav.isPluginConnected = priorConnected
+    }
+
+    let handledUngeocodedJoat = JOATRuntime.handleIncomingURL(
+        URL(string: "joatbrain://navigate?q=1600+Amphitheatre+Pkwy%2C+Mountain+View&label=Office")!
+    )
+    expectEqual(handledUngeocodedJoat, true, "Ungeocoded joatbrain://navigate returns true")
+    expectEqual(
+        runtimeNav.activeSummary?.destinationLabel,
+        "1600 Amphitheatre Pkwy, Mountain View",
+        "Ungeocoded joatbrain://navigate with non-saved label searches address/query instead of label"
+    )
+    runtimeNav.stopFromPhone()
+
+    let handledUngeocodedAppleMaps = JOATRuntime.handleIncomingURL(
+        URL(string: "https://maps.apple.com/?q=Friend&address=233+S+Wacker+Dr%2C+Chicago")!
+    )
+    expectEqual(handledUngeocodedAppleMaps, true, "Ungeocoded Apple Maps URL returns true")
+    expectEqual(
+        runtimeNav.activeSummary?.destinationLabel,
+        "233 S Wacker Dr, Chicago",
+        "Ungeocoded Apple Maps URL with label + address searches street address instead of label"
+    )
+    runtimeNav.stopFromPhone()
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -747,6 +846,7 @@ func runEntry() {
             await testPendingNavCommandProcessingAndPlacesReload()
             try await testIncomingURLRoutingAndShortcuts()
             try await testShareExtensionTargetIsolationAndResolver()
+            await testReviewerRegressions()
             JOATRuntime.shared.brain?.pomodoro.reset()
             JOATRuntime.shared.keepAlive.stop()
             print("PASS: all \(passedAssertions) Wave 2C navigation share, Darwin handoff, URL routing, and Shortcuts assertions succeeded.")

@@ -50,10 +50,18 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
     @Published private(set) var activeSummary: ActiveRouteSummary?
     @Published var spokenDirections: Bool {
         didSet {
+            guard !isSyncingSpokenDirections else { return }
+            isWritingSpokenDirections = true
+            defer { isWritingSpokenDirections = false }
             defaults.set(spokenDirections, forKey: Self.spokenDirectionsKey)
             Log.add("navigation spoken directions \(spokenDirections ? "on" : "off")")
         }
     }
+
+    private var isWritingSpokenDirections = false
+    private var isSyncingSpokenDirections = false
+    private var defaultsObserver: NSObjectProtocol?
+    private var inFlightCommandIds: Set<String> = []
 
     private var fix: (point: NavPoint, at: Date, accuracy: Double?)?
     private var refreshes: [String: (NavPoint?) -> Void] = [:]
@@ -91,14 +99,44 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
             places = []
         }
         spokenDirections = (defaults.object(forKey: Self.spokenDirectionsKey) as? Bool) ?? true
+        let observedDefaultsId = ObjectIdentifier(defaults)
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            if let sender = notification.object as AnyObject?,
+               ObjectIdentifier(sender) != observedDefaultsId {
+                return
+            }
+            if Thread.isMainThread {
+                self?.syncSpokenDirectionsFromDefaultsIfNeeded()
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncSpokenDirectionsFromDefaultsIfNeeded()
+                }
+            }
+        }
         registerDarwinObservers()
     }
 
     deinit {
+        if let defaultsObserver {
+            NotificationCenter.default.removeObserver(defaultsObserver)
+        }
         CFNotificationCenterRemoveEveryObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
             Unmanaged.passUnretained(self).toOpaque()
         )
+    }
+
+    private func syncSpokenDirectionsFromDefaultsIfNeeded() {
+        guard !isWritingSpokenDirections, !isSyncingSpokenDirections else { return }
+        let next = (defaults.object(forKey: Self.spokenDirectionsKey) as? NSNumber)?.boolValue ?? true
+        guard spokenDirections != next else { return }
+        isSyncingSpokenDirections = true
+        defer { isSyncingSpokenDirections = false }
+        spokenDirections = next
     }
 
     var effectivePreferredMode: String {
@@ -177,6 +215,10 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
             return
         }
 
+        guard !inFlightCommandIds.contains(cmd.id) else { return }
+        inFlightCommandIds.insert(cmd.id)
+        defer { inFlightCommandIds.remove(cmd.id) }
+
         if cmd.isExpired() {
             defaults.removeObject(forKey: SharedNavConfig.pendingCommandKey)
             Log.add("navigation ignored expired pending command \(cmd.id)")
@@ -205,9 +247,6 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
             writeCommandAck(ack)
             return
         }
-
-        // Consume pendingCommandKey immediately so foregrounding JOAT Brain later never re-triggers it.
-        defaults.removeObject(forKey: SharedNavConfig.pendingCommandKey)
 
         let displayLabel = cmd.label.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackQuery = cmd.rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -249,14 +288,22 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
             }
         }
 
-        let destinationText = resolvedCandidate?.label
-            ?? (!displayLabel.isEmpty ? displayLabel : effectiveQuery)
+        let destinationText: String
+        if let cand = resolvedCandidate {
+            destinationText = cand.label
+        } else if !displayLabel.isEmpty, savedPlace(for: displayLabel) != nil {
+            destinationText = displayLabel
+        } else {
+            destinationText = !effectiveQuery.isEmpty ? effectiveQuery : displayLabel
+        }
+
         let err = startFromPhone(
             destination: destinationText,
             candidate: resolvedCandidate,
             mode: cmd.mode
         )
         if let err {
+            // Preserve pendingCommandKey unconsumed so foregrounding via joatbrain://navigation/inbox consumes it.
             writeCommandAck(NavCommandAck(
                 commandId: cmd.id,
                 startedOnGlasses: false,
@@ -264,6 +311,11 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
                 acknowledgedAt: Date()
             ))
         } else {
+            if let currentData = defaults.data(forKey: SharedNavConfig.pendingCommandKey),
+               let currentCmd = try? JSONDecoder().decode(PendingNavCommand.self, from: currentData),
+               currentCmd.id == cmd.id {
+                defaults.removeObject(forKey: SharedNavConfig.pendingCommandKey)
+            }
             writeCommandAck(NavCommandAck(
                 commandId: cmd.id,
                 startedOnGlasses: true,
