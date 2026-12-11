@@ -54,6 +54,34 @@ enum MicResumeChoice: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+/// Glasses transport selection (`joat.enterprise.transport`): direct CoreBluetooth
+/// via EvenDevicesSDK vs. legacy Even Hub WebView loopback.
+enum GlassesTransportChoice: String, CaseIterable, Identifiable, Codable {
+    case auto = "auto"
+    case enterprise = "enterprise"
+    case evenHub = "even_hub"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "Auto (Direct BLE when Connected, Even Hub Fallback)"
+        case .enterprise: return "Direct Enterprise BLE (No Even App)"
+        case .evenHub: return "Even Hub Plugin (Loopback)"
+        }
+    }
+}
+
+/// Persisted CoreBluetooth endpoint pair for fast Enterprise G2 reconnection.
+struct SavedG2EndpointRecord: Codable, Equatable, Identifiable {
+    var serialNumber: String
+    var leftUUID: String
+    var rightUUID: String
+    var lastConnectedAt: Date
+
+    var id: String { serialNumber }
+}
+
 /// Single object-oriented settings domain model for JOAT Brain, backed by
 /// App Group `UserDefaults` (`group.com.joat.brain`, falling back to `.standard`
 /// in unsigned CLI test runners). Must remain 100% UIKit/SwiftUI-free so macOS
@@ -81,6 +109,11 @@ final class JOATSettings: ObservableObject {
         "joat.notes.autoSummarizeOnSave",
         "joat.notes.defaultTemplate",
         "joat.pomodoro.checkpoint.v1",
+        "joat.enterprise.transport",
+        "joat.enterprise.autoConnect",
+        "joat.enterprise.autoSyncTime",
+        "joat.enterprise.preferredSN",
+        "joat.enterprise.savedPairs.v1",
     ]
 
     private nonisolated(unsafe) static let cachedDefaultStore: UserDefaults = {
@@ -622,6 +655,122 @@ final class JOATSettings: ObservableObject {
         }
     }
 
+    @MainActor
+    final class EnterpriseGlassesSettings: ObservableObject {
+        static let transportKey = "joat.enterprise.transport"
+        static let autoConnectKey = "joat.enterprise.autoConnect"
+        static let autoSyncTimeKey = "joat.enterprise.autoSyncTime"
+        static let preferredSNKey = "joat.enterprise.preferredSN"
+        static let savedPairsKey = "joat.enterprise.savedPairs.v1"
+
+        private let coord: StoreCoordinator
+
+        @Published var transportChoice: GlassesTransportChoice {
+            didSet {
+                guard !coord.isSyncing, transportChoice != oldValue else { return }
+                coord.write { $0.set(transportChoice.rawValue, forKey: Self.transportKey) }
+            }
+        }
+
+        @Published var autoConnectSavedPair: Bool {
+            didSet {
+                guard !coord.isSyncing, autoConnectSavedPair != oldValue else { return }
+                coord.write { $0.set(autoConnectSavedPair, forKey: Self.autoConnectKey) }
+            }
+        }
+
+        @Published var autoSyncTimeOnConnect: Bool {
+            didSet {
+                guard !coord.isSyncing, autoSyncTimeOnConnect != oldValue else { return }
+                coord.write { $0.set(autoSyncTimeOnConnect, forKey: Self.autoSyncTimeKey) }
+            }
+        }
+
+        @Published var preferredSerialNumber: String {
+            didSet {
+                guard !coord.isSyncing, preferredSerialNumber != oldValue else { return }
+                coord.write {
+                    if preferredSerialNumber.isEmpty {
+                        $0.removeObject(forKey: Self.preferredSNKey)
+                    } else {
+                        $0.set(preferredSerialNumber, forKey: Self.preferredSNKey)
+                    }
+                }
+            }
+        }
+
+        @Published private(set) var allSavedPairs: [SavedG2EndpointRecord]
+
+        fileprivate init(coord: StoreCoordinator) {
+            self.coord = coord
+            let d = coord.defaults
+            let rawTransport = d.string(forKey: Self.transportKey) ?? GlassesTransportChoice.evenHub.rawValue
+            self.transportChoice = GlassesTransportChoice(rawValue: rawTransport) ?? .evenHub
+            self.autoConnectSavedPair = d.object(forKey: Self.autoConnectKey) == nil ? true : d.bool(forKey: Self.autoConnectKey)
+            self.autoSyncTimeOnConnect = d.object(forKey: Self.autoSyncTimeKey) == nil ? true : d.bool(forKey: Self.autoSyncTimeKey)
+            self.preferredSerialNumber = d.string(forKey: Self.preferredSNKey) ?? ""
+            self.allSavedPairs = Self.decodeSavedPairs(from: d)
+        }
+
+        func savedPair(for serialNumber: String) -> SavedG2EndpointRecord? {
+            allSavedPairs.first { $0.serialNumber == serialNumber }
+        }
+
+        func upsertSavedPair(_ record: SavedG2EndpointRecord) {
+            var updated = allSavedPairs.filter { $0.serialNumber != record.serialNumber }
+            updated.insert(record, at: 0)
+            allSavedPairs = updated
+            if preferredSerialNumber.isEmpty {
+                preferredSerialNumber = record.serialNumber
+            }
+            persistSavedPairs(updated)
+        }
+
+        func removeSavedPair(for serialNumber: String) {
+            let updated = allSavedPairs.filter { $0.serialNumber != serialNumber }
+            allSavedPairs = updated
+            if preferredSerialNumber == serialNumber {
+                preferredSerialNumber = updated.first?.serialNumber ?? ""
+            }
+            persistSavedPairs(updated)
+        }
+
+        private func persistSavedPairs(_ pairs: [SavedG2EndpointRecord]) {
+            coord.write { d in
+                if let data = try? JSONEncoder().encode(pairs) {
+                    d.set(data, forKey: Self.savedPairsKey)
+                }
+            }
+        }
+
+        fileprivate func reload() {
+            let d = coord.defaults
+            let rawTransport = d.string(forKey: Self.transportKey) ?? GlassesTransportChoice.evenHub.rawValue
+            let nextTransport = GlassesTransportChoice(rawValue: rawTransport) ?? .evenHub
+            if transportChoice != nextTransport { transportChoice = nextTransport }
+
+            let nextAutoConnect = d.object(forKey: Self.autoConnectKey) == nil ? true : d.bool(forKey: Self.autoConnectKey)
+            if autoConnectSavedPair != nextAutoConnect { autoConnectSavedPair = nextAutoConnect }
+
+            let nextAutoSync = d.object(forKey: Self.autoSyncTimeKey) == nil ? true : d.bool(forKey: Self.autoSyncTimeKey)
+            if autoSyncTimeOnConnect != nextAutoSync { autoSyncTimeOnConnect = nextAutoSync }
+
+            let nextSN = d.string(forKey: Self.preferredSNKey) ?? ""
+            if preferredSerialNumber != nextSN { preferredSerialNumber = nextSN }
+
+            let nextPairs = Self.decodeSavedPairs(from: d)
+            if allSavedPairs != nextPairs { allSavedPairs = nextPairs }
+        }
+
+        private static func decodeSavedPairs(from defaults: UserDefaults) -> [SavedG2EndpointRecord] {
+            guard let data = defaults.data(forKey: savedPairsKey),
+                  let decoded = try? JSONDecoder().decode([SavedG2EndpointRecord].self, from: data) else {
+                return []
+            }
+            return decoded
+        }
+    }
+
     // MARK: - Instance Properties & Lifecycle
 
     static let shared = JOATSettings()
@@ -633,6 +782,7 @@ final class JOATSettings: ObservableObject {
     let navigation: NavigationSettings
     let mail: MailSettings
     let pomodoro: PomodoroSettings
+    let enterprise: EnterpriseGlassesSettings
 
     private let coord: StoreCoordinator
     private var cancellables: Set<AnyCancellable> = []
@@ -649,6 +799,7 @@ final class JOATSettings: ObservableObject {
         self.navigation = NavigationSettings(coord: coordinator)
         self.mail = MailSettings(coord: coordinator)
         self.pomodoro = PomodoroSettings(coord: coordinator)
+        self.enterprise = EnterpriseGlassesSettings(coord: coordinator)
 
         ai.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         mic.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
@@ -656,6 +807,7 @@ final class JOATSettings: ObservableObject {
         navigation.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         mail.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         pomodoro.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        enterprise.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
 
         let observedDefaultsId = ObjectIdentifier(resolved)
         defaultsObserver = NotificationCenter.default.addObserver(
@@ -695,5 +847,6 @@ final class JOATSettings: ObservableObject {
         navigation.reload()
         mail.reload()
         pomodoro.reload()
+        enterprise.reload()
     }
 }

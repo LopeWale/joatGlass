@@ -66,3 +66,7 @@ apps/hub-plugin/*.ehpk
 !apps/hub-plugin/joat.ehpk
 apps/ios-companion/*.xcodeproj
 apps/ios-companion/Generated/
+
+# Even Realities Enterprise SDK device license files (local/secret)
+*.licenses.json
+apps/ios-companion/Generated/enterprise-licenses.json

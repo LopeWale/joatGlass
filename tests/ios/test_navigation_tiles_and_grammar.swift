@@ -51,6 +51,7 @@ func runEntry() {
         "PanelPublisher.swift",
         "PhoneLocation.swift",
         "NavigationMaps.swift",
+        "G2BMP4Encoder.swift",
         "NavigationMapTiles.swift",
         "Navigation.swift",
     ].map { sourcesDir.appendingPathComponent($0).path }
@@ -849,6 +850,54 @@ private func testSharedAddressParserAndHandoffModels() {
     expectEqual(Notification.Name.joatNavigationConsumeInbox.rawValue, "joat.navigation.consumeInbox", "joatNavigationConsumeInbox notification name")
 }
 
+private func testG2BMP4EncoderAndSchematicRouteBMP4() {
+    let width = 200
+    let height = 100
+    var levels = [UInt8](repeating: 0, count: width * height)
+    // Mark top-left pixel (x=0, y=0) = 15, bottom-right pixel (x=199, y=99) = 7
+    levels[0] = 15
+    levels[(height - 1) * width + (width - 1)] = 7
+    let bmp = G2BMP4Encoder.encode4BitLevels(levels, width: width, height: height)
+    expect(bmp != nil, "G2BMP4Encoder produces valid BMP4 for 200x100")
+    if let bmp {
+        let bytes = [UInt8](bmp)
+        let rowStride = G2BMP4Encoder.rowStrideBytes(width: width)
+        expectEqual(rowStride, 100, "200px at 4bpp => 100B stride (4-byte aligned)")
+        expectEqual(bytes.count, G2BMP4Encoder.headerByteCount + rowStride * height, "BMP4 exact file size")
+        expectEqual(bytes[0], 0x42, "BMP4 'B'")
+        expectEqual(bytes[1], 0x4D, "BMP4 'M'")
+        // bfOffBits at offset 10..13 = 118
+        expectEqual(bytes[10], 118, "BMP4 bfOffBits == 118")
+        // biBitCount at offset 28..29 = 4
+        expectEqual(bytes[28], 4, "BMP4 biBitCount == 4")
+        // Bottom-up row order: row 0 in file is y = height - 1 (bottom), last byte low nibble = 7
+        let bottomRowLastByte = bytes[G2BMP4Encoder.headerByteCount + rowStride - 1]
+        expectEqual(bottomRowLastByte & 0x0F, 7, "Bottom-right pixel stored in first file row low nibble")
+        // Top row (y = 0) is last row in file, first byte high nibble = 15
+        let topRowFirstByte = bytes[G2BMP4Encoder.headerByteCount + (height - 1) * rowStride]
+        expectEqual((topRowFirstByte >> 4) & 0x0F, 15, "Top-left pixel stored in last file row high nibble")
+    }
+    expect(G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 0, count: 100), width: 10, height: 10) == nil, "Rejects width < minWidth (20)")
+    expect(G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 0, count: 300 * 100), width: 300, height: 100) == nil, "Rejects width > maxWidth (288)")
+
+    let route = [
+        NavPoint(41.8826, -87.6226),
+        NavPoint(41.8845, -87.6226),
+        NavPoint(41.8860, -87.6200),
+    ]
+    let routeBMP = NavigationMapTiles.renderSchematicRouteBMP4(
+        center: route[0],
+        routeGeometry: route,
+        width: 200,
+        height: 100
+    )
+    expect(routeBMP != nil, "renderSchematicRouteBMP4 produces valid BMP4")
+    if let routeBMP {
+        expectEqual(routeBMP.count, G2BMP4Encoder.headerByteCount + 100 * 100, "Schematic route BMP4 size")
+        expectEqual([UInt8](routeBMP.prefix(2)), [0x42, 0x4D], "Schematic route BMP4 header magic")
+    }
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -860,6 +909,7 @@ func runEntry() {
         testPlaceMigrationMenuAndSessionLifecycle()
         testSpokenTurnByTurnCues()
         testSharedAddressParserAndHandoffModels()
+        testG2BMP4EncoderAndSchematicRouteBMP4()
         print("PASS: all \(passedAssertions) iOS navigation tile, Mercator, tone-curve, grammar, and place-migration assertions succeeded.")
         sema.signal()
     }

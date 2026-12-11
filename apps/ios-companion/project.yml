@@ -13,6 +13,11 @@ options:
   deploymentTarget:
     iOS: "26.0"
 
+packages:
+  EvenDevicesSDK:
+    url: https://github.com/even-realities/enterprise_sdk.git
+    exactVersion: 0.1.0-beta.17
+
 settings:
   base:
     DEVELOPMENT_TEAM: ${JOAT_TEAM_ID}
@@ -44,6 +49,8 @@ targets:
     dependencies:
       - target: JOATShareExtension
         embed: true
+      - package: EvenDevicesSDK
+        product: EvenDevicesSDK
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.joat.brain
@@ -67,7 +74,8 @@ targets:
         # The `audio` background mode is what keeps the brain running while
         # the Even app is in front and the screen is locked (Spike 2);
         # `location` is armed only during an active turn-by-turn route.
-        UIBackgroundModes: [audio, location]
+        UIBackgroundModes: [audio, location, bluetooth-central]
+        NSBluetoothAlwaysUsageDescription: JOAT Brain connects directly to your Even G2 smart glasses over Bluetooth for display, temple controls, and 4-microphone voice capture.
         NSLocationWhenInUseUsageDescription: JOAT Brain uses your location for turn-by-turn glasses navigation, nearby searches, and saving places.
         NSMicrophoneUsageDescription: JOAT Brain keeps an audio session open so it can keep working while the Even app is in front.
         NSSpeechRecognitionUsageDescription: JOAT Brain turns what you say to the glasses into text, on this phone.
@@ -125,3 +133,28 @@ targets:
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
           NSExtensionAttributes:
             NSExtensionActivationRule: 'SUBQUERY(extensionItems, $extensionItem, SUBQUERY($extensionItem.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.apple.mapkit.map-item" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.vcard" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text").@count >= 1).@count >= 1'
+
+  JOATBrainTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: JOATBrain
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.joat.brain.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TARGETED_DEVICE_FAMILY: "1"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/JOATBrain.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/JOATBrain"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+schemes:
+  JOATBrain:
+    build:
+      targets:
+        JOATBrain: all
+        JOATBrainTests: [test]
+    test:
+      targets:
+        - JOATBrainTests

@@ -478,6 +478,166 @@ final class NavigationMapTiles {
         return RenderedMapTile(latitude: latitude, longitude: longitude, zoom: z, width: width, height: height, png: png)
     }
 
+    // MARK: - Enterprise SDK 4-Bit BMP4 Navigation Tiles
+
+    /// Renders a G2-ready `BMP4` (`compressMode: 0`) street map tile with projected
+    /// route polyline (level 13) and wearer dot/heading (level 15). Falls back to
+    /// `renderSchematicRouteBMP4` if map tiles are unavailable offline.
+    func renderNavigationBMP4Tile(
+        center: NavPoint,
+        zoom: Int = 15,
+        width: Int = 280,
+        height: Int = 144,
+        routeGeometry: [NavPoint] = [],
+        wearerHeadingDegrees: Double? = nil
+    ) async -> Data? {
+        let mode = zoom <= 15 ? "driving" : "walking"
+        let baseTile = await renderTile(latitude: center.latitude, longitude: center.longitude, mode: mode, width: width, height: height)
+        var levels = [UInt8](repeating: 0, count: width * height)
+
+        if let pngData = baseTile?.png,
+           let src = CGImageSourceCreateWithData(pngData as CFData, nil),
+           let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+            var gray = [UInt8](repeating: 0, count: width * height)
+            let decoded = gray.withUnsafeMutableBytes { ptr -> Bool in
+                guard let base = ptr.baseAddress,
+                      let ctx = CGContext(
+                        data: base,
+                        width: width,
+                        height: height,
+                        bitsPerComponent: 8,
+                        bytesPerRow: width,
+                        space: CGColorSpaceCreateDeviceGray(),
+                        bitmapInfo: CGImageAlphaInfo.none.rawValue
+                      ) else { return false }
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
+            }
+            if decoded {
+                for i in 0..<(width * height) {
+                    levels[i] = UInt8(min(11, (Int(gray[i]) + 8) / 17))
+                }
+            }
+        }
+
+        let effectiveZoom = baseTile?.zoom ?? zoom
+        Self.overlayRouteAndWearer(
+            into: &levels,
+            width: width,
+            height: height,
+            center: center,
+            zoom: effectiveZoom,
+            routeGeometry: routeGeometry,
+            wearerHeadingDegrees: wearerHeadingDegrees
+        )
+        return G2BMP4Encoder.encode4BitLevels(levels, width: width, height: height)
+    }
+
+    /// Synchronous pure-vector 4-bit `BMP4` route schematic for instant offline or
+    /// pre-snapshot display on Even G2.
+    nonisolated static func renderSchematicRouteBMP4(
+        center: NavPoint,
+        routeGeometry: [NavPoint],
+        wearerHeadingDegrees: Double? = nil,
+        zoom: Int = 16,
+        width: Int = 280,
+        height: Int = 144
+    ) -> Data? {
+        guard width >= G2BMP4Encoder.minWidth, height >= G2BMP4Encoder.minHeight else { return nil }
+        var levels = [UInt8](repeating: 0, count: width * height)
+        // Subtle 1px border frame (level 4)
+        for x in 0..<width {
+            levels[x] = 4
+            levels[(height - 1) * width + x] = 4
+        }
+        for y in 0..<height {
+            levels[y * width] = 4
+            levels[y * width + (width - 1)] = 4
+        }
+        overlayRouteAndWearer(
+            into: &levels,
+            width: width,
+            height: height,
+            center: center,
+            zoom: zoom,
+            routeGeometry: routeGeometry,
+            wearerHeadingDegrees: wearerHeadingDegrees
+        )
+        return G2BMP4Encoder.encode4BitLevels(levels, width: width, height: height)
+    }
+
+    nonisolated private static func overlayRouteAndWearer(
+        into levels: inout [UInt8],
+        width: Int,
+        height: Int,
+        center: NavPoint,
+        zoom: Int,
+        routeGeometry: [NavPoint],
+        wearerHeadingDegrees: Double?
+    ) {
+        if routeGeometry.count >= 2 {
+            for idx in 0..<(routeGeometry.count - 1) {
+                let p0 = projectMercatorPanel(point: routeGeometry[idx], centre: center, zoom: zoom, width: width, height: height)
+                let p1 = projectMercatorPanel(point: routeGeometry[idx + 1], centre: center, zoom: zoom, width: width, height: height)
+                drawLine(into: &levels, width: width, height: height,
+                         x0: Int(p0.x.rounded()), y0: Int(p0.y.rounded()),
+                         x1: Int(p1.x.rounded()), y1: Int(p1.y.rounded()),
+                         thickness: 1, level: 13)
+            }
+        }
+
+        // Wearer dot at center (level 15)
+        let cx = width / 2
+        let cy = height / 2
+        for dy in -3...3 {
+            for dx in -3...3 where dx * dx + dy * dy <= 10 {
+                let px = cx + dx
+                let py = cy + dy
+                if px >= 0 && px < width && py >= 0 && py < height {
+                    levels[py * width + px] = 15
+                }
+            }
+        }
+
+        // Optional heading pointer
+        if let heading = wearerHeadingDegrees, heading.isFinite {
+            let rad = heading * .pi / 180.0
+            let tx = cx + Int((sin(rad) * 10.0).rounded())
+            let ty = cy - Int((cos(rad) * 10.0).rounded())
+            drawLine(into: &levels, width: width, height: height,
+                     x0: cx, y0: cy, x1: tx, y1: ty, thickness: 0, level: 15)
+        }
+    }
+
+    nonisolated private static func drawLine(
+        into levels: inout [UInt8],
+        width: Int,
+        height: Int,
+        x0: Int,
+        y0: Int,
+        x1: Int,
+        y1: Int,
+        thickness: Int,
+        level: UInt8
+    ) {
+        let steps = max(1, max(abs(x1 - x0), abs(y1 - y0)))
+        guard steps <= 4096 else { return }
+        for s in 0...steps {
+            let t = Double(s) / Double(steps)
+            let x = Int((Double(x0) + Double(x1 - x0) * t).rounded())
+            let y = Int((Double(y0) + Double(y1 - y0) * t).rounded())
+            for dy in -thickness...thickness {
+                for dx in -thickness...thickness {
+                    let px = x + dx
+                    let py = y + dy
+                    if px >= 0 && px < width && py >= 0 && py < height {
+                        levels[py * width + px] = max(levels[py * width + px], level)
+                    }
+                }
+            }
+        }
+    }
+
     #if os(iOS)
     private func renderForegroundSnapshot(
         latitude: Double,

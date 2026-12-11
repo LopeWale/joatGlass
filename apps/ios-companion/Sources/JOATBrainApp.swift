@@ -25,6 +25,9 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
     /// The plugin dials 8787. JOAT_LOOPBACK_PORT is for the Simulator only:
     /// it shares the Mac's 127.0.0.1, where the Mac's JOAT holds 8787.
     let server = LoopbackServer(port: UInt16(ProcessInfo.processInfo.environment["JOAT_LOOPBACK_PORT"] ?? "") ?? 8787)
+    let enterpriseSession = EnterpriseG2SessionManager()
+    lazy var enterpriseLink = EnterpriseGlassesLink(session: enterpriseSession)
+    lazy var linkMultiplexer = GlassesLinkMultiplexer(enterprise: enterpriseLink, loopback: server)
     let keepAlive = KeepAlive()
     /// Answers the wearer: Apple dictation, taught the assistant's name.
     let stt = Transcriber(kind: .dictation(words: ["JOAT", "Hey JOAT"]), label: "dictation")
@@ -57,6 +60,7 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
             // Already running: ensure background audio, STT, and loopback listener are healthy.
             keepAlive.check()
             stt.check()
+            enterpriseSession.bootIfPossible()
             server.ensureListening(reason: reason, rebuildIfIdle: true)
             return
         }
@@ -69,11 +73,12 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         if hasAppBundle {
             UNUserNotificationCenter.current().delegate = self
         }
-        BleDiagnostics.shared.activeLink = server
-        BleDiagnostics.shared.isActiveLinkConnected = { [server] in server.authenticated && server.clients > 0 }
+        BleDiagnostics.shared.activeLink = linkMultiplexer
+        BleDiagnostics.shared.isActiveLinkConnected = { [linkMultiplexer] in linkMultiplexer.isAnyGlassesConnected }
+        enterpriseSession.bootIfPossible()
         server.start()
         keepAlive.start()
-        let b = Brain(server: server, stt: stt, shadow: nil, voice: voice, macTerminal: macTerminal)
+        let b = Brain(server: server, stt: stt, shadow: nil, voice: voice, macTerminal: macTerminal, multiplexer: linkMultiplexer)
         brain = b
         let cues = Cues(claude: OnPhoneAI.shared.claude)
         cues.prep = prep

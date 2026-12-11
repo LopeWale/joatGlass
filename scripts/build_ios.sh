@@ -58,6 +58,59 @@ export JOAT_TEAM_ID="$TEAM_ID"   # project.yml reads it as \${JOAT_TEAM_ID}
 mkdir -p "$APP_DIR/Generated"
 NEWS_CONFIG="$HOME/Library/Application Support/JOAT/news.json"
 if [ -f "$NEWS_CONFIG" ]; then cp "$NEWS_CONFIG" "$APP_DIR/Generated/news-config.json"; fi
+
+# Even Realities Enterprise SDK license bundle (com.joat.brain), copied into
+# Generated/enterprise-licenses.json when present; never prints signatures.
+ENTERPRISE_LICENSE_CANDIDATES=()
+[ -n "${JOAT_ENTERPRISE_LICENSE_FILE:-}" ] && ENTERPRISE_LICENSE_CANDIDATES+=("$JOAT_ENTERPRISE_LICENSE_FILE")
+ENTERPRISE_LICENSE_CANDIDATES+=(
+  "$REPO_DIR/com.joat.brain.licenses.json"
+  "$APP_DIR/com.joat.brain.licenses.json"
+)
+shopt -s nullglob
+for f in "$REPO_DIR"/*.licenses.json "$APP_DIR"/*.licenses.json; do
+  ENTERPRISE_LICENSE_CANDIDATES+=("$f")
+done
+shopt -u nullglob
+ENTERPRISE_LICENSE_CANDIDATES+=(
+  "$REPO_DIR/enterprise-licenses.json"
+  "$HOME/Library/Application Support/JOAT/com.joat.brain.licenses.json"
+  "$HOME/Library/Application Support/JOAT/enterprise-licenses.json"
+)
+BUNDLED_ENTERPRISE_LICENSE=""
+for cand in "${ENTERPRISE_LICENSE_CANDIDATES[@]}"; do
+  if [ -n "$cand" ] && [ -s "$cand" ]; then
+    BUNDLED_ENTERPRISE_LICENSE="$cand"
+    break
+  fi
+done
+if [ -n "$BUNDLED_ENTERPRISE_LICENSE" ]; then
+  if LIC_IN="$BUNDLED_ENTERPRISE_LICENSE" LIC_OUT="$APP_DIR/Generated/enterprise-licenses.json" python3 - <<'PY_LIC'
+import json, os, sys
+src = os.environ["LIC_IN"]
+dst = os.environ["LIC_OUT"]
+with open(src, "rb") as f:
+    raw = f.read()
+doc = json.loads(raw.decode("utf-8"))
+if not isinstance(doc, dict) or "app_id" not in doc or ("licenses" not in doc and "proofs" not in doc):
+    sys.exit(1)
+count = len(doc.get("licenses", doc.get("proofs", [])))
+fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "wb") as out:
+    out.write(raw)
+print(f"{doc['app_id']}|{count}")
+PY_LIC
+  then
+    LIC_META="$(LIC_OUT="$APP_DIR/Generated/enterprise-licenses.json" python3 -c 'import json,os; d=json.load(open(os.environ["LIC_OUT"])); print(f"{len(d.get(\"licenses\", d.get(\"proofs\", [])))} licensed device(s) for app_id={d.get(\"app_id\",\"\")}")')"
+    say "enterprise license: bundled ($LIC_META)"
+  else
+    rm -f "$APP_DIR/Generated/enterprise-licenses.json"
+    say "enterprise license file invalid JSON or missing app_id/licenses; skipped"
+  fi
+else
+  rm -f "$APP_DIR/Generated/enterprise-licenses.json"
+  say "no enterprise license file in repo (can be imported in JOAT Brain > Glasses)"
+fi
 # The link to this Mac's assistant: its tailnet address (Tailscale Serve
 # carries /agent to the agent endpoint) and the endpoint's bearer token.
 AGENT_TOKEN_FILE="$HOME/Library/Application Support/JOAT/agent-token"

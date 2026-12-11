@@ -25,6 +25,18 @@
 				<string>public.text</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Address Card</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.vcard</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
@@ -48,6 +60,22 @@
 				<string>joatbrain</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.joat.brain.geo</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>geo</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.joat.brain.geo-navigation</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>geo-navigation</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
@@ -55,6 +83,8 @@
 	<false/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<false/>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>JOAT Brain connects directly to your Even G2 smart glasses over Bluetooth for display, temple controls, and 4-microphone voice capture.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>JOAT Brain reads your calendar events when you ask about your schedule through the glasses.</string>
 	<key>NSContactsUsageDescription</key>
@@ -71,6 +101,7 @@
 	<array>
 		<string>audio</string>
 		<string>location</string>
+		<string>bluetooth-central</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>

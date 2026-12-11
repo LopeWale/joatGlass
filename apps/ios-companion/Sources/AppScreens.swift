@@ -143,6 +143,7 @@ struct HomeView: View {
     @ObservedObject private var voice = JOATRuntime.shared.voice
     @ObservedObject private var onPhoneAI = OnPhoneAI.shared
     @ObservedObject private var bleDiag = BleDiagnostics.shared
+    @ObservedObject private var enterpriseSession = JOATRuntime.shared.enterpriseSession
     @ObservedObject private var gmailStore = GmailAccountStore.shared
     @ObservedObject private var macTerminal = JOATRuntime.shared.macTerminal
     @ObservedObject var permissions: Permissions
@@ -189,6 +190,8 @@ struct HomeView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     heroCard
+
+                    EnterpriseGlassesCard(session: JOATRuntime.shared.enterpriseSession)
 
                     subsystemGrid
 
@@ -3368,6 +3371,7 @@ struct DiagnosticsView: View {
     @ObservedObject private var endurance = JOATRuntime.shared.endurance
     @ObservedObject private var voice = JOATRuntime.shared.voice
     @ObservedObject private var bleDiag = BleDiagnostics.shared
+    @ObservedObject private var enterpriseSession = JOATRuntime.shared.enterpriseSession
     @ObservedObject private var notesSettings = JOATSettings.shared.notes
     @ObservedObject private var micSettings = JOATSettings.shared.mic
     @StateObject private var selfTest = SelfTest()
@@ -3455,6 +3459,12 @@ struct DiagnosticsView: View {
                     value: "\(bleDiag.otherDeviceEvents) (\(bleDiag.lastOtherDeviceSummary))"
                 )
                 LabeledContent("R1 ring gestures", value: "\(bleDiag.ringTouches)")
+                LabeledContent("Enterprise BLE state", value: enterpriseSession.overallPhase.rawValue)
+                LabeledContent(
+                    "Enterprise business frames (0x04/0x80)",
+                    value: "\(bleDiag.enterpriseBusinessFrames) (\(bleDiag.lastEnterpriseServiceSummary))"
+                )
+                LabeledContent("Enterprise ring gestures", value: "\(enterpriseSession.ringGestureCount)")
                 LabeledContent(
                     "G2 mic re-arms",
                     value: "\(bleDiag.micRearms) (\(bleDiag.lastRearmReason))"

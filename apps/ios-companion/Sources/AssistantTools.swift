@@ -13,15 +13,59 @@ enum AssistantRuntimeHooks {
     static var sharedMacTerminal: (() -> MacTerminal?)?
 }
 
+struct GlassContainerAction: Equatable {
+    let label: String
+    let toolName: String
+    let argumentsJSON: String
+
+    init(label: String, toolName: String, argumentsJSON: String = "{}") {
+        self.label = label
+        self.toolName = toolName
+        self.argumentsJSON = argumentsJSON
+    }
+}
+
+struct GlassContainerSpec: Equatable {
+    enum Kind: Equatable {
+        case detailCard(
+            title: String,
+            subtitle: String?,
+            body: String,
+            actions: [GlassContainerAction]
+        )
+        case listPicker(
+            title: String,
+            preview: String?,
+            items: [String],
+            actions: [GlassContainerAction]
+        )
+    }
+
+    let kind: Kind
+}
+
+enum ToolLifecycleEvent {
+    case started(name: String, title: String)
+    case progress(name: String, step: String)
+    case finished(name: String, outcome: PhoneToolOutcome)
+}
+
 struct PhoneToolOutcome {
     let output: String
     var claimsLens: Bool = false
     var spokenReceipt: String? = nil
+    var glassContainer: GlassContainerSpec? = nil
 
-    init(_ output: String, claimsLens: Bool = false, spokenReceipt: String? = nil) {
+    init(
+        _ output: String,
+        claimsLens: Bool = false,
+        spokenReceipt: String? = nil,
+        glassContainer: GlassContainerSpec? = nil
+    ) {
         self.output = output
         self.claimsLens = claimsLens
         self.spokenReceipt = spokenReceipt
+        self.glassContainer = glassContainer
     }
 }
 
@@ -57,6 +101,7 @@ final class PhoneToolBelt {
     private var staticTools: [PhoneTool] = []
     var connectorsStore: ConnectorsStore = .shared
     var mcpClient: MCPClient = .shared
+    var onToolLifecycle: ((ToolLifecycleEvent) -> Void)?
 
     var tools: [PhoneTool] {
         staticTools + connectorsStore.buildPhoneTools(
@@ -138,6 +183,7 @@ final class PhoneToolBelt {
         if tool.dismissesConversationBeforeRun {
             dismissConversation()
         }
+        onToolLifecycle?(.started(name: name, title: Self.displayTitle(for: name)))
 
         let safeArgs = arguments
         let timeoutSeconds: Double = tool.timeoutSeconds
@@ -159,8 +205,13 @@ final class PhoneToolBelt {
             }
         }
         timeoutTask?.cancel()
+        onToolLifecycle?(.finished(name: name, outcome: outcome))
         Log.add("tool \(name) -> \(outcome.output.count) chars (claimsLens=\(outcome.claimsLens))")
         return outcome
+    }
+
+    private static func displayTitle(for toolName: String) -> String {
+        toolName.replacingOccurrences(of: "_", with: " ").capitalized
     }
 
     // MARK: - Schema Sanitizers (Gemini v1beta & Claude Messages API)
@@ -1185,7 +1236,78 @@ final class PhoneToolBelt {
                     return belt.runGlassesCommand(args)
                 }
             ),
+
+            // 31. present_glass_container — project a structured DetailCard or ListPicker
+            // directly onto the Even G2 lens through GlassHMI.
+            PhoneTool(
+                name: "present_glass_container",
+                description: "Display a structured card or selectable list on the wearer's Even G2 glasses for comparisons, summaries, or multi-step tool results.",
+                parameters: [
+                    "type": "object",
+                    "properties": [
+                        "kind": [
+                            "type": "string",
+                            "enum": ["detail_card", "list_picker"],
+                            "description": "Container layout type: 'detail_card' for structured text/metrics or 'list_picker' for selectable rows.",
+                        ],
+                        "title": [
+                            "type": "string",
+                            "description": "Short header title shown at the top of the glasses container.",
+                        ],
+                        "subtitle": [
+                            "type": "string",
+                            "description": "Optional subtitle or status line under the title.",
+                        ],
+                        "body": [
+                            "type": "string",
+                            "description": "Body text for 'detail_card' or left preview pane for 'list_picker'.",
+                        ],
+                        "items": [
+                            "type": "array",
+                            "items": ["type": "string"],
+                            "description": "Up to 20 short rows when kind is 'list_picker'.",
+                        ],
+                    ],
+                    "required": ["kind", "title"],
+                ],
+                dismissesConversationBeforeRun: false,
+                run: { [weak belt] args in
+                    guard let belt else { return PhoneToolOutcome("error: assistant unavailable") }
+                    return belt.runPresentGlassContainer(args)
+                }
+            ),
         ]
+    }
+
+    private func runPresentGlassContainer(_ args: [String: Any]) -> PhoneToolOutcome {
+        let kind = (args["kind"] as? String ?? "detail_card").trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (args["title"] as? String ?? "JOAT").trimmingCharacters(in: .whitespacesAndNewlines)
+        let subtitle = (args["subtitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = (args["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawItems = (args["items"] as? [Any])?.compactMap { $0 as? String } ?? []
+
+        let spec: GlassContainerSpec
+        if kind == "list_picker" {
+            let items = rawItems.isEmpty ? [body.isEmpty ? title : body] : rawItems
+            spec = GlassContainerSpec(kind: .listPicker(
+                title: title,
+                preview: body.isEmpty ? nil : body,
+                items: items,
+                actions: []
+            ))
+        } else {
+            spec = GlassContainerSpec(kind: .detailCard(
+                title: title,
+                subtitle: subtitle,
+                body: body.isEmpty ? (subtitle ?? title) : body,
+                actions: []
+            ))
+        }
+        return PhoneToolOutcome(
+            "Displayed '\(title)' on glasses.",
+            claimsLens: true,
+            glassContainer: spec
+        )
     }
 
     // MARK: - 30: glasses_command

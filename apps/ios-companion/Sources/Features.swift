@@ -113,6 +113,8 @@ final class BleDiagnostics: ObservableObject {
     @Published private(set) var lastRearmReason: String = "—"
     @Published private(set) var routeChanges: Int = 0
     @Published private(set) var lastRouteSummary: String = "—"
+    @Published private(set) var enterpriseBusinessFrames: Int = 0
+    @Published private(set) var lastEnterpriseServiceSummary: String = "None recorded"
     @Published private(set) var bluetoothAudioActive: Bool = false
 
     weak var activeLink: PluginLink?
@@ -195,6 +197,12 @@ final class BleDiagnostics: ObservableObject {
             resumeChoice = parsed
         }
         return true
+    }
+
+    func recordEnterpriseBusinessFrame(serviceRaw: UInt8, bytes: Int) {
+        enterpriseBusinessFrames += 1
+        let hex = String(format: "0x%02X", serviceRaw)
+        lastEnterpriseServiceSummary = "service=\(hex) (\(bytes)B)"
     }
 
     func observeDevice(_ message: [String: Any]) {

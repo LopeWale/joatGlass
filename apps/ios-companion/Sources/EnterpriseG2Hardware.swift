@@ -1,0 +1,1392 @@
+import Foundation
+#if canImport(EvenDevicesSDK)
+import EvenDevicesSDK
+#endif
+
+// MARK: - SDK-Agnostic Enterprise G2 Mirror Types & Protocol
+
+enum EnterpriseTempleSide: String, Codable, Hashable {
+    case left
+    case right
+}
+
+enum EnterpriseConnectionPhase: String, Codable, Equatable {
+    case discovered
+    case waitingForForeground
+    case connecting
+    case enterpriseAuthorizing
+    case businessAuthenticating
+    case retrying
+    case ready
+    case disconnected
+    case failed
+}
+
+enum EnterpriseCommandError: String, Error, Equatable {
+    case notReady
+    case busy
+    case invalidText
+    case invalidArguments
+    case deviceRejected
+    case transportFailed
+    case disconnected
+    case cancelled
+    case unknown
+}
+
+struct EnterpriseConnectionEvent: Equatable {
+    let namespace: String
+    let serialNumber: String
+    let side: EnterpriseTempleSide?
+    let endpointID: UUID?
+    let sessionGeneration: UInt64
+    let attemptGeneration: UInt64?
+    let phase: EnterpriseConnectionPhase
+    let failure: String?
+}
+
+struct EnterpriseHubEvent {
+    let namespace: String
+    let serialNumber: String
+    let endpointID: UUID
+    let side: String
+    let sessionGeneration: UInt64
+    let attemptGeneration: UInt64
+    let operation: UInt64
+    let phase: String
+    let event: String?
+    let failure: String?
+    let heartbeatCount: UInt32
+    let details: [String: Any]
+}
+
+struct EnterpriseBusinessFrameEvent {
+    let serialNumber: String
+    let side: EnterpriseTempleSide
+    let endpointID: UUID
+    let sessionGeneration: UInt64
+    let attemptGeneration: UInt64
+    let serviceRaw: UInt8
+    let payload: Data
+}
+
+struct EnterpriseOtaProgressEvent: Equatable {
+    let sn: String
+    let generation: UInt64
+    let operation: Int64
+    let endpoint: String?
+    let session: UInt64?
+    let attempt: UInt64?
+    let leftVersion: String?
+    let rightVersion: String?
+    let phase: String
+    let progress: Double
+    let failure: String?
+}
+
+@MainActor
+protocol G2NativeSDKProtocol: AnyObject {
+    func updateLicensesData(_ jsonData: Data) throws
+    func scan()
+    func stopScan()
+    func connectG2(serialNumber: String, leftEndpoint: UUID?, rightEndpoint: UUID?)
+    func disconnect()
+    func syncTime(completion: @escaping (Result<Void, Error>) -> Void)
+    func executeEvenHubCommand(
+        name: String,
+        parameters: [String: Any],
+        completion: @escaping (Result<[String: Any], EnterpriseCommandError>) -> Void
+    )
+    func sendBusinessCommand(
+        side: EnterpriseTempleSide,
+        serviceRaw: UInt8,
+        payload: Data,
+        completion: @escaping (Result<Data, Error>) -> Void
+    )
+    func startOta(firmware: Data, targetVersion: String) throws -> Int64
+    func cancelOta(operationId: Int64)
+}
+
+// MARK: - EvenDevicesSDK 0.1.0-beta.17 Native Adapter
+
+#if canImport(EvenDevicesSDK)
+@MainActor
+final class RealEvenDevicesG2Adapter: G2NativeSDKProtocol {
+    private let sdk: EvenDevicesG2SDK
+    private var ownerEpoch: UInt64 = 0
+
+    private static func onMain(_ work: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(work)
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated(work)
+            }
+        }
+    }
+
+    init(
+        namespace: String,
+        licenseData: Data,
+        autoReconnect: Bool,
+        onEvent: @escaping (EnterpriseConnectionEvent) -> Void,
+        onBusinessEvent: @escaping (EnterpriseBusinessFrameEvent) -> Void,
+        onEvenHubEvent: @escaping (EnterpriseHubEvent) -> Void,
+        onOtaEvent: @escaping (EnterpriseOtaProgressEvent) -> Void
+    ) throws {
+        let bundle = try EnterpriseLicenseBundle(jsonData: licenseData)
+        let epoch = ownerEpoch
+        self.sdk = EvenDevicesG2SDK(
+            namespace: namespace,
+            licenseBundle: bundle,
+            autoReconnect: autoReconnect,
+            onEvent: { [epoch] event in
+                let mapped = EnterpriseConnectionEvent(
+                    namespace: event.namespace,
+                    serialNumber: event.serialNumber,
+                    side: event.side.map { $0 == .left ? .left : .right },
+                    endpointID: event.endpointID,
+                    sessionGeneration: event.sessionGeneration,
+                    attemptGeneration: event.attemptGeneration,
+                    phase: EnterpriseConnectionPhase(rawValue: event.phase.rawValue) ?? .failed,
+                    failure: event.failure?.rawValue
+                )
+                _ = epoch
+                Self.onMain { onEvent(mapped) }
+            },
+            onBusinessEvent: { event in
+                let mapped = EnterpriseBusinessFrameEvent(
+                    serialNumber: event.serialNumber,
+                    side: event.side == .left ? .left : .right,
+                    endpointID: event.endpointID,
+                    sessionGeneration: event.sessionGeneration,
+                    attemptGeneration: event.attemptGeneration,
+                    serviceRaw: event.service.rawValue,
+                    payload: event.payload
+                )
+                Self.onMain { onBusinessEvent(mapped) }
+            },
+            onEvenHubEvent: { event in
+                let mapped = EnterpriseHubEvent(
+                    namespace: event.namespace,
+                    serialNumber: event.serialNumber,
+                    endpointID: event.endpointID,
+                    side: event.side,
+                    sessionGeneration: event.sessionGeneration,
+                    attemptGeneration: event.attemptGeneration,
+                    operation: event.operation,
+                    phase: event.phase,
+                    event: event.event,
+                    failure: event.failure,
+                    heartbeatCount: event.heartbeatCount,
+                    details: event.details
+                )
+                Self.onMain { onEvenHubEvent(mapped) }
+            },
+            onOtaEvent: { event in
+                let mapped = EnterpriseOtaProgressEvent(
+                    sn: event.sn,
+                    generation: event.generation,
+                    operation: event.operation,
+                    endpoint: event.endpoint,
+                    session: event.session,
+                    attempt: event.attempt,
+                    leftVersion: event.leftVersion,
+                    rightVersion: event.rightVersion,
+                    phase: event.phase,
+                    progress: event.progress,
+                    failure: event.failure
+                )
+                Self.onMain { onOtaEvent(mapped) }
+            }
+        )
+    }
+
+    func updateLicensesData(_ jsonData: Data) throws {
+        let bundle = try EnterpriseLicenseBundle(jsonData: jsonData)
+        sdk.updateLicenses(bundle)
+    }
+
+    func scan() {
+        sdk.scan()
+    }
+
+    func stopScan() {
+        sdk.stopScan()
+    }
+
+    func connectG2(serialNumber: String, leftEndpoint: UUID?, rightEndpoint: UUID?) {
+        if let left = leftEndpoint, let right = rightEndpoint,
+           let pair = G2EndpointPair(left: left, right: right) {
+            sdk.connectG2(serialNumber: serialNumber, endpointIDs: pair)
+        } else {
+            sdk.connectG2(serialNumber: serialNumber)
+        }
+    }
+
+    func disconnect() {
+        ownerEpoch &+= 1
+        sdk.disconnect()
+    }
+
+    func syncTime(completion: @escaping (Result<Void, Error>) -> Void) {
+        sdk.syncTime { result in
+            Self.onMain {
+                switch result {
+                case .success:
+                    completion(.success(()))
+                case .failure(let err):
+                    completion(.failure(err))
+                }
+            }
+        }
+    }
+
+    func executeEvenHubCommand(
+        name: String,
+        parameters: [String: Any],
+        completion: @escaping (Result<[String: Any], EnterpriseCommandError>) -> Void
+    ) {
+        sdk.executeEvenHubCommand(commandName: name, parameters: parameters) { result in
+            Self.onMain {
+                switch result {
+                case .success(let info):
+                    completion(.success(info))
+                case .failure(let err):
+                    completion(.failure(EnterpriseCommandError(rawValue: err.rawValue) ?? .unknown))
+                }
+            }
+        }
+    }
+
+    func sendBusinessCommand(
+        side: EnterpriseTempleSide,
+        serviceRaw: UInt8,
+        payload: Data,
+        completion: @escaping (Result<Data, Error>) -> Void
+    ) {
+        guard let svc = G2BusinessService(rawValue: serviceRaw) else {
+            completion(.failure(EnterpriseCommandError.invalidArguments))
+            return
+        }
+        sdk.sendBusinessCommand(
+            side: side == .left ? .left : .right,
+            service: svc,
+            payload: payload,
+            magicRandom: UInt64.random(in: 1...UInt64.max),
+            responseRequired: true
+        ) { result in
+            Self.onMain {
+                switch result {
+                case .success(let data):
+                    completion(.success(data))
+                case .failure(let err):
+                    completion(.failure(err))
+                }
+            }
+        }
+    }
+
+    func startOta(firmware: Data, targetVersion: String) throws -> Int64 {
+        try sdk.startOta(firmware: firmware, targetVersion: targetVersion)
+    }
+
+    func cancelOta(operationId: Int64) {
+        sdk.cancelOta(operationId: operationId)
+    }
+}
+#endif
+
+// MARK: - Strict Pure-Swift License Store & Validator
+
+enum EnterpriseLicenseValidationError: Error, Equatable, LocalizedError {
+    case emptyData
+    case malformedJSON
+    case duplicateJSONKey
+    case duplicateSerialNumber
+    case unsupportedSchema
+    case invalidAppID
+    case invalidSerialNumber
+    case invalidSignature
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyData: return "License file is empty."
+        case .malformedJSON: return "License file is not valid portal JSON."
+        case .duplicateJSONKey: return "License file contains duplicate JSON keys."
+        case .duplicateSerialNumber: return "License file contains duplicate serial numbers."
+        case .unsupportedSchema: return "Unsupported enterprise license schema."
+        case .invalidAppID: return "Invalid app_id in license file."
+        case .invalidSerialNumber: return "Serial number must be 14 ASCII characters."
+        case .invalidSignature: return "License signature must be canonical 64-byte Base64."
+        }
+    }
+}
+
+struct EnterpriseLicenseSummary: Equatable {
+    let appID: String
+    let serialNumbers: [String]
+    let matchesExpectedBundleID: Bool
+
+    var count: Int { serialNumbers.count }
+}
+
+final class EnterpriseLicenseStore {
+    static let expectedBundleID = "com.joat.brain"
+    static let importedFilename = "enterprise-licenses.json"
+
+    private let documentsDirectory: URL
+    private let bundle: Bundle
+
+    init(documentsDirectory: URL? = nil, bundle: Bundle = .main) {
+        self.documentsDirectory = documentsDirectory
+            ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        self.bundle = bundle
+    }
+
+    var importedFileURL: URL {
+        documentsDirectory.appendingPathComponent(Self.importedFilename)
+    }
+
+    func loadRawData() -> Data? {
+        if let imported = try? Data(contentsOf: importedFileURL), !imported.isEmpty {
+            return imported
+        }
+        if let bundled = bundle.url(forResource: "enterprise-licenses", withExtension: "json"),
+           let data = try? Data(contentsOf: bundled), !data.isEmpty {
+            return data
+        }
+        if let exact = bundle.url(forResource: "com.joat.brain.licenses", withExtension: "json"),
+           let data = try? Data(contentsOf: exact), !data.isEmpty {
+            return data
+        }
+        if let urls = bundle.urls(forResourcesWithExtension: "json", subdirectory: nil) {
+            for url in urls where url.lastPathComponent.hasSuffix(".licenses.json") {
+                if let data = try? Data(contentsOf: url), !data.isEmpty {
+                    return data
+                }
+            }
+        }
+        return nil
+    }
+
+    func currentSummary() -> EnterpriseLicenseSummary? {
+        guard let data = loadRawData() else { return nil }
+        return try? Self.validate(jsonData: data, expectedBundleID: Self.expectedBundleID)
+    }
+
+    var hasValidLicense: Bool {
+        currentSummary()?.serialNumbers.isEmpty == false
+    }
+
+    @discardableResult
+    func saveImportedLicense(jsonData: Data) throws -> EnterpriseLicenseSummary {
+        let summary = try Self.validate(jsonData: jsonData, expectedBundleID: Self.expectedBundleID)
+        try FileManager.default.createDirectory(at: documentsDirectory, withIntermediateDirectories: true)
+        try jsonData.write(to: importedFileURL, options: [.atomic])
+        return summary
+    }
+
+    func clearImportedLicense() {
+        try? FileManager.default.removeItem(at: importedFileURL)
+    }
+
+    static func maskSerial(_ sn: String) -> String {
+        guard sn.count > 6 else { return sn }
+        return "\(sn.prefix(3))…\(sn.suffix(4))"
+    }
+
+    static func validate(
+        jsonData: Data,
+        expectedBundleID: String = expectedBundleID
+    ) throws -> EnterpriseLicenseSummary {
+        guard !jsonData.isEmpty else { throw EnterpriseLicenseValidationError.emptyData }
+        try rejectDuplicateKeys(in: jsonData)
+        guard let root = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+            throw EnterpriseLicenseValidationError.malformedJSON
+        }
+
+        #if canImport(EvenDevicesSDK)
+        _ = try EnterpriseLicenseBundle(jsonData: jsonData)
+        #endif
+
+        if root["format"] != nil || root["licenses"] != nil {
+            guard Set(root.keys) == Set(["format", "app_id", "licenses"]),
+                  let format = root["format"] as? String,
+                  let appID = root["app_id"] as? String,
+                  let entries = root["licenses"] as? [[String: Any]] else {
+                throw EnterpriseLicenseValidationError.malformedJSON
+            }
+            guard format == "enterprise-sdk-license-v1" else {
+                throw EnterpriseLicenseValidationError.unsupportedSchema
+            }
+            guard (1...64).contains(appID.utf8.count) else {
+                throw EnterpriseLicenseValidationError.invalidAppID
+            }
+            var seenSNs: Set<String> = []
+            var orderedSNs: [String] = []
+            for entry in entries {
+                guard Set(entry.keys) == Set(["sn", "signature"]),
+                      let sn = entry["sn"] as? String,
+                      let sig = entry["signature"] as? String else {
+                    throw EnterpriseLicenseValidationError.malformedJSON
+                }
+                guard seenSNs.insert(sn).inserted else {
+                    throw EnterpriseLicenseValidationError.duplicateSerialNumber
+                }
+                try validateEntry(sn: sn, signatureBase64: sig)
+                orderedSNs.append(sn)
+            }
+            return EnterpriseLicenseSummary(
+                appID: appID,
+                serialNumbers: orderedSNs,
+                matchesExpectedBundleID: appID == expectedBundleID
+            )
+        }
+
+        guard Set(root.keys) == Set(["schema_version", "app_id", "proofs"]),
+              let schema = root["schema_version"] as? NSNumber,
+              CFGetTypeID(schema) != CFBooleanGetTypeID(),
+              schema.intValue == 1,
+              let appID = root["app_id"] as? String else {
+            throw EnterpriseLicenseValidationError.malformedJSON
+        }
+        guard (1...64).contains(appID.utf8.count) else {
+            throw EnterpriseLicenseValidationError.invalidAppID
+        }
+        var orderedSNs: [String] = []
+        if let proofsMap = root["proofs"] as? [String: String] {
+            for (sn, sig) in proofsMap.sorted(by: { $0.key < $1.key }) {
+                try validateEntry(sn: sn, signatureBase64: sig)
+                orderedSNs.append(sn)
+            }
+        } else if let proofsList = root["proofs"] as? [[String: Any]] {
+            var seenSNs: Set<String> = []
+            for entry in proofsList {
+                guard Set(entry.keys) == Set(["sn", "signature"]),
+                      let sn = entry["sn"] as? String,
+                      let sig = entry["signature"] as? String else {
+                    throw EnterpriseLicenseValidationError.malformedJSON
+                }
+                guard seenSNs.insert(sn).inserted else {
+                    throw EnterpriseLicenseValidationError.duplicateSerialNumber
+                }
+                try validateEntry(sn: sn, signatureBase64: sig)
+                orderedSNs.append(sn)
+            }
+        } else {
+            throw EnterpriseLicenseValidationError.malformedJSON
+        }
+        return EnterpriseLicenseSummary(
+            appID: appID,
+            serialNumbers: orderedSNs,
+            matchesExpectedBundleID: appID == expectedBundleID
+        )
+    }
+
+    private static func validateEntry(sn: String, signatureBase64: String) throws {
+        guard sn.utf8.count == 14, sn.utf8.allSatisfy({ $0 < 0x80 }) else {
+            throw EnterpriseLicenseValidationError.invalidSerialNumber
+        }
+        guard let decoded = Data(base64Encoded: signatureBase64),
+              decoded.count == 64,
+              decoded.base64EncodedString() == signatureBase64 else {
+            throw EnterpriseLicenseValidationError.invalidSignature
+        }
+    }
+
+    private static func rejectDuplicateKeys(in data: Data) throws {
+        var scanner = JSONKeyScanner(bytes: Array(data))
+        try scanner.scanRoot()
+    }
+
+    private struct JSONKeyScanner {
+        let bytes: [UInt8]
+        var index = 0
+
+        mutating func scanRoot() throws {
+            try scanValue()
+            skipSpace()
+            guard index == bytes.count else { throw EnterpriseLicenseValidationError.malformedJSON }
+        }
+
+        private mutating func skipSpace() {
+            while index < bytes.count && [9, 10, 13, 32].contains(bytes[index]) {
+                index += 1
+            }
+        }
+
+        private mutating func scanValue() throws {
+            skipSpace()
+            guard index < bytes.count else { throw EnterpriseLicenseValidationError.malformedJSON }
+            switch bytes[index] {
+            case 123: try scanObject()
+            case 91: try scanArray()
+            case 34: _ = try scanString()
+            default:
+                let start = index
+                while index < bytes.count && ![44, 93, 125, 9, 10, 13, 32].contains(bytes[index]) {
+                    index += 1
+                }
+                guard start < index else { throw EnterpriseLicenseValidationError.malformedJSON }
+            }
+        }
+
+        private mutating func scanObject() throws {
+            index += 1
+            skipSpace()
+            var seen: Set<String> = []
+            if consume(125) { return }
+            while true {
+                skipSpace()
+                let key = try scanString()
+                guard seen.insert(key).inserted else {
+                    throw EnterpriseLicenseValidationError.duplicateJSONKey
+                }
+                skipSpace()
+                guard consume(58) else { throw EnterpriseLicenseValidationError.malformedJSON }
+                try scanValue()
+                skipSpace()
+                if consume(125) { return }
+                guard consume(44) else { throw EnterpriseLicenseValidationError.malformedJSON }
+            }
+        }
+
+        private mutating func scanArray() throws {
+            index += 1
+            skipSpace()
+            if consume(93) { return }
+            while true {
+                try scanValue()
+                skipSpace()
+                if consume(93) { return }
+                guard consume(44) else { throw EnterpriseLicenseValidationError.malformedJSON }
+            }
+        }
+
+        private mutating func scanString() throws -> String {
+            guard consume(34) else { throw EnterpriseLicenseValidationError.malformedJSON }
+            let start = index - 1
+            var escaped = false
+            while index < bytes.count {
+                let byte = bytes[index]
+                index += 1
+                if byte == 34 && !escaped {
+                    let token = Data(bytes[start..<index])
+                    guard let arr = try? JSONSerialization.jsonObject(
+                        with: Data("[".utf8) + token + Data("]".utf8)
+                    ) as? [String], let value = arr.first else {
+                        throw EnterpriseLicenseValidationError.malformedJSON
+                    }
+                    return value
+                }
+                if byte == 92 && !escaped { escaped = true } else { escaped = false }
+            }
+            throw EnterpriseLicenseValidationError.malformedJSON
+        }
+
+        private mutating func consume(_ byte: UInt8) -> Bool {
+            guard index < bytes.count && bytes[index] == byte else { return false }
+            index += 1
+            return true
+        }
+    }
+}
+
+// MARK: - Single-Flight ACK-Paced BLE Command Scheduler
+
+/// Serializes all `EvenDevicesSDK` EvenHub commands so `G2EvenHubSession`'s
+/// single-in-flight lock (`G2EvenHubError.busy`) never drops updates.
+/// Coalesces rapid `updateText` bursts per `containerId`, deduplicates `BMP4`
+/// image tiles by hash with `110 ms` spacing, and retries `.busy` heartbeat
+/// collisions cleanly.
+@MainActor
+final class G2CommandScheduler {
+    static let imageGapSeconds: TimeInterval = 0.110
+    static let busyRetryDelaySeconds: TimeInterval = 0.065
+    static let maxBusyRetries = 4
+
+    typealias Executor = (
+        _ name: String,
+        _ parameters: [String: Any],
+        _ completion: @escaping (Result<[String: Any], EnterpriseCommandError>) -> Void
+    ) -> Void
+
+    private struct PendingTextPatch {
+        let containerId: Int
+        let containerName: String
+        let content: String
+        let textColor: Int?
+        let epoch: UInt64
+    }
+
+    private struct PendingImagePatch {
+        let containerId: Int
+        let containerName: String
+        let data: Data
+        let hash: Int
+        let epoch: UInt64
+    }
+
+    private struct PendingLifecycleOp {
+        let name: String
+        let parameters: [String: Any]
+        let onDone: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
+    }
+
+    var executor: Executor?
+    private(set) var pageEpoch: UInt64 = 0
+    private(set) var isPageActive = false
+    private(set) var inFlight = false
+    private(set) var audioEnabled = false
+
+    private var ready = false
+    private var lastImageSentAt: Date = .distantPast
+    private var lastSentImageHashes: [Int: Int] = [:]
+    private var inFlightImageHashes: [Int: Int] = [:]
+    private var pendingLifecycle: [PendingLifecycleOp] = []
+    private var pendingAudioEnabled: Bool?
+    private var pendingAudioForceSend = false
+    private var pendingText: [Int: PendingTextPatch] = [:]
+    private var pendingImages: [Int: PendingImagePatch] = [:]
+    private var retryWork: DispatchWorkItem?
+    private var currentBusyRetries = 0
+    private var closeWaiters: [() -> Void] = []
+
+    static func backoffDelay(attempt: Int, jitterFactor: Double = Double.random(in: 0.80...1.25)) -> TimeInterval {
+        let base = min(0.60, 0.045 * pow(2.0, Double(max(0, attempt - 1))))
+        return base * jitterFactor
+    }
+
+    func checkInvariants() -> [String] {
+        var violations: [String] = []
+        if !ready {
+            if inFlight { violations.append("inFlight while !ready") }
+            if isPageActive { violations.append("isPageActive while !ready") }
+            if !pendingLifecycle.isEmpty { violations.append("pendingLifecycle non-empty while !ready") }
+            if !closeWaiters.isEmpty { violations.append("closeWaiters non-empty while !ready") }
+        }
+        if pendingText.values.contains(where: { $0.epoch > pageEpoch }) {
+            violations.append("pendingText epoch > pageEpoch")
+        }
+        if pendingImages.values.contains(where: { $0.epoch > pageEpoch }) {
+            violations.append("pendingImages epoch > pageEpoch")
+        }
+        if currentBusyRetries > Self.maxBusyRetries {
+            violations.append("currentBusyRetries > maxBusyRetries")
+        }
+        return violations
+    }
+
+    private func drainCloseWaiters() {
+        let waiters = closeWaiters
+        closeWaiters.removeAll()
+        waiters.forEach { $0() }
+    }
+
+    func setReady(_ isReady: Bool) {
+        ready = isReady
+        if !isReady {
+            isPageActive = false
+            inFlight = false
+            audioEnabled = false
+            pendingLifecycle.removeAll()
+            pendingAudioEnabled = nil
+            pendingAudioForceSend = false
+            pendingText.removeAll()
+            pendingImages.removeAll()
+            lastSentImageHashes.removeAll()
+            inFlightImageHashes.removeAll()
+            currentBusyRetries = 0
+            retryWork?.cancel()
+            retryWork = nil
+            drainCloseWaiters()
+        } else {
+            pump()
+        }
+    }
+
+    func noteHubLifecycleEvent(phase: String) {
+        switch phase {
+        case "active":
+            isPageActive = true
+        case "closed", "failed":
+            isPageActive = false
+            audioEnabled = false
+            lastSentImageHashes.removeAll()
+            inFlightImageHashes.removeAll()
+            drainCloseWaiters()
+        default:
+            break
+        }
+    }
+
+    func enqueuePage(
+        name: String,
+        parameters: [String: Any],
+        completion: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil
+    ) {
+        pageEpoch &+= 1
+        pendingText.removeAll()
+        pendingImages.removeAll()
+        if name == "createPage" || name == "rebuildPage" {
+            lastSentImageHashes.removeAll()
+        }
+        // Replace any queued create/rebuild waiting behind an in-flight command.
+        if name == "rebuildPage" || name == "createPage" {
+            pendingLifecycle.removeAll { $0.name == "createPage" || $0.name == "rebuildPage" }
+        }
+        pendingLifecycle.append(PendingLifecycleOp(name: name, parameters: parameters, onDone: completion))
+        pump()
+    }
+
+    func enqueueShutdown(exitMode: Int = 0, completion: (() -> Void)? = nil) {
+        if !isPageActive && !inFlight && pendingLifecycle.isEmpty {
+            completion?()
+            return
+        }
+        if let completion {
+            closeWaiters.append(completion)
+        }
+        pendingText.removeAll()
+        pendingImages.removeAll()
+        pendingAudioEnabled = nil
+        pendingAudioForceSend = false
+        pendingLifecycle.removeAll { $0.name != "shutdownPage" }
+        pendingLifecycle.append(PendingLifecycleOp(name: "shutdownPage", parameters: ["exitMode": exitMode], onDone: nil))
+        pump()
+    }
+
+    func enqueueTextUpdate(containerId: Int, containerName: String, content: String, textColor: Int? = nil) {
+        pendingText[containerId] = PendingTextPatch(
+            containerId: containerId,
+            containerName: containerName,
+            content: content,
+            textColor: textColor,
+            epoch: pageEpoch
+        )
+        pump()
+    }
+
+    func enqueueImageUpdate(containerId: Int, containerName: String, bmp4Data: Data) {
+        let hash = bmp4Data.hashValue
+        if (lastSentImageHashes[containerId] == hash || inFlightImageHashes[containerId] == hash),
+           pendingImages[containerId] == nil {
+            return
+        }
+        pendingImages[containerId] = PendingImagePatch(
+            containerId: containerId,
+            containerName: containerName,
+            data: bmp4Data,
+            hash: hash,
+            epoch: pageEpoch
+        )
+        pump()
+    }
+
+    func invalidateImageCache() {
+        lastSentImageHashes.removeAll()
+    }
+
+    func enqueueAudioControl(enabled: Bool, force: Bool = false) {
+        if !force && pendingAudioEnabled == nil && audioEnabled == enabled {
+            return
+        }
+        pendingAudioEnabled = enabled
+        if force { pendingAudioForceSend = true }
+        pump()
+    }
+
+    private func pump() {
+        guard ready, !inFlight, let executor else { return }
+
+        if !pendingLifecycle.isEmpty {
+            let op = pendingLifecycle.removeFirst()
+            sendCommand(name: op.name, parameters: op.parameters, onDone: op.onDone, executor: executor) { [weak self] result in
+                if case .success = result {
+                    if op.name == "createPage" || op.name == "rebuildPage" {
+                        self?.isPageActive = true
+                    } else if op.name == "shutdownPage" {
+                        self?.isPageActive = false
+                        self?.audioEnabled = false
+                    }
+                }
+                if op.name == "shutdownPage" {
+                    self?.drainCloseWaiters()
+                }
+                op.onDone?(result)
+            }
+            return
+        }
+
+        guard isPageActive else { return }
+
+        if let targetAudio = pendingAudioEnabled {
+            pendingAudioEnabled = nil
+            let wasForce = pendingAudioForceSend
+            pendingAudioForceSend = false
+            if wasForce || targetAudio != audioEnabled {
+                sendCommand(name: "audioControl", parameters: ["enabled": targetAudio], executor: executor) { [weak self] result in
+                    if case .success = result {
+                        self?.audioEnabled = targetAudio
+                    }
+                }
+                return
+            }
+        }
+
+        // Drop stale text/image patches from older page epochs.
+        pendingText = pendingText.filter { $0.value.epoch == pageEpoch }
+        pendingImages = pendingImages.filter { $0.value.epoch == pageEpoch }
+
+        if let nextTextId = pendingText.keys.sorted().first,
+           let patch = pendingText.removeValue(forKey: nextTextId) {
+            let byteLength = patch.content.utf8.count
+            var params: [String: Any] = [
+                "containerId": patch.containerId,
+                "containerName": patch.containerName,
+                "contentOffset": 0,
+                "contentLength": byteLength,
+                "content": patch.content,
+            ]
+            if let textColor = patch.textColor {
+                params["textColor"] = max(0, min(4, textColor))
+            }
+            sendCommand(name: "updateText", parameters: params, executor: executor)
+            return
+        }
+
+        if let nextImageId = pendingImages.keys.sorted().first,
+           let patch = pendingImages.first(where: { $0.key == nextImageId })?.value {
+            let elapsed = Date().timeIntervalSince(lastImageSentAt)
+            if elapsed < Self.imageGapSeconds {
+                schedulePump(after: Self.imageGapSeconds - elapsed)
+                return
+            }
+            pendingImages.removeValue(forKey: nextImageId)
+            inFlightImageHashes[patch.containerId] = patch.hash
+            let params: [String: Any] = [
+                "containerId": patch.containerId,
+                "containerName": patch.containerName,
+                "data": patch.data,
+                "compressMode": 0,
+            ]
+            sendCommand(name: "updateImage", parameters: params, executor: executor) { [weak self] result in
+                self?.inFlightImageHashes.removeValue(forKey: patch.containerId)
+                self?.lastImageSentAt = Date()
+                if case .success = result {
+                    self?.lastSentImageHashes[patch.containerId] = patch.hash
+                }
+            }
+        }
+    }
+
+    private func sendCommand(
+        name: String,
+        parameters: [String: Any],
+        onDone: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil,
+        executor: Executor,
+        onComplete: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil
+    ) {
+        inFlight = true
+        let epochAtSend = pageEpoch
+        executor(name, parameters) { [weak self] result in
+            guard let self else { return }
+            self.inFlight = false
+            switch result {
+            case .success:
+                self.currentBusyRetries = 0
+                onComplete?(result)
+                self.pump()
+            case .failure(let err):
+                let isRetryableOp = ["updateText", "updateImage", "audioControl", "createPage", "rebuildPage", "shutdownPage"].contains(name)
+                if err == .busy,
+                   self.currentBusyRetries < Self.maxBusyRetries,
+                   self.ready,
+                   isRetryableOp,
+                   epochAtSend == self.pageEpoch {
+                    if name == "updateImage", let cid = parameters["containerId"] as? Int {
+                        self.inFlightImageHashes.removeValue(forKey: cid)
+                    }
+                    self.currentBusyRetries += 1
+                    self.requeueOnBusy(name: name, parameters: parameters, onDone: onDone)
+                    self.schedulePump(after: Self.backoffDelay(attempt: self.currentBusyRetries))
+                } else {
+                    self.currentBusyRetries = 0
+                    onComplete?(result)
+                    self.pump()
+                }
+            }
+        }
+    }
+
+    private func requeueOnBusy(
+        name: String,
+        parameters: [String: Any],
+        onDone: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil
+    ) {
+        if name == "createPage" || name == "rebuildPage" || name == "shutdownPage" {
+            pendingLifecycle.insert(PendingLifecycleOp(name: name, parameters: parameters, onDone: onDone), at: 0)
+        } else if name == "updateText",
+           let id = parameters["containerId"] as? Int,
+           let cname = parameters["containerName"] as? String,
+           let content = parameters["content"] as? String,
+           pendingText[id] == nil {
+            pendingText[id] = PendingTextPatch(
+                containerId: id,
+                containerName: cname,
+                content: content,
+                textColor: parameters["textColor"] as? Int,
+                epoch: pageEpoch
+            )
+        } else if name == "updateImage",
+                  let id = parameters["containerId"] as? Int,
+                  let cname = parameters["containerName"] as? String,
+                  let data = parameters["data"] as? Data,
+                  pendingImages[id] == nil {
+            pendingImages[id] = PendingImagePatch(
+                containerId: id,
+                containerName: cname,
+                data: data,
+                hash: data.hashValue,
+                epoch: pageEpoch
+            )
+        } else if name == "audioControl",
+                  let enabled = parameters["enabled"] as? Bool,
+                  pendingAudioEnabled == nil {
+            pendingAudioEnabled = enabled
+            pendingAudioForceSend = true
+        }
+    }
+
+    private func schedulePump(after delay: TimeInterval) {
+        retryWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.pump()
+        }
+        retryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, delay), execute: work)
+    }
+}
+
+// MARK: - Enterprise G2 Session Manager
+
+@MainActor
+final class EnterpriseG2SessionManager: ObservableObject {
+    static let namespace = "com.joat.brain"
+
+    typealias SDKFactory = (
+        _ namespace: String,
+        _ licenseData: Data,
+        _ autoReconnect: Bool,
+        _ onEvent: @escaping (EnterpriseConnectionEvent) -> Void,
+        _ onBusinessEvent: @escaping (EnterpriseBusinessFrameEvent) -> Void,
+        _ onEvenHubEvent: @escaping (EnterpriseHubEvent) -> Void,
+        _ onOtaEvent: @escaping (EnterpriseOtaProgressEvent) -> Void
+    ) throws -> G2NativeSDKProtocol
+
+    struct CandidateDevice: Identifiable, Equatable {
+        let serialNumber: String
+        var leftEndpoint: UUID?
+        var rightEndpoint: UUID?
+        var isLicensed: Bool
+
+        var id: String { serialNumber }
+        var hasBothSides: Bool { leftEndpoint != nil && rightEndpoint != nil }
+    }
+
+    @Published private(set) var licenseSummary: EnterpriseLicenseSummary?
+    @Published private(set) var lastError: String?
+    @Published private(set) var scanning = false
+    @Published private(set) var candidates: [CandidateDevice] = []
+    @Published private(set) var leftPhase: EnterpriseConnectionPhase = .disconnected
+    @Published private(set) var rightPhase: EnterpriseConnectionPhase = .disconnected
+    @Published private(set) var overallPhase: EnterpriseConnectionPhase = .disconnected
+    @Published private(set) var readySerialNumber: String?
+    @Published private(set) var heartbeatCount: UInt32 = 0
+    @Published private(set) var ringGestureCount = 0
+    @Published private(set) var lastRingEventAt: Date?
+    @Published private(set) var lastSpeakerRole = "-"
+    @Published private(set) var lastAudioDirection: Int?
+    @Published private(set) var otaEvent: EnterpriseOtaProgressEvent?
+
+    let licenseStore: EnterpriseLicenseStore
+    let scheduler = G2CommandScheduler()
+
+    var onPairReady: ((_ serialNumber: String) -> Void)?
+    var onPairDisconnected: (() -> Void)?
+    var onHubEvent: ((EnterpriseHubEvent) -> Void)?
+    var onBusinessEvent: ((EnterpriseBusinessFrameEvent) -> Void)?
+    var onAudioPCM: ((_ pcmData: Data, _ speakerRole: String, _ direction: Int?) -> Void)?
+
+    var isReady: Bool { readySerialNumber != nil }
+
+    private let settings: JOATSettings
+    private let sdkFactory: SDKFactory
+    private var sdk: G2NativeSDKProtocol?
+    private var discoveredBySerial: [String: [EnterpriseTempleSide: UUID]] = [:]
+    private var sideGenerations: [EnterpriseTempleSide: UInt64] = [:]
+    private var readySessionGeneration: UInt64?
+    private var readySyncInFlight = false
+    private var activeOtaOperationId: Int64?
+    private var autoConnectAttempted = false
+
+    init(
+        licenseStore: EnterpriseLicenseStore = EnterpriseLicenseStore(),
+        settings: JOATSettings = .shared,
+        sdkFactory: SDKFactory? = nil
+    ) {
+        self.licenseStore = licenseStore
+        self.settings = settings
+        if let sdkFactory {
+            self.sdkFactory = sdkFactory
+        } else {
+            self.sdkFactory = { ns, data, autoReconnect, onEv, onBiz, onHub, onOta in
+                #if canImport(EvenDevicesSDK)
+                return try RealEvenDevicesG2Adapter(
+                    namespace: ns,
+                    licenseData: data,
+                    autoReconnect: autoReconnect,
+                    onEvent: onEv,
+                    onBusinessEvent: onBiz,
+                    onEvenHubEvent: onHub,
+                    onOtaEvent: onOta
+                )
+                #else
+                _ = (ns, data, autoReconnect, onEv, onBiz, onHub, onOta)
+                throw EnterpriseCommandError.notReady
+                #endif
+            }
+        }
+        self.licenseSummary = licenseStore.currentSummary()
+        self.scheduler.executor = { [weak self] name, params, completion in
+            guard let self, let sdk = self.sdk, self.isReady else {
+                completion(.failure(.notReady))
+                return
+            }
+            sdk.executeEvenHubCommand(name: name, parameters: params, completion: completion)
+        }
+    }
+
+    func bootIfPossible() {
+        reloadLicenseSummary()
+        guard let data = licenseStore.loadRawData() else { return }
+        if sdk == nil {
+            do {
+                try initializeSDK(with: data)
+            } catch {
+                lastError = error.localizedDescription
+                return
+            }
+        }
+        if !autoConnectAttempted,
+           settings.enterprise.autoConnectSavedPair,
+           !isReady,
+           let saved = preferredSavedPair() {
+            autoConnectAttempted = true
+            connectSavedPair(saved)
+        }
+    }
+
+    func reloadLicenseSummary() {
+        licenseSummary = licenseStore.currentSummary()
+        rebuildCandidates()
+    }
+
+    @discardableResult
+    func importLicenseJSON(_ data: Data) throws -> EnterpriseLicenseSummary {
+        let summary = try licenseStore.saveImportedLicense(jsonData: data)
+        licenseSummary = summary
+        lastError = summary.matchesExpectedBundleID
+            ? nil
+            : "License app_id '\(summary.appID)' does not match '\(EnterpriseLicenseStore.expectedBundleID)'."
+        if let sdk {
+            try? sdk.updateLicensesData(data)
+        } else {
+            try? initializeSDK(with: data)
+        }
+        rebuildCandidates()
+        return summary
+    }
+
+    func startScan() {
+        lastError = nil
+        if sdk == nil {
+            guard let data = licenseStore.loadRawData() else {
+                lastError = "Import your com.joat.brain.licenses.json file first."
+                return
+            }
+            do {
+                try initializeSDK(with: data)
+            } catch {
+                lastError = error.localizedDescription
+                return
+            }
+        }
+        scanning = true
+        sdk?.scan()
+    }
+
+    func stopScan() {
+        scanning = false
+        sdk?.stopScan()
+    }
+
+    func connect(serialNumber: String) {
+        lastError = nil
+        if sdk == nil {
+            guard let data = licenseStore.loadRawData() else {
+                lastError = "Import your com.joat.brain.licenses.json file first."
+                return
+            }
+            do {
+                try initializeSDK(with: data)
+            } catch {
+                lastError = error.localizedDescription
+                return
+            }
+        }
+        stopScan()
+        let saved = settings.enterprise.savedPair(for: serialNumber)
+        let left = discoveredBySerial[serialNumber]?[.left] ?? saved.flatMap { UUID(uuidString: $0.leftUUID) }
+        let right = discoveredBySerial[serialNumber]?[.right] ?? saved.flatMap { UUID(uuidString: $0.rightUUID) }
+        overallPhase = .connecting
+        sdk?.connectG2(serialNumber: serialNumber, leftEndpoint: left, rightEndpoint: right)
+    }
+
+    func connectSavedPair(_ record: SavedG2EndpointRecord) {
+        connect(serialNumber: record.serialNumber)
+    }
+
+    func disconnect() {
+        stopScan()
+        scheduler.setReady(false)
+        sdk?.disconnect()
+        readySerialNumber = nil
+        readySessionGeneration = nil
+        readySyncInFlight = false
+        sideGenerations.removeAll()
+        leftPhase = .disconnected
+        rightPhase = .disconnected
+        overallPhase = .disconnected
+        onPairDisconnected?()
+    }
+
+    func syncClockNow(completion: ((Result<Void, Error>) -> Void)? = nil) {
+        guard sdk != nil, isReady else {
+            completion?(.failure(EnterpriseCommandError.notReady))
+            return
+        }
+        let restoreAudio = scheduler.audioEnabled
+        scheduler.enqueueShutdown(exitMode: 0) { [weak self] in
+            guard let self, let sdk = self.sdk, self.isReady else {
+                completion?(.failure(EnterpriseCommandError.notReady))
+                return
+            }
+            sdk.syncTime { result in
+                if case .failure(let err) = result {
+                    self.lastError = "Clock sync failed: \(err)"
+                }
+                if let sn = self.readySerialNumber {
+                    self.onPairReady?(sn)
+                }
+                if restoreAudio {
+                    self.scheduler.enqueueAudioControl(enabled: true, force: true)
+                }
+                completion?(result)
+            }
+        }
+    }
+
+    func startFirmwareOTA(firmwareData: Data, targetVersion: String, completion: ((Result<Int64, Error>) -> Void)? = nil) {
+        guard sdk != nil, isReady else {
+            completion?(.failure(EnterpriseCommandError.notReady))
+            return
+        }
+        scheduler.enqueueShutdown(exitMode: 0) { [weak self] in
+            guard let self, let sdk = self.sdk, self.isReady else {
+                completion?(.failure(EnterpriseCommandError.notReady))
+                return
+            }
+            do {
+                let opId = try sdk.startOta(firmware: firmwareData, targetVersion: targetVersion)
+                self.activeOtaOperationId = opId
+                completion?(.success(opId))
+            } catch {
+                self.lastError = "OTA failed: \(error)"
+                completion?(.failure(error))
+            }
+        }
+    }
+
+    func cancelFirmwareOTA() {
+        guard let opId = activeOtaOperationId else { return }
+        sdk?.cancelOta(operationId: opId)
+    }
+
+    // MARK: - Private SDK Lifecycle
+
+    private func preferredSavedPair() -> SavedG2EndpointRecord? {
+        let sn = settings.enterprise.preferredSerialNumber
+        if !sn.isEmpty, let match = settings.enterprise.savedPair(for: sn) {
+            return match
+        }
+        return settings.enterprise.allSavedPairs.first
+    }
+
+    private func initializeSDK(with licenseData: Data) throws {
+        sdk?.stopScan()
+        sdk?.disconnect()
+        sdk = try sdkFactory(
+            Self.namespace,
+            licenseData,
+            true,
+            { [weak self] event in self?.handleConnectionEvent(event) },
+            { [weak self] biz in self?.handleBusinessEvent(biz) },
+            { [weak self] hub in self?.handleHubEvent(hub) },
+            { [weak self] ota in self?.handleOtaEvent(ota) }
+        )
+    }
+
+    private func handleConnectionEvent(_ event: EnterpriseConnectionEvent) {
+        if event.phase == .discovered, let side = event.side, let endpoint = event.endpointID {
+            discoveredBySerial[event.serialNumber, default: [:]][side] = endpoint
+            rebuildCandidates()
+            return
+        }
+
+        if let side = event.side {
+            sideGenerations[side] = event.sessionGeneration
+            switch side {
+            case .left: leftPhase = event.phase
+            case .right: rightPhase = event.phase
+            }
+        } else {
+            overallPhase = event.phase
+        }
+
+        if let failure = event.failure {
+            lastError = "G2 \(event.side?.rawValue ?? "pair"): \(failure)"
+        }
+
+        let bothSidesReadySameGen =
+            leftPhase == .ready &&
+            rightPhase == .ready &&
+            sideGenerations[.left] == event.sessionGeneration &&
+            sideGenerations[.right] == event.sessionGeneration
+
+        if (event.phase == .ready && event.side == nil) || (event.phase == .ready && bothSidesReadySameGen) {
+            if readySerialNumber == event.serialNumber,
+               readySessionGeneration == event.sessionGeneration,
+               (isReady || readySyncInFlight) {
+                return
+            }
+            overallPhase = .ready
+            readySerialNumber = event.serialNumber
+            readySessionGeneration = event.sessionGeneration
+            lastError = nil
+            persistDiscoveredEndpointsIfAvailable(serialNumber: event.serialNumber)
+            Log.add("enterprise g2 pair ready sn=\(EnterpriseLicenseStore.maskSerial(event.serialNumber))")
+            completeReadySequence(serialNumber: event.serialNumber, sessionGeneration: event.sessionGeneration)
+            return
+        }
+
+        let matchesReadyOwner = event.serialNumber == readySerialNumber && event.sessionGeneration == readySessionGeneration
+        if event.phase == .connecting ||
+            (matchesReadyOwner && event.phase != .ready && event.failure != "busy") {
+            let wasReady = readySerialNumber != nil
+            readySerialNumber = nil
+            readySessionGeneration = nil
+            readySyncInFlight = false
+            scheduler.setReady(false)
+            if wasReady {
+                onPairDisconnected?()
+            }
+        }
+    }
+
+    private func completeReadySequence(serialNumber: String, sessionGeneration: UInt64) {
+        if settings.enterprise.autoSyncTimeOnConnect, !scheduler.isPageActive, let sdk {
+            readySyncInFlight = true
+            sdk.syncTime { [weak self] _ in
+                guard let self,
+                      self.readySerialNumber == serialNumber,
+                      self.readySessionGeneration == sessionGeneration else { return }
+                self.readySyncInFlight = false
+                self.scheduler.setReady(true)
+                self.onPairReady?(serialNumber)
+            }
+        } else {
+            readySyncInFlight = false
+            scheduler.setReady(true)
+            onPairReady?(serialNumber)
+        }
+    }
+
+    private func handleBusinessEvent(_ event: EnterpriseBusinessFrameEvent) {
+        onBusinessEvent?(event)
+    }
+
+    private func handleHubEvent(_ event: EnterpriseHubEvent) {
+        heartbeatCount = max(heartbeatCount, event.heartbeatCount)
+        scheduler.noteHubLifecycleEvent(phase: event.phase)
+
+        if event.event == "audioEvent",
+           let pcm = event.details["audioPcm"] as? Data {
+            let role = (event.details["speakerRole"] as? String) ?? "unknown"
+            let direction = event.details["direction"] as? Int
+            lastSpeakerRole = role
+            lastAudioDirection = direction
+            onAudioPCM?(pcm, role, direction)
+            return
+        }
+
+        if (event.details["source"] as? String) == "ring" {
+            ringGestureCount += 1
+            lastRingEventAt = Date()
+        }
+
+        if let failure = event.failure {
+            lastError = "EvenHub \(event.phase): \(failure)"
+        }
+        onHubEvent?(event)
+    }
+
+    private func handleOtaEvent(_ event: EnterpriseOtaProgressEvent) {
+        otaEvent = event
+        if event.phase == "succeeded" || event.phase == "failed" || event.phase == "cancelled" {
+            if activeOtaOperationId == event.operation {
+                activeOtaOperationId = nil
+            }
+            if let failure = event.failure {
+                lastError = "OTA \(event.phase): \(failure)"
+            }
+        }
+    }
+
+    private func persistDiscoveredEndpointsIfAvailable(serialNumber: String) {
+        guard let map = discoveredBySerial[serialNumber],
+              let left = map[.left],
+              let right = map[.right] else { return }
+        settings.enterprise.upsertSavedPair(SavedG2EndpointRecord(
+            serialNumber: serialNumber,
+            leftUUID: left.uuidString,
+            rightUUID: right.uuidString,
+            lastConnectedAt: Date()
+        ))
+    }
+
+    private func rebuildCandidates() {
+        let licensed = Set(licenseSummary?.serialNumbers ?? [])
+        candidates = discoveredBySerial.keys.sorted().map { sn in
+            let map = discoveredBySerial[sn] ?? [:]
+            return CandidateDevice(
+                serialNumber: sn,
+                leftEndpoint: map[.left],
+                rightEndpoint: map[.right],
+                isLicensed: licensed.contains(sn)
+            )
+        }
+    }
+}
