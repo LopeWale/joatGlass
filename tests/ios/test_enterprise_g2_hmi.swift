@@ -919,13 +919,26 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expectEqual(subResponses.count, 2, "menuSubitemResponse retries once on .busy through scheduler")
 
     // 4. Native PCM "other" 0xFF warmup frame skip + bitwise complement (~raw) polarity + AudioMeter
+    let audioLock = NSLock()
     var capturedSamples: [[Int16]] = []
-    enterpriseLink.onAudio = { samples in capturedSamples.append(samples) }
+    enterpriseLink.onAudio = { samples in
+        audioLock.lock()
+        capturedSamples.append(samples)
+        audioLock.unlock()
+    }
     session.onAudioPCM?(Data([0xFF, 0xFF, 0xFF, 0xFF]), "other", nil)
-    expectEqual(capturedSamples.count, 0, "0xFF warmup frame for 'other' is skipped")
+    await waitAsync(0.03)
+    audioLock.lock()
+    let countAfterWarmup = capturedSamples.count
+    audioLock.unlock()
+    expectEqual(countAfterWarmup, 0, "0xFF warmup frame for 'other' is skipped")
     session.onAudioPCM?(Data([0xFE, 0xFF]), "other", nil)
-    expectEqual(capturedSamples.count, 1, "Non-warmup 'other' PCM frame is delivered")
-    expectEqual(capturedSamples[0], [Int16(1)], "'other' PCM applies bitwise complement polarity restoration")
+    await waitAsync(0.03)
+    audioLock.lock()
+    let capturedSnapshot = capturedSamples
+    audioLock.unlock()
+    expectEqual(capturedSnapshot.count, 1, "Non-warmup 'other' PCM frame is delivered")
+    expectEqual(capturedSnapshot.first ?? [], [Int16(1)], "'other' PCM applies bitwise complement polarity restoration")
     expectEqual(enterpriseLink.lastGlassesSpeakerRole, "other", "speakerRole updates to 'other'")
 
     // 5. Real Prompts Stage 1 (prompt-commit + prompt.ack)

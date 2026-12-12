@@ -279,7 +279,7 @@ struct NavigateOnGlassesIntent: AppIntent {
             if let encoded = try? JSONEncoder().encode(pending) {
                 JOATSettings.shared.defaults.set(encoded, forKey: SharedNavConfig.pendingCommandKey)
             }
-            return .result(value: "Queued \(targetLabel) in JOAT Brain — connect Even G2 in Even Hub to start guidance.")
+            return .result(value: "Queued \(targetLabel) in JOAT Brain — connect your Even G2 glasses to start guidance.")
         }
     }
 }

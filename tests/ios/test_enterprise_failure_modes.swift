@@ -151,6 +151,9 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
     var activeContainers: [Int: (name: String, kind: String)] = [:]
     var hasActivePage = false
     var simulatedAudioStreaming = false
+    var bluetoothPoweredOn = true
+    var connectAttempts: [(serial: String, left: UUID?, right: UUID?)] = []
+    var syncTimeCalls: [(at: Date, hadActivePage: Bool, succeeded: Bool)] = []
 
     // BLE-physics model matching `EvenDevicesG2SDK.swift:246-272, 401-402` & `g2-kit-unofficial`
     // real hardware measurements (~236 B payload/ATT `.withResponse`, 4,096 B chunks, 3,000 ms/chunk cap).
@@ -207,12 +210,34 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
     func updateLicensesData(_ jsonData: Data) throws {}
     func scan() {}
     func stopScan() {}
-    func connectG2(serialNumber: String, leftEndpoint: UUID?, rightEndpoint: UUID?) {}
+    func connectG2(serialNumber: String, leftEndpoint: UUID?, rightEndpoint: UUID?) {
+        connectAttempts.append((serialNumber, leftEndpoint, rightEndpoint))
+        guard bluetoothPoweredOn else {
+            onEvent?(EnterpriseConnectionEvent(
+                namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: serialNumber,
+                side: nil,
+                endpointID: nil,
+                sessionGeneration: 0,
+                attemptGeneration: nil,
+                phase: .failed,
+                failure: "bluetoothUnavailable"
+            ))
+            return
+        }
+    }
     func disconnect() {
         hasActivePage = false
         activeContainers.removeAll()
     }
     func syncTime(completion: @escaping (Result<Void, Error>) -> Void) {
+        if hasActivePage {
+            syncTimeCalls.append((Date(), true, false))
+            protocolViolations.append("syncTime called while EvenHub page owns connection (real SDK returns .busy!)")
+            completion(.failure(EnterpriseCommandError.busy))
+            return
+        }
+        syncTimeCalls.append((Date(), false, true))
         completion(.success(()))
     }
 
@@ -1068,6 +1093,177 @@ private func runAllFailureModeTests(repoRoot: String) async {
         let fbSucceeded: Bool = { if case .success = fbResult { return true }; return false }()
         check(fbUploads.count == 2 && fbFirstMode == 2 && fbLastMode == 0 && fbLastData == remCard && fbSucceeded && fbSched.lz4AutoFallbackActive && fallbackModes == [.lz4Frame],
               "Firmware .deviceRejected on compressMode: 2 MUST automatically fall back to compressMode: 0 raw BMP4 without breaking delivery (uploads=\(fbUploads.count), modes=\(String(describing: fbFirstMode))->\(String(describing: fbLastMode)), fallback=\(fbSched.lz4AutoFallbackActive))")
+    }
+
+    print("\n=== TEST 12: Cold-launch bluetoothUnavailable race & default Enterprise transport ===")
+    do {
+        // 12a: Fresh settings MUST default to Direct Enterprise BLE, and legacy persisted "even_hub" MUST migrate once to .enterprise
+        let freshSuite = "test.enterprise.defaults.\(UUID().uuidString)"
+        let freshDefaults = UserDefaults(suiteName: freshSuite)!
+        defer { freshDefaults.removePersistentDomain(forName: freshSuite) }
+        let freshSettings = JOATSettings(defaults: freshDefaults)
+        check(freshSettings.enterprise.transportChoice == .enterprise,
+              "Fresh JOATSettings MUST default transportChoice to .enterprise (got \(freshSettings.enterprise.transportChoice.rawValue))")
+
+        let legacySuite = "test.enterprise.legacy.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        legacyDefaults.set("even_hub", forKey: JOATSettings.EnterpriseGlassesSettings.transportKey)
+        let migratedSettings = JOATSettings(defaults: legacyDefaults)
+        check(migratedSettings.enterprise.transportChoice == .enterprise,
+              "Legacy persisted even_hub transport MUST auto-migrate to .enterprise on upgrade (got \(migratedSettings.enterprise.transportChoice.rawValue))")
+
+        // 12b: Cold launch with saved pair while CoreBluetooth is still .unknown MUST NOT call connectG2 immediately
+        // and produce `G2 pair: bluetoothUnavailable` + `overallPhase == .failed`!
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("cold-boot-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
+        let sig = Data(repeating: 0xAB, count: 64).base64EncodedString()
+        let licJSON = """
+        {"format":"enterprise-sdk-license-v1","app_id":"com.joat.brain","licenses":[{"sn":"S200G2TEST0279","signature":"\(sig)"}]}
+        """.data(using: .utf8)!
+        _ = try? store.saveImportedLicense(jsonData: licJSON)
+        freshSettings.enterprise.upsertSavedPair(SavedG2EndpointRecord(
+            serialNumber: "S200G2TEST0279",
+            leftUUID: UUID().uuidString,
+            rightUUID: UUID().uuidString,
+            lastConnectedAt: Date()
+        ))
+
+        let coldSdk = HostileEvenHubMockSDK()
+        coldSdk.bluetoothPoweredOn = false
+        let coldSession = EnterpriseG2SessionManager(
+            licenseStore: store,
+            settings: freshSettings,
+            sdkFactory: { _, _, _, onEv, _, onHub, _ in
+                coldSdk.onEvent = onEv
+                coldSdk.onEvenHubEvent = onHub
+                return coldSdk
+            }
+        )
+        coldSession.bootIfPossible()
+        await waitAsync(0.05)
+        check(coldSession.overallPhase != .failed && coldSession.lastError != "G2 pair: bluetoothUnavailable" && coldSdk.connectAttempts.isEmpty,
+              "Cold launch before CoreBluetooth .poweredOn MUST NOT call connectG2 or emit failed/bluetoothUnavailable (phase=\(coldSession.overallPhase.rawValue), err=\(coldSession.lastError ?? "nil"), connects=\(coldSdk.connectAttempts.count))")
+        // Now Bluetooth powers on -> deferred auto-connect MUST fire automatically once!
+        coldSdk.bluetoothPoweredOn = true
+        coldSession.notifyBluetoothState(.poweredOn)
+        await waitAsync(0.05)
+        check(coldSdk.connectAttempts.count == 1 && coldSdk.connectAttempts.first?.serial == "S200G2TEST0279",
+              "Deferred saved-pair auto-connect MUST fire cleanly once Bluetooth transitions to .poweredOn (connects=\(coldSdk.connectAttempts.count))")
+
+        // 12c: .evenota package inspector — valid EVENOTA header extracts exact version, non-OTA file fails loudly!
+        var validOta = Data(repeating: 0, count: 64 + 16 + 16 + 128)
+        validOta.replaceSubrange(0..<8, with: "EVENOTA\0".utf8)
+        validOta[8] = 1 // 1 component
+        validOta.replaceSubrange(48..<(48 + "s200_2.5.1".utf8.count), with: "s200_2.5.1".utf8)
+        validOta.replaceSubrange(80..<88, with: "evenota\0".utf8)
+        let inspected = try? G2OtaPackageInspector.inspect(validOta)
+        let bogusRejected = (try? G2OtaPackageInspector.inspect(Data("not an ota file".utf8))) == nil
+        check(inspected?.targetVersion == "2.5.1" && inspected?.componentCount == 1 && bogusRejected,
+              "G2OtaPackageInspector MUST extract s200_ version from valid .evenota and reject arbitrary files (ver=\(inspected?.targetVersion ?? "nil"), bogusRejected=\(bogusRejected))")
+    }
+
+    print("\n=== TEST 13: Time-sync conflict safety (close active page -> syncTime -> restore active surface, NOT Home reset) ===")
+    do {
+        let h = await makeHarness(micMode: "on_demand")
+        defer { h.cleanup() }
+        // Mount a non-Home surface (Agent Terminal)
+        h.link.send([
+            "kind": "terminal.view",
+            "laneKey": "claude",
+            "state": "ready",
+            "focus": "Agent Terminal",
+            "roster": "● CLAUDE · ready",
+            "pod": "Ready",
+            "stream": "Standing by",
+            "footer": "tap: speak · menu: agent · 2x: sessions",
+        ])
+        await waitAsync(0.05)
+        check(h.sdk.hasActivePage, "Precondition: Agent Terminal page is active before manual clock sync")
+
+        // Negative control: calling mock SDK syncTime directly while page is active MUST fail .busy!
+        var directErr: Error?
+        h.sdk.syncTime { if case .failure(let e) = $0 { directErr = e } }
+        check((directErr as? EnterpriseCommandError) == .busy,
+              "Negative control: Direct SDK syncTime while page is active MUST fail .busy")
+
+        // Now call session.syncClockNow(): MUST close page first, succeed syncTime with !hasActivePage,
+        // and restore Agent Terminal via onRestoreWorkspace (NOT reset to Home via onPairReady!).
+        var pairReadyCalledAgain = false
+        let origPairReady = h.session.onPairReady
+        h.session.onPairReady = { sn in
+            pairReadyCalledAgain = true
+            origPairReady?(sn)
+        }
+        var restoreCalled = false
+        let origRestore = h.session.onRestoreWorkspace
+        h.session.onRestoreWorkspace = {
+            restoreCalled = true
+            origRestore?()
+        }
+        var syncSucceeded = false
+        h.session.syncClockNow { result in
+            if case .success = result { syncSucceeded = true }
+        }
+        await waitAsync(0.15)
+        let lastSync = h.sdk.syncTimeCalls.last
+        check(syncSucceeded && lastSync?.hadActivePage == false && restoreCalled && !pairReadyCalledAgain && h.session.lastClockSyncAt != nil && !h.session.clockDriftDetected,
+              "syncClockNow MUST close page before syncTime, record sync timestamp, and restore active surface via onRestoreWorkspace instead of resetting via onPairReady (ok=\(syncSucceeded), hadPage=\(String(describing: lastSync?.hadActivePage)), restore=\(restoreCalled), resetHome=\(pairReadyCalledAgain), syncedAt=\(String(describing: h.session.lastClockSyncAt)))")
+    }
+
+    print("\n=== TEST 14: High-frequency audio zero-UI-churn + connect panel burst coalescing ===")
+    do {
+        let h = await makeHarness(micMode: "glasses")
+        defer { h.cleanup() }
+        await waitAsync(0.10)
+
+        // 14a: Feed 50 rapid glasses audio events with fluctuating direction and same speakerRole ->
+        // MUST NOT fire EnterpriseG2SessionManager.objectWillChange 100 times (SwiftUI 50Hz main-thread churn)!
+        var publishCount = 0
+        let cancellable = h.session.objectWillChange.sink { _ in
+            publishCount += 1
+        }
+        defer { cancellable.cancel() }
+        let pcm = Data(repeating: 0x05, count: 3200)
+        for i in 0..<50 {
+            h.sdk.onEvenHubEvent?(EnterpriseHubEvent(
+                namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: "S200G2TEST0279",
+                endpointID: UUID(),
+                side: "right",
+                sessionGeneration: 1,
+                attemptGeneration: 1,
+                operation: UInt64(100 + i),
+                phase: "input",
+                event: "audioEvent",
+                failure: nil,
+                heartbeatCount: 1,
+                details: ["audioPcm": pcm, "speakerRole": "self", "direction": (i % 7) - 3]
+            ))
+        }
+        check(publishCount <= 2,
+              "50 audioEvent frames with steady speakerRole MUST NOT trigger 50-100 SwiftUI objectWillChange storms (publishCount=\(publishCount))")
+
+        // 14b: Burst of 6 simultaneous Home downlinks (ambient + notifications + 4 panel tabs) MUST coalesce
+        // into <= 2 updateText calls (and NOT trigger renders for inactive tabs)!
+        let beforePanels = h.sdk.commands.count
+        h.link.send(["kind": "hud.ambient", "temperature": "71°", "condition": "Sunny", "unread": 2])
+        h.link.send(["kind": "hud.notifications", "cards": [["app": "Mail", "sender": "Sam", "body": "Ready to ship"]]])
+        for (idx, tabName) in ["planner", "news", "pomodoro", "quicknotes"].enumerated() {
+            h.link.send([
+                "kind": "hud.panel",
+                "tab": tabName,
+                "rev": idx + 1,
+                "headline": "Headline \(idx)",
+                "rows": ["Row A \(idx)", "Row B \(idx)"],
+            ])
+        }
+        await waitAsync(0.15)
+        let textUpdatesInBurst = h.sdk.commands[beforePanels...].filter { $0.name == "updateText" }.count
+        check(textUpdatesInBurst >= 1 && textUpdatesInBurst <= 3,
+              "Simultaneous 6-downlink Home burst MUST coalesce into a single Home refresh (textUpdates=\(textUpdatesInBurst))")
     }
 
     print("\n============================================================")

@@ -71,6 +71,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var notificationCardTimer: DispatchWorkItem?
     private var timekeepingTicker: DispatchWorkItem?
     private var terminalTicker: DispatchWorkItem?
+    private var homeCoalesceWork: DispatchWorkItem?
 
     // Reader / ScrollBox / Live QuickNote paging state (`HudPresenter.ts:413-432`)
     private var activeReaderLines: [String] = []
@@ -225,6 +226,9 @@ final class EnterpriseGlassesLink: PluginLink {
     private var warmZeroFrameSkipped = false
     private var activeMicSource = "glasses"
     private var phoneMicEngine: AVAudioEngine?
+    /// Dedicated high-priority serial queue so 10-50 Hz PCM unpacking, inversion,
+    /// metering, and STT handoff run OFF the main queue (`enterprise-ios-sdk.md:420-421`).
+    private let audioIngestQueue = DispatchQueue(label: "com.joatlabs.joatbrain.g2audio", qos: .userInteractive)
     private let audioMeter = AudioMeter()
     private(set) var lastGlassesSpeakerRole = "unknown"
     private(set) var lastGlassesDirection: Int?
@@ -325,6 +329,8 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.timekeepingTicker = nil
             self?.terminalTicker?.cancel()
             self?.terminalTicker = nil
+            self?.homeCoalesceWork?.cancel()
+            self?.homeCoalesceWork = nil
             self?.failedPageRecoveryWork?.cancel()
             self?.failedPageRecoveryWork = nil
             self?.consecutiveFailedRecoveries = 0
@@ -482,7 +488,10 @@ final class EnterpriseGlassesLink: PluginLink {
                     return
                 }
                 if case .home = surfaceMode {
-                    renderHome(force: false)
+                    let activeKey = homeTabOrder[safe: activeHomeTabIndex] ?? "notifications"
+                    if tab == activeKey {
+                        scheduleCoalescedHomeRender()
+                    }
                 } else if case .list(let title, _, _, _) = surfaceMode {
                     let upper = title.uppercased()
                     if tab == "pomodoro" && upper.hasPrefix("POMODORO") {
@@ -508,7 +517,7 @@ final class EnterpriseGlassesLink: PluginLink {
             if activeNotificationPopup != nil {
                 renderActiveNotificationCard()
             } else if case .home = surfaceMode {
-                renderHome(force: false)
+                scheduleCoalescedHomeRender()
             }
 
         case "hud.ambient":
@@ -518,7 +527,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 ambientUnread = unread
             }
             if case .home = surfaceMode {
-                renderHome(force: false)
+                scheduleCoalescedHomeRender()
             }
 
         case "location.refresh":
@@ -1408,6 +1417,19 @@ final class EnterpriseGlassesLink: PluginLink {
         return String(format: "%d:%02d", h12, m)
     }
 
+    private func scheduleCoalescedHomeRender(delay: TimeInterval = 0.04) {
+        homeCoalesceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.homeCoalesceWork = nil
+            if case .home = self.surfaceMode {
+                self.renderHome(force: false)
+            }
+        }
+        homeCoalesceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private func scheduleSpineClockTick() {
         spineClockTimer?.cancel()
         let now = Date()
@@ -1416,6 +1438,12 @@ final class EnterpriseGlassesLink: PluginLink {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.session.isReady else { return }
             self.scheduleSpineClockTick()
+            // Avoid colliding with active BLE image transfers, live Navigation maps,
+            // or active QuickNotes audio capture: defer the 3.5 KB spine clock image
+            // until the link is idle (`EvenDevicesSDK` 3 s chunk timeout / 5 s heartbeat).
+            if self.session.scheduler.inFlight { return }
+            if case .navigation = self.surfaceMode, self.navViewKind == "active" { return }
+            if case .liveVoiceAndNotes = self.surfaceMode, self.lastQuickNotesMode, self.micIsCurrentlyOpen { return }
             self.refreshVisibleSurfaceForSpineTick()
         }
         spineClockTimer = work
@@ -2222,6 +2250,8 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func renderHome(force: Bool) {
+        homeCoalesceWork?.cancel()
+        homeCoalesceWork = nil
         // Never call `presenter.reset()` here while a page lease is active: doing so
         // clears `activeSpec` and `lastImageById`, triggering a duplicate `rebuildPage`
         // + 8-image BLE flood when Brain's `hud.rebuild` echoes right after doubleClick.
@@ -4796,6 +4826,10 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func handleBusinessEvent(_ event: EnterpriseBusinessFrameEvent) {
+        // `onBusinessEvent` fires for routine `0xE0` EvenHub notifications too
+        // (`enterprise-ios-sdk.md:498-502`). Record only non-EvenHub (`0x04`/`0x80`)
+        // frames in diagnostics so gestures never churn `BleDiagnostics`.
+        guard event.serviceRaw != 0xE0 else { return }
         BleDiagnostics.shared.recordEnterpriseBusinessFrame(serviceRaw: event.serviceRaw, bytes: event.payload.count)
     }
 
@@ -4838,18 +4872,24 @@ final class EnterpriseGlassesLink: PluginLink {
                 return
             }
         }
-        let sampleCount = pcm.count / 2
-        var samples = [Int16](repeating: 0, count: sampleCount)
-        let invertOther = (speakerRole == "other")
-        pcm.withUnsafeBytes { raw in
-            let ptr = raw.bindMemory(to: Int16.self)
-            for i in 0..<sampleCount {
-                let rawSample = Int16(littleEndian: ptr[i])
-                samples[i] = invertOther ? Int16(bitPattern: ~UInt16(bitPattern: rawSample)) : rawSample
+        // Per `enterprise-ios-sdk.md:175, 420-421`: copy PCM off the main queue
+        // immediately so unpacking, metering, and STT conversion never block CoreBluetooth.
+        let sink = onAudio
+        let meter = audioMeter
+        audioIngestQueue.async {
+            let sampleCount = pcm.count / 2
+            var samples = [Int16](repeating: 0, count: sampleCount)
+            let invertOther = (speakerRole == "other")
+            pcm.withUnsafeBytes { raw in
+                let ptr = raw.bindMemory(to: Int16.self)
+                for i in 0..<sampleCount {
+                    let rawSample = Int16(littleEndian: ptr[i])
+                    samples[i] = invertOther ? Int16(bitPattern: ~UInt16(bitPattern: rawSample)) : rawSample
+                }
             }
+            meter.add(source: "glasses", speaker: speakerRole, pcm: samples)
+            sink?(samples)
         }
-        audioMeter.add(source: "glasses", speaker: speakerRole, pcm: samples)
-        onAudio?(samples)
     }
 
     private func startPhoneMic() {
@@ -4958,7 +4998,10 @@ final class GlassesLinkMultiplexer: PluginLink {
             self.onUplink?(kind, obj, raw)
         }
         self.enterprise.onAudio = { [weak self] samples in
-            guard let self, self.usingEnterpriseTransport else { return }
+            guard let self else { return }
+            let choice = JOATSettings.resolveDefaultStore().string(forKey: JOATSettings.EnterpriseGlassesSettings.transportKey)
+                .flatMap(GlassesTransportChoice.init(rawValue:)) ?? .enterprise
+            guard choice != .evenHub else { return }
             self.onAudio?(samples)
         }
         self.enterprise.onPluginConnected = { [weak self] in
@@ -4971,7 +5014,10 @@ final class GlassesLinkMultiplexer: PluginLink {
             self.onUplink?(kind, obj, raw)
         }
         self.loopback.onAudio = { [weak self] samples in
-            guard let self, !self.usingEnterpriseTransport else { return }
+            guard let self else { return }
+            let choice = JOATSettings.resolveDefaultStore().string(forKey: JOATSettings.EnterpriseGlassesSettings.transportKey)
+                .flatMap(GlassesTransportChoice.init(rawValue:)) ?? .enterprise
+            guard choice != .enterprise else { return }
             self.onAudio?(samples)
         }
         self.loopback.onPluginConnected = { [weak self] in

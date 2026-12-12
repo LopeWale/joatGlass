@@ -662,7 +662,7 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
     @discardableResult
     func startFromPhone(destination: String, candidate: NavCandidate? = nil, mode: String = "") -> String? {
         guard isPluginConnected() else {
-            return "Connect Even G2 in Even Hub first."
+            return "Connect your Even G2 glasses in JOAT Brain first."
         }
         let normalizedMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let cleanMode = ["walking", "cycling", "driving"].contains(normalizedMode)
@@ -1041,7 +1041,7 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
         refreshFix { [weak self] fresh in
             guard let self else { return }
             guard let point = fresh ?? self.recentFix(maxAge: Self.biasMaxAge) else {
-                done("I don't have your location yet. Allow Location in JOAT Brain or Even Hub so I can see where you are.")
+                done("I don't have your location yet. Allow Location in JOAT Brain settings so I can see where you are.")
                 return
             }
             let fixMeta = self.fix
@@ -1693,7 +1693,7 @@ final class NavigationSession {
             self.originRequest = nil
             self.errorRecovery = "origin"
             self.publishSummary(phase: "error", instruction: "Phone location unavailable")
-            self.sendView(Self.view("error", "Phone location unavailable", "Allow Location in JOAT Brain or Even Hub",
+            self.sendView(Self.view("error", "Phone location unavailable", "Allow Location in JOAT Brain Settings",
                                     hint: "tap/say retry · swipe cancel"), "origin-error")
         }
     }

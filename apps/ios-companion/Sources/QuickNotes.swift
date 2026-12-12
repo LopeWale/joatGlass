@@ -273,7 +273,23 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     private struct Input { let paragraph: Int; let offset: Int }
 
     private var openIndex: Int?
-    private var rec = Rec.paused
+    private let audioCaptureLock = NSLock()
+    private var _isCapturingNoteAudio = false
+    /// Thread-safe gate checked on the high-frequency audio ingest queue so
+    /// `Brain` only dispatches `audioFrame(_:)` to `.main` when a QuickNote
+    /// is actively recording.
+    nonisolated var isCapturingNoteAudio: Bool {
+        audioCaptureLock.lock()
+        defer { audioCaptureLock.unlock() }
+        return _isCapturingNoteAudio
+    }
+    private var rec = Rec.paused {
+        didSet {
+            audioCaptureLock.lock()
+            _isCapturingNoteAudio = (rec == .recording)
+            audioCaptureLock.unlock()
+        }
+    }
     private var holding = false
     private var holdInput: Input?
     /// The last release of the lane (pause, hold end, stop).

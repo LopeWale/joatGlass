@@ -31,8 +31,8 @@ enum MicModeChoice: String, CaseIterable, Identifiable, Codable {
     var title: String {
         switch self {
         case .glasses: return "Always On (Glasses Mic)"
-        case .onDemand: return "Hold to Talk (R1-Safe)"
-        case .phone: return "Phone Mic (R1-Safe)"
+        case .onDemand: return "Hold to Talk (Low BLE)"
+        case .phone: return "Phone Mic (Zero BLE Audio)"
         }
     }
 }
@@ -110,8 +110,10 @@ final class JOATSettings: ObservableObject {
         "joat.notes.defaultTemplate",
         "joat.pomodoro.checkpoint.v1",
         "joat.enterprise.transport",
+        "joat.enterprise.transportMigratedToDirectV1",
         "joat.enterprise.autoConnect",
         "joat.enterprise.autoSyncTime",
+        "joat.enterprise.imageCompression",
         "joat.enterprise.preferredSN",
         "joat.enterprise.savedPairs.v1",
     ]
@@ -658,6 +660,7 @@ final class JOATSettings: ObservableObject {
     @MainActor
     final class EnterpriseGlassesSettings: ObservableObject {
         static let transportKey = "joat.enterprise.transport"
+        static let transportMigratedKey = "joat.enterprise.transportMigratedToDirectV1"
         static let autoConnectKey = "joat.enterprise.autoConnect"
         static let autoSyncTimeKey = "joat.enterprise.autoSyncTime"
         static let imageCompressionKey = "joat.enterprise.imageCompression"
@@ -712,8 +715,14 @@ final class JOATSettings: ObservableObject {
         fileprivate init(coord: StoreCoordinator) {
             self.coord = coord
             let d = coord.defaults
-            let rawTransport = d.string(forKey: Self.transportKey) ?? GlassesTransportChoice.evenHub.rawValue
-            self.transportChoice = GlassesTransportChoice(rawValue: rawTransport) ?? .evenHub
+            if !d.bool(forKey: Self.transportMigratedKey) {
+                self.transportChoice = .enterprise
+                d.set(GlassesTransportChoice.enterprise.rawValue, forKey: Self.transportKey)
+                d.set(true, forKey: Self.transportMigratedKey)
+            } else {
+                let rawTransport = d.string(forKey: Self.transportKey) ?? GlassesTransportChoice.enterprise.rawValue
+                self.transportChoice = GlassesTransportChoice(rawValue: rawTransport) ?? .enterprise
+            }
             self.autoConnectSavedPair = d.object(forKey: Self.autoConnectKey) == nil ? true : d.bool(forKey: Self.autoConnectKey)
             self.autoSyncTimeOnConnect = d.object(forKey: Self.autoSyncTimeKey) == nil ? true : d.bool(forKey: Self.autoSyncTimeKey)
             let rawComp = d.string(forKey: Self.imageCompressionKey) ?? EnterpriseImageCompressionMode.uncompressed.rawValue
@@ -755,8 +764,8 @@ final class JOATSettings: ObservableObject {
 
         fileprivate func reload() {
             let d = coord.defaults
-            let rawTransport = d.string(forKey: Self.transportKey) ?? GlassesTransportChoice.evenHub.rawValue
-            let nextTransport = GlassesTransportChoice(rawValue: rawTransport) ?? .evenHub
+            let rawTransport = d.string(forKey: Self.transportKey) ?? GlassesTransportChoice.enterprise.rawValue
+            let nextTransport = GlassesTransportChoice(rawValue: rawTransport) ?? .enterprise
             if transportChoice != nextTransport { transportChoice = nextTransport }
 
             let nextAutoConnect = d.object(forKey: Self.autoConnectKey) == nil ? true : d.bool(forKey: Self.autoConnectKey)

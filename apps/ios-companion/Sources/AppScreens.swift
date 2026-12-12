@@ -4,6 +4,8 @@ import Speech
 import EventKit
 import Contacts
 import CoreLocation
+import CoreBluetooth
+import UserNotifications
 import UniformTypeIdentifiers
 import PencilKit
 
@@ -70,6 +72,17 @@ final class Permissions: ObservableObject {
     init() {}
 
     func refresh() async {
+        let bluetooth: State = switch CBManager.authorization {
+        case .allowedAlways: .allowed
+        case .notDetermined: .notAsked
+        default: .denied
+        }
+        let notifSettings = await UNUserNotificationCenter.current().notificationSettings()
+        let notifications: State = switch notifSettings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral: .allowed
+        case .notDetermined: .notAsked
+        default: .denied
+        }
         let speech: State = switch SFSpeechRecognizer.authorizationStatus() {
         case .authorized: .allowed
         case .notDetermined: .notAsked
@@ -96,8 +109,10 @@ final class Permissions: ObservableObject {
         default: .denied
         }
         items = [
+            Item(id: "bluetooth", name: "Bluetooth", why: "Connects directly to your Even G2 temples.", state: bluetooth),
             Item(id: "speech", name: "Speech recognition", why: "Hears what you say to the glasses.", state: speech),
             Item(id: "location", name: "Location", why: "Streams GPS and street maps to your glasses during navigation.", state: locationState),
+            Item(id: "notifications", name: "Notifications", why: "Alerts and reminders while JOAT Brain runs in the background.", state: notifications),
             Item(id: "reminders", name: "Reminders", why: "Adds, lists and completes your reminders.", state: reminders),
             Item(id: "calendar", name: "Calendar", why: "Reads your calendar events when you ask about your schedule.", state: calendar),
             Item(id: "contacts", name: "Contacts", why: "Resolves people you text or email by voice.", state: contacts),
@@ -111,6 +126,10 @@ final class Permissions: ObservableObject {
             return
         }
         switch item.id {
+        case "bluetooth":
+            JOATRuntime.shared.enterpriseSession.startScan()
+        case "notifications":
+            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
         case "speech":
             _ = await withCheckedContinuation { c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }
             JOATRuntime.shared.stt.start()
@@ -137,13 +156,12 @@ final class Permissions: ObservableObject {
 // MARK: - Home
 
 struct HomeView: View {
-    @ObservedObject private var server = JOATRuntime.shared.server
     @ObservedObject private var keepAlive = JOATRuntime.shared.keepAlive
     @ObservedObject private var stt = JOATRuntime.shared.stt
     @ObservedObject private var voice = JOATRuntime.shared.voice
     @ObservedObject private var onPhoneAI = OnPhoneAI.shared
-    @ObservedObject private var bleDiag = BleDiagnostics.shared
     @ObservedObject private var enterpriseSession = JOATRuntime.shared.enterpriseSession
+    @ObservedObject private var enterpriseSettings = JOATSettings.shared.enterprise
     @ObservedObject private var gmailStore = GmailAccountStore.shared
     @ObservedObject private var macTerminal = JOATRuntime.shared.macTerminal
     @ObservedObject var permissions: Permissions
@@ -153,7 +171,6 @@ struct HomeView: View {
     @Binding var showNavigation: Bool
     @Binding var showConnectors: Bool
 
-    @ObservedObject private var settings = JOATSettings.shared
     @ObservedObject private var aiSettings = JOATSettings.shared.ai
     @ObservedObject private var micSettings = JOATSettings.shared.mic
     @ObservedObject private var notesSettings = JOATSettings.shared.notes
@@ -163,6 +180,7 @@ struct HomeView: View {
     @State private var keySheetTarget: OnPhoneKeyKind?
     @State private var showingQuickAISheet = false
     @State private var showRemindersInspector = false
+    @State private var showEnterpriseGlassesSheet = false
     @ObservedObject private var connectorsStore = ConnectorsStore.shared
 
     init(
@@ -179,11 +197,8 @@ struct HomeView: View {
         self._showConnectors = showConnectors
     }
 
-    private var enterpriseConnected: Bool {
-        JOATRuntime.shared.linkMultiplexer.usingEnterpriseTransport && enterpriseSession.isReady
-    }
     private var glassesOK: Bool {
-        enterpriseConnected || (server.authenticated && server.clients > 0)
+        enterpriseSession.isReady
     }
     private var listening: Bool { stt.engine.hasSuffix("listening") }
     private var readyAgentsCount: Int {
@@ -195,8 +210,6 @@ struct HomeView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     heroCard
-
-                    EnterpriseGlassesCard(session: JOATRuntime.shared.enterpriseSession)
 
                     subsystemGrid
 
@@ -220,7 +233,7 @@ struct HomeView: View {
                         openConnectors: { showConnectors = true }
                     )
 
-                    if !glassesOK {
+                    if !glassesOK && (enterpriseSession.licenseSummary == nil || enterpriseSettings.allSavedPairs.isEmpty) {
                         pairingGuideCard
                     }
 
@@ -279,6 +292,9 @@ struct HomeView: View {
             .sheet(isPresented: $showingQuickAISheet) {
                 OnPhoneAISettingsSheet(onPhoneAI: onPhoneAI)
             }
+            .sheet(isPresented: $showEnterpriseGlassesSheet) {
+                EnterpriseGlassesSheet(session: enterpriseSession)
+            }
             .task {
                 await permissions.refresh()
                 if macTerminal.configured && macTerminal.state.agents.isEmpty {
@@ -295,33 +311,67 @@ struct HomeView: View {
     }
 
     private var heroCard: some View {
-        JoatHeroCard(
-            eyebrow: "Even Realities G2",
-            title: glassesOK ? "Glasses connected" : "Waiting for glasses",
-            subtitle: enterpriseConnected
-                ? "Direct Enterprise BLE ready (\(enterpriseSession.readySerialNumber ?? "G2") · \(enterpriseSession.heartbeatCount) heartbeats)."
-                : (glassesOK
-                    ? "JOAT on the glasses is linked directly to this iPhone (\(server.pongs) heartbeats)."
-                    : (JOATRuntime.shared.linkMultiplexer.usingEnterpriseTransport
-                        ? "Turn on your G2 glasses or open Enterprise G2 settings to connect."
-                        : "Open the Even Realities app and launch JOAT to connect your glasses.")),
-            icon: "eyeglasses",
+        let title: String = {
+            if glassesOK { return "Glasses connected" }
+            if enterpriseSession.bluetoothState == .poweredOff || enterpriseSession.bluetoothState == .unauthorized {
+                return enterpriseSession.bluetoothState.humanDescription
+            }
+            if enterpriseSession.overallPhase == .connecting
+                || enterpriseSession.overallPhase == .enterpriseAuthorizing
+                || enterpriseSession.overallPhase == .businessAuthenticating {
+                return "Connecting to Even G2…"
+            }
+            if enterpriseSession.licenseSummary == nil {
+                return "Set up Even G2"
+            }
+            return "Waiting for glasses"
+        }()
+
+        let subtitle: String = {
+            if let sn = enterpriseSession.readySerialNumber, enterpriseSession.isReady {
+                let comp = enterpriseSettings.imageCompressionMode.shortLabel
+                return "Direct BLE · \(EnterpriseLicenseStore.maskSerial(sn)) · HB \(enterpriseSession.heartbeatCount) · \(comp)"
+            }
+            if let err = enterpriseSession.lastError, !err.isEmpty {
+                return err
+            }
+            if enterpriseSession.licenseSummary == nil {
+                return "Import your com.joat.brain.licenses.json file to connect directly over Bluetooth LE."
+            }
+            if let saved = enterpriseSettings.allSavedPairs.first {
+                return "Saved G2 \(EnterpriseLicenseStore.maskSerial(saved.serialNumber)) · Wake both temples or tap Manage."
+            }
+            return "Tap Manage to scan and pair your licensed G2 glasses directly."
+        }()
+
+        return JoatHeroCard(
+            eyebrow: "Even Realities G2 · Direct BLE",
+            title: title,
+            subtitle: subtitle,
+            icon: glassesOK ? "eyeglasses" : "dot.radiowaves.left.and.right",
             statusColor: glassesOK ? JoatTheme.accent : JoatTheme.amber,
-            actionTitle: keepAlive.active ? nil : "Restart",
-            action: keepAlive.active ? nil : { keepAlive.start() }
+            actionTitle: glassesOK ? "Manage" : "Pair / Settings",
+            action: { showEnterpriseGlassesSheet = true }
         ) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     JoatStatusPill(
-                        label: keepAlive.active ? "Keep-Alive Active" : "Keep-Alive Paused",
-                        color: keepAlive.active ? JoatTheme.accent : JoatTheme.amber,
-                        icon: keepAlive.active ? "waveform.badge.checkmark" : "pause.circle.fill"
+                        label: glassesOK ? "Direct BLE Ready" : enterpriseSession.overallPhase.rawValue.capitalized,
+                        color: glassesOK ? JoatTheme.accent : JoatTheme.amber,
+                        icon: glassesOK ? "checkmark.circle.fill" : "antenna.radiowaves.left.and.right"
                     )
                     JoatStatusPill(
                         label: listening ? "On-Device Dictation" : "Mic Standby",
                         color: listening ? JoatTheme.accent : JoatTheme.amber,
                         icon: listening ? "mic.fill" : "mic.slash"
                     )
+                    if enterpriseSession.clockDriftDetected {
+                        JoatStatusPill(
+                            label: "Clock Sync Needed",
+                            color: JoatTheme.amber,
+                            icon: "clock.badge.exclamationmark"
+                        )
+                    }
                 }
             }
         }
@@ -401,13 +451,24 @@ struct HomeView: View {
 
     private var pairingGuideCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("Connect Even G2", systemImage: "link.badge.plus")
+            Label("Direct Enterprise G2 Setup", systemImage: "eyeglasses")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(JoatTheme.accent)
 
-            Step(n: 1, "Open the Even Realities app with your G2 glasses awake.")
-            Step(n: 2, "Start JOAT from the glasses menu or Even Hub › JOAT.")
-            Step(n: 3, "Select “This iPhone · JOAT Brain” to link directly on loopback.")
+            Step(n: 1, "Import your com.joat.brain.licenses.json file from the Even Realities Enterprise Portal.")
+            Step(n: 2, "Wake your G2 glasses and tap Scan for G2 Glasses in Enterprise G2 settings.")
+            Step(n: 3, "Tap Connect once both Left and Right temples appear (no Even Realities app needed).")
+
+            Button {
+                showEnterpriseGlassesSheet = true
+            } label: {
+                Label("Open Enterprise G2 Setup", systemImage: "slider.horizontal.3")
+                    .font(.footnote.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(JoatTheme.accent)
+            .padding(.top, 4)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .joatCardContainer(cornerRadius: 16, padding: 14)
@@ -589,13 +650,7 @@ struct HomeView: View {
                     Spacer()
                     Picker(
                         "Glasses Mic Mode",
-                        selection: Binding(
-                            get: { micSettings.mode },
-                            set: { next in
-                                micSettings.mode = next
-                                if bleDiag.micMode != next { bleDiag.micMode = next }
-                            }
-                        )
+                        selection: $micSettings.mode
                     ) {
                         ForEach(MicModeChoice.allCases) { mode in
                             Text(mode.title).tag(mode)
@@ -613,13 +668,7 @@ struct HomeView: View {
                     Spacer()
                     Picker(
                         "After Glasses Off/On",
-                        selection: Binding(
-                            get: { micSettings.resumePolicy },
-                            set: { next in
-                                micSettings.resumePolicy = next
-                                if bleDiag.resumeChoice != next { bleDiag.resumeChoice = next }
-                            }
-                        )
+                        selection: $micSettings.resumePolicy
                     ) {
                         ForEach(MicResumeChoice.allCases) { choice in
                             Text(choice.title).tag(choice)
@@ -3374,18 +3423,17 @@ struct DiagnosticsView: View {
     var embedded: Bool = false
 
     @ObservedObject private var log = Log.shared
-    @ObservedObject private var server = JOATRuntime.shared.server
     @ObservedObject private var keepAlive = JOATRuntime.shared.keepAlive
     @ObservedObject private var stt = JOATRuntime.shared.stt
-    @ObservedObject private var endurance = JOATRuntime.shared.endurance
     @ObservedObject private var voice = JOATRuntime.shared.voice
     @ObservedObject private var bleDiag = BleDiagnostics.shared
     @ObservedObject private var enterpriseSession = JOATRuntime.shared.enterpriseSession
+    @ObservedObject private var enterpriseSettings = JOATSettings.shared.enterprise
     @ObservedObject private var notesSettings = JOATSettings.shared.notes
     @ObservedObject private var micSettings = JOATSettings.shared.mic
-    @StateObject private var selfTest = SelfTest()
     @State private var noteAudio: [URL] = []
-    @State private var shareLogURL: URL = Log.exportShareURL()
+    @State private var shareLogURL: URL?
+    @State private var systemSnapshot = "—"
     @State private var copiedLogToast = false
 
     var body: some View {
@@ -3411,14 +3459,24 @@ struct DiagnosticsView: View {
                     rows.map { noteAudio[$0] }.forEach { try? FileManager.default.removeItem(at: $0) }
                     noteAudio = AudioCheck.saved()
                 }
-                ShareLink(item: shareLogURL) {
-                    Label("Share the log (.txt)", systemImage: "doc.text")
+                if let shareLogURL {
+                    ShareLink(item: shareLogURL) {
+                        Label("Share the log (.txt)", systemImage: "doc.text")
+                    }
+                } else {
+                    Label("Preparing log export…", systemImage: "doc.text")
+                        .foregroundStyle(.secondary)
                 }
                 Button {
-                    UIPasteboard.general.string = log.snapshotText()
-                    shareLogURL = Log.exportShareURL()
-                    copiedLogToast = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    let linesSnapshot = log.lines
+                    Task {
+                        let url = await Log.exportShareURLAsync(fallbackLines: linesSnapshot)
+                        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? linesSnapshot.joined(separator: "\n")
+                        let clipped = text.utf8.count > 262_144 ? String(text.suffix(262_144)) : text
+                        UIPasteboard.general.string = clipped
+                        shareLogURL = url
+                        copiedLogToast = true
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
                         copiedLogToast = false
                     }
                 } label: {
@@ -3428,55 +3486,41 @@ struct DiagnosticsView: View {
                     }
                 }
             } header: {
-                Text("The glasses' mic & log export")
+                Text("Audio & Log Export")
             } footer: {
-                Text("Share exports a plain .txt file so chat and file uploaders never reject it. Copy puts the newest log lines straight onto your clipboard.")
+                Text("Share exports a plain .txt snapshot off the main thread. Sensitive license and PCM bytes are never logged.")
             }
 
             Section {
-                Picker(
-                    "Mic mode (A/B isolation)",
-                    selection: Binding(
-                        get: { micSettings.mode },
-                        set: { next in
-                            micSettings.mode = next
-                            if bleDiag.micMode != next { bleDiag.micMode = next }
-                        }
-                    )
-                ) {
+                Picker("Glasses Mic Mode", selection: $micSettings.mode) {
                     ForEach(MicModeChoice.allCases) { mode in
                         Text(mode.title).tag(mode)
                     }
                 }
-                Picker(
-                    "After glasses off/on",
-                    selection: Binding(
-                        get: { micSettings.resumePolicy },
-                        set: { next in
-                            micSettings.resumePolicy = next
-                            if bleDiag.resumeChoice != next { bleDiag.resumeChoice = next }
-                        }
-                    )
-                ) {
+                Picker("After Glasses Off/On", selection: $micSettings.resumePolicy) {
                     ForEach(MicResumeChoice.allCases) { choice in
                         Text(choice.title).tag(choice)
                     }
                 }
-                LabeledContent("G2 glasses", value: "\(bleDiag.glassesSnTail) · \(bleDiag.glassesConnectState)")
+                LabeledContent("Bluetooth", value: enterpriseSession.bluetoothState.humanDescription)
+                LabeledContent("G2 Connection", value: enterpriseSession.overallPhase.rawValue)
+                LabeledContent("Temples", value: "L: \(enterpriseSession.leftPhase.rawValue) · R: \(enterpriseSession.rightPhase.rawValue)")
+                LabeledContent("Heartbeats Confirmed", value: "\(enterpriseSession.heartbeatCount)")
+                LabeledContent("Image Compression", value: enterpriseSettings.imageCompressionMode.shortLabel)
+                if let metric = enterpriseSession.lastImageMetric {
+                    LabeledContent("Last Image Tile", value: "\(metric.containerName) · \(metric.wireBytes)B (\(metric.chunks)ch) · \(metric.durationMs)ms")
+                }
+                LabeledContent("Clock Sync") {
+                    if let synced = enterpriseSession.lastClockSyncAt {
+                        Text(enterpriseSession.clockDriftDetected ? "\(synced.formatted(date: .omitted, time: .shortened)) (drift)" : synced.formatted(date: .omitted, time: .shortened))
+                            .foregroundStyle(enterpriseSession.clockDriftDetected ? .orange : .secondary)
+                    } else {
+                        Text("Not synced").foregroundStyle(.secondary)
+                    }
+                }
                 LabeledContent(
-                    "R1 / accessory events",
-                    value: "\(bleDiag.otherDeviceEvents) (\(bleDiag.lastOtherDeviceSummary))"
-                )
-                LabeledContent("R1 ring gestures", value: "\(bleDiag.ringTouches)")
-                LabeledContent("Enterprise BLE state", value: enterpriseSession.overallPhase.rawValue)
-                LabeledContent(
-                    "Enterprise business frames (0x04/0x80)",
+                    "Non-EvenHub Frames (0x04/0x80)",
                     value: "\(bleDiag.enterpriseBusinessFrames) (\(bleDiag.lastEnterpriseServiceSummary))"
-                )
-                LabeledContent("Enterprise ring gestures", value: "\(enterpriseSession.ringGestureCount)")
-                LabeledContent(
-                    "G2 mic re-arms",
-                    value: "\(bleDiag.micRearms) (\(bleDiag.lastRearmReason))"
                 )
                 LabeledContent(
                     "AirPods / Car BT audio",
@@ -3486,24 +3530,12 @@ struct DiagnosticsView: View {
                     "Audio route switches",
                     value: "\(bleDiag.routeChanges) (\(bleDiag.lastRouteSummary))"
                 )
-                Button("Reset BLE counters") { bleDiag.resetCounters() }
+                Button("Reset counters") { bleDiag.resetCounters() }
                     .buttonStyle(.borderless)
             } header: {
-                Text("Bluetooth & R1 Ring Coexistence")
+                Text("Enterprise G2 Direct BLE")
             } footer: {
-                Text("To isolate R1 ring interference near AirPods or car Bluetooth: switch Mic mode to “Hold to Talk (R1-Safe)” or “Phone Mic (R1-Safe)” to drop continuous G2 BLE audio to 0 pkt/s, or tap Stop under Keep-alive to release Classic BT A2DP.")
-            }
-            Section("Glasses link") {
-                LabeledContent("Listener", value: server.state)
-                LabeledContent("Plugin origin", value: server.lastOrigin)
-                LabeledContent("Authenticated", value: server.authenticated ? "yes" : "no")
-                LabeledContent("Heartbeat", value: "\(server.pongs) pongs, last \(server.lastPongMs) ms")
-                LabeledContent("Glasses audio", value: "\(server.audioFrames) frames")
-                HStack {
-                    Button("Self-test") { selfTest.run(port: server.port) }.buttonStyle(.borderless)
-                    Spacer()
-                    Text(selfTest.result).foregroundStyle(.secondary)
-                }
+                Text("Direct BLE runs straight to your G2 temples without the Even Realities consumer app or loopback WebSocket. Switch Mic Mode to Hold to Talk or Phone Mic to reduce continuous BLE audio traffic.")
             }
             Section("Speech") {
                 LabeledContent("Engine", value: stt.engine)
@@ -3521,8 +3553,8 @@ struct DiagnosticsView: View {
                     Button("Stop", role: .destructive) { keepAlive.stop() }.buttonStyle(.borderless)
                 }
             }
-            Section("Uptime") {
-                Text(endurance.summary).font(.system(.caption, design: .monospaced))
+            Section("System") {
+                Text(systemSnapshot).font(.system(.caption, design: .monospaced))
             }
             Section {
                 ForEach(Array(log.lines.enumerated().reversed()), id: \.offset) { _, line in
@@ -3535,13 +3567,15 @@ struct DiagnosticsView: View {
         .scrollContentBackground(.hidden)
         .background(JoatTheme.surface.ignoresSafeArea())
         .navigationTitle("Diagnostics")
-        .onAppear {
+        .task {
             noteAudio = AudioCheck.saved()
-            shareLogURL = Log.exportShareURL()
+            systemSnapshot = JOATRuntime.shared.endurance.snapshotSummary()
+            shareLogURL = await Log.exportShareURLAsync(fallbackLines: log.lines)
         }
         .refreshable {
             noteAudio = AudioCheck.saved()
-            shareLogURL = Log.exportShareURL()
+            systemSnapshot = JOATRuntime.shared.endurance.snapshotSummary()
+            shareLogURL = await Log.exportShareURLAsync(fallbackLines: log.lines)
         }
     }
 }

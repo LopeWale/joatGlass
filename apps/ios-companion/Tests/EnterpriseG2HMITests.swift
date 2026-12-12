@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 @testable import JOATBrain
 #if canImport(EvenDevicesSDK)
 import EvenDevicesSDK
@@ -51,6 +52,7 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
     var onOtaEvent: ((EnterpriseOtaProgressEvent) -> Void)?
 
     var syncTimeCalls = 0
+    var connectedSerials: [String] = []
     var sentCommands: [(name: String, parameters: [String: Any])] = []
     var busyTriggerOnceForCommand: String?
     var failNextAudioWithNotReadyCount = 0
@@ -58,7 +60,9 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
     func updateLicensesData(_ jsonData: Data) throws {}
     func scan() {}
     func stopScan() {}
-    func connectG2(serialNumber: String, leftEndpoint: UUID?, rightEndpoint: UUID?) {}
+    func connectG2(serialNumber: String, leftEndpoint: UUID?, rightEndpoint: UUID?) {
+        connectedSerials.append(serialNumber)
+    }
     func disconnect() {}
 
     func syncTime(completion: @escaping (Result<Void, Error>) -> Void) {
@@ -124,14 +128,13 @@ final class EnterpriseG2HMITests: XCTestCase {
         #endif
     }
 
-    func testFeatureFlagDefaultsToEvenHubAndAutoNeverBlackHolesWhenDisconnected() {
+    func testFeatureFlagDefaultsToEnterpriseAndAutoNeverBlackHolesWhenDisconnected() {
         let suiteName = "joat.test.featureflag.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let rawDefault = defaults.string(forKey: JOATSettings.EnterpriseGlassesSettings.transportKey)
-            ?? GlassesTransportChoice.evenHub.rawValue
-        XCTAssertEqual(GlassesTransportChoice(rawValue: rawDefault), .evenHub)
+        let freshSettings = JOATSettings(defaults: defaults)
+        XCTAssertEqual(freshSettings.enterprise.transportChoice, .enterprise)
 
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("joat_ff_\(UUID().uuidString)")
@@ -757,14 +760,27 @@ final class EnterpriseG2HMITests: XCTestCase {
         let subRespCount = mockSDK.sentCommands.filter { $0.name == "menuSubitemResponse" }.count
         XCTAssertEqual(subRespCount, 2)
 
-        // 4. Native PCM "other" 0xFF skip + bitwise complement polarity
+        // 4. Native PCM "other" 0xFF skip + bitwise complement polarity (delivered off main queue)
+        let audioLock = NSLock()
         var capturedSamples: [[Int16]] = []
-        enterpriseLink.onAudio = { samples in capturedSamples.append(samples) }
+        enterpriseLink.onAudio = { samples in
+            audioLock.lock()
+            capturedSamples.append(samples)
+            audioLock.unlock()
+        }
         session.onAudioPCM?(Data([0xFF, 0xFF, 0xFF, 0xFF]), "other", nil)
-        XCTAssertEqual(capturedSamples.count, 0)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        audioLock.lock()
+        let countAfterWarmup = capturedSamples.count
+        audioLock.unlock()
+        XCTAssertEqual(countAfterWarmup, 0)
         session.onAudioPCM?(Data([0xFE, 0xFF]), "other", nil)
-        XCTAssertEqual(capturedSamples.count, 1)
-        XCTAssertEqual(capturedSamples[0], [Int16(1)])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        audioLock.lock()
+        let capturedSnapshot = capturedSamples
+        audioLock.unlock()
+        XCTAssertEqual(capturedSnapshot.count, 1)
+        XCTAssertEqual(capturedSnapshot.first, [Int16(1)])
         XCTAssertEqual(enterpriseLink.lastGlassesSpeakerRole, "other")
 
         // 5. Real Prompts Stage 1
@@ -1628,6 +1644,118 @@ final class EnterpriseG2HMITests: XCTestCase {
         try? await Task.sleep(nanoseconds: 50_000_000)
         let retryImgs = sent[beforeRetry...].filter { $0.name == "updateImage" }
         XCTAssertEqual(retryImgs.count, 2, "Failed updateImage must NOT be cached optimistically; next render must retry")
+    }
+
+    @MainActor
+    func testEnterpriseColdBootBluetoothClockSyncZeroAudioChurnAndOtaInspector() async throws {
+        let suite = "joat.test.sdkcompliance.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = JOATSettings(defaults: defaults)
+        XCTAssertEqual(settings.enterprise.transportChoice, .enterprise)
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("joat_sdk_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
+        let sig64 = Data(repeating: 0xAB, count: 64).base64EncodedString()
+        let lic = """
+        {"format":"enterprise-sdk-license-v1","app_id":"com.joat.brain","licenses":[{"sn":"G2SN0012345678","signature":"\(sig64)"}]}
+        """.data(using: .utf8)!
+        _ = try store.saveImportedLicense(jsonData: lic)
+        settings.enterprise.upsertSavedPair(SavedG2EndpointRecord(
+            serialNumber: "G2SN0012345678",
+            leftUUID: UUID().uuidString,
+            rightUUID: UUID().uuidString,
+            lastConnectedAt: Date()
+        ))
+
+        // Verify legacy "even_hub" persisted by pre-Enterprise builds migrates automatically to .enterprise
+        let legacySuite = "joat.test.legacy.migrate.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        legacyDefaults.set("even_hub", forKey: JOATSettings.EnterpriseGlassesSettings.transportKey)
+        let migratedSettings = JOATSettings(defaults: legacyDefaults)
+        XCTAssertEqual(migratedSettings.enterprise.transportChoice, .enterprise, "Upgrading from legacy even_hub must migrate cleanly to Direct Enterprise BLE")
+
+        let mock = MockXCTestG2SDK()
+        var connectCount = 0
+        var syncWhileActive = false
+        var isForeground = false
+        let session = EnterpriseG2SessionManager(
+            licenseStore: store,
+            settings: settings,
+            sdkFactory: { _, _, _, onEv, onBiz, onHub, onOta in
+                mock.onEvent = onEv
+                mock.onBusinessEvent = onBiz
+                mock.onEvenHubEvent = onHub
+                mock.onOtaEvent = onOta
+                return mock
+            },
+            initialBluetoothState: .unknown,
+            foregroundActiveProvider: { isForeground }
+        )
+        // Cold launch while bluetoothState == .unknown must NOT emit bluetoothUnavailable / .failed!
+        session.bootIfPossible()
+        XCTAssertNotEqual(session.overallPhase, EnterpriseConnectionPhase.failed)
+        XCTAssertEqual(mock.connectedSerials.count, 0, "Must defer saved-pair connect until Bluetooth is .poweredOn")
+        // Bluetooth powers on while app is still background/inactive -> MUST stay deferred (no waitingForForeground storm)
+        session.notifyBluetoothState(.poweredOn)
+        XCTAssertEqual(mock.connectedSerials.count, 0, "Must defer saved-pair connect while app is not foreground .active")
+        // App becomes foreground .active -> deferred saved-pair auto-connect fires immediately!
+        isForeground = true
+        session.handleAppDidBecomeActive()
+        connectCount = mock.connectedSerials.count
+        XCTAssertEqual(connectCount, 1, "Must connect saved pair automatically once Bluetooth is .poweredOn and app is foreground .active")
+
+        // Mark pair ready & verify 50 audioEvent frames cause <= 2 SwiftUI objectWillChange notifications (not 150!)
+        for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, UUID()), (.right, UUID()), (nil, nil)] {
+            mock.onEvent?(EnterpriseConnectionEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+                side: side, endpointID: ep, sessionGeneration: 1, attemptGeneration: 1, phase: .ready, failure: nil
+            ))
+        }
+        var publishCount = 0
+        let cancellable = session.objectWillChange.sink { (_: Void) in publishCount += 1 }
+        defer { cancellable.cancel() }
+        let pcm = Data(repeating: 0x04, count: 3200)
+        for i in 0..<50 {
+            mock.onEvenHubEvent?(EnterpriseHubEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+                endpointID: UUID(), side: "right", sessionGeneration: 1, attemptGeneration: 1,
+                operation: UInt64(100 + i), phase: "input", event: "audioEvent",
+                failure: nil, heartbeatCount: 1,
+                details: ["audioPcm": pcm, "speakerRole": "self", "direction": (i % 5) - 2]
+            ))
+        }
+        XCTAssertLessThanOrEqual(publishCount, 2, "50 audio frames must not trigger 50-150 SwiftUI objectWillChange storms")
+
+        // Verify syncClockNow restores workspace via onRestoreWorkspace instead of resetting via onPairReady
+        var restored = false
+        var resetToHome = false
+        session.onRestoreWorkspace = { restored = true }
+        session.onPairReady = { _ in resetToHome = true }
+        let syncExp = expectation(description: "syncClockNow")
+        session.syncClockNow { result in
+            if case .failure = result { syncWhileActive = true }
+            syncExp.fulfill()
+        }
+        await fulfillment(of: [syncExp], timeout: 2.0)
+        XCTAssertFalse(syncWhileActive)
+        XCTAssertTrue(restored)
+        XCTAssertFalse(resetToHome)
+        XCTAssertNotNil(session.lastClockSyncAt)
+
+        // Verify .evenota package inspector extracts s200_ version and rejects non-OTA files
+        var validOta = Data(repeating: 0, count: 64 + 16 + 16 + 128)
+        validOta.replaceSubrange(0..<8, with: "EVENOTA\0".utf8)
+        validOta[8] = 1
+        validOta.replaceSubrange(48..<(48 + "s200_2.5.1".utf8.count), with: "s200_2.5.1".utf8)
+        validOta.replaceSubrange(80..<88, with: "evenota\0".utf8)
+        let meta = try G2OtaPackageInspector.inspect(validOta)
+        XCTAssertEqual(meta.targetVersion, "2.5.1")
+        XCTAssertThrowsError(try G2OtaPackageInspector.inspect(Data("random".utf8)))
     }
 }
 

@@ -16,6 +16,15 @@ final class Endurance: ObservableObject {
 
     init(server: LoopbackServer) { self.server = server }
 
+    /// On-demand system health snapshot (battery, thermal, memory) without
+    /// spawning a 30 s legacy WebSocket-pong timer in Enterprise Direct BLE mode.
+    func snapshotSummary() -> String {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let up = Int(Date().timeIntervalSince(started))
+        let battery = UIDevice.current.batteryLevel
+        return "up=\(up / 60)m\(up % 60)s battery=\(Self.pct(battery)) (\(Self.batteryState())) thermal=\(Self.thermal()) mem=\(Self.footprintMB())MB"
+    }
+
     func start() {
         UIDevice.current.isBatteryMonitoringEnabled = true
         startBattery = UIDevice.current.batteryLevel

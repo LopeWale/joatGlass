@@ -829,7 +829,7 @@ struct NavigationPlacesView: View {
                     statusBanner = StatusBanner(
                         text: glassesConnected
                             ? "Showing active guidance on Even G2."
-                            : "Connect Even G2 in Even Hub to view guidance on the lens.",
+                            : "Connect your Even G2 glasses in JOAT Brain to view guidance on the lens.",
                         isError: !glassesConnected
                     )
                 } label: {

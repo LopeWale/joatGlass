@@ -53,6 +53,23 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         super.init()
     }
 
+    /// Only runs the legacy `ws://127.0.0.1:8787` Even Hub WebView loopback server
+    /// when a legacy transport is explicitly chosen. Standalone Direct Enterprise BLE
+    /// connects directly to the G2 temples with zero loopback listener or 10 s watchdog.
+    func syncLegacyLoopbackLifecycle(reason: String, rebuildIfIdle: Bool = false) {
+        if JOATSettings.shared.enterprise.transportChoice == .enterprise {
+            if server.state != "stopped" {
+                server.stop()
+            }
+            return
+        }
+        if server.state == "stopped" {
+            server.start()
+        } else {
+            server.ensureListening(reason: reason, rebuildIfIdle: rebuildIfIdle)
+        }
+    }
+
     func start(reason: String) {
         AssistantRuntimeHooks.sharedVoice = { [weak self] in self?.voice }
         AssistantRuntimeHooks.sharedPrep = { [weak self] in self?.prep }
@@ -61,11 +78,11 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         macTerminal.connectorsStore = ConnectorsStore.shared
         ConnectorsStore.shared.macTerminal = macTerminal
         guard brain == nil else {
-            // Already running: ensure background audio, STT, and loopback listener are healthy.
+            // Already running: ensure background audio, STT, and active transport are healthy.
             keepAlive.check()
             stt.check()
             enterpriseSession.bootIfPossible()
-            server.ensureListening(reason: reason, rebuildIfIdle: true)
+            syncLegacyLoopbackLifecycle(reason: reason, rebuildIfIdle: true)
             return
         }
         let hasAppBundle = Bundle.main.bundleIdentifier != nil
@@ -81,7 +98,7 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         BleDiagnostics.shared.activeLink = linkMultiplexer
         BleDiagnostics.shared.isActiveLinkConnected = { [linkMultiplexer] in linkMultiplexer.isAnyGlassesConnected }
         enterpriseSession.bootIfPossible()
-        server.start()
+        syncLegacyLoopbackLifecycle(reason: reason, rebuildIfIdle: false)
         keepAlive.start()
         let b = Brain(server: server, stt: stt, shadow: nil, voice: voice, macTerminal: macTerminal, multiplexer: linkMultiplexer)
         brain = b
@@ -93,7 +110,9 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         b.start()
         // Any legacy notebook draft left open when JOAT Brain last stopped is saved.
         Notebook.recoverDraft(quickNotes: b.quickNotes)
-        endurance.start()
+        if JOATSettings.shared.enterprise.transportChoice != .enterprise {
+            endurance.start()
+        }
         #if DEBUG
         DebugSeed.launched(b)
         #endif
@@ -109,7 +128,9 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
             }
             Task { @MainActor in
                 self?.scheduleBackgroundRefresh()
-                self?.enterpriseSession.bootIfPossible()
+                // Per EvenDevicesSDK docs, explicit-pair CoreBluetooth retrieval requires
+                // foreground `.active`; check clock drift & audio keep-alive only in background.
+                self?.enterpriseSession.checkClockDrift()
                 self?.keepAlive.check()
                 refreshTask.setTaskCompleted(success: true)
             }
@@ -429,7 +450,8 @@ struct ContentView: View {
             } else if new == .active {
                 keepAlive.check()
                 JOATRuntime.shared.stt.check()
-                server.ensureListening(reason: "app opened", rebuildIfIdle: true)
+                JOATRuntime.shared.enterpriseSession.handleAppDidBecomeActive()
+                JOATRuntime.shared.syncLegacyLoopbackLifecycle(reason: "app opened", rebuildIfIdle: true)
                 notes.reload()
                 Task { await permissions.refresh() }
                 if tab == "agents" || macTerminal.state.login?.isActive == true {

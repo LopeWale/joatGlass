@@ -31,8 +31,8 @@ final class Log: ObservableObject {
         fileQueue.async {
             let line = "\(fileStamp.string(from: Date())) \(message)\n"
             let fm = FileManager.default
-            // Keep one run's worth: start over past 8 MB.
-            if let size = (try? fm.attributesOfItem(atPath: fileURL.path))?[.size] as? Int, size > 8_000_000 {
+            // Keep disk footprint tight (1 MB cap) so log I/O never stalls BLE or UI.
+            if let size = (try? fm.attributesOfItem(atPath: fileURL.path))?[.size] as? Int, size > 1_000_000 {
                 try? fm.removeItem(at: fileURL)
             }
             if !fm.fileExists(atPath: fileURL.path) { fm.createFile(atPath: fileURL.path, contents: nil) }
@@ -56,6 +56,22 @@ final class Log: ObservableObject {
             let line = "\(shared.stamp.string(from: Date()))  \(message)"
             shared.lines.append(line)
             if shared.lines.count > 400 { shared.lines.removeFirst(shared.lines.count - 400) }
+        }
+    }
+
+    /// Off-main async export so opening `DiagnosticsView` never blocks `.main`.
+    nonisolated static func exportShareURLAsync(fallbackLines: [String]) async -> URL {
+        await withCheckedContinuation { cont in
+            fileQueue.async {
+                let outURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("joat-brain-diagnostics.txt")
+                let diskText = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
+                let body = !diskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? diskText
+                    : (fallbackLines.joined(separator: "\n") + "\n")
+                try? Data(body.utf8).write(to: outURL, options: .atomic)
+                cont.resume(returning: outURL)
+            }
         }
     }
 

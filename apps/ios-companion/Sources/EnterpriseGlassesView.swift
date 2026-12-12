@@ -80,19 +80,21 @@ struct EnterpriseGlassesSheet: View {
     @State private var pasteError: String?
 
     @State private var showOtaImporter = false
+    @State private var showAdvancedOta = false
     @State private var pendingOtaData: Data?
-    @State private var targetOtaVersion = ""
-    @State private var showOtaVersionPrompt = false
+    @State private var pendingOtaMeta: G2OtaPackageMetadata?
+    @State private var otaValidationError: String?
+    @State private var showOtaConfirm = false
 
     var body: some View {
         NavigationStack {
             List {
-                transportSection
+                behaviorSection
                 licenseSection
                 scannerSection
                 savedPairsSection
                 imageCompressionSection
-                actionsAndTelemetrySection
+                clockAndSessionSection
                 otaSection
             }
             .navigationTitle("Enterprise G2")
@@ -122,47 +124,55 @@ struct EnterpriseGlassesSheet: View {
                 guard case .success(let urls) = result, let url = urls.first else { return }
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url), !data.isEmpty {
+                guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+                    otaValidationError = "Could not read selected file."
+                    return
+                }
+                do {
+                    let meta = try G2OtaPackageInspector.inspect(data)
+                    otaValidationError = nil
                     pendingOtaData = data
-                    showOtaVersionPrompt = true
+                    pendingOtaMeta = meta
+                    showOtaConfirm = true
+                } catch {
+                    pendingOtaData = nil
+                    pendingOtaMeta = nil
+                    otaValidationError = error.localizedDescription
                 }
             }
             .sheet(isPresented: $showPasteLicense) {
                 pasteLicenseSheet
             }
-            .alert("Firmware Target Version", isPresented: $showOtaVersionPrompt) {
-                TextField("e.g. 2.5.1", text: $targetOtaVersion)
-                Button("Start OTA") {
-                    if let data = pendingOtaData, !targetOtaVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        session.startFirmwareOTA(
-                            firmwareData: data,
-                            targetVersion: targetOtaVersion.trimmingCharacters(in: .whitespacesAndNewlines)
-                        )
+            .alert("Install Verified G2 Firmware?", isPresented: $showOtaConfirm) {
+                Button("Install \(pendingOtaMeta?.targetVersion ?? "")") {
+                    if let data = pendingOtaData, let meta = pendingOtaMeta {
+                        session.startFirmwareOTA(firmwareData: data, targetVersion: meta.targetVersion)
                     }
                     pendingOtaData = nil
+                    pendingOtaMeta = nil
                 }
                 Button("Cancel", role: .cancel) {
                     pendingOtaData = nil
+                    pendingOtaMeta = nil
                 }
             } message: {
-                Text("Enter the target firmware version label matching your .evenota package.")
+                if let meta = pendingOtaMeta {
+                    Text("Verified .evenota package (\(meta.rawVersion), \(meta.componentCount) components, \(meta.byteCount / 1024) KB). Both temples will flash and reboot automatically.")
+                } else {
+                    Text("Both temples will flash and reboot automatically.")
+                }
             }
         }
     }
 
-    private var transportSection: some View {
+    private var behaviorSection: some View {
         Section {
-            Picker("Glasses Transport", selection: $enterpriseSettings.transportChoice) {
-                ForEach(GlassesTransportChoice.allCases) { choice in
-                    Text(choice.title).tag(choice)
-                }
-            }
             Toggle("Auto-reconnect saved G2", isOn: $enterpriseSettings.autoConnectSavedPair)
             Toggle("Auto-sync clock on connect", isOn: $enterpriseSettings.autoSyncTimeOnConnect)
         } header: {
-            Text("Transport & Behavior")
+            Text("Direct BLE Behavior")
         } footer: {
-            Text("Direct Enterprise BLE connects JOAT Brain straight to your G2 temples without the Even Realities consumer app or WebView.")
+            Text("JOAT Brain connects directly to your G2 temples over Bluetooth LE using EvenDevicesSDK. The Even Realities consumer app is not required.")
         }
     }
 
@@ -222,6 +232,22 @@ struct EnterpriseGlassesSheet: View {
 
     private var scannerSection: some View {
         Section("G2 Bluetooth Pairing") {
+            HStack {
+                Text("Bluetooth")
+                Spacer()
+                Text(session.bluetoothState.humanDescription)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(session.bluetoothState == .poweredOn ? JoatTheme.accent : .orange)
+            }
+            if session.bluetoothState == .unauthorized {
+                Button {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                } label: {
+                    Label("Open iOS Bluetooth Settings", systemImage: "gear")
+                }
+            }
             HStack {
                 Text("Connection State")
                 Spacer()
@@ -383,14 +409,27 @@ struct EnterpriseGlassesSheet: View {
         }
     }
 
-    private var actionsAndTelemetrySection: some View {
-        Section("Hardware Telemetry & Clock") {
+    private var clockAndSessionSection: some View {
+        Section {
             LabeledContent("Heartbeats Confirmed", value: "\(session.heartbeatCount)")
             LabeledContent("4-Mic Speaker Role", value: session.lastSpeakerRole)
-            if let dir = session.lastAudioDirection {
-                LabeledContent("Audio Direction", value: "\(dir)")
+            LabeledContent("Last Clock Sync") {
+                if let syncedAt = session.lastClockSyncAt {
+                    Text(syncedAt.formatted(date: .omitted, time: .shortened))
+                        .font(.caption.monospaced())
+                } else {
+                    Text("Not synced yet")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-            LabeledContent("R1 Ring Events", value: "\(session.ringGestureCount)")
+            if session.clockDriftDetected {
+                LabeledContent("Clock Status") {
+                    Text("Time change detected — sync recommended")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
 
             Button {
                 session.syncClockNow()
@@ -398,40 +437,58 @@ struct EnterpriseGlassesSheet: View {
                 Label("Sync Glasses Clock Now", systemImage: "clock.arrow.circlepath")
             }
             .disabled(!session.isReady)
+        } header: {
+            Text("Glasses Clock & Session")
+        } footer: {
+            Text("Syncing briefly pauses the glasses display while the temple clock updates, then restores your current screen.")
         }
     }
 
     private var otaSection: some View {
-        Section("G2 Firmware OTA (.evenota)") {
-            if let ota = session.otaEvent {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Phase: \(ota.phase) (\(Int((ota.progress * 100).rounded()))%)")
-                        .font(.caption.monospaced())
-                    ProgressView(value: min(1, max(0, ota.progress)))
-                    if let lv = ota.leftVersion, let rv = ota.rightVersion {
-                        Text("L: \(lv) · R: \(rv)")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    if let f = ota.failure {
-                        Text("Failure: \(f)")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                }
-                if ota.phase != "succeeded" && ota.phase != "failed" && ota.phase != "cancelled" {
-                    Button("Cancel OTA", role: .destructive) {
-                        session.cancelFirmwareOTA()
-                    }
-                }
-            }
+        Section("Advanced") {
+            DisclosureGroup("Manual Firmware Update (.evenota)", isExpanded: $showAdvancedOta) {
+                Text("EvenDevicesSDK does not download firmware automatically. Only use this if Even Realities Enterprise Support sends you an official .evenota package for your G2 glasses.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
 
-            Button {
-                showOtaImporter = true
-            } label: {
-                Label("Install .evenota Firmware Package", systemImage: "arrow.down.circle")
+                if let ota = session.otaEvent {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Phase: \(ota.phase) (\(Int((ota.progress * 100).rounded()))%)")
+                            .font(.caption.monospaced())
+                        ProgressView(value: min(1, max(0, ota.progress)))
+                        if let lv = ota.leftVersion, let rv = ota.rightVersion {
+                            Text("L: \(lv) · R: \(rv)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        if let f = ota.failure {
+                            Text("Failure: \(f)")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    if ota.phase != "succeeded" && ota.phase != "failed" && ota.phase != "cancelled" {
+                        Button("Cancel OTA", role: .destructive) {
+                            session.cancelFirmwareOTA()
+                        }
+                    }
+                }
+
+                if let otaValidationError {
+                    Text(otaValidationError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                Button {
+                    otaValidationError = nil
+                    showOtaImporter = true
+                } label: {
+                    Label("Select Local .evenota File…", systemImage: "folder")
+                }
+                .disabled(!session.isReady)
             }
-            .disabled(!session.isReady)
         }
     }
 

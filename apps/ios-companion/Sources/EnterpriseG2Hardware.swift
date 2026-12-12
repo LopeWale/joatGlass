@@ -1,6 +1,127 @@
 import Foundation
+#if canImport(CoreBluetooth)
+import CoreBluetooth
+#endif
+#if canImport(UIKit)
+import UIKit
+#endif
 #if canImport(EvenDevicesSDK)
 import EvenDevicesSDK
+#endif
+
+// MARK: - Enterprise Bluetooth Power Monitor & OTA Package Inspector
+
+enum EnterpriseBluetoothState: String, Equatable {
+    case unknown
+    case resetting
+    case poweredOn
+    case poweredOff
+    case unauthorized
+    case unsupported
+
+    var humanDescription: String {
+        switch self {
+        case .unknown, .resetting: return "Starting Bluetooth…"
+        case .poweredOn: return "Ready"
+        case .poweredOff: return "Bluetooth is turned off"
+        case .unauthorized: return "Allow Bluetooth in iOS Settings"
+        case .unsupported: return "Bluetooth LE unsupported"
+        }
+    }
+}
+
+/// Validates a local `.evenota` firmware file against `EvenDevicesSDK`'s exact
+/// `G2OtaWire.parse` header layout (`EVENOTA\0` + `evenota\0` + `s200_<version>`)
+/// before closing the glasses display or touching BLE transport.
+struct G2OtaPackageMetadata: Equatable {
+    let rawVersion: String
+    let targetVersion: String
+    let componentCount: Int
+    let byteCount: Int
+}
+
+enum G2OtaPackageInspector {
+    enum InspectionError: Error, LocalizedError, Equatable {
+        case tooSmall
+        case invalidMagic
+        case invalidHeader
+        case invalidVersionPrefix
+
+        var errorDescription: String? {
+            switch self {
+            case .tooSmall, .invalidMagic, .invalidHeader:
+                return "Not a valid Even G2 .evenota firmware package."
+            case .invalidVersionPrefix:
+                return "Package version header does not match Even G2 (expected s200_*)."
+            }
+        }
+    }
+
+    static func inspect(_ bytes: Data) throws -> G2OtaPackageMetadata {
+        let data = Data(bytes)
+        guard data.count >= 80 else { throw InspectionError.tooSmall }
+        guard data[0..<8].elementsEqual("EVENOTA\0".utf8) else { throw InspectionError.invalidMagic }
+        let count = Int((0..<4).reduce(UInt32(0)) { $0 | UInt32(data[8 + $1]) << ($1 * 8) })
+        guard count > 0, count <= (data.count - 80) / (16 + 128) else { throw InspectionError.invalidHeader }
+        let footer = 64 + count * 16
+        guard footer + 8 <= data.count, data[footer..<(footer + 8)].elementsEqual("evenota\0".utf8) else {
+            throw InspectionError.invalidHeader
+        }
+        let endOfVersion = data[48..<64].firstIndex(of: 0) ?? 64
+        guard endOfVersion > 48,
+              data[48..<endOfVersion].allSatisfy({ (32...126).contains($0) }),
+              data[endOfVersion..<64].allSatisfy({ $0 == 0 }) else {
+            throw InspectionError.invalidHeader
+        }
+        let version = String(decoding: data[48..<endOfVersion], as: UTF8.self)
+        guard version.hasPrefix("s200_"), version.count > 5 else {
+            throw InspectionError.invalidVersionPrefix
+        }
+        let label = String(version.dropFirst("s200_".count))
+        return G2OtaPackageMetadata(
+            rawVersion: version,
+            targetVersion: label,
+            componentCount: count,
+            byteCount: data.count
+        )
+    }
+}
+
+#if canImport(CoreBluetooth)
+/// Lightweight, passive CoreBluetooth power-state observer (never scans or connects).
+/// Prevents calling `EvenDevicesG2SDK.connectG2` during cold launch while `CBCentralManager`
+/// is still `.unknown`, which `EvenDevicesSDK` immediately rejects as `.bluetoothUnavailable`.
+@MainActor
+private final class PassiveBluetoothPowerMonitor: NSObject, CBCentralManagerDelegate {
+    private var central: CBCentralManager?
+    private let onStateChange: (EnterpriseBluetoothState) -> Void
+
+    init(onStateChange: @escaping (EnterpriseBluetoothState) -> Void) {
+        self.onStateChange = onStateChange
+        super.init()
+        self.central = CBCentralManager(
+            delegate: self,
+            queue: .main,
+            options: [CBCentralManagerOptionShowPowerAlertKey: false]
+        )
+    }
+
+    nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        let mapped: EnterpriseBluetoothState
+        switch central.state {
+        case .poweredOn: mapped = .poweredOn
+        case .poweredOff: mapped = .poweredOff
+        case .unauthorized: mapped = .unauthorized
+        case .unsupported: mapped = .unsupported
+        case .resetting: mapped = .resetting
+        case .unknown: mapped = .unknown
+        @unknown default: mapped = .unknown
+        }
+        Task { @MainActor [weak self] in
+            self?.onStateChange(mapped)
+        }
+    }
+}
 #endif
 
 // MARK: - SDK-Agnostic Enterprise G2 Mirror Types & Protocol
@@ -112,8 +233,12 @@ protocol G2NativeSDKProtocol: AnyObject {
 #if canImport(EvenDevicesSDK)
 @MainActor
 final class RealEvenDevicesG2Adapter: G2NativeSDKProtocol {
+    private final class EpochGate {
+        var retired = false
+    }
+
     private let sdk: EvenDevicesG2SDK
-    private var ownerEpoch: UInt64 = 0
+    private let gate: EpochGate
 
     private static func onMain(_ work: @escaping @MainActor () -> Void) {
         if Thread.isMainThread {
@@ -135,12 +260,13 @@ final class RealEvenDevicesG2Adapter: G2NativeSDKProtocol {
         onOtaEvent: @escaping (EnterpriseOtaProgressEvent) -> Void
     ) throws {
         let bundle = try EnterpriseLicenseBundle(jsonData: licenseData)
-        let epoch = ownerEpoch
+        let gate = EpochGate()
+        self.gate = gate
         self.sdk = EvenDevicesG2SDK(
             namespace: namespace,
             licenseBundle: bundle,
             autoReconnect: autoReconnect,
-            onEvent: { [epoch] event in
+            onEvent: { event in
                 let mapped = EnterpriseConnectionEvent(
                     namespace: event.namespace,
                     serialNumber: event.serialNumber,
@@ -151,8 +277,10 @@ final class RealEvenDevicesG2Adapter: G2NativeSDKProtocol {
                     phase: EnterpriseConnectionPhase(rawValue: event.phase.rawValue) ?? .failed,
                     failure: event.failure?.rawValue
                 )
-                _ = epoch
-                Self.onMain { onEvent(mapped) }
+                Self.onMain {
+                    guard !gate.retired else { return }
+                    onEvent(mapped)
+                }
             },
             onBusinessEvent: { event in
                 let mapped = EnterpriseBusinessFrameEvent(
@@ -164,7 +292,10 @@ final class RealEvenDevicesG2Adapter: G2NativeSDKProtocol {
                     serviceRaw: event.service.rawValue,
                     payload: event.payload
                 )
-                Self.onMain { onBusinessEvent(mapped) }
+                Self.onMain {
+                    guard !gate.retired else { return }
+                    onBusinessEvent(mapped)
+                }
             },
             onEvenHubEvent: { event in
                 let mapped = EnterpriseHubEvent(
@@ -181,7 +312,10 @@ final class RealEvenDevicesG2Adapter: G2NativeSDKProtocol {
                     heartbeatCount: event.heartbeatCount,
                     details: event.details
                 )
-                Self.onMain { onEvenHubEvent(mapped) }
+                Self.onMain {
+                    guard !gate.retired else { return }
+                    onEvenHubEvent(mapped)
+                }
             },
             onOtaEvent: { event in
                 let mapped = EnterpriseOtaProgressEvent(
@@ -197,9 +331,16 @@ final class RealEvenDevicesG2Adapter: G2NativeSDKProtocol {
                     progress: event.progress,
                     failure: event.failure
                 )
-                Self.onMain { onOtaEvent(mapped) }
+                Self.onMain {
+                    guard !gate.retired else { return }
+                    onOtaEvent(mapped)
+                }
             }
         )
+    }
+
+    func retireOwner() {
+        gate.retired = true
     }
 
     func updateLicensesData(_ jsonData: Data) throws {
@@ -225,7 +366,6 @@ final class RealEvenDevicesG2Adapter: G2NativeSDKProtocol {
     }
 
     func disconnect() {
-        ownerEpoch &+= 1
         sdk.disconnect()
     }
 
@@ -832,7 +972,7 @@ final class G2CommandScheduler {
     }
 
     func enqueueShutdown(exitMode: Int = 0, completion: (() -> Void)? = nil) {
-        if !isPageActive && !inFlight && pendingLifecycle.isEmpty {
+        if !hasPageLease && !isPageActive && !inFlight && pendingLifecycle.isEmpty {
             completion?()
             return
         }
@@ -1333,7 +1473,9 @@ final class EnterpriseG2SessionManager: ObservableObject {
     @Published private(set) var ringGestureCount = 0
     @Published private(set) var lastRingEventAt: Date?
     @Published private(set) var lastSpeakerRole = "-"
-    @Published private(set) var lastAudioDirection: Int?
+    @Published private(set) var bluetoothState: EnterpriseBluetoothState = .unknown
+    @Published private(set) var lastClockSyncAt: Date?
+    @Published private(set) var clockDriftDetected = false
     @Published private(set) var otaEvent: EnterpriseOtaProgressEvent?
     @Published private(set) var lastImageMetric: G2ImageTransferMetric?
     @Published private(set) var imageUploadCount = 0
@@ -1341,6 +1483,10 @@ final class EnterpriseG2SessionManager: ObservableObject {
     @Published private(set) var lz4FallbackNotice: String?
     @Published private(set) var imageProbeStatus: String?
     @Published private(set) var imageProbeRunning = false
+
+    /// Non-published audio direction updated silently per frame so SwiftUI does not
+    /// re-render `HomeView` / sheets 10-50 times per second during glasses speech.
+    private(set) var lastAudioDirection: Int?
 
     let licenseStore: EnterpriseLicenseStore
     let scheduler = G2CommandScheduler()
@@ -1356,21 +1502,42 @@ final class EnterpriseG2SessionManager: ObservableObject {
 
     private let settings: JOATSettings
     private let sdkFactory: SDKFactory
+    private let hasInjectedSDKFactory: Bool
+    private let foregroundActiveProvider: () -> Bool
     private var sdk: G2NativeSDKProtocol?
+    private var sessionOwnerEpoch: UInt64 = 0
     private var discoveredBySerial: [String: [EnterpriseTempleSide: UUID]] = [:]
     private var sideGenerations: [EnterpriseTempleSide: UInt64] = [:]
     private var readySessionGeneration: UInt64?
     private var readySyncInFlight = false
     private var activeOtaOperationId: Int64?
     private var autoConnectAttempted = false
+    private var pendingAutoConnectSerial: String?
+    private var lastClockSyncOffsetMinutes: Int?
+    private var lastPublishedSpeakerRoleAt: Date = .distantPast
+    private var driftObservers: [NSObjectProtocol] = []
+    #if canImport(CoreBluetooth)
+    private var bluetoothMonitor: PassiveBluetoothPowerMonitor?
+    #endif
 
     init(
         licenseStore: EnterpriseLicenseStore = EnterpriseLicenseStore(),
         settings: JOATSettings = .shared,
-        sdkFactory: SDKFactory? = nil
+        sdkFactory: SDKFactory? = nil,
+        initialBluetoothState: EnterpriseBluetoothState? = nil,
+        foregroundActiveProvider: (() -> Bool)? = nil
     ) {
         self.licenseStore = licenseStore
         self.settings = settings
+        self.hasInjectedSDKFactory = (sdkFactory != nil)
+        self.foregroundActiveProvider = foregroundActiveProvider ?? {
+            #if canImport(UIKit)
+            guard Bundle.main.bundleIdentifier != nil else { return true }
+            return UIApplication.shared.applicationState == .active
+            #else
+            return true
+            #endif
+        }
         if let sdkFactory {
             self.sdkFactory = sdkFactory
         } else {
@@ -1390,6 +1557,9 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 throw EnterpriseCommandError.notReady
                 #endif
             }
+        }
+        if let initialBluetoothState {
+            self.bluetoothState = initialBluetoothState
         }
         self.licenseSummary = licenseStore.currentSummary()
         self.scheduler.imageCompressionModeProvider = { [weak settings] in
@@ -1417,10 +1587,114 @@ final class EnterpriseG2SessionManager: ObservableObject {
             }
             sdk.executeEvenHubCommand(name: name, parameters: params, completion: completion)
         }
+        installSystemObservers()
+    }
+
+    deinit {
+        for observer in driftObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    /// Updates observed CoreBluetooth power state and automatically drains any
+    /// cold-launch saved-pair connect deferred while Bluetooth was `.unknown`.
+    func notifyBluetoothState(_ state: EnterpriseBluetoothState) {
+        if bluetoothState != state {
+            bluetoothState = state
+        }
+        switch state {
+        case .poweredOn:
+            if lastError == EnterpriseBluetoothState.poweredOff.humanDescription
+                || lastError == EnterpriseBluetoothState.unauthorized.humanDescription
+                || lastError == "G2 pair: bluetoothUnavailable" {
+                lastError = nil
+            }
+            if let pending = pendingAutoConnectSerial, !isReady, overallPhase != .connecting {
+                pendingAutoConnectSerial = nil
+                if isForegroundActive {
+                    connect(serialNumber: pending)
+                } else {
+                    pendingAutoConnectSerial = pending
+                }
+            }
+        case .poweredOff, .unauthorized, .unsupported:
+            if !isReady {
+                lastError = state.humanDescription
+            }
+        case .unknown, .resetting:
+            break
+        }
+    }
+
+    func handleAppDidBecomeActive() {
+        checkClockDrift()
+        guard let pending = pendingAutoConnectSerial,
+              bluetoothState == .poweredOn,
+              !isReady,
+              overallPhase != .connecting else { return }
+        pendingAutoConnectSerial = nil
+        connect(serialNumber: pending)
+    }
+
+    func checkClockDrift(now: Date = Date()) {
+        guard isReady else { return }
+        let currentOffset = TimeZone.current.secondsFromGMT(for: now) / 60
+        let offsetChanged = lastClockSyncOffsetMinutes != nil && lastClockSyncOffsetMinutes != currentOffset
+        let staleSync = lastClockSyncAt.map { now.timeIntervalSince($0) >= 6 * 3600 } ?? false
+        if (offsetChanged || staleSync) && !clockDriftDetected {
+            clockDriftDetected = true
+            Log.add("enterprise g2 clock drift detected (offsetChanged=\(offsetChanged), stale=\(staleSync))")
+        }
+    }
+
+    private var isForegroundActive: Bool {
+        foregroundActiveProvider()
+    }
+
+    private func installSystemObservers() {
+        let nc = NotificationCenter.default
+        driftObservers.append(nc.addObserver(
+            forName: .NSSystemTimeZoneDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.checkClockDrift() }
+        })
+        #if canImport(UIKit)
+        driftObservers.append(nc.addObserver(
+            forName: UIApplication.significantTimeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.isReady && !self.clockDriftDetected {
+                    self.clockDriftDetected = true
+                }
+            }
+        })
+        driftObservers.append(nc.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.handleAppDidBecomeActive() }
+        })
+        #endif
+    }
+
+    private func startBluetoothMonitorIfNeeded() {
+        #if canImport(CoreBluetooth)
+        guard !hasInjectedSDKFactory, Bundle.main.bundleIdentifier != nil, bluetoothMonitor == nil else { return }
+        bluetoothMonitor = PassiveBluetoothPowerMonitor { [weak self] state in
+            self?.notifyBluetoothState(state)
+        }
+        #endif
     }
 
     func bootIfPossible() {
         reloadLicenseSummary()
+        startBluetoothMonitorIfNeeded()
         guard let data = licenseStore.loadRawData() else { return }
         if sdk == nil {
             do {
@@ -1435,7 +1709,18 @@ final class EnterpriseG2SessionManager: ObservableObject {
            !isReady,
            let saved = preferredSavedPair() {
             autoConnectAttempted = true
-            connectSavedPair(saved)
+            // EvenDevicesG2SDK creates a fresh CBCentralManager starting in `.unknown`.
+            // Calling connectG2 before `.poweredOn` (or while backgrounded) immediately
+            // emits `.failed(.bluetoothUnavailable)` / `.waitingForForeground`. Defer until
+            // CoreBluetooth is `.poweredOn` and the app is foreground `.active`.
+            if bluetoothState == .poweredOn && isForegroundActive {
+                connectSavedPair(saved)
+            } else {
+                pendingAutoConnectSerial = saved.serialNumber
+                if bluetoothState == .poweredOff || bluetoothState == .unauthorized {
+                    lastError = bluetoothState.humanDescription
+                }
+            }
         }
     }
 
@@ -1529,16 +1814,40 @@ final class EnterpriseG2SessionManager: ObservableObject {
             return
         }
         let restoreAudio = scheduler.audioEnabled
+        let targetSerial = readySerialNumber
+        let targetGen = readySessionGeneration
         scheduler.enqueueShutdown(exitMode: 0) { [weak self] in
-            guard let self, let sdk = self.sdk, self.isReady else {
+            guard let self,
+                  let sdk = self.sdk,
+                  self.readySerialNumber == targetSerial,
+                  self.readySessionGeneration == targetGen else {
                 completion?(.failure(EnterpriseCommandError.notReady))
                 return
             }
-            sdk.syncTime { result in
-                if case .failure(let err) = result {
+            self.readySyncInFlight = true
+            sdk.syncTime { [weak self] result in
+                guard let self,
+                      self.readySerialNumber == targetSerial,
+                      self.readySessionGeneration == targetGen else {
+                    completion?(.failure(EnterpriseCommandError.disconnected))
+                    return
+                }
+                self.readySyncInFlight = false
+                switch result {
+                case .success:
+                    self.lastClockSyncAt = Date()
+                    self.lastClockSyncOffsetMinutes = TimeZone.current.secondsFromGMT() / 60
+                    self.clockDriftDetected = false
+                    if self.lastError?.hasPrefix("Clock sync failed:") == true {
+                        self.lastError = nil
+                    }
+                    Log.add("enterprise g2 clock synced")
+                case .failure(let err):
                     self.lastError = "Clock sync failed: \(err)"
                 }
-                if let sn = self.readySerialNumber {
+                if let restore = self.onRestoreWorkspace {
+                    restore()
+                } else if let sn = self.readySerialNumber {
                     self.onPairReady?(sn)
                 }
                 if restoreAudio {
@@ -1706,16 +2015,38 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     private func initializeSDK(with licenseData: Data) throws {
+        // Advance ownerEpoch BEFORE retiring the previous SDK so synchronous or late
+        // callbacks from the old owner cannot mutate state of the new instance
+        // (mirrors `examples/ios/EnterpriseSDKExample/GlassesViewController.swift`).
+        sessionOwnerEpoch &+= 1
+        let epoch = sessionOwnerEpoch
+        #if canImport(EvenDevicesSDK)
+        if let real = sdk as? RealEvenDevicesG2Adapter {
+            real.retireOwner()
+        }
+        #endif
         sdk?.stopScan()
         sdk?.disconnect()
         sdk = try sdkFactory(
             Self.namespace,
             licenseData,
             true,
-            { [weak self] event in self?.handleConnectionEvent(event) },
-            { [weak self] biz in self?.handleBusinessEvent(biz) },
-            { [weak self] hub in self?.handleHubEvent(hub) },
-            { [weak self] ota in self?.handleOtaEvent(ota) }
+            { [weak self] event in
+                guard let self, self.sessionOwnerEpoch == epoch else { return }
+                self.handleConnectionEvent(event)
+            },
+            { [weak self] biz in
+                guard let self, self.sessionOwnerEpoch == epoch else { return }
+                self.handleBusinessEvent(biz)
+            },
+            { [weak self] hub in
+                guard let self, self.sessionOwnerEpoch == epoch else { return }
+                self.handleHubEvent(hub)
+            },
+            { [weak self] ota in
+                guard let self, self.sessionOwnerEpoch == epoch else { return }
+                self.handleOtaEvent(ota)
+            }
         )
     }
 
@@ -1729,15 +2060,25 @@ final class EnterpriseG2SessionManager: ObservableObject {
         if let side = event.side {
             sideGenerations[side] = event.sessionGeneration
             switch side {
-            case .left: leftPhase = event.phase
-            case .right: rightPhase = event.phase
+            case .left:
+                if leftPhase != event.phase { leftPhase = event.phase }
+            case .right:
+                if rightPhase != event.phase { rightPhase = event.phase }
             }
         } else {
-            overallPhase = event.phase
+            if overallPhase != event.phase { overallPhase = event.phase }
         }
 
         if let failure = event.failure {
-            lastError = "G2 \(event.side?.rawValue ?? "pair"): \(failure)"
+            if failure == "bluetoothUnavailable" && (bluetoothState == .unknown || bluetoothState == .resetting) {
+                pendingAutoConnectSerial = event.serialNumber.isEmpty ? preferredSavedPair()?.serialNumber : event.serialNumber
+                if overallPhase != .disconnected { overallPhase = .disconnected }
+            } else {
+                let text = failure == "bluetoothUnavailable"
+                    ? bluetoothState.humanDescription
+                    : "G2 \(event.side?.rawValue ?? "pair"): \(failure)"
+                if lastError != text { lastError = text }
+            }
         }
 
         if event.phase == .ready && event.side == nil {
@@ -1746,10 +2087,11 @@ final class EnterpriseG2SessionManager: ObservableObject {
                (isReady || readySyncInFlight) {
                 return
             }
-            overallPhase = .ready
+            if overallPhase != .ready { overallPhase = .ready }
             readySerialNumber = event.serialNumber
             readySessionGeneration = event.sessionGeneration
-            lastError = nil
+            pendingAutoConnectSerial = nil
+            if lastError != nil { lastError = nil }
             persistDiscoveredEndpointsIfAvailable(serialNumber: event.serialNumber)
             Log.add("enterprise g2 pair ready sn=\(EnterpriseLicenseStore.maskSerial(event.serialNumber))")
             completeReadySequence(serialNumber: event.serialNumber, sessionGeneration: event.sessionGeneration)
@@ -1771,13 +2113,18 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     private func completeReadySequence(serialNumber: String, sessionGeneration: UInt64) {
-        if settings.enterprise.autoSyncTimeOnConnect, !scheduler.isPageActive, let sdk {
+        if settings.enterprise.autoSyncTimeOnConnect, !scheduler.hasPageLease, !scheduler.isPageActive, let sdk {
             readySyncInFlight = true
-            sdk.syncTime { [weak self] _ in
+            sdk.syncTime { [weak self] result in
                 guard let self,
                       self.readySerialNumber == serialNumber,
                       self.readySessionGeneration == sessionGeneration else { return }
                 self.readySyncInFlight = false
+                if case .success = result {
+                    self.lastClockSyncAt = Date()
+                    self.lastClockSyncOffsetMinutes = TimeZone.current.secondsFromGMT() / 60
+                    self.clockDriftDetected = false
+                }
                 self.scheduler.setReady(true)
                 self.onPairReady?(serialNumber)
             }
@@ -1793,22 +2140,31 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     private func handleHubEvent(_ event: EnterpriseHubEvent) {
-        heartbeatCount = max(heartbeatCount, event.heartbeatCount)
+        // Fast path for 10-50 Hz glasses PCM audio (`enterprise-ios-sdk.md:420-421`):
+        // avoid mutating `@Published` properties on every audio packet so SwiftUI
+        // never re-renders the view tree dozens of times per second on the main queue.
+        if event.event == "audioEvent",
+           let pcm = event.details["audioPcm"] as? Data {
+            let role = (event.details["speakerRole"] as? String) ?? "unknown"
+            let direction = event.details["direction"] as? Int
+            lastAudioDirection = direction
+            let now = Date()
+            if role != lastSpeakerRole && (lastSpeakerRole == "-" || now.timeIntervalSince(lastPublishedSpeakerRoleAt) >= 1.5) {
+                lastPublishedSpeakerRoleAt = now
+                lastSpeakerRole = role
+            }
+            onAudioPCM?(pcm, role, direction)
+            return
+        }
+
+        if event.heartbeatCount > heartbeatCount {
+            heartbeatCount = event.heartbeatCount
+        }
         scheduler.noteHubLifecycleEvent(
             phase: event.phase,
             event: event.event,
             hasPageSessionId: event.details["pageSessionId"] != nil
         )
-
-        if event.event == "audioEvent",
-           let pcm = event.details["audioPcm"] as? Data {
-            let role = (event.details["speakerRole"] as? String) ?? "unknown"
-            let direction = event.details["direction"] as? Int
-            lastSpeakerRole = role
-            lastAudioDirection = direction
-            onAudioPCM?(pcm, role, direction)
-            return
-        }
 
         if (event.details["source"] as? String) == "ring" {
             ringGestureCount += 1
@@ -1817,7 +2173,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
 
         if let failure = event.failure {
             if failure != "busy" {
-                lastError = "EvenHub \(event.phase): \(failure)"
+                let text = "EvenHub \(event.phase): \(failure)"
+                if lastError != text { lastError = text }
             }
         } else if event.phase == "active", lastError?.hasPrefix("EvenHub ") == true {
             lastError = nil

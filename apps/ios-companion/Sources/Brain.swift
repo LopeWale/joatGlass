@@ -275,7 +275,9 @@ final class Brain {
         let handleAudio: @Sendable ([Int16]) -> Void = { [weak stt, weak shadow, quickNotes] samples in
             stt?.feed(samples)
             shadow?.feed(samples)
-            DispatchQueue.main.async { quickNotes.audioFrame(samples) }
+            if quickNotes.isCapturingNoteAudio {
+                DispatchQueue.main.async { quickNotes.audioFrame(samples) }
+            }
         }
         if let multiplexer {
             multiplexer.onPluginConnected = handleConnect
