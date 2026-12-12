@@ -27,9 +27,18 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private var surfaceMode: SurfaceMode = .home
     private var homePanels: [String: [String: Any]] = [:]
-    private var homeTabOrder = ["planner", "news", "pomodoro", "quicknotes"]
+    private var homeTabOrder = ["notifications", "planner", "news", "pomodoro", "quicknotes"]
     private var activeHomeTabIndex = 0
     private var homeNotificationsCount = 0
+    private var homeNotificationCards: [[String: Any]] = []
+    private var ambientTemp = ""
+    private var ambientCond = ""
+    private var ambientUnread = 0
+    private var activeReaderTitle = ""
+    private var terminalApprovals = 0
+    private var navViewKind = ""
+    private var navOptions: [String] = []
+    private var navChoiceIds: [String] = []
 
     // Live stream / cue / tool pod state
     private var activeToolTitle: String?
@@ -142,8 +151,10 @@ final class EnterpriseGlassesLink: PluginLink {
             guard let self else { return }
             self.presenter.reset()
             self.warmZeroFrameSkipped = false
+            self.surfaceMode = .home
             self.renderHome(force: true)
             self.onPluginConnected?()
+            self.emitUplink("hello", ["handoff": false])
             let micMode = JOATSettings.currentMicModeRaw()
             if micMode == "glasses" {
                 self.setMicOpen(true, source: "glasses")
@@ -249,6 +260,10 @@ final class EnterpriseGlassesLink: PluginLink {
             if activate, let tab = object["tab"] as? String,
                let idx = homeTabOrder.firstIndex(of: tab) {
                 activeHomeTabIndex = idx
+                if tab == "news" || tab == "pomodoro" {
+                    presentHomePanelList(tab: tab)
+                    return
+                }
                 surfaceMode = .home
             }
             if case .home = surfaceMode {
@@ -260,38 +275,72 @@ final class EnterpriseGlassesLink: PluginLink {
             renderHome(force: true)
 
         case "hud.notifications":
-            let items = object["notifications"] as? [[String: Any]] ?? []
-            homeNotificationsCount = items.count
+            let cards = object["cards"] as? [[String: Any]]
+                ?? object["notifications"] as? [[String: Any]]
+                ?? []
+            homeNotificationCards = cards
+            homeNotificationsCount = cards.count
+            if case .home = surfaceMode {
+                renderHome(force: false)
+            }
+
+        case "hud.ambient":
+            ambientTemp = (object["temp"] as? String) ?? ""
+            ambientCond = (object["cond"] as? String) ?? ""
+            if let unread = Self.intValue(object["unread"]) {
+                ambientUnread = unread
+            }
             if case .home = surfaceMode {
                 renderHome(force: false)
             }
 
         case "hud.list":
-            if let card = object["terminalCard"] as? [String: String] {
-                surfaceMode = .agentTerminal
-                terminalFocus = (object["title"] as? String) ?? "Agent Terminal"
-                terminalRoster = card["mode"] == "fleet" ? "Fleet" : terminalFocus
-                terminalPod = card["bright"] ?? "Ready"
-                terminalStreamDim = card["dim"] ?? ""
-                terminalStreamBright = (object["items"] as? [String] ?? []).joined(separator: "\n")
-                terminalFooter = (object["hint"] as? String) ?? "tap: open · menu: agent"
-                renderAgentTerminal()
-                return
-            }
             let title = (object["title"] as? String) ?? "JOAT"
             let items = object["items"] as? [String] ?? []
-            let selectable = (object["selectable"] as? Bool) ?? false
+            let body = (object["body"] as? String) ?? ""
             let hint = (object["hint"] as? String) ?? "2x tap: back"
+            let selectable = (object["selectable"] as? Bool) ?? !items.isEmpty
             let contextLabel = object["contextLabel"] as? String
-            let controlStart = object["controlStartIndex"] as? Int
+            let controlStart = Self.intValue(object["controlStartIndex"])
+            let reqId = object["requestId"] as? String
+
+            if title == "QUICKNOTES · NEW NOTE" {
+                lastQuickNotesMode = true
+                lastVoiceStatus = "QuickNotes · New Note"
+                lastVoiceText = body.isEmpty ? (items.isEmpty ? "Tap to record · Hold to talk" : items.joined(separator: "\n")) : body
+                lastVoiceHint = (object["hint"] as? String) ?? "tap: record · hold: talk · menu: options"
+                activeListRequestId = reqId
+                surfaceMode = .liveVoiceAndNotes
+                renderLiveVoiceAndNotes()
+                return
+            }
+
+            if items.isEmpty && !body.isEmpty {
+                activeReaderTitle = title
+                activeListItems = []
+                activeListRequestId = reqId
+                activeListSelection = 0
+                activeListPreview = body
+                surfaceMode = .detailCard
+                presenter.present(GlassTemplates.detailCard(
+                    title: title,
+                    subtitle: contextLabel,
+                    body: body,
+                    hint: hint,
+                    menuItems: buildHomeMenu()
+                ))
+                return
+            }
+
+            let cardPreview = (object["terminalCard"] as? [String: String])?["bright"]
             activeListItems = items
-            activeListRequestId = object["requestId"] as? String
+            activeListRequestId = reqId
             activeListSelection = 0
-            activeListPreview = nil
+            activeListPreview = cardPreview
             surfaceMode = .list(title: title, selectable: selectable, contextLabel: contextLabel, controlStartIndex: controlStart)
             presenter.present(GlassTemplates.listOrSplitInspector(
                 title: title,
-                previewCard: nil,
+                previewCard: cardPreview,
                 items: items,
                 hint: hint,
                 selectable: selectable,
@@ -299,15 +348,25 @@ final class EnterpriseGlassesLink: PluginLink {
             ))
 
         case "hud.text":
-            let containerId = (object["containerId"] as? Int) ?? 0
+            let containerId = Self.intValue(object["containerId"]) ?? 0
             let text = (object["text"] as? String) ?? ""
             let contentKind = (object["contentKind"] as? String) ?? ""
+            if containerId == 1, activeConfirm != nil {
+                return
+            }
+            if containerId == 6 {
+                // Home notifications summary slot (Cards.pluginConnected); keep Home active.
+                if case .home = surfaceMode {
+                    renderHome(force: false)
+                }
+                return
+            }
             if containerId == 2 || contentKind == "notification" {
                 cueBannerText = text.isEmpty ? nil : text
                 if case .liveVoiceAndNotes = surfaceMode {
                     renderLiveVoiceAndNotes()
                 }
-            } else {
+            } else if !text.isEmpty || !contentKind.isEmpty {
                 let isQN = text.contains("QUICKNOTES") || contentKind == "quicknotes"
                 lastQuickNotesMode = isQN
                 lastVoiceStatus = isQN ? "QuickNotes · \(activeMicSource == "phone" ? "Phone Mic" : "G2 4-Mic")" : "JOAT"
@@ -424,17 +483,36 @@ final class EnterpriseGlassesLink: PluginLink {
         case "navigation.view":
             navSessionId = object["sessionId"] as? String
             navRequestId = object["requestId"] as? String
-            navGeneration = (object["generation"] as? Int) ?? navGeneration
-            if let nav = object["navigation"] as? [String: Any] {
-                navViewTitle = (nav["primary"] as? String) ?? "Navigation"
-                navViewSecondary = (nav["secondary"] as? String) ?? ""
-                navViewHint = (nav["hint"] as? String) ?? "menu: mode / end"
-                if let m = nav["mode"] as? String { navMode = m }
-                if let rem = nav["remainingDistanceM"] as? Double { navTotalM = rem }
-                if let eta = nav["etaMinutes"] as? Double { navEtaMin = eta }
+            navGeneration = Self.intValue(object["generation"]) ?? navGeneration
+            let nav = (object["navigation"] as? [String: Any]) ?? object
+            navViewKind = (nav["view"] as? String) ?? ""
+            navViewTitle = (nav["primary"] as? String) ?? "Navigation"
+            navViewSecondary = (nav["secondary"] as? String) ?? ""
+            navViewHint = (nav["hint"] as? String) ?? "menu: mode / end"
+            navOptions = nav["options"] as? [String] ?? []
+            navChoiceIds = nav["choiceIds"] as? [String] ?? []
+            if let mode = nav["mode"] as? String, !mode.isEmpty {
+                navMode = mode
             }
-            surfaceMode = .navigation
-            renderNavigation()
+            if let rem = nav["remainingDistanceM"] as? Double { navTotalM = rem }
+            if let eta = nav["etaMinutes"] as? Double { navEtaMin = eta }
+            if !navOptions.isEmpty && navViewKind != "guidance" {
+                activeListItems = navOptions
+                activeListRequestId = navRequestId
+                activeListSelection = 0
+                surfaceMode = .list(title: navViewTitle, selectable: true, contextLabel: "navigation", controlStartIndex: nil)
+                presenter.present(GlassTemplates.listOrSplitInspector(
+                    title: navViewTitle,
+                    previewCard: navViewSecondary.isEmpty ? nil : navViewSecondary,
+                    items: navOptions,
+                    hint: navViewHint,
+                    selectable: true,
+                    menuItems: buildHomeMenu()
+                ))
+            } else {
+                surfaceMode = .navigation
+                renderNavigation()
+            }
             if let req = navRequestId, let sid = navSessionId {
                 emitUplink("navigation.view.ack", [
                     "sessionId": sid, "requestId": req, "generation": navGeneration, "outcome": "rendered"
@@ -481,26 +559,55 @@ final class EnterpriseGlassesLink: PluginLink {
 
     // MARK: - Rendering Templates
 
+    private func homeTabDisplayName(_ key: String) -> String {
+        switch key {
+        case "planner": return "Reminders"
+        case "quicknotes": return "QuickNotes"
+        default: return key.capitalized
+        }
+    }
+
     private func renderHome(force: Bool) {
         if force { presenter.reset() }
-        let tabNames = homeTabOrder.map { tab -> String in
-            let label = tab.capitalized
-            return (homeTabOrder[safe: activeHomeTabIndex] == tab) ? "▸ \(label)" : "  \(label)"
+        let activeKey = homeTabOrder[safe: activeHomeTabIndex] ?? "notifications"
+        let tabLines = homeTabOrder.map { tab -> String in
+            let label = homeTabDisplayName(tab)
+            return (tab == activeKey) ? "> \(label)" : "   \(label)"
         }
-        let activeKey = homeTabOrder[safe: activeHomeTabIndex] ?? "planner"
-        let panel = homePanels[activeKey]
-        let rows = panel?["rows"] as? [String] ?? []
-        let empty = (panel?["empty"] as? String) ?? "No items"
-        var body = rows.isEmpty ? empty : rows.prefix(6).joined(separator: "\n")
+        let activeLabel = homeTabDisplayName(activeKey)
+        var paneRows: [String]
+        if activeKey == "notifications" {
+            if homeNotificationCards.isEmpty {
+                paneRows = ["No alerts"]
+            } else {
+                paneRows = homeNotificationCards.prefix(6).map { card in
+                    let title = (card["title"] as? String) ?? (card["app"] as? String) ?? "Alert"
+                    let body = (card["body"] as? String) ?? (card["summary"] as? String) ?? ""
+                    return body.isEmpty ? title : "\(title): \(body)"
+                }
+            }
+        } else {
+            let panel = homePanels[activeKey]
+            let rows = panel?["rows"] as? [String] ?? []
+            let empty = (panel?["empty"] as? String) ?? "No items"
+            paneRows = rows.isEmpty ? [empty] : Array(rows.prefix(6))
+        }
         if let cue = cueBannerText, !cue.isEmpty {
-            body = "\(cue)\n\n\(body)"
+            paneRows.insert(cue, at: 0)
         }
-        let status = "JOAT · \(activeMicSource == "phone" ? "Phone Mic" : "G2 Direct") · \(homeNotificationsCount) alerts"
-        presenter.present(GlassTemplates.homeDashboard(
-            status: status,
-            tabs: tabNames,
-            activeTabLabel: activeKey.uppercased(),
-            body: body,
+        let header = "JOAT · \(activeMicSource == "phone" ? "Phone Mic" : "G2 Direct") · \(homeNotificationsCount) alerts"
+        let weatherLine = ambientTemp.isEmpty ? "G2 Ready" : "\(ambientTemp) \(ambientCond)".trimmingCharacters(in: .whitespaces)
+        let infoLines = [
+            activeLabel,
+            "\(homeNotificationsCount) alerts",
+            weatherLine,
+        ]
+        presenter.present(GlassTemplates.homeOverview(
+            header: header,
+            infoLines: infoLines,
+            tabLines: tabLines,
+            paneLabels: [activeLabel],
+            paneValues: paneRows,
             hint: "swipe: tab · tap: open · menu: apps",
             menuItems: buildHomeMenu()
         ))
@@ -777,33 +884,203 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private func handleAgentTerminalView(_ object: [String: Any]) {
         surfaceMode = .agentTerminal
-        let term = object["terminal"] as? [String: Any] ?? [:]
-        terminalFocus = (term["focus"] as? String) ?? "Agent Terminal"
+        if let reqId = object["openingRequestId"] as? String, !reqId.isEmpty {
+            activeListRequestId = reqId
+        }
+        let term = (object["terminal"] as? [String: Any]) ?? object
+        if let focusDict = term["focus"] as? [String: Any] {
+            terminalFocus = (focusDict["label"] as? String)
+                ?? (focusDict["agentName"] as? String)
+                ?? (focusDict["sessionTitle"] as? String)
+                ?? "Agent Terminal"
+            if let lk = focusDict["laneKey"] as? String, !lk.isEmpty { terminalLaneKey = lk }
+            if let st = focusDict["sessionTag"] as? String, !st.isEmpty { terminalSessionTag = st }
+        } else if let focusStr = term["focus"] as? String, !focusStr.isEmpty {
+            terminalFocus = focusStr
+        } else {
+            terminalFocus = "Agent Terminal"
+        }
         terminalLaneKey = (term["laneKey"] as? String) ?? terminalLaneKey
         terminalSessionTag = (term["sessionTag"] as? String) ?? terminalSessionTag
-        let roster = term["roster"] as? [String] ?? []
-        terminalRoster = roster.isEmpty ? "Agents" : roster.joined(separator: " · ")
-        let toolText = (term["telemetry"] as? String) ?? (term["status"] as? String) ?? "Ready"
-        terminalPod = toolText
-        let lines = term["lines"] as? [String] ?? []
-        terminalStreamDim = lines.dropLast(3).suffix(3).joined(separator: "\n")
-        terminalStreamBright = lines.suffix(3).joined(separator: "\n")
+
+        if let lanes = term["lanes"] as? [[String: Any]], !lanes.isEmpty {
+            let labels = lanes.compactMap { ($0["label"] as? String) ?? ($0["key"] as? String) }
+            terminalRoster = labels.isEmpty ? "Agents" : labels.joined(separator: " · ")
+        } else {
+            let roster = term["roster"] as? [String] ?? []
+            terminalRoster = roster.isEmpty ? "Agents" : roster.joined(separator: " · ")
+        }
+
+        let approvals = term["approvals"] as? [[String: Any]] ?? []
+        terminalApprovals = approvals.count
+        let stateText = (term["state"] as? String) ?? (term["telemetry"] as? String) ?? (term["status"] as? String) ?? "Ready"
+        terminalPod = approvals.isEmpty ? stateText : "\(stateText) · \(approvals.count) approval(s)"
+
+        let rawMessages: [String] = {
+            if let msgs = term["messages"] as? [String] { return msgs }
+            if let msgDicts = term["messages"] as? [[String: Any]] {
+                return msgDicts.compactMap { ($0["text"] as? String) ?? ($0["summary"] as? String) }
+            }
+            return term["lines"] as? [String] ?? []
+        }()
+        let rawActivity: [String] = {
+            if let acts = term["activity"] as? [String] { return acts }
+            if let actDicts = term["activity"] as? [[String: Any]] {
+                return actDicts.compactMap { ($0["label"] as? String) ?? ($0["text"] as? String) }
+            }
+            return []
+        }()
+        let combined = rawMessages.isEmpty ? rawActivity : rawMessages
+        terminalStreamDim = rawActivity.prefix(3).joined(separator: "\n")
+        terminalStreamBright = combined.suffix(4).joined(separator: "\n")
         renderAgentTerminal()
     }
 
     // MARK: - Incoming Hardware Events (G2 Temples, Native Menu, Audio, R1 Ring)
 
+    private func capdataSelectedName(for title: String) -> String {
+        let upper = title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if upper == "AGENT TERMINAL" || upper.hasPrefix("AGENT TERMINAL · ") {
+            return title
+        }
+        return title.components(separatedBy: " · ").first ?? title
+    }
+
+    private func presentHomePanelList(tab: String) {
+        let panel = homePanels[tab]
+        let rev = Self.intValue(panel?["revision"]) ?? 0
+        let rows = panel?["rows"] as? [String] ?? []
+        let empty = (panel?["empty"] as? String) ?? "No items"
+        let reqId = "panel-\(tab)-\(rev)"
+        let title = tab.uppercased()
+        activeListRequestId = reqId
+        activeListItems = rows
+        activeListSelection = 0
+        if rows.isEmpty {
+            activeReaderTitle = title
+            surfaceMode = .detailCard
+            presenter.present(GlassTemplates.detailCard(
+                title: title,
+                subtitle: nil,
+                body: empty,
+                hint: "2x tap: home",
+                menuItems: buildHomeMenu()
+            ))
+        } else {
+            surfaceMode = .list(title: title, selectable: true, contextLabel: "panel:\(tab)", controlStartIndex: nil)
+            presenter.present(GlassTemplates.listOrSplitInspector(
+                title: title,
+                previewCard: panel?["headline"] as? String,
+                items: rows,
+                hint: "tap: select · 2x tap: home",
+                selectable: true,
+                menuItems: buildHomeMenu()
+            ))
+        }
+    }
+
+    private func presentNotificationsList() {
+        if homeNotificationCards.isEmpty {
+            activeReaderTitle = "NOTIFICATIONS"
+            activeListItems = []
+            activeListRequestId = nil
+            surfaceMode = .detailCard
+            presenter.present(GlassTemplates.detailCard(
+                title: "NOTIFICATIONS",
+                subtitle: nil,
+                body: "No alerts",
+                hint: "2x tap: home",
+                menuItems: buildHomeMenu()
+            ))
+            return
+        }
+        let items = homeNotificationCards.map { card -> String in
+            let title = (card["title"] as? String) ?? (card["app"] as? String) ?? "Alert"
+            let body = (card["body"] as? String) ?? (card["summary"] as? String) ?? ""
+            return body.isEmpty ? title : "\(title): \(body)"
+        }
+        activeListItems = items
+        activeListRequestId = nil
+        activeListSelection = 0
+        surfaceMode = .list(title: "NOTIFICATIONS", selectable: true, contextLabel: "notifications", controlStartIndex: nil)
+        presenter.present(GlassTemplates.listOrSplitInspector(
+            title: "NOTIFICATIONS",
+            previewCard: nil,
+            items: items,
+            hint: "tap: dismiss · 2x tap: home",
+            selectable: true,
+            menuItems: buildHomeMenu()
+        ))
+    }
+
+    private static func intValue(_ any: Any?) -> Int? {
+        if let v = any as? Int { return v }
+        if let v = any as? UInt64 { return Int(v) }
+        if let v = any as? Int64 { return Int(v) }
+        if let v = any as? UInt { return Int(v) }
+        if let v = any as? UInt32 { return Int(v) }
+        if let v = any as? NSNumber { return v.intValue }
+        return nil
+    }
+
+    private func canonicalCapabilityName(for raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "notifications", "notification": return "Notifications"
+        case "planner", "tasks", "reminders", "reminder": return "Reminders"
+        case "news": return "News"
+        case "pomodoro": return "Pomodoro"
+        case "quicknotes", "quicknote", "notes": return "QuickNotes"
+        case "messages", "message": return "Messages"
+        case "mail", "gmail": return "Mail"
+        case "navigation", "nav": return "Navigation"
+        case "agent terminal", "terminal", "agents": return "Agent Terminal"
+        default: return raw
+        }
+    }
+
+    private func openCapabilityFromGlass(_ rawName: String, requestId: String? = nil) {
+        let canonical = canonicalCapabilityName(for: rawName)
+        let reqId = (requestId?.isEmpty == false) ? requestId! : "g2-\(UUID().uuidString.prefix(8))"
+        emitUplink("input", [
+            "event": [
+                "containerName": "capmenu",
+                "selectedName": canonical,
+                "requestId": reqId,
+            ]
+        ])
+    }
+
     private func handleHubEvent(_ event: EnterpriseHubEvent) {
+        if event.phase == "closed" {
+            presenter.reset()
+        }
         guard let ev = event.event else { return }
 
-        if ev == "menuItemClick", let itemId = event.details["itemId"] as? UInt64 {
-            handleMenuItemClick(Int(itemId))
+        if ev == "timeoutPageExit" {
+            presenter.reset()
+            return
+        }
+        if ev == "menuStartup" || ev == "foregroundEnter" || ev == "timeoutPageEnter" {
+            if presenter.activeSpec == nil || !session.scheduler.hasPageLease {
+                presenter.reset()
+                surfaceMode = .home
+                renderHome(force: true)
+                if JOATSettings.currentMicModeRaw() == "glasses" {
+                    setMicOpen(true, source: "glasses")
+                }
+            }
+            return
+        }
+
+        if ev == "menuItemClick", let itemId = Self.intValue(event.details["itemId"]) {
+            handleMenuItemClick(itemId)
             return
         }
         if ev == "menuSubitemSwitch",
-           let parent = event.details["parentItemId"] as? UInt64,
-           let sub = event.details["subItemId"] as? UInt64 {
-            handleMenuSubitemSwitch(parentId: Int(parent), subId: Int(sub))
+           let parent = Self.intValue(event.details["parentItemId"]),
+           let sub = Self.intValue(event.details["subItemId"]) {
+            session.respondToMenuSubitemSwitch(parentItemId: parent, subItemId: sub, status: 0)
+            handleMenuSubitemSwitch(parentId: parent, subId: sub)
             return
         }
 
@@ -864,15 +1141,23 @@ final class EnterpriseGlassesLink: PluginLink {
         switch ev {
         case "longPress":
             if lastQuickNotesMode {
-                emitUplink("input", ["event": ["containerName": "quicknotes-hold", "eventType": "longPress", "action": "start"]])
+                emitUplink("input", ["event": [
+                    "containerName": "capability-lifecycle",
+                    "selectedName": "quicknotes-hold-start",
+                    "requestId": activeListRequestId ?? "",
+                ]])
             } else {
-                emitUplink("input", ["event": ["containerName": "ptt_start", "eventType": "longPress"]])
+                emitUplink("input", ["event": ["containerName": "assistant-conversation", "selectedName": "ptt_start", "eventType": "longPress"]])
             }
         case "longPressRelease":
             if lastQuickNotesMode {
-                emitUplink("input", ["event": ["containerName": "quicknotes-hold", "eventType": "longPressRelease", "action": "stop"]])
+                emitUplink("input", ["event": [
+                    "containerName": "capability-lifecycle",
+                    "selectedName": "quicknotes-hold-end",
+                    "requestId": activeListRequestId ?? "",
+                ]])
             } else {
-                emitUplink("input", ["event": ["containerName": "ptt_end", "eventType": "longPressRelease"]])
+                emitUplink("input", ["event": ["containerName": "assistant-conversation", "selectedName": "ptt_end", "eventType": "longPressRelease"]])
             }
         case "scrollUp":
             if case .home = surfaceMode {
@@ -890,38 +1175,168 @@ final class EnterpriseGlassesLink: PluginLink {
             }
         case "click":
             if case .home = surfaceMode {
-                let tab = homeTabOrder[safe: activeHomeTabIndex] ?? "planner"
-                let title = tab.uppercased()
-                emitUplink("input", [
-                    "event": [
-                        "containerName": "capdata",
-                        "selectedName": title,
-                        "selectedIndex": 0,
-                        "requestId": activeListRequestId ?? "",
-                    ]
-                ])
-            } else if case .list(let title, _, _, _) = surfaceMode {
-                if !customDetailActions.isEmpty, let action = customDetailActions[safe: activeListSelection] {
+                let tab = homeTabOrder[safe: activeHomeTabIndex] ?? "notifications"
+                if tab == "notifications" {
+                    presentNotificationsList()
+                } else if tab == "news" || tab == "pomodoro" {
+                    presentHomePanelList(tab: tab)
+                } else {
+                    openCapabilityFromGlass(tab)
+                }
+            } else if case .list(let title, _, let contextLabel, _) = surfaceMode {
+                let idx = Self.intValue(event.details["selectedItemIndex"])
+                    ?? Self.intValue(event.details["selectedIndex"])
+                    ?? activeListSelection
+                activeListSelection = idx
+                if contextLabel == "notifications" {
+                    if homeNotificationCards.indices.contains(idx) {
+                        let card = homeNotificationCards.remove(at: idx)
+                        homeNotificationsCount = homeNotificationCards.count
+                        if let traceId = (card["traceId"] as? String) ?? (card["id"] as? String) {
+                            emitUplink("input", ["event": ["containerName": "notification-dismiss", "traceId": traceId]])
+                        }
+                    }
+                    presentNotificationsList()
+                } else if contextLabel == "navigation", let choiceId = navChoiceIds[safe: idx] {
+                    emitUplink("navigation.action", [
+                        "sessionId": navSessionId ?? "",
+                        "action": "select",
+                        "choiceId": choiceId,
+                    ])
+                } else if !customDetailActions.isEmpty, let action = customDetailActions[safe: idx] {
                     onExecuteContainerAction?(action)
                 } else {
+                    let selected = capdataSelectedName(for: title)
+                    var evPayload: [String: Any] = [
+                        "containerName": "capdata",
+                        "selectedName": selected,
+                        "selectedIndex": idx,
+                        "requestId": activeListRequestId ?? "",
+                    ]
+                    if selected.uppercased() == "QUICKNOTES" {
+                        evPayload["quickNotesPageIndex"] = 0
+                    }
+                    emitUplink("input", ["event": evPayload])
+                }
+            } else if case .detailCard = surfaceMode {
+                let upper = activeReaderTitle.uppercased()
+                if upper.hasPrefix("MESSAGES") || upper.hasPrefix("MAIL") {
+                    emitUplink("input", [
+                        "event": [
+                            "containerName": "capmessage",
+                            "selectedName": capdataSelectedName(for: activeReaderTitle),
+                            "requestId": activeListRequestId ?? "",
+                        ]
+                    ])
+                } else if upper.hasPrefix("QUICKNOTES") {
                     emitUplink("input", [
                         "event": [
                             "containerName": "capdata",
-                            "selectedName": title,
-                            "selectedIndex": activeListSelection,
+                            "selectedName": "QUICKNOTES",
+                            "selectedIndex": 0,
                             "requestId": activeListRequestId ?? "",
                         ]
                     ])
                 }
             } else if case .liveVoiceAndNotes = surfaceMode, lastQuickNotesMode {
-                emitUplink("input", ["event": ["containerName": "quicknotes-tap", "eventType": "click"]])
+                emitUplink("input", [
+                    "event": [
+                        "containerName": "capdata",
+                        "selectedName": "QUICKNOTES",
+                        "selectedIndex": 0,
+                        "requestId": activeListRequestId ?? "",
+                    ]
+                ])
+            } else if case .agentTerminal = surfaceMode, terminalApprovals > 0 {
+                emitUplink("terminal.action", ["action": "approve_terminal", "laneKey": terminalLaneKey])
             }
         case "doubleClick":
-            if case .home = surfaceMode {
+            switch surfaceMode {
+            case .home:
                 return
+            case .navigation:
+                emitUplink("navigation.action", ["sessionId": navSessionId ?? "", "action": "end"])
+                surfaceMode = .home
+                renderHome(force: true)
+            case .list(let title, _, _, _):
+                let upper = title.uppercased()
+                if upper.hasPrefix("QUICKNOTES · ") && upper != "QUICKNOTES · LIST" {
+                    emitUplink("input", [
+                        "event": [
+                            "containerName": "capability-lifecycle",
+                            "selectedName": "quicknotes-back",
+                            "requestId": activeListRequestId ?? "",
+                        ]
+                    ])
+                } else {
+                    emitUplink("input", [
+                        "event": [
+                            "containerName": "capability-lifecycle",
+                            "selectedName": "surface-home",
+                            "requestId": activeListRequestId ?? "",
+                        ]
+                    ])
+                    surfaceMode = .home
+                    renderHome(force: true)
+                }
+            case .detailCard:
+                let upper = activeReaderTitle.uppercased()
+                if upper == "QUICKNOTES · DETAIL" {
+                    openCapabilityFromGlass("QuickNotes", requestId: activeListRequestId)
+                } else if upper.hasPrefix("QUICKNOTES · ") {
+                    emitUplink("input", [
+                        "event": [
+                            "containerName": "capability-lifecycle",
+                            "selectedName": "quicknotes-back",
+                            "requestId": activeListRequestId ?? "",
+                        ]
+                    ])
+                    if activeListRequestId == nil {
+                        surfaceMode = .home
+                        renderHome(force: true)
+                    }
+                } else if upper.hasPrefix("MESSAGES") {
+                    openCapabilityFromGlass("Messages", requestId: activeListRequestId)
+                } else if upper.hasPrefix("MAIL") {
+                    openCapabilityFromGlass("Mail", requestId: activeListRequestId)
+                } else {
+                    emitUplink("input", [
+                        "event": [
+                            "containerName": "capability-lifecycle",
+                            "selectedName": "surface-home",
+                            "requestId": activeListRequestId ?? "",
+                        ]
+                    ])
+                    surfaceMode = .home
+                    renderHome(force: true)
+                }
+            case .liveVoiceAndNotes:
+                if lastQuickNotesMode {
+                    emitUplink("input", [
+                        "event": [
+                            "containerName": "capability-lifecycle",
+                            "selectedName": "quicknotes-finish",
+                            "requestId": activeListRequestId ?? "",
+                        ]
+                    ])
+                } else {
+                    surfaceMode = .home
+                    renderHome(force: true)
+                }
+            case .agentTerminal:
+                emitUplink("input", [
+                    "event": [
+                        "containerName": "capability-lifecycle",
+                        "selectedName": "terminal-home",
+                        "requestId": activeListRequestId ?? "",
+                    ]
+                ])
+                surfaceMode = .home
+                renderHome(force: true)
+            case .prompt:
+                surfaceMode = .home
+                renderHome(force: true)
             }
-            surfaceMode = .home
-            renderHome(force: true)
         default:
             break
         }
@@ -930,35 +1345,38 @@ final class EnterpriseGlassesLink: PluginLink {
     private func handleMenuItemClick(_ itemId: Int) {
         switch itemId {
         case MenuID.homeQuickNotes:
-            emitUplink("input", ["event": ["containerName": "capmenu", "selectedName": "QUICKNOTES"]])
+            openCapabilityFromGlass("QuickNotes")
         case MenuID.homeMessages:
-            emitUplink("input", ["event": ["containerName": "capmenu", "selectedName": "MESSAGES"]])
+            openCapabilityFromGlass("Messages")
         case MenuID.homeMail:
-            emitUplink("input", ["event": ["containerName": "capmenu", "selectedName": "MAIL"]])
+            openCapabilityFromGlass("Mail")
         case MenuID.homeTasks:
-            emitUplink("input", ["event": ["containerName": "capmenu", "selectedName": "TASKS"]])
+            openCapabilityFromGlass("Reminders")
         case MenuID.homeNavigation:
-            emitUplink("input", ["event": ["containerName": "capmenu", "selectedName": "NAVIGATION"]])
+            openCapabilityFromGlass("Navigation")
         case MenuID.homeTerminal:
-            emitUplink("input", ["event": ["containerName": "capmenu", "selectedName": "AGENT TERMINAL"]])
+            openCapabilityFromGlass("Agent Terminal")
         case MenuID.homePomodoro:
-            activeHomeTabIndex = homeTabOrder.firstIndex(of: "pomodoro") ?? 2
+            activeHomeTabIndex = homeTabOrder.firstIndex(of: "pomodoro") ?? 3
             surfaceMode = .home
             renderHome(force: false)
         case MenuID.qnSave:
-            emitUplink("input", ["event": ["containerName": "capdata", "selectedName": "QUICKNOTES · FINISH", "selectedIndex": 0]])
+            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "quicknotes-finish", "requestId": activeListRequestId ?? ""]])
+            emitUplink("input", ["event": ["containerName": "capdata", "selectedName": "QUICKNOTES", "selectedIndex": 0, "requestId": activeListRequestId ?? ""]])
         case MenuID.qnReminders:
-            emitUplink("input", ["event": ["containerName": "capdata", "selectedName": "QUICKNOTES · ACTIONS", "selectedIndex": 0]])
+            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "quicknotes-reminders", "requestId": activeListRequestId ?? ""]])
         case MenuID.qnDiscard:
-            emitUplink("input", ["event": ["containerName": "capdata", "selectedName": "QUICKNOTES · FINISH", "selectedIndex": 4]])
+            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "quicknotes-finish", "requestId": activeListRequestId ?? ""]])
         case MenuID.navReroute:
-            emitUplink("navigation.reroute", ["sessionId": navSessionId ?? ""])
+            emitUplink("navigation.action", ["sessionId": navSessionId ?? "", "action": "reroute"])
         case MenuID.navEnd:
-            emitUplink("navigation.end", ["sessionId": navSessionId ?? ""])
+            emitUplink("navigation.action", ["sessionId": navSessionId ?? "", "action": "end"])
+            surfaceMode = .home
+            renderHome(force: true)
         case MenuID.termNewSession:
-            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "terminal-new-session"]])
+            emitUplink("terminal.action", ["action": "begin_terminal_input", "laneKey": terminalLaneKey])
         case MenuID.termVoicePrompt:
-            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "terminal-voice-prompt"]])
+            emitUplink("terminal.action", ["action": "begin_terminal_input", "laneKey": terminalLaneKey])
         case MenuID.termBack:
             surfaceMode = .home
             renderHome(force: true)

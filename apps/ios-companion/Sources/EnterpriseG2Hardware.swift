@@ -638,6 +638,7 @@ final class G2CommandScheduler {
     var executor: Executor?
     private(set) var pageEpoch: UInt64 = 0
     private(set) var isPageActive = false
+    private(set) var hasPageLease = false
     private(set) var inFlight = false
     private(set) var audioEnabled = false
 
@@ -664,6 +665,7 @@ final class G2CommandScheduler {
         if !ready {
             if inFlight { violations.append("inFlight while !ready") }
             if isPageActive { violations.append("isPageActive while !ready") }
+            if hasPageLease { violations.append("hasPageLease while !ready") }
             if !pendingLifecycle.isEmpty { violations.append("pendingLifecycle non-empty while !ready") }
             if !closeWaiters.isEmpty { violations.append("closeWaiters non-empty while !ready") }
         }
@@ -689,6 +691,7 @@ final class G2CommandScheduler {
         ready = isReady
         if !isReady {
             isPageActive = false
+            hasPageLease = false
             inFlight = false
             audioEnabled = false
             pendingLifecycle.removeAll()
@@ -707,12 +710,25 @@ final class G2CommandScheduler {
         }
     }
 
-    func noteHubLifecycleEvent(phase: String) {
+    func noteHubLifecycleEvent(phase: String, event: String? = nil) {
+        if event == "timeoutPageExit" {
+            isPageActive = false
+            hasPageLease = false
+            audioEnabled = false
+            lastSentImageHashes.removeAll()
+            inFlightImageHashes.removeAll()
+            drainCloseWaiters()
+            return
+        }
         switch phase {
         case "active":
-            isPageActive = true
+            if event != "menuStartup" && event != "foregroundEnter" {
+                isPageActive = true
+                hasPageLease = true
+            }
         case "closed", "failed":
             isPageActive = false
+            hasPageLease = false
             audioEnabled = false
             lastSentImageHashes.removeAll()
             inFlightImageHashes.removeAll()
@@ -727,17 +743,25 @@ final class G2CommandScheduler {
         parameters: [String: Any],
         completion: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil
     ) {
+        var effectiveName = name
+        var effectiveParams = parameters
+        if effectiveName == "createPage" && hasPageLease {
+            if !isPageActive && pendingLifecycle.contains(where: { $0.name == "createPage" }) {
+                effectiveName = "createPage"
+            } else {
+                effectiveName = "rebuildPage"
+                effectiveParams.removeValue(forKey: "widgetId")
+            }
+        }
         pageEpoch &+= 1
         pendingText.removeAll()
         pendingImages.removeAll()
-        if name == "createPage" || name == "rebuildPage" {
+        if effectiveName == "createPage" || effectiveName == "rebuildPage" {
+            hasPageLease = true
             lastSentImageHashes.removeAll()
-        }
-        // Replace any queued create/rebuild waiting behind an in-flight command.
-        if name == "rebuildPage" || name == "createPage" {
             pendingLifecycle.removeAll { $0.name == "createPage" || $0.name == "rebuildPage" }
         }
-        pendingLifecycle.append(PendingLifecycleOp(name: name, parameters: parameters, onDone: completion))
+        pendingLifecycle.append(PendingLifecycleOp(name: effectiveName, parameters: effectiveParams, onDone: completion))
         pump()
     }
 
@@ -804,16 +828,28 @@ final class G2CommandScheduler {
         if !pendingLifecycle.isEmpty {
             let op = pendingLifecycle.removeFirst()
             sendCommand(name: op.name, parameters: op.parameters, onDone: op.onDone, executor: executor) { [weak self] result in
-                if case .success = result {
+                guard let self else { return }
+                switch result {
+                case .success:
                     if op.name == "createPage" || op.name == "rebuildPage" {
-                        self?.isPageActive = true
+                        self.isPageActive = true
+                        self.hasPageLease = true
                     } else if op.name == "shutdownPage" {
-                        self?.isPageActive = false
-                        self?.audioEnabled = false
+                        self.isPageActive = false
+                        self.hasPageLease = false
+                        self.audioEnabled = false
+                    }
+                case .failure:
+                    if op.name == "createPage" || op.name == "rebuildPage" {
+                        self.hasPageLease = self.isPageActive
+                    } else if op.name == "shutdownPage" {
+                        self.isPageActive = false
+                        self.hasPageLease = false
+                        self.audioEnabled = false
                     }
                 }
                 if op.name == "shutdownPage" {
-                    self?.drainCloseWaiters()
+                    self.drainCloseWaiters()
                 }
                 op.onDone?(result)
             }
@@ -1225,6 +1261,18 @@ final class EnterpriseG2SessionManager: ObservableObject {
         sdk?.cancelOta(operationId: opId)
     }
 
+    func respondToMenuSubitemSwitch(parentItemId: Int, subItemId: Int, status: Int = 0) {
+        guard let sdk, isReady else { return }
+        sdk.executeEvenHubCommand(
+            name: "menuSubitemResponse",
+            parameters: [
+                "parentItemId": parentItemId,
+                "subItemId": subItemId,
+                "status": status,
+            ]
+        ) { _ in }
+    }
+
     // MARK: - Private SDK Lifecycle
 
     private func preferredSavedPair() -> SavedG2EndpointRecord? {
@@ -1330,7 +1378,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
 
     private func handleHubEvent(_ event: EnterpriseHubEvent) {
         heartbeatCount = max(heartbeatCount, event.heartbeatCount)
-        scheduler.noteHubLifecycleEvent(phase: event.phase)
+        scheduler.noteHubLifecycleEvent(phase: event.phase, event: event.event)
 
         if event.event == "audioEvent",
            let pcm = event.details["audioPcm"] as? Data {
@@ -1348,7 +1396,11 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
 
         if let failure = event.failure {
-            lastError = "EvenHub \(event.phase): \(failure)"
+            if failure != "busy" {
+                lastError = "EvenHub \(event.phase): \(failure)"
+            }
+        } else if event.phase == "active", lastError?.hasPrefix("EvenHub ") == true {
+            lastError = nil
         }
         onHubEvent?(event)
     }

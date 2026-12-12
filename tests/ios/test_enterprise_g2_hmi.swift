@@ -733,6 +733,60 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
         if case .started(name: "present_glass_container", _) = $0 { return true }
         return false
     }, "onToolLifecycle fires for tool execution")
+
+    func makeHubEvent(phase: String, heartbeatCount: UInt32, event: String?, details: [String: Any] = [:]) -> EnterpriseHubEvent {
+        EnterpriseHubEvent(
+            namespace: EnterpriseG2SessionManager.namespace,
+            serialNumber: "G2SN0012345678",
+            endpointID: UUID(),
+            side: "left",
+            sessionGeneration: 1,
+            attemptGeneration: 1,
+            operation: UInt64(heartbeatCount),
+            phase: phase,
+            event: event,
+            failure: nil,
+            heartbeatCount: heartbeatCount,
+            details: details
+        )
+    }
+
+    // E2E Home overview + 5-tab "> Reminders" swipe + Title-Case capmenu + Wake recovery
+    let createCountAtBoot = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
+    expectEqual(createCountAtBoot, 1, "E2E boot emits exactly 1 createPage")
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "scrollDown"))
+    await waitAsync(0.03)
+    let tabUpdates = mockSDK.sentHubCommands.filter {
+        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tabs"
+    }
+    let lastTabs = (tabUpdates.last?.parameters["content"] as? String) ?? ""
+    expect(lastTabs.contains("> Reminders"), "5-tab swipe highlights '> Reminders' (got: \(lastTabs))")
+
+    let origBrainUplink = multiplexer.onUplink
+    multiplexer.onUplink = { kind, obj, raw in
+        receivedUplinks.append((kind, obj, raw))
+        origBrainUplink?(kind, obj, raw)
+    }
+
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 3, event: "menuItemClick", details: ["itemId": UInt64(103)]))
+    await waitAsync(0.02)
+    expect(receivedUplinks.contains { kind, obj, _ in
+        guard kind == "input",
+              let ev = obj["event"] as? [String: Any],
+              (ev["containerName"] as? String) == "capmenu",
+              (ev["selectedName"] as? String) == "Reminders",
+              let req = ev["requestId"] as? String, !req.isEmpty else { return false }
+        return true
+    }, "menuItemClick 103 emits Title-Case 'Reminders' with requestId")
+
+    let createsBeforeSleep = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 4, event: "timeoutPageExit"))
+    await waitAsync(0.02)
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 5, event: "menuStartup"))
+    await waitAsync(0.03)
+    let createsAfterWake = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
+    expect(createsAfterWake > createsBeforeSleep, "menuStartup after timeoutPageExit re-creates JOAT Home page")
+
     _ = connectedCallbackCount
 }
 

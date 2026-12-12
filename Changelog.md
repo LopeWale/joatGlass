@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-11 — Build JOAT 0.1.175 (`JOAT Brain` `202612112052`): restore original 5-tab JOAT Home layout on G2, fix capability menu opening / QuickNotes / Navigation / Agent Terminal routing, fix `EvenHub failed: busy` & sleep->wake recovery, and show Enterprise G2 connected status on iPhone
+
+- **Restore original JOAT Home overview & left-rail swipe** (`apps/ios-companion/Sources/GlassHMI.swift`, `EnterpriseGlassesLink.swift`):
+  - Added `GlassTemplates.homeOverview` matching `OverviewText.ts` geometry (`header`, 3-line `info`, 5-tab `tabs` rail with `isEventCapture: true` and ASCII `> ` indicator, 2 px `rule`, `plabel`, `pane`, `hint`), restored `Notifications` / `Reminders` / `News` / `Pomodoro` / `QuickNotes` tabs, and fixed `hud.ambient`, `hud.notifications` (`cards`), `hud.panel` activation, and `hud.text` (`containerId: 6` / `1` confirm guard) so background cards never hijack Home.
+- **Fix capability menu opening, QuickNotes, Agent Terminal, Navigation, `menuSubitemSwitch`, & PTT** (`apps/ios-companion/Sources/EnterpriseGlassesLink.swift`, `EnterpriseG2Hardware.swift`):
+  - Mapped `menuItemClick` and Home taps to Title-Case `capmenu` names (`Messages`, `Mail`, `Reminders`, `Navigation`, `Agent Terminal`, `QuickNotes`) with `requestId`; added `hud.list` Variants A/B/C (`QUICKNOTES · NEW NOTE` live view, empty-`items` + `body` reader `detailCard`, selectable `terminalCard` lists) with `selectedItemIndex` + family `capdata` `selectedName`, `capmessage` replies, `quicknotes-*` lifecycle events, `agent_terminal.view` + `terminal.action`, `navigation.view` -> `navigation.action`, `assistant-conversation` PTT, and `menuSubitemResponse` ACK.
+- **Fix `EvenHub failed: busy`, wake->JOAT recovery, & iPhone Hero card** (`apps/ios-companion/Sources/EnterpriseG2Hardware.swift`, `GlassHMI.swift`, `AppScreens.swift`):
+  - Added `G2CommandScheduler.hasPageLease` so startup bursts coalesce via `updateText` and duplicate `createPage` rewrites to `rebuildPage`; suppressed transient `.busy` `lastError` spam; fixed `timeoutPageExit` / `menuStartup` / `foregroundEnter` lease reset so waking G2 re-creates JOAT Home; and updated `HomeView.glassesOK` / `heroCard` to show Direct Enterprise BLE connected status.
+- **Verification & TestFlight** (`apps/ios-companion/Tests/EnterpriseG2HMITests.swift`, `tests/ios/test_enterprise_g2_hmi.swift`):
+  - Added real `Brain` + `CapabilityMenu` E2E tests (`8/8` `JOATBrainTests` passing on `iPhone Duo`, `61/61` CLI assertions passing, `evenhub-simulator` 5-screen visual verification passing), and uploaded Release build `202612112052` to TestFlight.
+
 ## 2026-12-11 — Build JOAT 0.1.175 (`JOAT Brain` `202612111352`): integrate Even Realities Enterprise SDK (`EvenDevicesSDK` `0.1.0-beta.17`) direct CoreBluetooth G2 transport, composable `GlassHMI` tool-container templates, `BMP4` route tiles, & `JOATBrainTests` Xcode Simulator + `evenhub-simulator` verification
 
 - **Direct Enterprise BLE G2 transport (`EvenDevicesSDK` `0.1.0-beta.17`) & off-by-default `GlassesLinkMultiplexer`** (`apps/ios-companion/project.yml`, `Sources/EnterpriseG2Hardware.swift`, `EnterpriseGlassesLink.swift`, `EnterpriseGlassesView.swift`, `JOATSettings.swift`, `JOATBrainApp.swift`, `AppScreens.swift`, `Features.swift`, `scripts/build_ios.sh`):

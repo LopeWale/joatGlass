@@ -474,6 +474,168 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertTrue(session.isReady)
         XCTAssertEqual(mockSDK.syncTimeCalls, 1)
     }
+
+    func testRealBrainCapabilityMenuAndWakeRecovery() async {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("joat-e2e-brain-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sig64 = Data(repeating: 0xAB, count: 64).base64EncodedString()
+        let licenseJSON = """
+        {"format":"enterprise-sdk-license-v1","app_id":"com.joat.brain","licenses":[{"sn":"G2SN0012345678","signature":"\(sig64)"}]}
+        """.data(using: .utf8)!
+        let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
+        _ = try? store.saveImportedLicense(jsonData: licenseJSON)
+
+        let mockSDK = MockXCTestG2SDK()
+        let session = EnterpriseG2SessionManager(
+            licenseStore: store,
+            settings: .shared,
+            sdkFactory: { _, _, _, onEv, onBiz, onHub, onOta in
+                mockSDK.onEvent = onEv
+                mockSDK.onBusinessEvent = onBiz
+                mockSDK.onEvenHubEvent = onHub
+                mockSDK.onOtaEvent = onOta
+                return mockSDK
+            }
+        )
+        session.bootIfPossible()
+        let enterpriseLink = EnterpriseGlassesLink(session: session)
+        let loopback = LoopbackServer()
+        let mux = GlassesLinkMultiplexer(enterprise: enterpriseLink, loopback: loopback, settings: .shared)
+
+        let prevChoice = JOATSettings.shared.enterprise.transportChoice
+        defer { JOATSettings.shared.enterprise.transportChoice = prevChoice }
+        JOATSettings.shared.enterprise.transportChoice = .enterprise
+
+        let brain = Brain(
+            server: loopback,
+            stt: Transcriber(),
+            shadow: nil,
+            voice: Voice(),
+            multiplexer: mux
+        )
+        _ = brain
+
+        var uplinks: [(String, [String: Any])] = []
+        let origUplink = mux.onUplink
+        mux.onUplink = { kind, obj, raw in
+            uplinks.append((kind, obj))
+            origUplink?(kind, obj, raw)
+        }
+
+        let leftID = UUID()
+        let rightID = UUID()
+        mockSDK.onEvent?(EnterpriseConnectionEvent(
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+            side: .left, endpointID: leftID, sessionGeneration: 9, attemptGeneration: 1, phase: .ready, failure: nil
+        ))
+        mockSDK.onEvent?(EnterpriseConnectionEvent(
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+            side: .right, endpointID: rightID, sessionGeneration: 9, attemptGeneration: 1, phase: .ready, failure: nil
+        ))
+        mockSDK.onEvent?(EnterpriseConnectionEvent(
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+            side: nil, endpointID: nil, sessionGeneration: 9, attemptGeneration: 1, phase: .ready, failure: nil
+        ))
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        let createCountAtBoot = mockSDK.sentCommands.filter { $0.name == "createPage" }.count
+        XCTAssertEqual(createCountAtBoot, 1, "Startup burst should emit exactly 1 createPage")
+        XCTAssertNil(session.lastError)
+
+        func makeHubEvent(
+            phase: String,
+            heartbeatCount: UInt32,
+            event: String?,
+            details: [String: Any] = [:],
+            failure: String? = nil
+        ) -> EnterpriseHubEvent {
+            EnterpriseHubEvent(
+                namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: "G2SN0012345678",
+                endpointID: leftID,
+                side: "left",
+                sessionGeneration: 9,
+                attemptGeneration: 1,
+                operation: UInt64(heartbeatCount),
+                phase: phase,
+                event: event,
+                failure: failure,
+                heartbeatCount: heartbeatCount,
+                details: details
+            )
+        }
+
+        // Verify 5-tab swipe cycle uses ASCII "> " and includes Reminders
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "scrollDown"))
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        let tabUpdates = mockSDK.sentCommands.filter {
+            $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tabs"
+        }
+        let lastTabText = (tabUpdates.last?.parameters["content"] as? String) ?? ""
+        let sentSummary = mockSDK.sentCommands.map { "\($0.name):\($0.parameters["containerName"] ?? "")" }.joined(separator: ",")
+        XCTAssertTrue(lastTabText.contains("> Reminders"), "Swiping down from Notifications must highlight '> Reminders', got: '\(lastTabText)' sent=[\(sentSummary)]")
+
+        // Menu item clicks emit Title-Case capmenu with requestId
+        let menuChecks: [(Int, String)] = [
+            (101, "Messages"), (102, "Mail"), (103, "Reminders"),
+            (104, "Navigation"), (105, "Agent Terminal"), (106, "QuickNotes")
+        ]
+        for (mid, expectedName) in menuChecks {
+            mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 3, event: "menuItemClick", details: ["itemId": UInt64(mid)]))
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            let matched = uplinks.contains { kind, obj in
+                guard kind == "input",
+                      let ev = obj["event"] as? [String: Any],
+                      (ev["containerName"] as? String) == "capmenu",
+                      (ev["selectedName"] as? String) == expectedName,
+                      let req = ev["requestId"] as? String, !req.isEmpty else { return false }
+                return true
+            }
+            XCTAssertTrue(matched, "menuItemClick \(mid) should emit capmenu \(expectedName) with requestId")
+        }
+
+        // QuickNotes live view + reader body + doubleClick back
+        enterpriseLink.send([
+            "kind": "hud.list",
+            "title": "QUICKNOTES · NEW NOTE",
+            "items": [String](),
+            "body": "Tap to record",
+            "requestId": "qn-1",
+        ])
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        enterpriseLink.send([
+            "kind": "hud.list",
+            "title": "ARTICLE",
+            "items": [String](),
+            "body": "Full article body",
+            "requestId": "art-1",
+        ])
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        let bodyUpdates = mockSDK.sentCommands.filter {
+            ($0.name == "createPage" || $0.name == "rebuildPage")
+        }
+        XCTAssertFalse(bodyUpdates.isEmpty)
+
+        // Navigation menuEnd emits navigation.action end
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 4, event: "menuItemClick", details: ["itemId": UInt64(303)]))
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(uplinks.contains { kind, obj in
+            kind == "navigation.action" && (obj["action"] as? String) == "end"
+        })
+
+        // Sleep (closed / timeoutPageExit) -> Wake (menuStartup) re-issues createPage
+        let createsBeforeSleep = mockSDK.sentCommands.filter { $0.name == "createPage" }.count
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 5, event: "timeoutPageExit"))
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertFalse(session.scheduler.hasPageLease)
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 6, event: "menuStartup"))
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let createsAfterWake = mockSDK.sentCommands.filter { $0.name == "createPage" }.count
+        XCTAssertGreaterThan(createsAfterWake, createsBeforeSleep, "Waking from sleep must re-create JOAT Home page")
+    }
 }
 
 private extension G2TextContainerSpec {

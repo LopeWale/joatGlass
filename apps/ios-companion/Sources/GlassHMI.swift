@@ -482,7 +482,7 @@ final class GlassWorkspacePresenter {
 
     private func commitToGlass(_ spec: G2PageSpec) {
         if let current = activeSpec,
-           scheduler.isPageActive,
+           scheduler.hasPageLease,
            current.layoutSignature == spec.layoutSignature {
             for t in spec.textContainers {
                 let bounded = G2UTF8.fitTail(t.content, maxBytes: G2DisplayLimits.maxUpdateTextBytes)
@@ -510,7 +510,7 @@ final class GlassWorkspacePresenter {
             return
         }
 
-        let useCreate = !scheduler.isPageActive || activeSpec == nil
+        let useCreate = !scheduler.hasPageLease || activeSpec == nil
         let cmdName = useCreate ? "createPage" : "rebuildPage"
         activeSpec = spec
         lastTextById.removeAll()
@@ -553,7 +553,53 @@ final class GlassWorkspacePresenter {
 // MARK: - 6 Composable G2 Tool-Container Templates
 
 enum GlassTemplates {
-    /// 1. Home Dashboard: status strip + left tab rail + right active pane + native G2 menu.
+    /// 1. Original JOAT Home Overview: header + 3-line info + 5-line tab rail + 2px rule + plabel/pane + hint + native G2 menu.
+    static func homeOverview(
+        header: String,
+        infoLines: [String],
+        tabLines: [String],
+        paneLabels: [String],
+        paneValues: [String],
+        hint: String,
+        menuItems: [G2MenuItemSpec]
+    ) -> G2PageSpec {
+        G2PageSpec(
+            textContainers: [
+                G2TextContainerSpec(
+                    id: 1, name: "header", x: 0, y: 0, width: 576, height: 31,
+                    content: header, textColor: 2, paddingLength: 2
+                ),
+                G2TextContainerSpec(
+                    id: 2, name: "info", x: 0, y: 31, width: 150, height: 85,
+                    content: infoLines.joined(separator: "\n"), textColor: 1, paddingLength: 2
+                ),
+                G2TextContainerSpec(
+                    id: 3, name: "tabs", x: 0, y: 116, width: 150, height: 141,
+                    content: tabLines.joined(separator: "\n"), textColor: 1,
+                    paddingLength: 2, isEventCapture: true
+                ),
+                G2TextContainerSpec(
+                    id: 5, name: "rule", x: 153, y: 33, width: 2, height: 220,
+                    content: " ", textColor: 1, borderWidth: 1, borderColor: 6, paddingLength: 0
+                ),
+                G2TextContainerSpec(
+                    id: 6, name: "plabel", x: 158, y: 31, width: 96, height: 226,
+                    content: paneLabels.joined(separator: "\n"), textColor: 1, paddingLength: 2
+                ),
+                G2TextContainerSpec(
+                    id: 7, name: "pane", x: 254, y: 31, width: 322, height: 226,
+                    content: paneValues.joined(separator: "\n"), textColor: 4, paddingLength: 2
+                ),
+                G2TextContainerSpec(
+                    id: 4, name: "hint", x: 0, y: 257, width: 576, height: 31,
+                    content: hint, textColor: 1, paddingLength: 2
+                ),
+            ],
+            menuItems: menuItems
+        )
+    }
+
+    /// Backwards-compatible shim forwarding to `homeOverview`.
     static func homeDashboard(
         status: String,
         tabs: [String],
@@ -562,28 +608,13 @@ enum GlassTemplates {
         hint: String,
         menuItems: [G2MenuItemSpec]
     ) -> G2PageSpec {
-        let rail = tabs.joined(separator: "\n")
-        return G2PageSpec(
-            textContainers: [
-                G2TextContainerSpec(
-                    id: 1, name: "status", x: 0, y: 0, width: 576, height: 28,
-                    content: status, textColor: 2
-                ),
-                G2TextContainerSpec(
-                    id: 2, name: "rail", x: 0, y: 30, width: 152, height: 226,
-                    content: rail, textColor: 1, borderWidth: 1, borderColor: 4, borderRadius: 4, paddingLength: 6
-                ),
-                G2TextContainerSpec(
-                    id: 3, name: "main", x: 158, y: 30, width: 418, height: 226,
-                    content: "\(activeTabLabel)\n\(body)", textColor: 4,
-                    borderWidth: 1, borderColor: 8, borderRadius: 4, paddingLength: 8,
-                    isEventCapture: true
-                ),
-                G2TextContainerSpec(
-                    id: 4, name: "hint", x: 0, y: 260, width: 576, height: 28,
-                    content: hint, textColor: 1
-                ),
-            ],
+        homeOverview(
+            header: status,
+            infoLines: [activeTabLabel],
+            tabLines: tabs,
+            paneLabels: [activeTabLabel],
+            paneValues: [body],
+            hint: hint,
             menuItems: menuItems
         )
     }

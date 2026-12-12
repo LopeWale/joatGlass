@@ -179,7 +179,12 @@ struct HomeView: View {
         self._showConnectors = showConnectors
     }
 
-    private var glassesOK: Bool { server.authenticated && server.clients > 0 }
+    private var enterpriseConnected: Bool {
+        JOATRuntime.shared.linkMultiplexer.usingEnterpriseTransport && enterpriseSession.isReady
+    }
+    private var glassesOK: Bool {
+        enterpriseConnected || (server.authenticated && server.clients > 0)
+    }
     private var listening: Bool { stt.engine.hasSuffix("listening") }
     private var readyAgentsCount: Int {
         macTerminal.state.agents.filter { $0.installed && $0.loggedIn }.count
@@ -293,9 +298,13 @@ struct HomeView: View {
         JoatHeroCard(
             eyebrow: "Even Realities G2",
             title: glassesOK ? "Glasses connected" : "Waiting for glasses",
-            subtitle: glassesOK
-                ? "JOAT on the glasses is linked directly to this iPhone (\(server.pongs) heartbeats)."
-                : "Open the Even Realities app and launch JOAT to connect your glasses.",
+            subtitle: enterpriseConnected
+                ? "Direct Enterprise BLE ready (\(enterpriseSession.readySerialNumber ?? "G2") · \(enterpriseSession.heartbeatCount) heartbeats)."
+                : (glassesOK
+                    ? "JOAT on the glasses is linked directly to this iPhone (\(server.pongs) heartbeats)."
+                    : (JOATRuntime.shared.linkMultiplexer.usingEnterpriseTransport
+                        ? "Turn on your G2 glasses or open Enterprise G2 settings to connect."
+                        : "Open the Even Realities app and launch JOAT to connect your glasses.")),
             icon: "eyeglasses",
             statusColor: glassesOK ? JoatTheme.accent : JoatTheme.amber,
             actionTitle: keepAlive.active ? nil : "Restart",
