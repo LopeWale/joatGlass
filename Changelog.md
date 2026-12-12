@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-12 — Build JOAT 0.1.175 (`JOAT Brain` `202612121215`): hub-plugin golden + `@evenrealities/pretext` + live-seam `evenhub-simulator` & property-based verification suite, fixing 13 surfaced G2 HMI bugs
+
+- **Single-Source-of-Truth Verification Suite** (`tests/ios/hub_plugin_golden.mjs`, `tests/ios/run_enterprise_live_seam.swift`, `tests/ios/verify_enterprise_golden_and_sim.py`, `tests/ios/test_enterprise_g2_hmi.swift`, `apps/ios-companion/Tests/EnterpriseG2HMITests.swift`):
+  - Added a live golden contract verifier (`hub_plugin_golden.mjs`) loading `apps/hub-plugin/src/*.ts` and `@evenrealities/pretext` directly to audit every emitted wire command from `EnterpriseGlassesLink` for pretext width/wrap parity, LVGL wrap/scrollbar overflow, container geometry/bounds/z-order, illegal bounding-box overlaps, list-row truncation, idempotency, scroll clamping, zero-bleed, and overlay restoration.
+  - Added a 29-checkpoint live-seam harness (`run_enterprise_live_seam.swift`) driving the real `EnterpriseG2SessionManager` + `EnterpriseGlassesLink` + `GlassWorkspacePresenter` + `G2CommandScheduler` through all 5 Home tabs (live swiping), floating `NotificationCard` browsing/popups over Home/Reminders/Navigation/QuickNotes, `JOAT` thinking/reply/long-scroll overlays, Messages Stage 1 + Stage 2 reply drafts, Timekeeping (`Pomodoro`, `Timer`, `Stopwatch`), Confirmation, Navigation, and Agent Terminal — replayed faithfully into `evenhub-simulator` (`verify_enterprise_golden_and_sim.py`) with automated LVGL scrollbar, spine, Home-cursor, and overlay pixel checks across all 32 optical screens.
+  - Added seeded property-based fuzzing and randomized state-machine invariants (`1,607` invariant checks in `test_enterprise_g2_hmi.swift` and mirrored into `EnterpriseG2HMITests.swift`).
+- **13 Verified Production Bugs Caught & Fixed** (`apps/ios-companion/Sources/GlassHMI.swift`, `EnterpriseGlassesLink.swift`, `G2HudRasterizer.swift`, `EnterpriseG2Hardware.swift`):
+  - Embedded `@evenrealities/pretext`'s exact deduplicated ASCII kerning class table (`0` mismatches across all `9,025` ASCII pairs), exact non-ASCII glyph widths (`€`, `£`, `©`, `™`, arrows, box/UI glyphs, Latin-1 accents, CJK), and multi-space-preserving wrap/fit rules into `G2FirmwareText`.
+  - Replaced character-count Home right-pane truncation (`fitPaneLine`) with pixel-exact `G2FirmwareText.fitOneLine` (`92 px` `pane-l`, `318 px` `pane`, `572 px` `hint`) and matched `OverviewText.ts` heights (`rule: 216`, `pane-l`/`pane: 220`), eliminating the News `pane-l` LVGL scrollbar and row desync.
+  - Fixed `cutTextAbove` to preserve row boundaries on columnar underlays (`tab-cursor`, `pane-l`, `pane`, `nav-lbl`, `nav-val`, `tk-dim`, `tk-bright`), preventing `>` from teleporting onto a higher tab and eliminating glued rows / double ellipses above JOAT's box.
+  - Added `G2FirmwareText.fitListRow` (`524 px` full-width, `236 px` split lists, `<= 63 B` UTF-8) across `joatListPage`, `joatRemindersSplitPage`, and `joatTimekeepingSplitPage`.
+  - Fixed `Navigation` active `main` (`2+1` lines at `196 px`, eliminating the scrollbar and restoring `In … ft` visibility) and constrained schematic street labels to their available side room; fixed `renderReminderCard` whole-row vertical clipping so lines beneath a `NotificationCard` are never sliced mid-glyph.
+  - Fixed `Agent Terminal` `terminal-dim`/`terminal-bright` independent wrapping (eliminating pixel-on-pixel text collision and scrollbars), forced approval pod height `>= 84 px` so `terminal-pod-br` is always `>= 27 px` (`>= 1` line), and enforced 3-line prompt fitting in `joatConfirmationPage`.
+  - Clamped `conversationScrollFromTail` via `joatAssistantConversationMaxScroll` so `scrollDown` moves immediately after over-scrolling up; ported `TimekeepingCard.ts` `timer` and `stopwatch` modes (countdown, elapsed clock, laps, `Ends h:mm AM`, secondary clocks) 1:1; and routed `audioControl` `.notReady` retries through jittered exponential backoff (`G2CommandScheduler.backoffDelay`).
+- **Final Verification & TestFlight**:
+  - Gate 1: `4,927/4,927` golden + `@evenrealities/pretext` + live-seam checks (`0` failures) and `208/208` optical `evenhub-simulator` pixel checks across all `32/32` screens (`0` LVGL scrollbars, visually inspected).
+  - Gate 2: `1,607/1,607` seeded property-based & state-machine invariant checks + `111/111` CLI integration assertions (`0` failures).
+  - Gate 3: `10/10` `EnterpriseG2HMITests` passed on `iPhone Duo` Simulator linking `EvenDevicesSDK 0.1.0-beta.17`.
+  - Archived and uploaded Release build `202612121215` to TestFlight.
+
 ## 2026-12-12 — Build JOAT 0.1.175 (`JOAT Brain` `202612120959`): true 1:1 `hub-plugin` glasses UI restoration (floating NotificationCard & JOAT overlay over cut/dimmed underlay, Messages/Mail reply drafts in JOAT's box, static Even-font icon Home with 0-image swipes, QuickNotes/Timekeeping/Terminal scrollbar fixes)
 
 - **1:1 Floating NotificationCard (`NotificationCard.ts` + `HudPresenter.ts`)** (`apps/ios-companion/Sources/GlassHMI.swift`, `EnterpriseGlassesLink.swift`, `G2HudRasterizer.swift`):
