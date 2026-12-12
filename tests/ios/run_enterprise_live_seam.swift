@@ -400,7 +400,7 @@ private func runLiveSeamJourney(outPath: String) async {
             phase: .ready, failure: nil
         ))
     }
-    await waitAsync(0.08)
+    await waitAsync(0.22)
 
     var hb: UInt32 = 1
     func sendHubGesture(_ event: String, details: [String: Any] = [:]) {
@@ -425,7 +425,7 @@ private func runLiveSeamJourney(outPath: String) async {
     var lastCmdMark = 0
 
     func captureCheckpoint(_ name: String) async {
-        await waitAsync(0.06)
+        await waitAsync(0.22)
         let slice = sdk.commands[lastCmdMark..<sdk.commands.count]
         let deltaRebuild = slice.filter { $0.name == "rebuildPage" || $0.name == "createPage" }.count
         let deltaText = slice.filter { $0.name == "updateText" }.count

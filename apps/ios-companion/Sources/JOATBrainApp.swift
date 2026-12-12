@@ -1,5 +1,7 @@
 import SwiftUI
 import Contacts
+import EventKit
+import BackgroundTasks
 import UniformTypeIdentifiers
 import UserNotifications
 
@@ -43,6 +45,8 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
     let endurance: Endurance
     private(set) var brain: Brain?
     var running: Bool { brain != nil }
+    private static let bgRefreshTaskId = "com.joat.brain.refresh"
+    private static var bgTaskRegistered = false
 
     private override init() {
         endurance = Endurance(server: server)
@@ -72,6 +76,7 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         Log.add("app launched (\(reason), \(stateLabel))")
         if hasAppBundle {
             UNUserNotificationCenter.current().delegate = self
+            registerBackgroundRefreshIfNeeded()
         }
         BleDiagnostics.shared.activeLink = linkMultiplexer
         BleDiagnostics.shared.isActiveLinkConnected = { [linkMultiplexer] in linkMultiplexer.isAnyGlassesConnected }
@@ -94,7 +99,32 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         #endif
     }
 
-    /// Prompts once when opened for Contacts and Reminders access if undetermined.
+    private func registerBackgroundRefreshIfNeeded() {
+        guard !Self.bgTaskRegistered else { return }
+        Self.bgTaskRegistered = true
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.bgRefreshTaskId, using: nil) { [weak self] task in
+            guard let refreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: true)
+                return
+            }
+            Task { @MainActor in
+                self?.scheduleBackgroundRefresh()
+                self?.enterpriseSession.bootIfPossible()
+                self?.keepAlive.check()
+                refreshTask.setTaskCompleted(success: true)
+            }
+        }
+    }
+
+    func scheduleBackgroundRefresh() {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let req = BGAppRefreshTaskRequest(identifier: Self.bgRefreshTaskId)
+        req.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(req)
+    }
+
+    /// Prompts once when opened for standalone glasses permissions (Contacts,
+    /// Reminders, Calendars Full Access, Notifications Immediate, and Location Always).
     func askPermissions() {
         #if DEBUG
         if ProcessInfo.processInfo.environment["JOAT_SKIP_SIM_PROMPTS"] == "1" { return }
@@ -107,6 +137,23 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         if RemindersStore.status == .notDetermined {
             Task { await brain?.reminders.store.requestAccess() }
         }
+        if EKEventStore.authorizationStatus(for: .event) == .notDetermined {
+            let store = EKEventStore()
+            Task {
+                let granted = (try? await store.requestFullAccessToEvents()) ?? false
+                Log.add("calendars \(granted ? "full access" : "not allowed")")
+            }
+        }
+        if Bundle.main.bundleIdentifier != nil {
+            let center = UNUserNotificationCenter.current()
+            center.getNotificationSettings { settings in
+                guard settings.authorizationStatus == .notDetermined else { return }
+                center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+                    Log.add("notifications \(granted ? "allowed" : "not allowed")")
+                }
+            }
+        }
+        PhoneLocation.shared.requestAlwaysUpgradeIfNeeded()
     }
 
     static func handleIncomingURL(_ url: URL) -> Bool {
@@ -377,7 +424,9 @@ struct ContentView: View {
         }
         .onChange(of: phase) { _, new in
             Log.add("scene \(new)")
-            if new == .active {
+            if new == .background {
+                JOATRuntime.shared.scheduleBackgroundRefresh()
+            } else if new == .active {
                 keepAlive.check()
                 JOATRuntime.shared.stt.check()
                 server.ensureListening(reason: "app opened", rebuildIfIdle: true)

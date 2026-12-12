@@ -58,9 +58,13 @@ final class EnterpriseGlassesLink: PluginLink {
     private var lastQuickNotesMode = false
     private var conversationTurns: [(role: String, text: String)] = []
     private var activeConversationOverlay = false
+    private var activeConversationId: String?
+    private var activeConversationRevision = 0
+    private var retiredConversationIds: [String] = []
     private var conversationState = "ready"
     private var conversationScrollFromTail = 0
     private var conversationContinuePrompt = false
+    private var consecutiveFailedRecoveries = 0
     private var activeReminderCardDict: [String: Any]?
     private var activeTerminalCard: (mode: String, dim: String, bright: String)?
     private var spineClockTimer: DispatchWorkItem?
@@ -282,10 +286,18 @@ final class EnterpriseGlassesLink: PluginLink {
         self.session.onPairReady = { [weak self] _ in
             guard let self else { return }
             self.presenter.reset()
+            self.consecutiveFailedRecoveries = 0
             self.warmZeroFrameSkipped = false
             self.surfaceMode = .home
+            let micMode = JOATSettings.currentMicModeRaw()
+            if micMode == "glasses" {
+                // Pre-sync header mic indicator before the initial Home createPage
+                // so `hdr-right` is uploaded ONCE instead of twice on connect.
+                self.micIsCurrentlyOpen = true
+                self.activeMicSource = "glasses"
+            }
             self.scheduleSpineClockTick()
-            self.renderHome(force: true)
+            self.renderHome(force: false)
             self.onPluginConnected?()
             self.emitUplink("hello", ["handoff": false])
             self.emitUplink("device", [
@@ -300,7 +312,6 @@ final class EnterpriseGlassesLink: PluginLink {
                     "accuracy": latest.accuracy ?? 25.0,
                 ])
             }
-            let micMode = JOATSettings.currentMicModeRaw()
             if micMode == "glasses" {
                 self.setMicOpen(true, source: "glasses")
             }
@@ -314,9 +325,14 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.timekeepingTicker = nil
             self?.terminalTicker?.cancel()
             self?.terminalTicker = nil
+            self?.failedPageRecoveryWork?.cancel()
+            self?.failedPageRecoveryWork = nil
+            self?.consecutiveFailedRecoveries = 0
             self?.activeNotificationPopup = nil
             self?.activeAssistantOverlay = nil
             self?.activeConversationOverlay = false
+            self?.activeConversationId = nil
+            self?.activeConversationRevision = 0
             self?.conversationScrollFromTail = 0
             self?.terminalInlinePrompt = nil
             self?.currentBasePageSpec = nil
@@ -691,31 +707,29 @@ final class EnterpriseGlassesLink: PluginLink {
                     activeReaderPageIndex = max(0, activeReaderPages.count - 1)
                     surfaceMode = .liveVoiceAndNotes
                     renderLiveVoiceAndNotes()
-                } else {
-                    lastQuickNotesMode = false
-                    conversationTurns = [("assistant", text)]
-                    conversationState = "ready"
-                    conversationScrollFromTail = 0
-                    conversationContinuePrompt = false
-                    activeConversationOverlay = true
-                    renderAssistantConversationOverlay()
                 }
+                // Non-QuickNotes raw `hud.text` (e.g. confirm-gate reminders) MUST NOT
+                // silently mount JOAT's AssistantConversationSurface unprompted.
             }
 
         case "assistant.conversation":
+            let op = (object["operation"] as? String) ?? "replace"
+            let incomingCid = ((object["conversationId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let incomingRev = Self.intValue(object["revision"]) ?? 0
+            if op == "dismiss" {
+                retireConversationId(incomingCid.isEmpty ? activeConversationId : incomingCid)
+                if activeConversationOverlay || (!incomingCid.isEmpty && incomingCid == activeConversationId) {
+                    dismissConversationOverlay(notifyBrain: false)
+                }
+                return
+            }
+            if !incomingCid.isEmpty, retiredConversationIds.contains(incomingCid) {
+                return
+            }
             dismissNotificationPopupIfActive(restoreUnderlying: false)
             activeAssistantOverlay = nil
             overlaySettleWork?.cancel()
             overlaySettleWork = nil
-            let op = (object["operation"] as? String) ?? "replace"
-            if op == "dismiss" {
-                activeConversationOverlay = false
-                conversationTurns.removeAll()
-                conversationScrollFromTail = 0
-                conversationContinuePrompt = false
-                restoreCurrentBaseSurface()
-                return
-            }
             let turns = object["turns"] as? [[String: String]] ?? []
             let state = (object["state"] as? String) ?? "ready"
             var parsedTurns = turns.suffix(8).map { t in
@@ -729,6 +743,10 @@ final class EnterpriseGlassesLink: PluginLink {
                     parsedTurns.append(("assistant", a))
                 }
             }
+            if !incomingCid.isEmpty {
+                activeConversationId = incomingCid
+            }
+            activeConversationRevision = incomingRev
             conversationTurns = parsedTurns
             conversationState = state
             conversationScrollFromTail = 0
@@ -1574,8 +1592,16 @@ final class EnterpriseGlassesLink: PluginLink {
                 dim: dim
             )
             return [
-                G2ImageContainerSpec(id: 19, name: "home-top", x: 0, y: 24, width: 150, height: 92, bmp4Data: topBMP),
-                G2ImageContainerSpec(id: 20, name: "home-bot", x: 18, y: 116, width: 132, height: 138, bmp4Data: botBMP),
+                G2ImageContainerSpec(
+                    id: 19, name: "home-top", x: 0, y: G2HudRasterizer.headerHeight,
+                    width: G2HudRasterizer.homeTopWidth, height: G2HudRasterizer.homeTopHeight,
+                    bmp4Data: topBMP
+                ),
+                G2ImageContainerSpec(
+                    id: 20, name: "home-bot", x: G2HudRasterizer.homeBotX, y: G2HudRasterizer.homeBotY,
+                    width: G2HudRasterizer.homeBotWidth, height: G2HudRasterizer.homeBotHeight,
+                    bmp4Data: botBMP
+                ),
             ]
         case .list:
             if let remCard = activeReminderCardDict {
@@ -2193,7 +2219,11 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func renderHome(force: Bool) {
-        if force { presenter.reset() }
+        // Never call `presenter.reset()` here while a page lease is active: doing so
+        // clears `activeSpec` and `lastImageById`, triggering a duplicate `rebuildPage`
+        // + 8-image BLE flood when Brain's `hud.rebuild` echoes right after doubleClick.
+        // True disconnect/failed/closed recovery resets inside `recreateCurrentSurface()`.
+        _ = force
         let activeKey = homeTabOrder[safe: activeHomeTabIndex] ?? "notifications"
         let nowMs = Date().timeIntervalSince1970 * 1000.0
         let dateStr = Self.homeDateFormatter.string(from: Date())
@@ -4028,13 +4058,55 @@ final class EnterpriseGlassesLink: PluginLink {
         ])
     }
 
+    private func retireConversationId(_ id: String?) {
+        guard let raw = id?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
+        if !retiredConversationIds.contains(raw) {
+            retiredConversationIds.append(raw)
+            if retiredConversationIds.count > 32 {
+                retiredConversationIds.removeFirst(retiredConversationIds.count - 32)
+            }
+        }
+    }
+
+    private func dismissConversationOverlay(notifyBrain: Bool) {
+        let cid = activeConversationId
+        let rev = activeConversationRevision
+        retireConversationId(cid)
+        activeConversationOverlay = false
+        activeConversationId = nil
+        activeConversationRevision = 0
+        conversationTurns.removeAll()
+        conversationScrollFromTail = 0
+        conversationContinuePrompt = false
+        restoreCurrentBaseSurface()
+        if notifyBrain {
+            var ev: [String: Any] = [
+                "containerName": "assistant-conversation",
+                "selectedName": "exit",
+            ]
+            if let cid, !cid.isEmpty {
+                ev["conversationId"] = cid
+                ev["conversationRevision"] = rev
+            }
+            emitUplink("input", ["event": ev])
+        }
+    }
+
     private func handleHubEvent(_ event: EnterpriseHubEvent) {
-        if event.phase == "closed" {
+        if event.phase == "active" || event.phase == "heartbeat" {
+            consecutiveFailedRecoveries = 0
+        } else if event.phase == "closed" {
+            failedPageRecoveryWork?.cancel()
+            failedPageRecoveryWork = nil
             presenter.reset()
             return
         } else if event.phase == "failed" {
             presenter.reset()
             failedPageRecoveryWork?.cancel()
+            consecutiveFailedRecoveries += 1
+            // Exponential backoff (0.25s, 0.90s, 3.24s, max 5.0s): fast single-glitch
+            // recovery without spinning in a tight 250ms `createPage` + 4-image crash loop.
+            let delay = min(5.0, 0.25 * pow(3.6, Double(max(0, consecutiveFailedRecoveries - 1))))
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.failedPageRecoveryWork = nil
@@ -4043,7 +4115,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 }
             }
             failedPageRecoveryWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
         guard let ev = event.event else { return }
 
@@ -4187,7 +4259,7 @@ final class EnterpriseGlassesLink: PluginLink {
             }
         }
 
-        // Floating JOAT Assistant Conversation Card overlay (`AssistantConversationSurface.ts`)
+        // Floating JOAT Assistant Conversation Card overlay (`AssistantConversationSurface.ts` + `EventRouter.ts:966-983`)
         if activeConversationOverlay {
             if ev == "scrollUp" {
                 let turns = conversationTurns.isEmpty ? [("assistant", "Listening…")] : conversationTurns
@@ -4203,12 +4275,25 @@ final class EnterpriseGlassesLink: PluginLink {
                 conversationScrollFromTail = max(0, conversationScrollFromTail - 1)
                 renderAssistantConversationOverlay()
                 return
+            } else if ev == "click" {
+                if conversationContinuePrompt {
+                    conversationContinuePrompt = false
+                    var evPayload: [String: Any] = [
+                        "containerName": "assistant-conversation",
+                        "selectedName": "continue",
+                    ]
+                    if let cid = activeConversationId, !cid.isEmpty {
+                        evPayload["conversationId"] = cid
+                        evPayload["conversationRevision"] = activeConversationRevision
+                    }
+                    emitUplink("input", ["event": evPayload])
+                    renderAssistantConversationOverlay()
+                } else {
+                    dismissConversationOverlay(notifyBrain: true)
+                }
+                return
             } else if ev == "doubleClick" {
-                activeConversationOverlay = false
-                conversationTurns.removeAll()
-                conversationScrollFromTail = 0
-                conversationContinuePrompt = false
-                restoreCurrentBaseSurface()
+                dismissConversationOverlay(notifyBrain: true)
                 return
             }
         }
@@ -4223,7 +4308,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 ]])
             } else if case .agentTerminal = surfaceMode, terminalState == "running" {
                 emitUplink("terminal.action", ["action": "cancel_terminal", "laneKey": terminalLaneKey])
-            } else {
+            } else if JOATSettings.currentMicModeRaw() == "on_demand" {
                 emitUplink("input", ["event": ["containerName": "assistant-conversation", "selectedName": "ptt_start", "eventType": "longPress"]])
             }
         case "longPressRelease":
@@ -4235,7 +4320,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 ]])
             } else if case .agentTerminal = surfaceMode, terminalState == "running" {
                 break
-            } else {
+            } else if JOATSettings.currentMicModeRaw() == "on_demand" {
                 emitUplink("input", ["event": ["containerName": "assistant-conversation", "selectedName": "ptt_end", "eventType": "longPressRelease"]])
             }
         case "scrollUp":

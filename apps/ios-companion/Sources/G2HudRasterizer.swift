@@ -20,10 +20,16 @@ final class G2HudRasterizer {
     static let evenWordSpace: Double = 1.5
     static let headerHeight: Int = 24
     static let homeColumnWidth: Int = 150
-    static let homeTopHeight: Int = 92
+    /// Single Source of Truth for Overview left-column static tiles:
+    /// - `home-top` (144x80 = 5,878 B): trims 12px of empty black bottom rows & 6px unused right margin.
+    /// - `home-bot` (120x134 = 8,158 B <= 8,192 B): cuts an entire 4 KB BLE chunk (3 -> 2 chunks)
+    ///   while keeping all 5 tab icons + "Notifications" (74.6px inside 96px) unclipped at y=116.
+    static let homeTopWidth: Int = 144
+    static let homeTopHeight: Int = 80
     static let homeBotX: Int = 18
-    static let homeBotWidth: Int = 132
-    static let homeBotHeight: Int = 138
+    static let homeBotY: Int = 116
+    static let homeBotWidth: Int = 120
+    static let homeBotHeight: Int = 134
     static let homeColumnTileHeight: Int = 116
     static let underCardAlpha: Double = 0.45
 
@@ -553,7 +559,7 @@ final class G2HudRasterizer {
         let botKey = "hbotS|\(tabSig)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
         let botData = cached(botKey) {
             var buf = [UInt8](repeating: 0, count: w * h)
-            let pageY = Self.headerHeight + Self.homeTopHeight // 116
+            let pageY = Self.homeBotY // 116 (pixel-aligned with tab-cursor)
             let lineH = evenLineHeight()
             let pitch = 27.0
             let railTop = 6.0
@@ -593,9 +599,9 @@ final class G2HudRasterizer {
         clipBottom: Int? = nil,
         dim: Bool = false
     ) -> Data {
-        let w = Self.homeColumnWidth
+        let w = Self.homeTopWidth
         let h = Self.homeTopHeight
-        let topKey = "htop92|\(date)|\(weather)|\(unread)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
+        let topKey = "htop80|\(date)|\(weather)|\(unread)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
         return cached(topKey) {
             var buf = [UInt8](repeating: 0, count: w * h)
             let pageY = Self.headerHeight // 24

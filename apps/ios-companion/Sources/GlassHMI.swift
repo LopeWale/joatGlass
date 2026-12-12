@@ -521,7 +521,14 @@ final class GlassWorkspacePresenter {
                     )
                 }
             }
-            for img in spec.imageContainers where !img.bmp4Data.isEmpty {
+            let orderedIncremental = spec.imageContainers
+                .filter { !$0.bmp4Data.isEmpty }
+                .sorted { a, b in
+                    let pa = G2CommandScheduler.imageUploadPriority(containerId: a.id)
+                    let pb = G2CommandScheduler.imageUploadPriority(containerId: b.id)
+                    return pa != pb ? pa < pb : a.id < b.id
+                }
+            for img in orderedIncremental {
                 if lastImageById[img.id] != img.bmp4Data {
                     lastImageById[img.id] = img.bmp4Data
                     scheduler.enqueueImageUpdate(
@@ -550,8 +557,21 @@ final class GlassWorkspacePresenter {
 
         scheduler.enqueuePage(
             name: cmdName,
-            parameters: spec.toWireParameters(includeWidgetId: useCreate)
+            parameters: spec.toWireParameters(includeWidgetId: useCreate),
+            completion: { [weak self] result in
+                guard let self, case .failure = result else { return }
+                // If this page failed to mount on firmware, invalidate cached state
+                // if no newer spec has superseded it so the next commit retries cleanly.
+                if self.activeSpec == spec {
+                    self.activeSpec = nil
+                    self.lastTextById.removeAll()
+                    self.lastColorById.removeAll()
+                    self.lastImageById.removeAll()
+                }
+            }
         )
+
+        guard activeSpec == spec else { return }
 
         // If any text container exceeds create/rebuild's 999 B initial cap,
         // push the full up-to-1,999 B text immediately via updateText.
@@ -566,7 +586,14 @@ final class GlassWorkspacePresenter {
             )
         }
 
-        for img in spec.imageContainers where !img.bmp4Data.isEmpty {
+        let orderedImages = spec.imageContainers
+            .filter { !$0.bmp4Data.isEmpty }
+            .sorted { a, b in
+                let pa = G2CommandScheduler.imageUploadPriority(containerId: a.id)
+                let pb = G2CommandScheduler.imageUploadPriority(containerId: b.id)
+                return pa != pb ? pa < pb : a.id < b.id
+            }
+        for img in orderedImages {
             lastImageById[img.id] = img.bmp4Data
             scheduler.enqueueImageUpdate(
                 containerId: img.id,
@@ -1215,8 +1242,16 @@ enum GlassTemplates {
                 ),
             ],
             imageContainers: spineImages(left: spineLeft, right: spineRight) + [
-                G2ImageContainerSpec(id: 19, name: "home-top", x: 0, y: 24, width: 150, height: 92, bmp4Data: homeTop),
-                G2ImageContainerSpec(id: 20, name: "home-bot", x: 18, y: 116, width: 132, height: 138, bmp4Data: homeBot),
+                G2ImageContainerSpec(
+                    id: 19, name: "home-top", x: 0, y: G2HudRasterizer.headerHeight,
+                    width: G2HudRasterizer.homeTopWidth, height: G2HudRasterizer.homeTopHeight,
+                    bmp4Data: homeTop
+                ),
+                G2ImageContainerSpec(
+                    id: 20, name: "home-bot", x: G2HudRasterizer.homeBotX, y: G2HudRasterizer.homeBotY,
+                    width: G2HudRasterizer.homeBotWidth, height: G2HudRasterizer.homeBotHeight,
+                    bmp4Data: homeBot
+                ),
             ],
             menuItems: menuItems
         )

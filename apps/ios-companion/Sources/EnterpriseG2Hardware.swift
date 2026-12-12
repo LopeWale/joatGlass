@@ -605,8 +605,21 @@ final class EnterpriseLicenseStore {
 final class G2CommandScheduler {
     static let imageGapSeconds: TimeInterval = 0.0
     static let busyRetryDelaySeconds: TimeInterval = 0.065
-    static let maxBusyRetries = 4
+    static let maxBusyRetries = 6
     static let maxAudioNotReadyRetries = 8
+
+    /// Uploads primary content / left-panel tiles (`home-top`, `home-bot`, `rem-card`, `nav-*`)
+    /// ahead of the top header spine (`hdr-left`=17, `hdr-right`=18) so the Overview left column
+    /// renders on the G2 lens first instead of waiting behind 7.1 KB of header tiles.
+    static func imageUploadPriority(containerId: Int) -> Int {
+        switch containerId {
+        case 19: return 0 // home-top / rem-card / nav-turn
+        case 20: return 1 // home-bot / nav-map
+        case 17: return 3 // hdr-left
+        case 18: return 4 // hdr-right
+        default: return 2
+        }
+    }
 
     typealias Executor = (
         _ name: String,
@@ -651,6 +664,7 @@ final class G2CommandScheduler {
     private(set) var audioEnabled = false
 
     private var ready = false
+    private var failedPageEpoch: UInt64?
     private var lastImageSentAt: Date = .distantPast
     private var lastSentImageHashes: [Int: Int] = [:]
     private var inFlightImageHashes: [Int: Int] = [:]
@@ -760,6 +774,7 @@ final class G2CommandScheduler {
     }
 
     func enqueueMenuSubitemResponse(parentItemId: Int, subItemId: Int, status: Int = 0) {
+        guard failedPageEpoch != pageEpoch else { return }
         pendingMenuResponses.removeAll { $0.parentItemId == parentItemId }
         pendingMenuResponses.append(PendingMenuSubitemOp(
             parentItemId: parentItemId,
@@ -786,12 +801,14 @@ final class G2CommandScheduler {
             }
         }
         pageEpoch &+= 1
+        failedPageEpoch = nil
         pendingMenuResponses.removeAll()
         pendingText.removeAll()
         pendingImages.removeAll()
         if effectiveName == "createPage" || effectiveName == "rebuildPage" {
             hasPageLease = true
             lastSentImageHashes.removeAll()
+            inFlightImageHashes.removeAll()
             pendingLifecycle.removeAll { $0.name == "createPage" || $0.name == "rebuildPage" }
         }
         pendingLifecycle.append(PendingLifecycleOp(name: effectiveName, parameters: effectiveParams, onDone: completion))
@@ -818,6 +835,7 @@ final class G2CommandScheduler {
     }
 
     func enqueueTextUpdate(containerId: Int, containerName: String, content: String, textColor: Int? = nil) {
+        guard failedPageEpoch != pageEpoch else { return }
         pendingText[containerId] = PendingTextPatch(
             containerId: containerId,
             containerName: containerName,
@@ -829,6 +847,7 @@ final class G2CommandScheduler {
     }
 
     func enqueueImageUpdate(containerId: Int, containerName: String, bmp4Data: Data) {
+        guard failedPageEpoch != pageEpoch else { return }
         let hash = bmp4Data.hashValue
         if (lastSentImageHashes[containerId] == hash || inFlightImageHashes[containerId] == hash),
            pendingImages[containerId] == nil {
@@ -871,6 +890,7 @@ final class G2CommandScheduler {
 
         if !pendingLifecycle.isEmpty {
             let op = pendingLifecycle.removeFirst()
+            let opEpoch = pageEpoch
             sendCommand(name: op.name, parameters: op.parameters, onDone: op.onDone, executor: executor) { [weak self] result in
                 guard let self else { return }
                 switch result {
@@ -886,6 +906,17 @@ final class G2CommandScheduler {
                 case .failure:
                     if op.name == "createPage" || op.name == "rebuildPage" {
                         self.hasPageLease = self.isPageActive
+                        self.failedPageEpoch = opEpoch
+                        // Purge any text/image/menu patches queued for this failed page epoch so
+                        // `pump()` never fires orphaned `updateImage`/`updateText` against the
+                        // previous PageDefinition (which fails with SDK `.invalidArguments`).
+                        self.pendingText = self.pendingText.filter { $0.value.epoch != opEpoch }
+                        self.pendingImages = self.pendingImages.filter { $0.value.epoch != opEpoch }
+                        self.pendingMenuResponses = self.pendingMenuResponses.filter { $0.epoch != opEpoch }
+                        if self.pageEpoch == opEpoch {
+                            self.lastSentImageHashes.removeAll()
+                            self.inFlightImageHashes.removeAll()
+                        }
                     } else if op.name == "shutdownPage" {
                         self.isPageActive = false
                         self.hasPageLease = false
@@ -968,7 +999,12 @@ final class G2CommandScheduler {
             return
         }
 
-        if let nextImageId = pendingImages.keys.sorted().first,
+        let prioritizedImageIds = pendingImages.keys.sorted { a, b in
+            let pa = Self.imageUploadPriority(containerId: a)
+            let pb = Self.imageUploadPriority(containerId: b)
+            return pa != pb ? pa < pb : a < b
+        }
+        if let nextImageId = prioritizedImageIds.first,
            let patch = pendingImages.first(where: { $0.key == nextImageId })?.value {
             let elapsed = Date().timeIntervalSince(lastImageSentAt)
             if elapsed < Self.imageGapSeconds {
@@ -977,6 +1013,7 @@ final class G2CommandScheduler {
             }
             pendingImages.removeValue(forKey: nextImageId)
             inFlightImageHashes[patch.containerId] = patch.hash
+            let imageEpoch = patch.epoch
             let params: [String: Any] = [
                 "containerId": patch.containerId,
                 "containerName": patch.containerName,
@@ -984,10 +1021,12 @@ final class G2CommandScheduler {
                 "compressMode": 0,
             ]
             sendCommand(name: "updateImage", parameters: params, executor: executor) { [weak self] result in
-                self?.inFlightImageHashes.removeValue(forKey: patch.containerId)
-                self?.lastImageSentAt = Date()
+                guard let self else { return }
+                self.lastImageSentAt = Date()
+                guard imageEpoch == self.pageEpoch else { return }
+                self.inFlightImageHashes.removeValue(forKey: patch.containerId)
                 if case .success = result {
-                    self?.lastSentImageHashes[patch.containerId] = patch.hash
+                    self.lastSentImageHashes[patch.containerId] = patch.hash
                 }
             }
         }

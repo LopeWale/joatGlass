@@ -709,8 +709,8 @@ final class Brain {
                 guard ent.isConnected else { return nil }
                 return ent.dominantSpeakerRole(endingAt: spokeUntil)
             }
-            if let hw, hw.role == "other" && hw.selfFrames == 0 && hw.otherFrames >= 4 {
-                Log.add("bystander weak phonetic wake ignored (hardware speakerRole=other, frames=\(hw.otherFrames)): \(text.prefix(60))")
+            if let hw, hw.role == "other" && hw.otherFrames >= 2 {
+                Log.add("bystander weak phonetic wake ignored (hardware speakerRole=other, self=\(hw.selfFrames), other=\(hw.otherFrames)): \(text.prefix(60))")
                 return
             }
         }
@@ -936,9 +936,11 @@ final class Brain {
             } else {
                 spanRaw = "today"
             }
+            let expectedEpoch = streamEpoch
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let answer = await self.localCalendarSummary(span: spanRaw)
+                guard self.streamEpoch == expectedEpoch else { return }
                 self.publishAnsweredCommand(user: request, assistant: answer)
             }
             return true
@@ -1183,10 +1185,14 @@ final class Brain {
         }
         if action == "exit" {
             resetPttState()
+            clearFollowUp()
+            streamEpoch += 1
+            preDismissedEpoch = nil
             conversationUntil = .distantPast
             speechLatchedUntil = .distantPast
             nameOnlyUntil = .distantPast
             nameOnlyLatchedUntil = .distantPast
+            voice.stopSpeaking()
             rotateCardConversation()
             if BleDiagnostics.currentMicModeRaw() == "on_demand", !quickNotes.laneOpen, !prompts.active {
                 link.send(["kind": "audio.control", "open": false])

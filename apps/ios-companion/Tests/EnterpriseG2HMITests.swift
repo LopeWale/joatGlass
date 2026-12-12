@@ -1337,6 +1337,169 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertFalse(msgMain?.content.contains("MESSAGES · Alex") ?? true)
         XCTAssertEqual(G2FirmwareText.formatHint("swipe: scroll · tap: reply · left x2: back"), "tap: reply · swipe: scroll · 2x tap: back")
     }
+
+    /// Hostile-SDK failure-mode regression guard in XCTest:
+    /// - Failed `rebuildPage` purges queued images & blocks late-enqueued images for that failed epoch
+    /// - Stale Epoch 1 `updateImage` completion never poisons Epoch 2's hash cache (blank left panel bug)
+    /// - Overview return + `hud.rebuild` emits 1 `rebuildPage` + <=4 images (no 8-image storm)
+    /// - Left panel (`home-top`, `home-bot`) uploads before header spine and fits <=2 BLE chunks
+    /// - Tapping JOAT away (`click` or `doubleClick`) notifies `Brain`, retires `conversationId`, cancels `ask(...)` follow-up
+    /// - Unprompted `longPress` in Always On, stray `hud.text`, and bystander `speakerRole='other'` weak wakes never open JOAT
+    func testEnterpriseFailureModesAndNegativeControls() async {
+        // 1. Scheduler epoch-poisoning & failed-rebuild orphan-image guards
+        var recorded: [(name: String, params: [String: Any])] = []
+        var failNextRebuild = false
+        var heldImageDone: (() -> Void)?
+        let sched = G2CommandScheduler()
+        sched.executor = { name, params, done in
+            recorded.append((name, params))
+            if name == "rebuildPage", failNextRebuild {
+                failNextRebuild = false
+                done(.failure(.deviceRejected))
+                return
+            }
+            if name == "updateImage", (params["containerId"] as? Int) == 20, heldImageDone == nil {
+                heldImageDone = { done(.success(["ok": true])) }
+                return
+            }
+            done(.success(["ok": true]))
+        }
+        sched.setReady(true)
+
+        let page1: [String: Any] = [
+            "widgetId": 1,
+            "textObjects": [["containerId": 1, "containerName": "body", "x": 0, "y": 0, "width": 100, "height": 50, "content": "A"]],
+            "imageObjects": [["containerId": 20, "containerName": "home-bot", "x": 18, "y": 116, "width": 120, "height": 134]],
+        ]
+        let bmp = Data(repeating: 0x5A, count: 512)
+        sched.enqueuePage(name: "createPage", parameters: page1)
+        sched.enqueueImageUpdate(containerId: 20, containerName: "home-bot", bmp4Data: bmp)
+        XCTAssertNotNil(heldImageDone, "Precondition: Epoch 1 home-bot must be held in-flight")
+
+        let beforeEpoch2 = recorded.count
+        var page2 = page1
+        page2.removeValue(forKey: "widgetId")
+        sched.enqueuePage(name: "rebuildPage", parameters: page2)
+        sched.enqueueImageUpdate(containerId: 20, containerName: "home-bot", bmp4Data: bmp)
+        heldImageDone?()
+        heldImageDone = nil
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        let epoch2Imgs = recorded[beforeEpoch2...].filter { $0.name == "updateImage" && ($0.params["containerId"] as? Int) == 20 }
+        XCTAssertEqual(epoch2Imgs.count, 1, "Late Epoch 1 image completion must not prevent Epoch 2 home-bot upload")
+
+        // Failed rebuildPage must block subsequent enqueued images on the same failed epoch
+        failNextRebuild = true
+        let beforeFail = recorded.count
+        sched.enqueuePage(name: "rebuildPage", parameters: page2)
+        sched.enqueueImageUpdate(containerId: 19, containerName: "home-top", bmp4Data: Data(repeating: 0x22, count: 256))
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let orphaned = recorded[beforeFail...].filter { $0.name == "updateImage" }
+        XCTAssertTrue(orphaned.isEmpty, "Failed rebuildPage must purge & block orphaned updateImage uploads")
+
+        // 2. Live EnterpriseGlassesLink + Brain end-to-end JOAT dismiss, unprompted guard, & left-panel priority
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("joat-xc-fm-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let sig64 = Data(repeating: 0x55, count: 64).base64EncodedString()
+        let lic = "{\"format\":\"enterprise-sdk-license-v1\",\"app_id\":\"com.joat.brain\",\"licenses\":[{\"sn\":\"G2SN0012345678\",\"signature\":\"\(sig64)\"}]}".data(using: .utf8)!
+        let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
+        _ = try? store.saveImportedLicense(jsonData: lic)
+        let prevChoice = JOATSettings.shared.enterprise.transportChoice
+        let prevMic = JOATSettings.shared.mic.mode
+        JOATSettings.shared.enterprise.transportChoice = .enterprise
+        JOATSettings.shared.mic.mode = .glasses
+        defer {
+            JOATSettings.shared.enterprise.transportChoice = prevChoice
+            JOATSettings.shared.mic.mode = prevMic
+        }
+
+        let mockSDK = MockXCTestG2SDK()
+        let session = EnterpriseG2SessionManager(
+            licenseStore: store, settings: .shared,
+            sdkFactory: { _, _, _, onEv, onBiz, onHub, onOta in
+                mockSDK.onEvent = onEv
+                mockSDK.onBusinessEvent = onBiz
+                mockSDK.onEvenHubEvent = onHub
+                mockSDK.onOtaEvent = onOta
+                return mockSDK
+            }
+        )
+        session.bootIfPossible()
+        let link = EnterpriseGlassesLink(session: session)
+        let loopback = LoopbackServer(port: 0)
+        let mux = GlassesLinkMultiplexer(enterprise: link, loopback: loopback, settings: .shared)
+        let brain = Brain(server: loopback, stt: Transcriber(), shadow: nil, voice: Voice(), multiplexer: mux)
+
+        let leftID = UUID(), rightID = UUID()
+        for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, leftID), (.right, rightID), (nil, nil)] {
+            mockSDK.onEvent?(EnterpriseConnectionEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+                side: side, endpointID: ep, sessionGeneration: 1, attemptGeneration: 1, phase: .ready, failure: nil
+            ))
+        }
+        try? await Task.sleep(nanoseconds: 250_000_000)
+
+        let bootImgs = mockSDK.sentCommands.filter { $0.name == "updateImage" }
+        let bootNames = bootImgs.compactMap { $0.parameters["containerName"] as? String }
+        XCTAssertEqual(bootNames.prefix(2).map { $0 }, ["home-top", "home-bot"], "Left panel must upload before header spine")
+        let homeBotBytes = (bootImgs.first { ($0.parameters["containerName"] as? String) == "home-bot" }?.parameters["data"] as? Data)?.count ?? 999_999
+        XCTAssertLessThanOrEqual(homeBotBytes, 8_192, "home-bot BMP4 must fit in <= 2 BLE 4KB chunks")
+
+        var hb: UInt32 = 1
+        func hub(_ ev: String) {
+            hb += 1
+            mockSDK.onEvenHubEvent?(EnterpriseHubEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+                endpointID: leftID, side: "left", sessionGeneration: 1, attemptGeneration: 1,
+                operation: UInt64(hb), phase: "active", event: ev, failure: nil, heartbeatCount: hb, details: [:]
+            ))
+        }
+
+        // Overview return + hud.rebuild = 1 rebuildPage, <=4 images
+        link.send(["kind": "hud.list", "title": "MESSAGES", "requestId": "m-xc", "items": ["Alex: Hi"], "hint": "2x tap: home"])
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let backIdx = mockSDK.sentCommands.count
+        hub("doubleClick")
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        link.send(["kind": "hud.rebuild", "layout": "default"])
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        let backSlice = Array(mockSDK.sentCommands[backIdx...])
+        XCTAssertEqual(backSlice.filter { $0.name == "rebuildPage" }.count, 1, "Back + hud.rebuild must emit exactly 1 rebuildPage")
+        XCTAssertLessThanOrEqual(backSlice.filter { $0.name == "updateImage" }.count, 4, "Back + hud.rebuild must emit <= 4 updateImage uploads")
+
+        // Unprompted guards: longPress in Always On, stray hud.text, bystander 'other' weak wake
+        hub("longPress")
+        brain.handle(.final("Please pass the water bottle", latencyMs: 50))
+        hub("longPressRelease")
+        link.send(["kind": "hud.text", "containerId": 1, "text": "tap touchpad to confirm"])
+        let pcm = Data(repeating: 0x01, count: 640)
+        for _ in 0..<3 { session.onAudioPCM?(pcm, "other", 120) }
+        brain.handle(.final("Joke.", latencyMs: 80))
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertFalse(link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "conversation" }) == true,
+                       "longPress in Always On, stray hud.text, and bystander 'Joke.' must never pop JOAT unprompted")
+
+        // Wearer wake -> single-tap dismiss notifies Brain & retires conversationId & clears ask(...) follow-up
+        for _ in 0..<4 { session.onAudioPCM?(pcm, "self", 0) }
+        brain.handle(.final("JOAT, what time is it?", latencyMs: 60))
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        let cid1 = brain.currentConversationId
+        XCTAssertTrue(link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "conversation" }) == true)
+        hub("click")
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertFalse(link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "conversation" }) == true)
+        XCTAssertNotEqual(brain.currentConversationId, cid1, "Single tap dismiss must notify Brain to rotate conversationId")
+
+        var leakedFollowUp = false
+        brain.reminders.askFollowUp?("When?", { _ in leakedFollowUp = true })
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        hub("doubleClick")
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        brain.handle(.final("Pass the salt please", latencyMs: 60))
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertFalse(leakedFollowUp, "Dismissing JOAT must cancel active Brain ask(...) follow-up")
+    }
 }
 
 private extension G2TextContainerSpec {

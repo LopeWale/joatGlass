@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.joat.brain.refresh</string>
+	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -89,10 +93,12 @@
 	<string>JOAT Brain reads your calendar events when you ask about your schedule through the glasses.</string>
 	<key>NSContactsUsageDescription</key>
 	<string>JOAT Brain finds the number of the person you text or reply to from the glasses.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>JOAT Brain uses your location in the background for continuous turn-by-turn glasses navigation and live weather updates even when your iPhone is locked.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>JOAT Brain uses your location for turn-by-turn glasses navigation, nearby searches, and saving places.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>JOAT Brain keeps an audio session open so it can keep working while the Even app is in front.</string>
+	<string>JOAT Brain uses the microphone and Bluetooth audio session for glasses voice commands, QuickNotes, and continuous background glasses connection.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>JOAT Brain creates, lists and completes your reminders when you ask through the glasses.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
@@ -102,6 +108,8 @@
 		<string>audio</string>
 		<string>location</string>
 		<string>bluetooth-central</string>
+		<string>fetch</string>
+		<string>processing</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>

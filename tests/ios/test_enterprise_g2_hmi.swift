@@ -1122,12 +1122,16 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
         $0.name == "imuControl" && ($0.parameters["enabled"] as? Bool) == true
     }, "imu.control schedules native imuControl command")
 
-    // Verify G2HudRasterizer honest spine (battery: nil) & 150x92 home-top BMP4
+    // Verify G2HudRasterizer honest spine (battery: nil) & trimmed home-top BMP4
     let (hdrL, hdrR) = G2HudRasterizer.shared.renderHeaderSpine(clock: "9:41", label: "JOAT", activities: ["Focus 12m"], micOpen: true, battery: nil, charging: false)
     expect(hdrL.count > G2BMP4Encoder.headerByteCount && hdrL[0] == 0x42 && hdrL[1] == 0x4D, "Header left BMP4 valid")
     expect(hdrR.count > G2BMP4Encoder.headerByteCount && hdrR[0] == 0x42 && hdrR[1] == 0x4D, "Header right BMP4 valid")
-    let top92 = G2HudRasterizer.shared.renderHomeTop(date: "Sat, Dec 12", weather: "72°F Clear", unread: 2)
-    expectEqual(top92.count, G2BMP4Encoder.headerByteCount + G2BMP4Encoder.rowStrideBytes(width: 150) * 92, "home-top 150x92 BMP4 exact byte size (7110 B)")
+    let topTrimmed = G2HudRasterizer.shared.renderHomeTop(date: "Sat, Dec 12", weather: "72°F Clear", unread: 2)
+    expectEqual(
+        topTrimmed.count,
+        G2BMP4Encoder.headerByteCount + G2BMP4Encoder.rowStrideBytes(width: G2HudRasterizer.homeTopWidth) * G2HudRasterizer.homeTopHeight,
+        "home-top \(G2HudRasterizer.homeTopWidth)x\(G2HudRasterizer.homeTopHeight) BMP4 exact byte size (5878 B)"
+    )
     let remBMP = G2HudRasterizer.shared.renderReminderCard(from: ["title": "Call Mom", "dueUnixMs": Date().timeIntervalSince1970 * 1000 + 600_000, "late": 1, "today": 2, "tomorrow": 0, "later": 0, "undated": 0])
     expect(remBMP.count > G2BMP4Encoder.headerByteCount && remBMP.dropFirst(G2BMP4Encoder.headerByteCount).contains(where: { $0 != 0 }), "Reminder card BMP4 has lit pixels")
 

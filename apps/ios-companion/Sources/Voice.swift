@@ -121,6 +121,14 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         speakToHeadphones(trimmed, stopCurrent: true, tag: "speak nav")
     }
 
+    func stopSpeaking() {
+        if synth.isSpeaking {
+            synth.stopSpeaking(at: .immediate)
+        }
+        speaking = false
+        speakingOutLoud = false
+    }
+
     private func speakToHeadphones(_ text: String, stopCurrent: Bool, tag: String) {
         let portTypes = currentOutputPorts()
         let route = portTypes.map(\.rawValue).joined(separator: ",")

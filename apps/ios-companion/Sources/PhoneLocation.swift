@@ -55,6 +55,12 @@ final class PhoneLocation: NSObject, ObservableObject, CLLocationManagerDelegate
 
     func requestPermission() async -> CLAuthorizationStatus {
         authorization = manager.authorizationStatus
+        if authorization == .authorizedWhenInUse {
+            #if os(iOS)
+            manager.requestAlwaysAuthorization()
+            #endif
+            return authorization
+        }
         guard authorization == .notDetermined else { return authorization }
 
         let id = UUID()
@@ -72,6 +78,17 @@ final class PhoneLocation: NSObject, ObservableObject, CLLocationManagerDelegate
                 waiter.resume(returning: self.authorization)
             }
         }
+    }
+
+    func requestAlwaysUpgradeIfNeeded() {
+        authorization = manager.authorizationStatus
+        #if os(iOS)
+        if authorization == .authorizedWhenInUse {
+            manager.requestAlwaysAuthorization()
+        } else if authorization == .notDetermined {
+            manager.requestWhenInUseAuthorization()
+        }
+        #endif
     }
 
     func requestOneShot(timeout: TimeInterval = 2.5) async -> NavPoint? {
