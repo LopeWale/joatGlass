@@ -1468,6 +1468,200 @@ private func testSeededPropertyBasedAndStateMachineInvariants() async {
     print("Property-based & state-machine invariant checks executed: \(invariantChecks)")
 }
 
+@MainActor
+private func testAllSurfacesHubPluginParityAndRealWireSchemas() async {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("joat-parity-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let sig64 = Data(repeating: 0x33, count: 64).base64EncodedString()
+    let lic = "{\"format\":\"enterprise-sdk-license-v1\",\"app_id\":\"com.joat.brain\",\"licenses\":[{\"sn\":\"G2SN0012345678\",\"signature\":\"\(sig64)\"}]}".data(using: .utf8)!
+    let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
+    _ = try? store.saveImportedLicense(jsonData: lic)
+    let mockSDK = MockG2NativeSDK()
+    let session = EnterpriseG2SessionManager(
+        licenseStore: store, settings: .shared,
+        sdkFactory: { _, _, _, onEv, onBiz, onHub, onOta in
+            mockSDK.onEvent = onEv
+            mockSDK.onBusinessEvent = onBiz
+            mockSDK.onEvenHubEvent = onHub
+            mockSDK.onOtaEvent = onOta
+            return mockSDK
+        }
+    )
+    session.bootIfPossible()
+    let link = EnterpriseGlassesLink(session: session)
+    var uplinks: [(String, [String: Any])] = []
+    link.onUplink = { kind, obj, _ in uplinks.append((kind, obj)) }
+
+    let leftID = UUID(), rightID = UUID()
+    for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, leftID), (.right, rightID), (nil, nil)] {
+        mockSDK.onEvent?(EnterpriseConnectionEvent(
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+            side: side, endpointID: ep, sessionGeneration: 20, attemptGeneration: 1, phase: .ready, failure: nil
+        ))
+    }
+    await waitAsync(0.05)
+
+    var hb: UInt32 = 1
+    func hubEv(_ ev: String, details: [String: Any] = [:]) {
+        hb += 1
+        mockSDK.onEvenHubEvent?(EnterpriseHubEvent(
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+            endpointID: leftID, side: "left", sessionGeneration: 20, attemptGeneration: 1,
+            operation: UInt64(hb), phase: "active", event: ev, failure: nil, heartbeatCount: hb, details: details
+        ))
+    }
+
+    // 1. Real NavigationMaps.swift route (`latitude`/`longitude`, `steps[].id`/`distanceAlongRouteM`, NO `totalDistanceM`)
+    link.send([
+        "kind": "navigation.route",
+        "sessionId": "nav-p1", "requestId": "req-r1", "generation": 1,
+        "routeId": "rt-1", "revision": 1, "destinationLabel": "Corner Bakery", "etaMinutes": 13.0,
+        "plan": [
+            "mode": "walking",
+            "geometry": [
+                ["latitude": 41.92350, "longitude": -87.64620],
+                ["latitude": 41.92490, "longitude": -87.64620],
+                ["latitude": 41.92541, "longitude": -87.64620],
+                ["latitude": 41.92541, "longitude": -87.64331],
+            ],
+            "steps": [
+                ["id": "step-1", "maneuver": "turn_right", "instruction": "Turn right onto W Fullerton Ave", "distanceAlongRouteM": 212.0],
+                ["id": "step-2", "maneuver": "arrive", "instruction": "Arrive at Corner Bakery", "distanceAlongRouteM": 530.0],
+            ],
+        ],
+    ])
+    link.send([
+        "kind": "navigation.fix", "sessionId": "nav-p1",
+        "latitude": 41.92490, "longitude": -87.64620, "accuracy": 8.0, "heading": 0.0, "speed": 1.34,
+    ])
+    await waitAsync(0.05)
+    let navSpec = link.presenter.activeSpec
+    let navVal = navSpec?.textContainers.first(where: { $0.name == "nav-val" })?.content ?? ""
+    let navHint = navSpec?.textContainers.first(where: { $0.name == "hint" })
+    expect(navVal.contains("3 mph · Walking"), "Navigation guidance pod must show speed + mode ('3 mph · Walking'), got: \(navVal)")
+    expect(navVal.contains("9 min"), "Navigation guidance ETA must dynamically scale down from 13 min -> 9 min, got: \(navVal)")
+    expectEqual(navHint?.x, 12, "Navigation guidance hint must match inset x=12")
+    expectEqual(navHint?.width, 552, "Navigation guidance hint must match inset width=552")
+    expect(uplinks.contains { $0.0 == "navigation.state" && ($0.1["state"] as? String) == "guidance" && ($0.1["stepId"] as? String) == "step-1" },
+           "navigation.fix must emit real Navigation.swift navigation.state 'guidance' with stepId")
+
+    // off_route without speedMps must NOT leak stale '3 mph'
+    link.send([
+        "kind": "navigation.view", "sessionId": "nav-p1", "requestId": "req-off", "generation": 2,
+        "navigation": [
+            "view": "off_route", "primary": "Off route", "secondary": "Stop when safe",
+            "hint": "Checking a new route…", "interaction": "none", "mode": "cycling",
+            "remainingDistanceM": 1180.0, "etaMinutes": 9.0,
+        ],
+    ])
+    await waitAsync(0.04)
+    let offBody = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? ""
+    expect(!offBody.contains("3 mph"), "navigation.view without speedMps must reset navHasSpeed (no stale 3 mph): \(offBody)")
+    expect(uplinks.contains { $0.0 == "navigation.view.ack" && ($0.1["outcome"] as? String) == "bridge_acknowledged" },
+           "navigation.view must emit navigation.view.ack with outcome 'bridge_acknowledged'")
+
+    // repair view: 2-space indent on unselected rows, '▶ ' on selected, scrollDown moves cursor, click emits choose
+    link.send([
+        "kind": "navigation.view", "sessionId": "nav-p1", "requestId": "req-rep", "generation": 3,
+        "navigation": [
+            "view": "repair", "primary": "Which Corner Bakery?", "secondary": "We heard Corner Bakery",
+            "hint": "swipe: choose · tap: confirm", "interaction": "stationary",
+            "options": ["2301 N Lincoln Ave", "W Chicago Ave"], "choiceIds": ["c1", "c2"], "selectedIndex": 0,
+        ],
+    ])
+    await waitAsync(0.04)
+    let repBody0 = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? ""
+    expect(repBody0.contains("▶ 2301 N Lincoln Ave") && repBody0.contains("\n  W Chicago Ave"),
+           "Navigation repair must prefix selected with '▶ ' and unselected with 2 spaces: \(repBody0.debugDescription)")
+    hubEv("scrollDown")
+    await waitAsync(0.03)
+    let repBody1 = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? ""
+    expect(repBody1.contains("\n  2301 N Lincoln Ave") && repBody1.contains("▶ W Chicago Ave"),
+           "scrollDown on navigation repair must move '▶ ' to option 1")
+    hubEv("click")
+    await waitAsync(0.03)
+    expect(uplinks.contains { $0.0 == "navigation.action" && ($0.1["action"] as? String) == "select_destination" && ($0.1["choiceId"] as? String) == "c2" },
+           "click on navigation repair must emit navigation.action 'select_destination' with choiceId='c2'")
+
+    // arrived -> click emits 'finish'
+    link.send([
+        "kind": "navigation.view", "sessionId": "nav-p1", "requestId": "req-arr", "generation": 4,
+        "navigation": ["view": "arrived", "primary": "You have arrived", "secondary": "Corner Bakery", "hint": "tap: finish", "interaction": "stationary"],
+    ])
+    await waitAsync(0.03)
+    hubEv("click")
+    await waitAsync(0.03)
+    expect(uplinks.contains { $0.0 == "navigation.action" && ($0.1["action"] as? String) == "finish" },
+           "click on arrived view must emit navigation.action 'finish'")
+
+    // 2. Agent Terminal: Fleet Picker -> Session Picker -> 3 Pod Tiers (`approvals: Int`) -> 3-step Back
+    link.send([
+        "kind": "hud.list", "title": "AGENT TERMINAL", "requestId": "tf-1",
+        "items": ["● Claude · Ready", "○ Codex · Ready"], "hint": "tap: sessions · left x2: home",
+        "terminalCard": ["mode": "fleet", "bright": "MAC FLEET · 2 LIVE\n \n \n \n \n ", "dim": " \n● 0 Working · ○ 2 Ready\n \n \n \n "],
+    ])
+    await waitAsync(0.03)
+    expect(link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "tp-frame" }) == true,
+           "AGENT TERMINAL fleet picker must render TerminalPickerCard (tp-frame)")
+    link.send([
+        "kind": "hud.list", "title": "AGENT TERMINAL · CLAUDE", "requestId": "ts-1",
+        "items": ["+ New session", "Active · audit"], "hint": "tap: open · left x2: agents",
+        "terminalCard": ["mode": "agent", "bright": "CLAUDE\n \n● LIVE SESSION\n \n \n ", "dim": " \n1 saved session\n \n \n \n "],
+    ])
+    await waitAsync(0.03)
+    link.send([
+        "kind": "agent_terminal.view",
+        "terminal": [
+            "conversationId": "c1", "focus": "Claude", "workspace": "/tmp/joatGlass",
+            "state": "ready", "activity": "[approval] Bash: git push", "approvals": 1, "toolCount": 2,
+            "lanesDetail": [["key": "claude", "label": "Claude", "state": "approval", "approvals": 1]],
+            "messages": [["id": "m1", "role": "user", "text": "Push changes"]],
+        ],
+    ])
+    await waitAsync(0.04)
+    let apprPod = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "terminal-pod-dm" })
+    expectEqual(apprPod?.height, 87, "Approval (approvals: 1 Int) must expand pod to height 87 (bw=2, bc=15)")
+    expectEqual(apprPod?.borderColor, 15, "Approval pod borderColor must be 15")
+    hubEv("doubleClick") // Live -> Session Picker (`terminal-sessions`)
+    await waitAsync(0.03)
+    hubEv("doubleClick") // Session Picker -> Fleet Picker (`terminal-agents`)
+    await waitAsync(0.03)
+    hubEv("doubleClick") // Fleet Picker -> Home (`terminal-home`)
+    await waitAsync(0.03)
+    let termBackNames = uplinks.compactMap { ($0.1["event"] as? [String: Any])?["selectedName"] as? String }
+    expect(termBackNames.contains("terminal-sessions") && termBackNames.contains("terminal-agents") && termBackNames.contains("terminal-home"),
+           "3x doubleClick from Agent Terminal must emit terminal-sessions -> terminal-agents -> terminal-home: \(termBackNames)")
+
+    // 3. Reminders without card (NO empty rem-card!), REMINDERS DETAIL, MESSAGES ScrollBox, MAIL SETUP, GesturePolicy
+    link.send([
+        "kind": "hud.list", "title": "REMINDERS · 2 OPEN", "requestId": "rem-plain",
+        "items": ["Task A", "Task B"], "hint": "tap: actions · left x2: home",
+    ])
+    await waitAsync(0.03)
+    expect(link.presenter.activeSpec?.imageContainers.contains(where: { $0.name == "rem-card" }) == false,
+           "REMINDERS list without reminderCard must NOT render bogus empty rem-card")
+    link.send([
+        "kind": "hud.list", "title": "REMINDERS · DETAIL", "requestId": "rem-det",
+        "items": ["Task A", "Due: 10 AM"], "hint": "left x2: back",
+    ])
+    await waitAsync(0.03)
+    expect(link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.x == 12,
+           "REMINDERS · DETAIL must render 16px-inset text page")
+    link.send([
+        "kind": "hud.list", "title": "MESSAGES · CONVERSATION", "requestId": "msg-sb",
+        "items": [String](), "body": "Alex: Hello\nYou: Hi", "contextLabel": "MESSAGES · Alex", "hint": "swipe: scroll · tap: reply · left x2: back",
+    ])
+    await waitAsync(0.03)
+    let msgMain = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })
+    expectEqual(msgMain?.height, 197, "MESSAGES · CONVERSATION must use 7-line ScrollBox height 197")
+    expect(!(msgMain?.content.contains("MESSAGES · Alex") ?? true), "MESSAGES · CONVERSATION must not duplicate contextLabel into body")
+    expectEqual(G2FirmwareText.formatHint("swipe: scroll · tap: reply · left x2: back"), "tap: reply · swipe: scroll · 2x tap: back",
+                "GesturePolicy.formatHint must canonicalize names & order")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -1477,6 +1671,7 @@ func runEntry() {
         await testSessionManagerLinkMultiplexerAndToolBelt()
         await testFullSDKAndBrainFeatureContractsEndToEnd()
         await testSeededPropertyBasedAndStateMachineInvariants()
+        await testAllSurfacesHubPluginParityAndRealWireSchemas()
         sema.signal()
     }
     while sema.wait(timeout: .now()) == .timedOut {

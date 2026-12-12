@@ -441,16 +441,15 @@ final class G2HudRasterizer {
         let top = 12.0 - evenLineHeight() / 2.0
 
         drawEvenText(clock.isEmpty ? "--:--" : clock, into: &full, bufW: w, bufH: h, x: 30, y: top, brightness: Self.support)
-        let cleanLabel = fitOneLineEven(label.uppercased(), maxWidth: 188)
-        drawEvenText(cleanLabel, into: &full, bufW: w, bufH: h, x: 96, y: top, brightness: Self.support)
+        let cleanLabel = fitOneLineEven(label.uppercased(), maxWidth: 192)
+        drawEvenText(cleanLabel, into: &full, bufW: w, bufH: h, x: 95, y: top, brightness: Self.support)
 
-        let hasBattery = (battery != nil)
-        let micX: Double = hasBattery ? 486 : 532
+        let micX: Double = 486
         let chips = activities.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         if !chips.isEmpty {
-            let text = fitOneLineEven(chips.joined(separator: " · "), maxWidth: hasBattery ? 180 : 210)
+            let text = fitOneLineEven(chips.joined(separator: " · "), maxWidth: 180) // activityRightX(476) - activityLeftX(296)
             let tw = evenTextWidth(text)
-            drawEvenText(text, into: &full, bufW: w, bufH: h, x: (micX - 10) - tw, y: top, brightness: Self.support)
+            drawEvenText(text, into: &full, bufW: w, bufH: h, x: 476.0 - tw, y: top, brightness: Self.support)
         }
 
         drawIcon(
@@ -871,16 +870,16 @@ final class G2HudRasterizer {
                 ctx.addLine(to: CGPoint(x: w - pad, y: h - pad - arm))
                 ctx.strokePath()
 
-                // Maneuver vector
+                // Maneuver vector (exact 1:1 port of HudCanvasRenderer.ts drawNavigationTurnBadge & drawManeuver)
                 ctx.setStrokeColor(gray: CGFloat(Self.bright) / 255.0, alpha: 1.0)
                 ctx.setFillColor(gray: CGFloat(Self.bright) / 255.0, alpha: 1.0)
-                ctx.setLineWidth(4)
                 ctx.setLineCap(.round)
                 ctx.setLineJoin(.round)
                 let cx = w / 2
-                let cy = h / 2 + 2
+                let cy = h / 2
                 switch maneuver {
                 case "arrive":
+                    ctx.setLineWidth(3.5)
                     ctx.beginPath()
                     ctx.move(to: CGPoint(x: cx, y: cy - 14))
                     ctx.addLine(to: CGPoint(x: cx + 14, y: cy))
@@ -888,49 +887,76 @@ final class G2HudRasterizer {
                     ctx.addLine(to: CGPoint(x: cx - 14, y: cy))
                     ctx.closePath()
                     ctx.strokePath()
-                    ctx.fillEllipse(in: CGRect(x: cx - 3, y: cy - 3, width: 6, height: 6))
-                case "turn_right", "slight_right":
+                    ctx.fillEllipse(in: CGRect(x: cx - 3.5, y: cy - 3.5, width: 7, height: 7))
+                case "slight_right", "slight_left":
+                    ctx.saveGState()
+                    ctx.translateBy(x: cx, y: cy + 2)
+                    if maneuver == "slight_left" { ctx.scaleBy(x: -1, y: 1) }
+                    ctx.setLineWidth(4.5)
                     ctx.beginPath()
-                    ctx.move(to: CGPoint(x: cx - 6, y: cy + 14))
-                    ctx.addLine(to: CGPoint(x: cx - 6, y: cy - 4))
-                    ctx.addLine(to: CGPoint(x: cx + 10, y: cy - 4))
+                    ctx.move(to: CGPoint(x: -6, y: 17))
+                    ctx.addLine(to: CGPoint(x: -6, y: 2))
+                    ctx.addLine(to: CGPoint(x: 10, y: -14))
                     ctx.strokePath()
                     ctx.beginPath()
-                    ctx.move(to: CGPoint(x: cx + 6, y: cy - 11))
-                    ctx.addLine(to: CGPoint(x: cx + 15, y: cy - 4))
-                    ctx.addLine(to: CGPoint(x: cx + 6, y: cy + 3))
+                    ctx.move(to: CGPoint(x: 2, y: -16))
+                    ctx.addLine(to: CGPoint(x: 14, y: -18))
+                    ctx.addLine(to: CGPoint(x: 12, y: -6))
                     ctx.closePath()
                     ctx.fillPath()
-                case "turn_left", "slight_left":
+                    ctx.restoreGState()
+                case "turn_right", "turn_left":
+                    ctx.saveGState()
+                    ctx.translateBy(x: cx, y: cy + 2)
+                    ctx.scaleBy(x: maneuver == "turn_left" ? -0.66 : 0.66, y: 0.66)
+                    ctx.setLineWidth(5)
                     ctx.beginPath()
-                    ctx.move(to: CGPoint(x: cx + 6, y: cy + 14))
-                    ctx.addLine(to: CGPoint(x: cx + 6, y: cy - 4))
-                    ctx.addLine(to: CGPoint(x: cx - 10, y: cy - 4))
+                    ctx.move(to: CGPoint(x: 0, y: 25))
+                    ctx.addLine(to: CGPoint(x: 0, y: -8))
+                    ctx.addQuadCurve(to: CGPoint(x: 13, y: -21), control: CGPoint(x: 0, y: -21))
+                    ctx.addLine(to: CGPoint(x: 23, y: -21))
                     ctx.strokePath()
                     ctx.beginPath()
-                    ctx.move(to: CGPoint(x: cx - 6, y: cy - 11))
-                    ctx.addLine(to: CGPoint(x: cx - 15, y: cy - 4))
-                    ctx.addLine(to: CGPoint(x: cx - 6, y: cy + 3))
+                    ctx.move(to: CGPoint(x: 18, y: -30))
+                    ctx.addLine(to: CGPoint(x: 29, y: -21))
+                    ctx.addLine(to: CGPoint(x: 18, y: -12))
                     ctx.closePath()
                     ctx.fillPath()
+                    ctx.restoreGState()
                 case "u_turn":
+                    ctx.saveGState()
+                    ctx.translateBy(x: cx, y: cy + 2)
+                    ctx.scaleBy(x: 0.66, y: 0.66)
+                    ctx.setLineWidth(5)
                     ctx.beginPath()
-                    ctx.move(to: CGPoint(x: cx + 7, y: cy + 12))
-                    ctx.addLine(to: CGPoint(x: cx + 7, y: cy - 6))
-                    ctx.addArc(center: CGPoint(x: cx, y: cy - 6), radius: 7, startAngle: 0, endAngle: .pi, clockwise: true)
-                    ctx.addLine(to: CGPoint(x: cx - 7, y: cy + 8))
+                    ctx.move(to: CGPoint(x: 16, y: 24))
+                    ctx.addLine(to: CGPoint(x: 16, y: -7))
+                    ctx.addQuadCurve(to: CGPoint(x: 0, y: -25), control: CGPoint(x: 16, y: -25))
+                    ctx.addQuadCurve(to: CGPoint(x: -16, y: -7), control: CGPoint(x: -16, y: -25))
                     ctx.strokePath()
-                default:
                     ctx.beginPath()
-                    ctx.move(to: CGPoint(x: cx, y: cy + 14))
-                    ctx.addLine(to: CGPoint(x: cx, y: cy - 10))
-                    ctx.strokePath()
-                    ctx.beginPath()
-                    ctx.move(to: CGPoint(x: cx - 8, y: cy - 6))
-                    ctx.addLine(to: CGPoint(x: cx, y: cy - 16))
-                    ctx.addLine(to: CGPoint(x: cx + 8, y: cy - 6))
+                    ctx.move(to: CGPoint(x: -25, y: -12))
+                    ctx.addLine(to: CGPoint(x: -16, y: -1))
+                    ctx.addLine(to: CGPoint(x: -7, y: -12))
                     ctx.closePath()
                     ctx.fillPath()
+                    ctx.restoreGState()
+                default:
+                    ctx.saveGState()
+                    ctx.translateBy(x: cx, y: cy + 2)
+                    ctx.scaleBy(x: 0.66, y: 0.66)
+                    ctx.setLineWidth(5)
+                    ctx.beginPath()
+                    ctx.move(to: CGPoint(x: 0, y: 25))
+                    ctx.addLine(to: CGPoint(x: 0, y: -18))
+                    ctx.strokePath()
+                    ctx.beginPath()
+                    ctx.move(to: CGPoint(x: -12, y: -12))
+                    ctx.addLine(to: CGPoint(x: 0, y: -27))
+                    ctx.addLine(to: CGPoint(x: 12, y: -12))
+                    ctx.closePath()
+                    ctx.fillPath()
+                    ctx.restoreGState()
                 }
             }
             Self.applyVerticalClipAndDim(&buf, width: bw, height: bh, pageY: 38, clipTop: clipTop, clipBottom: clipBottom, dim: dim)
@@ -1063,7 +1089,7 @@ final class G2HudRasterizer {
         let remaining = ([bestPt] + Array(pts.dropFirst(bestSeg + 1))).map(toScreen)
 
         var manPt: CGPoint?
-        var manExitRight = true
+        var manExitSide: String = "ahead" // "left" | "right" | "ahead"
         var stubs: [(CGPoint, CGPoint)] = []
         if let ma = mAlong, ma >= alongM - 1 {
             let c = pointAlong(ma)
@@ -1078,12 +1104,17 @@ final class G2HudRasterizer {
                 let ox = Double(ap.x - cp.x) / outLen, oy = Double(ap.y - cp.y) / outLen
                 let straight = ix * ox + iy * oy
                 if straight < 0.97 {
-                    manExitRight = (ix * oy - iy * ox) > 0
+                    manExitSide = (ix * oy - iy * ox) > 0 ? "right" : "left"
                     stubs.append((cp, CGPoint(x: Double(cp.x) + ix * 22, y: Double(cp.y) + iy * 22)))
                     stubs.append((cp, CGPoint(x: Double(cp.x) - ox * 22, y: Double(cp.y) - oy * 22)))
                 }
             }
         }
+        let destPt: CGPoint? = {
+            guard let last = pts.last else { return nil }
+            let dp = toScreen(last)
+            return (dp.x >= 4 && dp.x <= CGFloat(width - 4) && dp.y >= 4 && dp.y <= CGFloat(height - 4)) ? dp : nil
+        }()
 
         withTopDownContext(width: width, height: height, into: &buf) { ctx in
             ctx.setLineCap(.round)
@@ -1106,6 +1137,13 @@ final class G2HudRasterizer {
                 ctx.restoreGState()
             }
             trace(remaining, grayLevel: Self.bright, lw: 8)
+
+            if let dp = destPt {
+                ctx.setFillColor(gray: CGFloat(Self.bright) / 255.0, alpha: 1.0)
+                ctx.fill(CGRect(x: dp.x - 6, y: dp.y - 6, width: 12, height: 12))
+                ctx.setFillColor(gray: 0.0, alpha: 1.0)
+                ctx.fill(CGRect(x: dp.x - 2, y: dp.y - 2, width: 4, height: 4))
+            }
 
             if let mp = manPt {
                 ctx.setFillColor(gray: 0.0, alpha: 1.0)
@@ -1132,14 +1170,31 @@ final class G2HudRasterizer {
         }
 
         if let mp = manPt, let lbl = maneuverLabel?.trimmingCharacters(in: .whitespaces), !lbl.isEmpty {
-            let sideRoom = manExitRight
-                ? max(64.0, Double(mp.x) - 20.0)
-                : max(64.0, Double(width) - Double(mp.x) - 20.0)
-            let fitted = fitOneLineEven(lbl, maxWidth: min(Double(width - 16), sideRoom))
+            let maxW = Double(width - 16)
+            let sideRoom: Double = {
+                if manExitSide == "right" { return max(64.0, Double(mp.x) - 20.0) }
+                if manExitSide == "left" { return max(64.0, Double(width) - Double(mp.x) - 20.0) }
+                return maxW
+            }()
+            let fitted = fitOneLineEven(lbl, maxWidth: min(maxW, sideRoom))
             let lw = evenTextWidth(fitted)
-            var lx = manExitRight ? Double(mp.x) - 14 - lw : Double(mp.x) + 14
-            lx = max(6, min(Double(width) - 6 - lw, lx))
-            let ly = max(10, min(Double(height) - 20, Double(mp.y) - 18))
+            var lx: Double = {
+                if manExitSide == "right" { return Double(mp.x) - 14.0 - lw }
+                if manExitSide == "left" { return Double(mp.x) + 14.0 }
+                return Double(mp.x) - lw / 2.0
+            }()
+            lx = max(6.0, min(Double(width) - 6.0 - lw, lx))
+            let ly = max(10.0, min(Double(height) - 20.0, Double(mp.y) - 18.0))
+            // Black backing plate (`HudCanvasRenderer.ts:1936-1937`) so the bright route line never slices letters.
+            let px0 = max(0, Int(floor(lx - 3.0)))
+            let py0 = max(0, Int(floor(ly - 1.0)))
+            let px1 = min(width, Int(ceil(lx + lw + 3.0)))
+            let py1 = min(height, Int(ceil(ly + evenLineHeight() + 1.0)))
+            for py in py0..<py1 {
+                for px in px0..<px1 {
+                    buf[py * width + px] = 0
+                }
+            }
             drawEvenText(fitted, into: &buf, bufW: width, bufH: height, x: lx, y: ly, brightness: Self.bright)
         }
     }

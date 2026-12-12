@@ -555,6 +555,53 @@ private func runLiveSeamJourney(outPath: String) async {
     sendHubGesture("doubleClick")
     await waitAsync(0.04)
 
+    // Reminders list WITHOUT reminderCard (`Reminders.swift` `REMINDERS · 3 OPEN` -> full-width list, NO empty card!)
+    sdk.currentCheckpoint = "09a_reminders_list_no_card"
+    sendDownlink("hud.list", [
+        "title": "REMINDERS · 3 OPEN",
+        "requestId": "req-rem-open",
+        "hint": "tap: actions · left x2: home",
+        "selectable": true,
+        "items": [
+            "[10:00 AM] Architecture Review with Hardware Team",
+            "[2:30 PM] Review iOS TestFlight crash logs",
+            "[5:30 PM] Pick up prescription at Walgreens",
+        ],
+    ])
+    await captureCheckpoint("09a_reminders_list_no_card")
+
+    // Reminders detail (`REMINDERS · DETAIL` sends non-empty items -> MUST render 16px-inset text page!)
+    sdk.currentCheckpoint = "09b_reminders_detail"
+    sendDownlink("hud.list", [
+        "title": "REMINDERS · DETAIL",
+        "requestId": "req-rem-detail",
+        "hint": "left x2: back",
+        "selectable": false,
+        "items": [
+            "Architecture Review with Hardware Team",
+            "Due: Today at 10:00 AM",
+            "List: Engineering",
+            "Notes: Review Even G2 Enterprise BLE packet timing and golden parity suite.",
+        ],
+    ])
+    await captureCheckpoint("09b_reminders_detail")
+
+    // Reminders productivity.view (due -> inset: false text page; saved -> 5s receipt overlay)
+    sdk.currentCheckpoint = "09c_reminders_productivity_due"
+    sendDownlink("productivity.view", [
+        "productivity": [
+            "domain": "reminders",
+            "phase": "due",
+            "title": "Architecture Review",
+            "primary": "Due now in Boardroom 4B",
+            "secondary": "Hardware & firmware teams",
+            "reminderDueId": "due-1",
+            "reminderDueAttemptId": "att-1",
+            "reminderDueGeneration": 1,
+        ],
+    ])
+    await captureCheckpoint("09c_reminders_productivity_due")
+
     // Reminders split card (with long reminder row titles testing 236px half-width list limit!)
     sdk.currentCheckpoint = "09_reminders_split"
     sendDownlink("hud.list", [
@@ -577,6 +624,21 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("09_reminders_split")
 
+    // Reminders productivity.view saved receipt over Reminders split card
+    sdk.currentCheckpoint = "09d_reminders_productivity_saved"
+    sendDownlink("productivity.view", [
+        "productivity": [
+            "domain": "reminders",
+            "phase": "saved",
+            "title": "Pick up espresso beans",
+            "primary": "Saved for 5:30 PM",
+            "secondary": "",
+        ],
+    ])
+    await captureCheckpoint("09d_reminders_productivity_saved")
+    sendHubGesture("click") // dismiss receipt -> restores Reminders split
+    await waitAsync(0.04)
+
     // Spontaneous NotificationCard over active Reminders split card!
     sdk.currentCheckpoint = "10_notif_over_reminders"
     sendDownlink("hud.text", [
@@ -589,46 +651,158 @@ private func runLiveSeamJourney(outPath: String) async {
     sendHubGesture("doubleClick")
     await waitAsync(0.04)
 
-    // Active Navigation HUD (with long street instruction!)
-    sdk.currentCheckpoint = "11_navigation_active"
-    sendDownlink("navigation.view", [
-        "sessionId": "nav-seam-1",
-        "requestId": "nav-req-1",
-        "generation": 1,
-        "navigation": [
-            "view": "guidance",
-            "primary": "Turn slight right onto West Michigan Avenue Boulevard",
-            "secondary": "In 350 ft · then turn left onto Randolph St",
-            "hint": "menu: mode / end",
-            "mode": "walking",
-            "remainingDistanceM": 1_240.0,
-            "etaMinutes": 14.0,
+    // -------------------------------------------------------------------------
+    // Navigation: FULL flow with REAL Navigation.swift & NavigationMaps.swift payloads!
+    // -------------------------------------------------------------------------
+    sdk.currentCheckpoint = "11a_nav_saved_places"
+    sendDownlink("hud.list", [
+        "title": "NAVIGATION",
+        "requestId": "nav-list-1",
+        "selectable": true,
+        "hint": "tap: choose · left x2: back",
+        "items": [
+            "Home · 1234 W Madison St",
+            "Corner Bakery · 2301 N Lincoln Ave",
+            "Office · 200 E Randolph St",
         ],
     ])
+    await captureCheckpoint("11a_nav_saved_places")
+
+    sdk.currentCheckpoint = "11b_nav_destination"
+    sendDownlink("navigation.view", [
+        "sessionId": "nav-seam-1",
+        "requestId": "nav-req-dest",
+        "generation": 1,
+        "navigation": [
+            "view": "destination",
+            "primary": "Corner Bakery",
+            "secondary": "2301 N Lincoln Ave, Chicago",
+            "hint": "tap / say confirm · swipe: retry",
+            "interaction": "stationary",
+            "options": [],
+            "selectedIndex": 0,
+        ],
+    ])
+    await captureCheckpoint("11b_nav_destination")
+
+    sdk.currentCheckpoint = "11c_nav_repair"
+    sendDownlink("navigation.view", [
+        "sessionId": "nav-seam-1",
+        "requestId": "nav-req-repair",
+        "generation": 2,
+        "navigation": [
+            "view": "repair",
+            "primary": "Which Corner Bakery?",
+            "secondary": "We heard “Corner Bakery.”",
+            "hint": "swipe: choose · tap: confirm · say first",
+            "interaction": "stationary",
+            "options": [
+                "2301 N Lincoln Ave · 0.8 mi",
+                "W Chicago Ave · 3.0 mi",
+                "None of these · retry",
+            ],
+            "choiceIds": ["place-lincoln", "place-chicago", "retry"],
+            "selectedIndex": 0,
+        ],
+    ])
+    await captureCheckpoint("11c_nav_repair")
+
+    // Verify swipeDown moves inline '▶ ' cursor on repair text page in place!
+    sdk.currentCheckpoint = "11c2_nav_repair_cursor_moved"
+    sendHubGesture("scrollDown")
+    await captureCheckpoint("11c2_nav_repair_cursor_moved")
+
+    sdk.currentCheckpoint = "11d_nav_mode"
+    sendDownlink("navigation.view", [
+        "sessionId": "nav-seam-1",
+        "requestId": "nav-req-mode",
+        "generation": 3,
+        "navigation": [
+            "view": "mode",
+            "primary": "Choose travel mode",
+            "secondary": "Corner Bakery · 0.8 mi",
+            "hint": "swipe: choose · tap: continue",
+            "interaction": "stationary",
+            "options": ["Walk · 18 min", "Cycle · 7 min", "Drive · 4 min"],
+            "choiceIds": ["walking", "cycling", "driving"],
+            "selectedIndex": 0,
+        ],
+    ])
+    await captureCheckpoint("11d_nav_mode")
+
+    sdk.currentCheckpoint = "11e_nav_preview"
+    sendDownlink("navigation.view", [
+        "sessionId": "nav-seam-1",
+        "requestId": "nav-req-preview",
+        "generation": 4,
+        "navigation": [
+            "view": "preview",
+            "primary": "Corner Bakery",
+            "secondary": "0.8 mi · 18 min · via Lincoln Ave",
+            "hint": "tap: start · up: mode · down: place",
+            "interaction": "stationary",
+            "options": [],
+            "selectedIndex": 0,
+            "mode": "walking",
+            "maneuver": "depart",
+            "remainingDistanceM": 1_240.0,
+            "etaMinutes": 18.0,
+            "progress": 0.0,
+        ],
+    ])
+    await captureCheckpoint("11e_nav_preview")
+
+    // REAL NavigationMaps.swift `navigation.route` wire schema:
+    // `latitude`/`longitude`, `steps[].id`/`distanceAlongRouteM`, NO `totalDistanceM`!
+    sdk.currentCheckpoint = "11_navigation_active"
     sendDownlink("navigation.route", [
         "sessionId": "nav-seam-1",
+        "requestId": "nav-req-route",
+        "generation": 5,
         "routeId": "route-1",
         "revision": 1,
-        "etaMinutes": 14.0,
+        "destinationLabel": "Corner Bakery",
+        "etaMinutes": 13.0,
+        "phoneFixes": true,
         "plan": [
             "mode": "walking",
-            "totalDistanceM": 1_240.0,
             "geometry": [
-                ["lat": 41.8826, "lon": -87.6226],
-                ["lat": 41.8835, "lon": -87.6226],
-                ["lat": 41.8842, "lon": -87.6212],
-                ["lat": 41.8855, "lon": -87.6212],
+                ["latitude": 41.92350, "longitude": -87.64620],
+                ["latitude": 41.92420, "longitude": -87.64620],
+                ["latitude": 41.92490, "longitude": -87.64620],
+                ["latitude": 41.92541, "longitude": -87.64620],
+                ["latitude": 41.92541, "longitude": -87.64473],
+                ["latitude": 41.92541, "longitude": -87.64331],
+                ["latitude": 41.92610, "longitude": -87.64331],
             ],
             "steps": [
-                ["alongM": 0.0, "instruction": "Turn slight right onto West Michigan Avenue Boulevard", "maneuver": "slight_right"],
-                ["alongM": 180.0, "instruction": "Turn left onto East Randolph Street", "maneuver": "left"],
+                ["id": "step-1", "maneuver": "turn_right", "instruction": "Turn right onto W Fullerton Ave", "distanceAlongRouteM": 212.0],
+                ["id": "step-2", "maneuver": "turn_left", "instruction": "Turn left onto N Halsted St", "distanceAlongRouteM": 450.0],
+                ["id": "step-3", "maneuver": "arrive", "instruction": "Arrive at Corner Bakery", "distanceAlongRouteM": 530.0],
+            ],
+            "policy": [
+                "maxAccuracyM": 45.0,
+                "staleAfterMs": 15_000.0,
+                "corridorRadiusM": 25.0,
+                "ambiguityMarginM": 8.0,
+                "ambiguityProgressDeltaM": 40.0,
+                "searchBackM": 80.0,
+                "searchForwardM": 250.0,
+                "minCourseDisplacementM": 4.0,
+                "wrongWayAngleDeg": 120.0,
+                "wrongWayMinBacktrackM": 25.0,
+                "wrongWaySamples": 3,
+                "offRouteSamples": 3,
+                "arrivalRadiusM": 25.0,
+                "arrivalSamples": 2,
+                "uTurnSuppressionM": 30.0,
             ],
         ],
     ])
     sendDownlink("navigation.fix", [
         "sessionId": "nav-seam-1",
-        "latitude": 41.8828, "longitude": -87.6226,
-        "heading": 12.0, "speed": 1.35,
+        "latitude": 41.92490, "longitude": -87.64620,
+        "accuracy": 8.0, "heading": 0.0, "speed": 1.34,
     ])
     await captureCheckpoint("11_navigation_active")
 
@@ -643,6 +817,53 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("12_notif_over_navigation")
     sendHubGesture("doubleClick")
     await waitAsync(0.04)
+
+    // Navigation off-route warning & arrived screens
+    sdk.currentCheckpoint = "11g_nav_off_route"
+    sendDownlink("navigation.view", [
+        "sessionId": "nav-seam-1",
+        "requestId": "nav-req-off",
+        "generation": 6,
+        "navigation": [
+            "view": "off_route",
+            "primary": "Off route",
+            "secondary": "Stop when safe",
+            "hint": "Checking a new route…",
+            "interaction": "none",
+            "options": [],
+            "selectedIndex": 0,
+            "mode": "cycling",
+            "remainingDistanceM": 1_180.0,
+            "etaMinutes": 9.0,
+            "progress": 0.22,
+        ],
+    ])
+    await captureCheckpoint("11g_nav_off_route")
+
+    sdk.currentCheckpoint = "11h_nav_arrived"
+    sendDownlink("navigation.view", [
+        "sessionId": "nav-seam-1",
+        "requestId": "nav-req-arrived",
+        "generation": 7,
+        "navigation": [
+            "view": "arrived",
+            "primary": "You have arrived",
+            "secondary": "Corner Bakery · on your right",
+            "hint": "tap: finish",
+            "interaction": "stationary",
+            "options": [],
+            "selectedIndex": 0,
+            "mode": "walking",
+            "maneuver": "arrive",
+            "remainingDistanceM": 0.0,
+            "etaMinutes": 0.0,
+            "progress": 1.0,
+        ],
+    ])
+    await captureCheckpoint("11h_nav_arrived")
+    sendHubGesture("click") // must emit navigation.action "finish"!
+    await waitAsync(0.04)
+
     sendDownlink("navigation.stop")
     await waitAsync(0.04)
 
@@ -698,12 +919,23 @@ private func runLiveSeamJourney(outPath: String) async {
     sendHubGesture("doubleClick")
     await captureCheckpoint("17_home_restored_after_joat")
 
-    // Messages thread list -> Messages reader -> Stage 1 prompt -> Stage 2 review -> confirm restore!
+    // Assistant Overlay answer page (full-width inset:false, tap dismisses back to Home)
+    sdk.currentCheckpoint = "17b_assistant_overlay_answer"
+    sendDownlink("assistant.overlay", [
+        "operation": "replace",
+        "presentation": "answer",
+        "text": "Weather in Chicago is 72° and clear with light winds from the lake.",
+    ])
+    await captureCheckpoint("17b_assistant_overlay_answer")
+    sendHubGesture("click")
+    await waitAsync(0.04)
+
+    // Messages thread list -> Messages conversation (ScrollBox + contextLabel MUST NOT duplicate!) -> Stage 1 -> Stage 2 -> restore!
     sdk.currentCheckpoint = "18a_messages_list"
     sendDownlink("hud.list", [
         "title": "MESSAGES",
         "requestId": "msg-list-1",
-        "hint": "tap: open · 2x tap: home",
+        "hint": "tap: open · left x2: home",
         "items": [
             "Alex Rivera · 2m · Gate changed from B14 to C22 boarding soon",
             "Sarah Chen · 14m · Quarterly design review moved to Conference Room B",
@@ -715,10 +947,11 @@ private func runLiveSeamJourney(outPath: String) async {
 
     sdk.currentCheckpoint = "18b_messages_reader"
     sendDownlink("hud.list", [
-        "title": "MESSAGES · ALEX RIVERA",
+        "title": "MESSAGES · CONVERSATION",
         "requestId": "msg-read-1",
-        "body": "Alex: Gate changed from B14 to C22.\nYou: Thanks! Heading there right now.\nAlex: Boarding group 2 starts in 12 minutes.",
-        "hint": "tap: reply · 2x tap: back",
+        "contextLabel": "Alex Rivera",
+        "body": "Alex Rivera\nAlex: Gate changed from B14 to C22.\nYou: Thanks! Heading there right now.\nAlex: Boarding group 2 starts in 12 minutes.",
+        "hint": "tap: reply · left x2: back",
     ])
     await captureCheckpoint("18b_messages_reader")
 
@@ -755,11 +988,36 @@ private func runLiveSeamJourney(outPath: String) async {
     sendHubGesture("click") // confirms send -> pops modal & restores Messages reader
     await captureCheckpoint("21_messages_restored_after_confirm")
 
+    // Mail Setup (with items non-empty -> MUST render as 16px-inset text page!) + Mail Conversation ScrollBox
+    sdk.currentCheckpoint = "18c_mail_setup"
+    sendDownlink("hud.list", [
+        "title": "MAIL · SETUP",
+        "requestId": "mail-setup-1",
+        "selectable": false,
+        "hint": "left x2: home",
+        "items": [
+            "Connect Gmail in the JOAT iPhone app to read and reply to mail on your glasses.",
+        ],
+    ])
+    await captureCheckpoint("18c_mail_setup")
+
+    // News article ScrollBox
+    sdk.currentCheckpoint = "21b_news_article"
+    sendDownlink("hud.list", [
+        "title": "NEWS · ARTICLE",
+        "requestId": "news-art-1",
+        "selectable": false,
+        "hint": "left x2: back",
+        "body": "Wearable optics makers race toward sub-50g waveguide frames.\n\nEngineers across multiple hardware labs reported major efficiency gains in monochrome micro-LED projectors paired with ultra-thin diffractive waveguides.",
+    ])
+    await captureCheckpoint("21b_news_article")
+
     // QuickNotes live + AI cue popup (floating NotificationCard over dimmed QuickNotes!)
     sdk.currentCheckpoint = "22a_quicknotes_live"
     sendDownlink("hud.list", [
         "title": "QUICKNOTES · NEW NOTE",
         "requestId": "qn-live-1",
+        "cuesEnabled": true,
         "body": "We should ship the Enterprise SDK verification harness before Friday and make sure every surface matches the golden hub-plugin geometry.",
         "hint": "tap: record · hold: talk · menu: options",
     ])
@@ -779,6 +1037,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("22b_quicknotes_restored")
 
     // Timekeeping Split Card: ALL THREE MODES (Pomodoro, Timer, Stopwatch!)
+    let tkNowMs = Date().timeIntervalSince1970 * 1000.0
     sdk.currentCheckpoint = "23_timekeeping_pomodoro"
     sendDownlink("hud.panel", [
         "tab": "pomodoro",
@@ -786,7 +1045,7 @@ private func runLiveSeamJourney(outPath: String) async {
             "mode": "pomodoro", "phase": "focus", "running": true,
             "lengthMs": 25 * 60_000, "remainingMs": 18 * 60_000,
             "completed": 1, "blocksPerSet": 4,
-            "endsAtUnixMs": nowMs + 18 * 60_000,
+            "endsAtUnixMs": tkNowMs + 18 * 60_000,
         ],
         "rows": ["Pause focus", "Skip break", "Reset block", "Switch to Timer", "Switch to Stopwatch"],
     ])
@@ -808,7 +1067,7 @@ private func runLiveSeamJourney(outPath: String) async {
             "timer": [
                 "active": true, "running": true,
                 "lengthMs": 5 * 60_000, "remainingMs": 3 * 60_000 + 20_000,
-                "endsAtUnixMs": nowMs + 200_000,
+                "endsAtUnixMs": Date().timeIntervalSince1970 * 1000.0 + 200_000,
             ],
         ],
         "rows": ["Pause timer", "Reset 5 min", "Preset 10 min", "Switch to Pomodoro"],
@@ -843,7 +1102,7 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("25_timekeeping_stopwatch")
 
-    // Generic Confirmation Gate (long wide-character prompt testing 5-line cap!)
+    // Generic Confirmation Gate (long wide-character prompt testing 5-line cap + SWIPE cancel!)
     sdk.currentCheckpoint = "26_confirmation_generic"
     sendDownlink("confirm.request", [
         "actionId": "act-del-1",
@@ -858,56 +1117,189 @@ private func runLiveSeamJourney(outPath: String) async {
     sendDownlink("confirm.cancel", ["actionId": "act-del-1"])
     await waitAsync(0.04)
 
-    // Agent Terminal Deck: working + approval states (including long lines testing wrap overflow!)
+    // Terminal Voice-Check Confirmation Gate (`purpose: "terminal_input"`)
+    sdk.currentCheckpoint = "26b_confirmation_terminal_input"
+    sendDownlink("confirm.request", [
+        "actionId": "act-term-1",
+        "challengeId": "ch-term-1",
+        "sessionId": "s-term-1",
+        "payloadDigest": "pd-term",
+        "previewDigest": "pr-term",
+        "prompt": "Run swift test on EnterpriseG2HMITests?",
+        "purpose": "terminal_input",
+        "allowRetry": false,
+    ])
+    await captureCheckpoint("26b_confirmation_terminal_input")
+    sendDownlink("confirm.cancel", ["actionId": "act-term-1"])
+    await waitAsync(0.04)
+
+    // -------------------------------------------------------------------------
+    // Agent Terminal: ALL 3 LEVELS with EXACT REAL GlassesTerminal.swift payloads!
+    // -------------------------------------------------------------------------
+    sdk.currentCheckpoint = "27a_terminal_fleet_picker"
+    sendDownlink("hud.list", [
+        "title": "AGENT TERMINAL",
+        "requestId": "term-fleet-1",
+        "selectable": true,
+        "hint": "tap: sessions · left x2: home",
+        "items": [
+            "● Claude · Ready",
+            "○ Codex · Ready",
+            "○ Antigravity · Ready",
+        ],
+        "terminalCard": [
+            "mode": "fleet",
+            "bright": "MAC FLEET · 3 LIVE\n \n● All agents ready\n \n \n ",
+            "dim": " \n● 0 Working · ○ 3 Ready\n \n◆ 0 Approvals\n \n» Tap right to open",
+        ],
+    ])
+    await captureCheckpoint("27a_terminal_fleet_picker")
+
+    sdk.currentCheckpoint = "27b_terminal_session_picker"
+    sendDownlink("hud.list", [
+        "title": "AGENT TERMINAL · CLAUDE",
+        "requestId": "term-sess-1",
+        "selectable": true,
+        "hint": "tap: open · left x2: agents",
+        "items": [
+            "+ New session",
+            "Active · joatGlass parity audit",
+            "Yesterday · BLE scheduler fix",
+        ],
+        "terminalCard": [
+            "mode": "agent",
+            "bright": "CLAUDE\n \n● LIVE SESSION\n \n \n ",
+            "dim": " \n1 saved session\n \njoatGlass parity audit\n \n» Tap session or + New",
+        ],
+    ])
+    await captureCheckpoint("27b_terminal_session_picker")
+
+    // Level 3 Compact Ready (`podH=31`, 5 body lines, REAL `approvals: Int` + `lanesDetail` + `workspace`!)
+    sdk.currentCheckpoint = "27c_terminal_compact_ready"
+    sendDownlink("agent_terminal.view", [
+        "openingRequestId": "term-req-0",
+        "terminal": [
+            "conversationId": "conv-claude-1",
+            "focus": "Claude",
+            "workspace": "/Users/joatakinwale/Developer/joatGlass",
+            "state": "ready",
+            "activity": "Ready",
+            "approvals": 0,
+            "toolCount": 2,
+            "supportsSessionMenu": true,
+            "lanes": ["Claude: ready", "Codex: ready", "Antigravity: ready"],
+            "lanesDetail": [
+                ["key": "claude", "label": "Claude", "state": "ready", "approvals": 0],
+                ["key": "codex", "label": "Codex", "state": "ready", "approvals": 0],
+                ["key": "antigravity", "label": "Antigravity", "state": "ready", "approvals": 0],
+            ],
+            "messages": [
+                ["id": "m1", "role": "user", "text": "Audit EnterpriseGlassesLink against hub-plugin"],
+                ["id": "m2", "role": "assistant", "text": "⏺ Read(NavigationHud.ts)\nFound the latitude/longitude schema mismatch and restored full parity."],
+            ],
+        ],
+    ])
+    await captureCheckpoint("27c_terminal_compact_ready")
+
+    // Level 3 Working (`podH=58`, 4 body lines)
     sdk.currentCheckpoint = "27_terminal_working"
     sendDownlink("agent_terminal.view", [
         "openingRequestId": "term-req-1",
         "terminal": [
-            "laneKey": "claude",
-            "sessionTag": "joatGlass",
-            "state": "Running swift test across EnterpriseG2HMITests and verifying BLE packet framing",
-            "lanes": [
-                ["key": "claude", "label": "Claude", "active": true],
-                ["key": "codex", "label": "Codex", "active": false],
-                ["key": "antigravity", "label": "Antigravity", "active": false],
+            "conversationId": "conv-claude-1",
+            "focus": "Claude",
+            "workspace": "/Users/joatakinwale/Developer/joatGlass",
+            "state": "running",
+            "activity": "⏺ Bash(swift test --filter EnterpriseG2HMITests)",
+            "approvals": 0,
+            "toolCount": 3,
+            "supportsSessionMenu": true,
+            "lanes": ["Claude: running", "Codex: ready", "Antigravity: ready"],
+            "lanesDetail": [
+                ["key": "claude", "label": "Claude", "state": "running", "approvals": 0],
+                ["key": "codex", "label": "Codex", "state": "ready", "approvals": 0],
+                ["key": "antigravity", "label": "Antigravity", "state": "ready", "approvals": 0],
             ],
             "messages": [
-                "> Audit EnterpriseGlassesLink layout against hub-plugin golden contracts",
-                "Inspecting GlassHMI.swift, EnterpriseGlassesLink.swift, and G2HudRasterizer.swift for LVGL wrap limits",
-                "⏺ Running hub_plugin_golden.mjs with @evenrealities/pretext verification",
-                "Found potential overflow candidates in right pane, timekeeping, and terminal pod",
+                ["id": "m1", "role": "user", "text": "Audit EnterpriseGlassesLink layout against hub-plugin golden contracts"],
+                ["id": "m2", "role": "assistant", "text": "⏺ Bash(node tests/ios/hub_plugin_golden.mjs)\nInspecting GlassHMI.swift, EnterpriseGlassesLink.swift, and G2HudRasterizer.swift for LVGL wrap limits."],
             ],
         ],
     ])
     await captureCheckpoint("27_terminal_working")
 
+    // Level 3 Approval (`approvals: 1` as Int! -> `expanded` tier `podH=87`, `bw=2`, `bc=15`, 3 body lines!)
     sdk.currentCheckpoint = "28_terminal_approval"
     sendDownlink("agent_terminal.view", [
         "openingRequestId": "term-req-2",
         "terminal": [
-            "laneKey": "claude",
-            "sessionTag": "joatGlass",
-            "state": "Waiting for approval",
-            "approvals": [
-                ["id": "appr-1", "tool": "run_command", "summary": "git push origin main"],
-            ],
-            "lanes": [
-                ["key": "claude", "label": "Claude", "active": true],
-                ["key": "codex", "label": "Codex", "active": false],
-                ["key": "antigravity", "label": "Antigravity", "active": false],
+            "conversationId": "conv-claude-1",
+            "focus": "Claude",
+            "workspace": "/Users/joatakinwale/Developer/joatGlass",
+            "state": "ready",
+            "activity": "[approval] Bash: git push origin main",
+            "approvals": 1,
+            "toolCount": 3,
+            "supportsSessionMenu": true,
+            "lanes": ["Claude: approval", "Codex: ready", "Antigravity: ready"],
+            "lanesDetail": [
+                ["key": "claude", "label": "Claude", "state": "approval", "approvals": 1],
+                ["key": "codex", "label": "Codex", "state": "ready", "approvals": 0],
+                ["key": "antigravity", "label": "Antigravity", "state": "ready", "approvals": 0],
             ],
             "messages": [
-                "> Push verified fixes and build TestFlight release",
-                "! Tool permission required: run scripts/build_ios.sh --testflight",
-                "Waiting for temple tap to approve execution",
+                ["id": "m1", "role": "user", "text": "Push verified fixes and build TestFlight release"],
+                ["id": "m2", "role": "status", "text": "[approval] Bash: git push origin main — say terminal approve"],
+                ["id": "m3", "role": "assistant", "text": "Waiting for temple tap to approve execution."],
             ],
         ],
     ])
     await captureCheckpoint("28_terminal_approval")
 
-    // Final clean return Home
+    // Level 3 Inline Terminal Voice Prompt (`ownerKind: "terminal"` -> `expanded` tier `podH=85` inside Agent Terminal!)
+    sdk.currentCheckpoint = "28b_terminal_inline_prompt"
+    sendDownlink("agent_terminal.view", [
+        "openingRequestId": "term-req-3",
+        "terminal": [
+            "conversationId": "conv-claude-1",
+            "focus": "Claude",
+            "workspace": "/Users/joatakinwale/Developer/joatGlass",
+            "state": "ready",
+            "activity": "Ready",
+            "approvals": 0,
+            "toolCount": 3,
+            "supportsSessionMenu": true,
+            "lanesDetail": [
+                ["key": "claude", "label": "Claude", "state": "ready", "approvals": 0],
+                ["key": "codex", "label": "Codex", "state": "ready", "approvals": 0],
+                ["key": "antigravity", "label": "Antigravity", "state": "ready", "approvals": 0],
+            ],
+            "messages": [
+                ["id": "m1", "role": "user", "text": "Push verified fixes"],
+                ["id": "m2", "role": "assistant", "text": "All checks passed."],
+            ],
+        ],
+    ])
+    sendDownlink("prompt.present", [
+        "promptId": "p-term-1",
+        "question": "What should Claude do?",
+        "presentationBinding": "b-term-1",
+        "connectionGeneration": 2,
+        "ownerKind": "terminal",
+        "ownerId": "term-claude",
+    ])
+    sendDownlink("prompt.partial", ["promptId": "p-term-1", "text": "Run the full TestFlight upload"])
+    await captureCheckpoint("28b_terminal_inline_prompt")
+    sendDownlink("prompt.cancel", ["promptId": "p-term-1"])
+    await waitAsync(0.04)
+
+    // Final clean return Home (3x doubleClick: Live Session -> Session Picker -> Fleet Picker -> Home!)
     sdk.currentCheckpoint = "29_clean_final_home"
-    sendHubGesture("doubleClick")
+    sendHubGesture("doubleClick") // Live Session -> Session Picker (`terminal-sessions`)
+    await waitAsync(0.04)
+    sendHubGesture("doubleClick") // Session Picker -> Fleet Picker (`terminal-agents`)
+    await waitAsync(0.04)
+    sendHubGesture("doubleClick") // Fleet Picker -> Home (`terminal-home`)
     await captureCheckpoint("29_clean_final_home")
 
     // Serialize trace JSON
@@ -921,6 +1313,7 @@ private func runLiveSeamJourney(outPath: String) async {
     }
     let root: [String: Any] = [
         "generatedAt": ISO8601DateFormatter().string(from: Date()),
+        "timekeepingNowMs": tkNowMs,
         "totalCommands": serializedCmds.count,
         "totalCheckpoints": checkpoints.count,
         "pretextProbes": buildPretextProbes(),

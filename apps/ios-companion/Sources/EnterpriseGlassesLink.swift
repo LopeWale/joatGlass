@@ -37,16 +37,24 @@ final class EnterpriseGlassesLink: PluginLink {
     private var activeReaderTitle = ""
     private var terminalApprovals = 0
     private var navViewKind = ""
+    private var navInteraction = "stationary"
     private var navOptions: [String] = []
     private var navChoiceIds: [String] = []
+    private var navSelectedIndex = 0
+    private var navDestinationLabel = ""
+    private var navManeuverDistanceM: Double?
+    private var navRemainingDistanceM: Double?
+    private var navProgressFraction: Double?
+    private var navHasSpeed = false
 
     // Live stream / cue / tool pod state
     private var activeToolTitle: String?
     private var activeToolStep: String?
     private var cueBannerText: String?
+    private var activeAssistantOverlay: (text: String, presentation: String, pages: [String], pageIndex: Int)?
     private var lastVoiceText = "Tap or say 'JOAT' to ask anything."
     private var lastVoiceStatus = "JOAT · Ready"
-    private var lastVoiceHint = "tap: menu · hold: talk"
+    private var lastVoiceHint = "tap: menu · long tap: talk"
     private var lastQuickNotesMode = false
     private var conversationTurns: [(role: String, text: String)] = []
     private var activeConversationOverlay = false
@@ -54,8 +62,23 @@ final class EnterpriseGlassesLink: PluginLink {
     private var conversationScrollFromTail = 0
     private var conversationContinuePrompt = false
     private var activeReminderCardDict: [String: Any]?
+    private var activeTerminalCard: (mode: String, dim: String, bright: String)?
     private var spineClockTimer: DispatchWorkItem?
     private var notificationCardTimer: DispatchWorkItem?
+    private var timekeepingTicker: DispatchWorkItem?
+    private var terminalTicker: DispatchWorkItem?
+
+    // Reader / ScrollBox / Live QuickNote paging state (`HudPresenter.ts:413-432`)
+    private var activeReaderLines: [String] = []
+    private var activeReaderScrollLine = 0
+    private var activeReaderIsScrollBox = false
+    private var activeReaderPages: [String] = []
+    private var activeReaderPageIndex = 0
+    private var activeReaderRawHint = "2x tap: back"
+    private var activeReaderInset = true
+    private var activeReaderCuesEnabled = true
+    private var activeReaderCanCreateReminders = true
+    private var activeListHint = "2x tap: back"
 
     private struct NotificationPopupState {
         let id: String
@@ -100,24 +123,36 @@ final class EnterpriseGlassesLink: PluginLink {
     private var activeReminderDue: (id: String, attemptId: String, generation: Int)?
 
     // List state
+    private struct SavedListSnapshot {
+        let title: String
+        let items: [String]
+        let selectable: Bool
+        let hint: String
+        let contextLabel: String?
+        let controlStartIndex: Int?
+        let reminderCard: [String: Any]?
+        let terminalCard: (mode: String, dim: String, bright: String)?
+    }
     private var activeListItems: [String] = []
     private var activeListRequestId: String?
     private var activeListSelection = 0
     private var activeListPreview: String?
+    private var cachedParentLists: [String: SavedListSnapshot] = [:]
 
     // Navigation state
     private var navViewTitle = "Navigation"
     private var navViewSecondary = "Preparing route…"
-    private var navViewHint = "menu: mode / end"
+    private var navViewHint = "2x tap: menu"
     private var navSessionId: String?
     private var navRequestId: String?
     private var navGeneration: Int = 0
     private var navRouteId: String?
     private var navRouteRevision: Int = 0
     private var navGeometry: [NavPoint] = []
-    private var navSteps: [(alongM: Double, instruction: String, maneuver: String)] = []
+    private var navSteps: [(id: String, alongM: Double, instruction: String, maneuver: String)] = []
     private var navTotalM: Double = 0
     private var navEtaMin: Double = 1
+    private var navRouteEtaMin: Double = 1
     private var navMode: String = "walking"
     private var navManeuver: String = "continue"
     private var navSpeedMps: Double = 0
@@ -127,23 +162,56 @@ final class EnterpriseGlassesLink: PluginLink {
     private var navManeuverLabel: String?
     private var navLastStateSeq = 0
     private var navLastStepIdx = 0
+    private var navFurthestProgressM: Double = 0
+    private var navWrongWayCount = 0
+    private var navOffRouteCount = 0
+    private var navArrivalCount = 0
+    private var navRerouteRequested = false
+    private var navPausedForReroute = false
+    private var navLastAcceptedPoint: NavPoint?
+    private var navLastSpeedSample: (point: NavPoint, atMs: Double)?
+    private var navPolicyCorridorM: Double = 25.0
+    private var navPolicyOffRouteSamples: Int = 3
+    private var navPolicyArrivalRadiusM: Double = 25.0
+    private var navPolicyArrivalSamples: Int = 2
+    private var navPolicyWrongWayAngle: Double = 120.0
+    private var navPolicyWrongWayBacktrackM: Double = 25.0
+    private var navPolicyWrongWaySamples: Int = 3
+    private var navPolicyMaxAccuracyM: Double = 45.0
     private var navLastMapCenter: NavPoint?
     private var navLastFixPoint: NavPoint?
     private var navLatestBMP4: Data?
     private var navMapTask: Task<Void, Never>?
 
-    // Agent Terminal state
+    // Agent Terminal state (`NativeTerminalSurface.ts` 1:1)
     private var terminalFocus = "Agent Terminal"
     private var terminalLaneKey = "claude"
     private var terminalSessionTag = "session"
-    private var terminalRoster = "Agents"
+    private var terminalConversationId = ""
+    private var terminalState = "ready"
+    private var terminalWorkspace = ""
+    private var terminalReason = ""
+    private var terminalActivity = ""
+    private var terminalLanesRaw: [String] = []
+    private var terminalLanesDetail: [[String: Any]] = []
+    private var terminalMessages: [(id: String, role: String, text: String)] = []
+    private var terminalToolCount: Int?
+    private var terminalSupportsSessionMenu = true
+    private var terminalScrollFromTail = 0
+    private var terminalThinkingSince: Date?
+    private var terminalLastDoneSeconds: Int?
+    private var terminalSpinnerIndex = 1
+    private var terminalInlinePrompt: (id: String, question: String, partial: String, transcribing: Bool, binding: String, gen: Int)?
+    private var terminalRoster = "● CLAUDE · ready"
     private var terminalPod = "Ready"
-    private var terminalPodDim = "Ready"
-    private var terminalPodBright = ""
+    private var terminalPodDim = "● READY"
+    private var terminalPodBright = " "
+    private var terminalPodTier = "compact"
+    private var terminalPodBorderColor = 5
     private var terminalPodTall = false
-    private var terminalStreamDim = ""
-    private var terminalStreamBright = ""
-    private var terminalFooter = "tap: action · menu: switch agent"
+    private var terminalStreamDim = " "
+    private var terminalStreamBright = " "
+    private var terminalFooter = "tap: speak · menu: agent · 2x: sessions"
 
     // Custom GlassContainer state
     private var customDetailActions: [GlassContainerAction] = []
@@ -187,6 +255,10 @@ final class EnterpriseGlassesLink: PluginLink {
         static let navModeDrive = 3013
         static let navReroute = 302
         static let navEnd = 303
+
+        static let tkPomodoro = 350
+        static let tkTimer = 351
+        static let tkStopwatch = 352
 
         static let termAgentGroup = 401
         static let termAgentClaude = 4011
@@ -238,9 +310,15 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.spineClockTimer = nil
             self?.notificationCardTimer?.cancel()
             self?.notificationCardTimer = nil
+            self?.timekeepingTicker?.cancel()
+            self?.timekeepingTicker = nil
+            self?.terminalTicker?.cancel()
+            self?.terminalTicker = nil
             self?.activeNotificationPopup = nil
+            self?.activeAssistantOverlay = nil
             self?.activeConversationOverlay = false
             self?.conversationScrollFromTail = 0
+            self?.terminalInlinePrompt = nil
             self?.currentBasePageSpec = nil
             self?.recentSpeakerSamples.removeAll()
             self?.stopPhoneMic()
@@ -293,7 +371,7 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private func presentBaseSurface(_ spec: G2PageSpec) {
         currentBasePageSpec = spec
-        if activeConfirm == nil && activePrompt == nil && !activeConversationOverlay && activeNotificationPopup == nil {
+        if activeConfirm == nil && activePrompt == nil && !activeConversationOverlay && activeNotificationPopup == nil && activeAssistantOverlay == nil {
             presenter.present(spec)
         }
     }
@@ -308,11 +386,17 @@ final class EnterpriseGlassesLink: PluginLink {
             let menu = buildCustomActionsMenu(actions)
             let (sl, sr) = makeSpine(label: spineLabel(from: title))
             let fullBody = (subtitle?.isEmpty == false) ? "\(subtitle!)\n\n\(body)" : body
+            activeReaderIsScrollBox = false
+            activeReaderPages = G2FirmwareText.paginateMeasured(fullBody, maxWidth: 544, lineCapacity: 7)
+            activeReaderPageIndex = 0
+            activeReaderRawHint = actions.isEmpty ? "2x tap: home" : "menu: actions · 2x tap: home"
+            activeReaderInset = true
             presentBaseSurface(GlassTemplates.joatReaderPage(
                 spineLeft: sl,
                 spineRight: sr,
-                body: fullBody,
-                hint: actions.isEmpty ? "2x tap: home" : "menu: actions · 2x tap: home",
+                body: activeReaderPages.first ?? fullBody,
+                hint: activeReaderRawHint,
+                inset: true,
                 menuItems: menu
             ))
         case .listPicker(let title, let preview, let items, let actions):
@@ -320,13 +404,16 @@ final class EnterpriseGlassesLink: PluginLink {
             activeListItems = items
             activeListPreview = preview
             activeListSelection = 0
+            activeListHint = "swipe: pick · tap: select · 2x tap: back"
+            activeReminderCardDict = nil
+            activeTerminalCard = nil
             customDetailActions = actions
             let (sl, sr) = makeSpine(label: spineLabel(from: title))
             presentBaseSurface(GlassTemplates.joatListPage(
                 spineLeft: sl,
                 spineRight: sr,
                 items: items,
-                hint: "scroll: pick · tap: select · 2x tap: back",
+                hint: activeListHint,
                 selectable: true,
                 menuItems: buildCustomActionsMenu(actions)
             ))
@@ -364,22 +451,32 @@ final class EnterpriseGlassesLink: PluginLink {
         case "hud.panel":
             if let tab = object["tab"] as? String {
                 homePanels[tab] = object
-            }
-            let activate = (object["activate"] as? Bool) ?? false
-            if activate, let tab = object["tab"] as? String,
-               let idx = homeTabOrder.firstIndex(of: tab) {
-                activeHomeTabIndex = idx
-                if tab == "news" || tab == "pomodoro" {
-                    presentHomePanelList(tab: tab)
+                let activate = (object["activate"] as? Bool) ?? false
+                if activate, let idx = homeTabOrder.firstIndex(of: tab) {
+                    activeHomeTabIndex = idx
+                    if tab == "news" || tab == "pomodoro" {
+                        presentHomePanelList(tab: tab)
+                        return
+                    }
+                    surfaceMode = .home
+                    renderHome(force: false)
                     return
                 }
-                surfaceMode = .home
-            }
-            if case .home = surfaceMode {
-                renderHome(force: false)
+                if case .home = surfaceMode {
+                    renderHome(force: false)
+                } else if case .list(let title, _, _, _) = surfaceMode {
+                    let upper = title.uppercased()
+                    if tab == "pomodoro" && upper.hasPrefix("POMODORO") {
+                        presentHomePanelList(tab: "pomodoro")
+                    } else if tab == "news" && upper == "NEWS" {
+                        presentHomePanelList(tab: "news")
+                    }
+                }
             }
 
         case "hud.rebuild":
+            stopSurfaceTickers()
+            activeAssistantOverlay = nil
             surfaceMode = .home
             renderHome(force: true)
 
@@ -389,7 +486,9 @@ final class EnterpriseGlassesLink: PluginLink {
                 ?? []
             homeNotificationCards = cards
             homeNotificationsCount = cards.count
-            if case .home = surfaceMode {
+            if activeNotificationPopup != nil {
+                renderActiveNotificationCard()
+            } else if case .home = surfaceMode {
                 renderHome(force: false)
             }
 
@@ -426,89 +525,131 @@ final class EnterpriseGlassesLink: PluginLink {
             }
 
         case "hud.list":
+            stopSurfaceTickers()
             dismissNotificationPopupIfActive(restoreUnderlying: false)
             activeConversationOverlay = false
+            activeAssistantOverlay = nil
+            overlaySettleWork?.cancel()
+            overlaySettleWork = nil
+
             let title = (object["title"] as? String) ?? "JOAT"
-            let items = object["items"] as? [String] ?? []
-            let body = (object["body"] as? String) ?? ""
+            let rawListItems = object["items"] as? [String] ?? []
+            let bodyStr = (object["body"] as? String) ?? ""
             let hint = (object["hint"] as? String) ?? "2x tap: back"
-            let selectable = (object["selectable"] as? Bool) ?? !items.isEmpty
+            let selectable = (object["selectable"] as? Bool) ?? !rawListItems.isEmpty
             let contextLabel = object["contextLabel"] as? String
             let controlStart = Self.intValue(object["controlStartIndex"])
             let reqId = object["requestId"] as? String
+            let cuesEnabled = object["cuesEnabled"] as? Bool
+            let canCreateReminders = object["noteCanCreateReminders"] as? Bool
+            let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
 
-            if title == "QUICKNOTES · NEW NOTE" {
+            // `main.ts:1232`: `typeof msg.body === 'string' ? readerRows(msg.items, msg.body) : msg.items`
+            let readerSourceRows: [String] = !bodyStr.isEmpty
+                ? bodyStr.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+                : rawListItems
+
+            if normalizedTitle == "QUICKNOTES · NEW NOTE" {
                 lastQuickNotesMode = true
                 lastVoiceStatus = "QuickNotes · New Note"
-                lastVoiceText = body.isEmpty ? (items.isEmpty ? "Tap to record · Hold to talk" : items.joined(separator: "\n")) : body
-                lastVoiceHint = (object["hint"] as? String) ?? "tap: record · hold: talk · menu: options"
                 activeListRequestId = reqId
+                activeReaderTitle = title
+                activeReaderCuesEnabled = cuesEnabled ?? JOATSettings.shared.notes.aiCuesEnabled
+                activeReaderRawHint = hint
+                let text = G2FirmwareText.readerParagraphs(readerSourceRows).joined(separator: "\n")
+                let newPages = G2FirmwareText.paginateFromEnd(text, maxWidth: 544, lineCapacity: 7)
+                let wasHoldingEarlier = (caseMatchesLiveNotes() && activeReaderPages.count > 1 && activeReaderPageIndex < activeReaderPages.count - 1)
+                if !wasHoldingEarlier {
+                    activeReaderPages = newPages
+                    activeReaderPageIndex = max(0, newPages.count - 1)
+                }
+                lastVoiceText = activeReaderPages[safe: activeReaderPageIndex] ?? (bodyStr.isEmpty ? "Tap to record · Hold to talk" : bodyStr)
+                lastVoiceHint = Self.liveNoteHint(pageCount: activeReaderPages.count, rawHint: hint)
                 surfaceMode = .liveVoiceAndNotes
                 renderLiveVoiceAndNotes()
                 return
             }
 
-            if items.isEmpty && !body.isEmpty {
+            lastQuickNotesMode = false
+
+            // Route EVERY `TEXT_PAGE_TITLES` (`CapabilityMenu.ts:19-32`) + body-only payloads to
+            // the 16px-inset firmware text / ScrollBox reader, NEVER a firmware list container!
+            if Self.usesTextPage(normalizedTitle) || (rawListItems.isEmpty && !bodyStr.isEmpty) {
                 activeReaderTitle = title
-                activeListItems = []
+                activeListItems = readerSourceRows
                 activeListRequestId = reqId
                 activeListSelection = 0
-                activeListPreview = body
+                activeReaderRawHint = hint
+                activeReaderInset = true
+                activeReaderCanCreateReminders = canCreateReminders ?? true
+                activeReminderCardDict = nil
+                activeTerminalCard = nil
+
+                let text = G2FirmwareText.readerParagraphs(readerSourceRows).joined(separator: "\n")
+                activeListPreview = text
+                if Self.scrollsInBox(normalizedTitle) {
+                    let boxW = 544 - 10 // `READER_TEXT_PAGE.textWidth - SCROLLBAR_INSET_PX` = 534
+                    let lines = Self.speakerPaged(normalizedTitle)
+                        ? G2FirmwareText.layoutHanging(text, maxWidth: boxW)
+                        : G2FirmwareText.layoutLines(text, maxWidth: boxW)
+                    activeReaderIsScrollBox = true
+                    activeReaderLines = lines
+                    activeReaderScrollLine = 0
+                    activeReaderPages = []
+                    activeReaderPageIndex = 0
+                } else {
+                    let pages = G2FirmwareText.paginateMeasured(text, maxWidth: 544, lineCapacity: 7)
+                    activeReaderIsScrollBox = false
+                    activeReaderPages = pages
+                    activeReaderPageIndex = 0
+                    activeReaderLines = []
+                    activeReaderScrollLine = 0
+                }
                 surfaceMode = .detailCard
-                let (sl, sr) = makeSpine(label: spineLabel(from: title))
-                let fullBody = (contextLabel?.isEmpty == false) ? "\(contextLabel!)\n\n\(body)" : body
-                let upper = title.uppercased()
-                let isSavedQN = upper == "QUICKNOTES · NOTE" || (upper == "QUICKNOTES · DETAIL" && !selectable)
-                presentBaseSurface(GlassTemplates.joatReaderPage(
-                    spineLeft: sl,
-                    spineRight: sr,
-                    body: fullBody,
-                    hint: hint,
-                    menuItems: isSavedQN ? buildSavedQuickNoteMenu() : buildHomeMenu()
-                ))
+                renderDetailCardReader()
                 return
             }
 
-            let cardPreview = (object["terminalCard"] as? [String: String])?["bright"]
+            // Firmware list / split page (`HudPresenter.nativeListLayout`)
             activeReminderCardDict = object["reminderCard"] as? [String: Any]
-            activeListItems = items
+            let parsedTerminalCard = Self.composeTerminalPickerCard(
+                title: title,
+                items: rawListItems,
+                explicit: object["terminalCard"] as? [String: Any]
+            )
+            activeTerminalCard = selectable ? parsedTerminalCard : nil
+            activeListItems = rawListItems
             activeListRequestId = reqId
             activeListSelection = 0
-            activeListPreview = cardPreview
-            let upperTitle = title.uppercased()
+            activeListHint = hint
+            activeListPreview = activeTerminalCard?.bright
             surfaceMode = .list(title: title, selectable: selectable, contextLabel: contextLabel, controlStartIndex: controlStart)
-            let (sl, sr) = makeSpine(label: spineLabel(from: title))
-            if activeReminderCardDict != nil || (upperTitle.hasPrefix("REMINDERS") && !upperTitle.contains("SETUP")) {
-                let remBMP4 = G2HudRasterizer.shared.renderReminderCard(from: activeReminderCardDict)
-                presentBaseSurface(GlassTemplates.joatRemindersSplitPage(
-                    spineLeft: sl,
-                    spineRight: sr,
-                    reminderCardBMP4: remBMP4,
-                    items: items,
-                    hint: hint,
-                    menuItems: buildHomeMenu()
-                ))
-            } else if upperTitle.hasPrefix("POMODORO") {
-                let (tkDim, tkBright) = composeTimekeepingCard(from: homePanels["pomodoro"]?["pomodoro"] as? [String: Any])
-                presentBaseSurface(GlassTemplates.joatTimekeepingSplitPage(
-                    spineLeft: sl,
-                    spineRight: sr,
-                    dimText: tkDim,
-                    brightText: tkBright,
-                    items: items,
-                    hint: hint,
-                    menuItems: buildHomeMenu()
-                ))
-            } else {
-                presentBaseSurface(GlassTemplates.joatListPage(
-                    spineLeft: sl,
-                    spineRight: sr,
-                    items: items,
-                    hint: hint,
-                    selectable: selectable,
-                    menuItems: buildHomeMenu()
-                ))
+
+            // Cache parent picker/inbox snapshots so `2x tap` Back from conversations / sessions
+            // matches `CapabilityMenu.ts` instantaneously without waiting on Brain.
+            let snap = SavedListSnapshot(
+                title: title,
+                items: rawListItems,
+                selectable: selectable,
+                hint: hint,
+                contextLabel: contextLabel,
+                controlStartIndex: controlStart,
+                reminderCard: activeReminderCardDict,
+                terminalCard: activeTerminalCard
+            )
+            if normalizedTitle == "MESSAGES" {
+                cachedParentLists["MESSAGES"] = snap
+            } else if normalizedTitle == "MAIL" {
+                cachedParentLists["MAIL"] = snap
+            } else if normalizedTitle == "AGENT TERMINAL" {
+                cachedParentLists["AGENT TERMINAL"] = snap
+            } else if normalizedTitle.hasPrefix("AGENT TERMINAL · "),
+                      normalizedTitle != "AGENT TERMINAL · CHECK",
+                      normalizedTitle != "AGENT TERMINAL · RETRY" {
+                cachedParentLists["AGENT TERMINAL · SESSION"] = snap
             }
+
+            renderCurrentListPage(title: title, selectable: selectable, hint: hint)
 
         case "hud.text":
             let containerId = Self.intValue(object["containerId"]) ?? 0
@@ -546,6 +687,8 @@ final class EnterpriseGlassesLink: PluginLink {
                     lastQuickNotesMode = true
                     lastVoiceStatus = "QUICKNOTES"
                     lastVoiceText = text
+                    activeReaderPages = G2FirmwareText.paginateFromEnd(text, maxWidth: 544, lineCapacity: 7)
+                    activeReaderPageIndex = max(0, activeReaderPages.count - 1)
                     surfaceMode = .liveVoiceAndNotes
                     renderLiveVoiceAndNotes()
                 } else {
@@ -561,6 +704,9 @@ final class EnterpriseGlassesLink: PluginLink {
 
         case "assistant.conversation":
             dismissNotificationPopupIfActive(restoreUnderlying: false)
+            activeAssistantOverlay = nil
+            overlaySettleWork?.cancel()
+            overlaySettleWork = nil
             let op = (object["operation"] as? String) ?? "replace"
             if op == "dismiss" {
                 activeConversationOverlay = false
@@ -591,45 +737,61 @@ final class EnterpriseGlassesLink: PluginLink {
             renderAssistantConversationOverlay()
 
         case "assistant.overlay":
+            // Exact port of `HudPresenter.showAssistantOverlay` / `paintNativeAnswerPage`:
+            // dedicated full-width (`inset: false`) text page over any surface, NEVER hijacking Home's hint.
             let op = (object["operation"] as? String) ?? "replace"
-            if op == "replace", let text = object["text"] as? String, !text.isEmpty {
+            if op == "replace" || op == "append" {
+                let incoming = (object["text"] as? String) ?? ""
+                guard !incoming.isEmpty else { return }
+                let presentation = (object["presentation"] as? String) ?? "answer"
+                let answersWearer = (object["answersWearer"] as? Bool) ?? false
+                if case .agentTerminal = surfaceMode, !answersWearer {
+                    return
+                }
                 overlaySettleWork?.cancel()
                 overlaySettleWork = nil
-                cueBannerText = text
-                if case .liveVoiceAndNotes = surfaceMode {
-                    renderLiveVoiceAndNotes()
-                } else if case .home = surfaceMode {
-                    renderHome(force: false)
+                let fullText = (op == "append") ? ((activeAssistantOverlay?.text ?? "") + incoming) : incoming
+                let pages = G2FirmwareText.paginateMeasured(fullText, maxWidth: 568, lineCapacity: 7)
+                let pageIndex = (op == "append")
+                    ? min(activeAssistantOverlay?.pageIndex ?? 0, max(0, pages.count - 1))
+                    : 0
+                activeAssistantOverlay = (text: fullText, presentation: presentation, pages: pages, pageIndex: pageIndex)
+                if activeConfirm == nil && activePrompt == nil && !activeConversationOverlay {
+                    renderActiveAssistantOverlay()
                 }
             } else if op == "settle" {
                 overlaySettleWork?.cancel()
-                let ms = Self.intValue(object["dismissAfterMs"]) ?? 6_000
+                overlaySettleWork = nil
+                guard let overlay = activeAssistantOverlay else { return }
+                // Multipage answers stay until the wearer explicitly dismisses (`HudPresenter.ts:1877`).
+                if overlay.pages.count > 1 { return }
+                let ms = max(1_000, min(15_000, Self.intValue(object["dismissAfterMs"]) ?? 5_000))
+                let expectedText = overlay.text
                 let work = DispatchWorkItem { [weak self] in
                     guard let self else { return }
                     self.overlaySettleWork = nil
-                    self.cueBannerText = nil
-                    if case .liveVoiceAndNotes = self.surfaceMode {
-                        self.renderLiveVoiceAndNotes()
-                    } else if case .home = self.surfaceMode {
-                        self.renderHome(force: false)
+                    if self.activeAssistantOverlay?.text == expectedText {
+                        self.activeAssistantOverlay = nil
+                        self.restoreCurrentBaseSurface()
                     }
                 }
                 overlaySettleWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + Double(max(100, ms)) / 1000.0, execute: work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + Double(ms) / 1000.0, execute: work)
             } else if op == "dismiss" {
                 overlaySettleWork?.cancel()
                 overlaySettleWork = nil
-                cueBannerText = nil
-                if case .liveVoiceAndNotes = surfaceMode {
-                    renderLiveVoiceAndNotes()
-                } else if case .home = surfaceMode {
-                    renderHome(force: false)
+                if activeAssistantOverlay != nil {
+                    activeAssistantOverlay = nil
+                    restoreCurrentBaseSurface()
                 }
             }
 
         case "prompt.present":
             dismissNotificationPopupIfActive(restoreUnderlying: false)
             activeConversationOverlay = false
+            activeAssistantOverlay = nil
+            overlaySettleWork?.cancel()
+            overlaySettleWork = nil
             let pid = (object["promptId"] as? String) ?? (object["id"] as? String) ?? ""
             let question = (object["question"] as? String) ?? "Speak now"
             let binding = (object["presentationBinding"] as? String) ?? (object["binding"] as? String) ?? ""
@@ -639,10 +801,21 @@ final class EnterpriseGlassesLink: PluginLink {
             let ownerKind = (object["ownerKind"] as? String) ?? ""
             let ownerId = (object["ownerId"] as? String) ?? ""
             let src = (object["source"] as? String) ?? activeMicSource
-            activePrompt = (pid, question, binding, gen, ownerKind, ownerId)
-            activePromptPartial = ""
-            setMicOpen(true, source: src)
-            renderPromptReplyCard()
+
+            // Inline terminal prompt (`HudPresenter.ts:1441` + `NativeTerminalSurface.ts:1176`)
+            if ownerKind == "terminal", case .agentTerminal = surfaceMode {
+                activePrompt = (pid, question, binding, gen, ownerKind, ownerId)
+                activePromptPartial = ""
+                terminalInlinePrompt = (id: pid, question: question, partial: "", transcribing: false, binding: binding, gen: gen)
+                setMicOpen(true, source: src)
+                renderAgentTerminal()
+            } else {
+                terminalInlinePrompt = nil
+                activePrompt = (pid, question, binding, gen, ownerKind, ownerId)
+                activePromptPartial = ""
+                setMicOpen(true, source: src)
+                renderPromptReplyCard()
+            }
             emitUplink("prompt.ack", [
                 "promptId": pid,
                 "presentationBinding": binding,
@@ -651,23 +824,38 @@ final class EnterpriseGlassesLink: PluginLink {
             ])
 
         case "prompt.partial":
+            let pid = (object["promptId"] as? String) ?? ""
             let text = (object["text"] as? String) ?? ""
             activePromptPartial = text
-            if activePrompt != nil {
+            if var tip = terminalInlinePrompt, pid.isEmpty || tip.id == pid {
+                tip.partial = text
+                terminalInlinePrompt = tip
+                renderAgentTerminal()
+            } else if activePrompt != nil {
                 renderPromptReplyCard()
             }
 
         case "prompt.cancel":
+            let wasInline = terminalInlinePrompt != nil
+            terminalInlinePrompt = nil
             activePrompt = nil
             activePromptPartial = ""
             setMicOpen(JOATSettings.currentMicModeRaw() == "glasses", source: "glasses")
-            restoreCurrentBaseSurface()
+            if wasInline, case .agentTerminal = surfaceMode {
+                renderAgentTerminal()
+            } else {
+                restoreCurrentBaseSurface()
+            }
 
         case "confirm.request":
             // Cancel any transient notification popup or Stage 1 prompt so Confirm owns the modal stack.
             notificationCardTimer?.cancel()
             notificationCardTimer = nil
             activeNotificationPopup = nil
+            activeAssistantOverlay = nil
+            overlaySettleWork?.cancel()
+            overlaySettleWork = nil
+            terminalInlinePrompt = nil
             activePrompt = nil
             activePromptPartial = ""
             activeConversationOverlay = false
@@ -678,9 +866,11 @@ final class EnterpriseGlassesLink: PluginLink {
             let previewDigest = (object["previewDigest"] as? String) ?? ""
             let prompt = (object["prompt"] as? String) ?? "Confirm action?"
             let diagKind = object["diagnosticKind"] as? String
+            let purpose = object["purpose"] as? String
             let msgUIActionId = object["messageUIActionId"] as? String
+            let isTerminalInput = (purpose == "terminal_input" || diagKind == "terminal" || diagKind == "terminal_input")
             let canRetry = (object["allowRetry"] as? Bool) ?? (diagKind == "messages" || diagKind == "mail" || msgUIActionId != nil)
-            activeConfirm = (actionId, challengeId, sessionId, payloadDigest, previewDigest, diagKind, msgUIActionId, canRetry)
+            activeConfirm = (actionId, challengeId, sessionId, payloadDigest, previewDigest, isTerminalInput ? "terminal_input" : diagKind, msgUIActionId, canRetry)
 
             var modalMenu = [
                 G2MenuItemSpec(itemId: MenuID.modalConfirm, itemName: "Confirm"),
@@ -724,11 +914,12 @@ final class EnterpriseGlassesLink: PluginLink {
                     menuItems: modalMenu
                 ))
             } else {
+                // Exact `HudPageBuilder.confirmationLayout` copy (`HudPageBuilder.ts:461-470`)
                 let (sl, sr) = makeSpine(label: currentUnderlayTitle())
-                let modalTitle = diagKind == "terminal" ? "CHECK WHAT WAS HEARD" : "CONFIRM ACTION"
-                let choices = diagKind == "terminal"
+                let modalTitle = isTerminalInput ? "CHECK WHAT WAS HEARD" : "CONFIRM ACTION"
+                let choices = isTerminalInput
                     ? "TAP · send   SWIPE · say it again"
-                    : (canRetry ? "TAP · confirm   2X TAP · retry" : "TAP · confirm   2X TAP · cancel")
+                    : (canRetry ? "TAP · confirm   2X TAP · retry" : "TAP · confirm   SWIPE · cancel")
                 presenter.pushModal(GlassTemplates.joatConfirmationPage(
                     spineLeft: sl,
                     spineRight: sr,
@@ -752,42 +943,63 @@ final class EnterpriseGlassesLink: PluginLink {
             handleNavigationOriginRequest(object)
 
         case "navigation.view":
+            stopSurfaceTickers()
+            dismissNotificationPopupIfActive(restoreUnderlying: false)
+            activeConversationOverlay = false
+            activeAssistantOverlay = nil
             navSessionId = object["sessionId"] as? String
             navRequestId = object["requestId"] as? String
             navGeneration = Self.intValue(object["generation"]) ?? navGeneration
             let nav = (object["navigation"] as? [String: Any]) ?? object
-            navViewKind = (nav["view"] as? String) ?? ""
+            navViewKind = (nav["view"] as? String) ?? "destination"
+            navInteraction = (nav["interaction"] as? String) ?? (navViewKind == "guidance" ? "none" : "stationary")
             navViewTitle = (nav["primary"] as? String) ?? "Navigation"
             navViewSecondary = (nav["secondary"] as? String) ?? ""
-            navViewHint = (nav["hint"] as? String) ?? "menu: mode / end"
+            navViewHint = (nav["hint"] as? String) ?? ""
             navOptions = nav["options"] as? [String] ?? []
             navChoiceIds = nav["choiceIds"] as? [String] ?? []
+            navSelectedIndex = max(0, min(max(0, navOptions.count - 1), Self.intValue(nav["selectedIndex"]) ?? 0))
             if let mode = nav["mode"] as? String, !mode.isEmpty {
                 navMode = mode
+            } else if navViewKind != "guidance" {
+                navMode = ""
             }
-            if let rem = nav["remainingDistanceM"] as? Double { navTotalM = rem }
-            if let eta = nav["etaMinutes"] as? Double { navEtaMin = eta }
-            if !navOptions.isEmpty && navViewKind != "guidance" {
-                activeListItems = navOptions
-                activeListRequestId = navRequestId
-                activeListSelection = 0
-                surfaceMode = .list(title: navViewTitle, selectable: true, contextLabel: "navigation", controlStartIndex: nil)
-                let (sl, sr) = makeSpine(label: "NAVIGATION")
-                presentBaseSurface(GlassTemplates.joatListPage(
-                    spineLeft: sl,
-                    spineRight: sr,
-                    items: navOptions,
-                    hint: navViewHint,
-                    selectable: true,
-                    menuItems: buildHomeMenu()
-                ))
+            if let man = nav["maneuver"] as? String, !man.isEmpty {
+                navManeuver = man
+            } else if navViewKind != "guidance" {
+                navManeuver = "straight"
+            }
+            navManeuverDistanceM = (nav["maneuverDistanceM"] as? NSNumber)?.doubleValue
+            if let rem = (nav["remainingDistanceM"] as? NSNumber)?.doubleValue {
+                navRemainingDistanceM = rem
+                if navTotalM <= 0 { navTotalM = rem }
             } else {
-                surfaceMode = .navigation
-                renderNavigation()
+                navRemainingDistanceM = nil
             }
+            if let eta = (nav["etaMinutes"] as? NSNumber)?.doubleValue {
+                navEtaMin = eta
+            } else {
+                navEtaMin = .nan
+            }
+            navProgressFraction = (nav["progress"] as? NSNumber)?.doubleValue
+            if let spd = (nav["speedMps"] as? NSNumber)?.doubleValue {
+                navSpeedMps = spd
+                navHasSpeed = true
+            } else {
+                navSpeedMps = 0
+                navHasSpeed = false
+            }
+            if let mapObj = nav["map"] as? [String: Any] {
+                applyNavigationMapObject(mapObj)
+            }
+            surfaceMode = .navigation
+            renderNavigation()
             if let req = navRequestId, let sid = navSessionId {
                 emitUplink("navigation.view.ack", [
-                    "sessionId": sid, "requestId": req, "generation": navGeneration, "outcome": "rendered"
+                    "sessionId": sid,
+                    "requestId": req,
+                    "generation": navGeneration,
+                    "outcome": "bridge_acknowledged",
                 ])
             }
 
@@ -808,6 +1020,12 @@ final class EnterpriseGlassesLink: PluginLink {
             navGeometry.removeAll()
             navSteps.removeAll()
             navLatestBMP4 = nil
+            navLastFixPoint = nil
+            navRemainingDistanceM = nil
+            navManeuverDistanceM = nil
+            navProgressFraction = nil
+            navPausedForReroute = false
+            navRerouteRequested = false
             if case .navigation = surfaceMode {
                 surfaceMode = .home
                 renderHome(force: true)
@@ -819,65 +1037,80 @@ final class EnterpriseGlassesLink: PluginLink {
         case "productivity.view":
             if let prod = object["productivity"] as? [String: Any] {
                 let domain = (prod["domain"] as? String) ?? (object["domain"] as? String) ?? ""
-                if domain == "reminders" {
+                if domain == "reminders" || domain == "calendar" {
                     reminderStatusTimer?.cancel()
                     reminderStatusTimer = nil
                     let phase = (prod["phase"] as? String) ?? ""
                     let title = (prod["title"] as? String) ?? "Reminder"
                     let primary = (prod["primary"] as? String) ?? "Reminders"
                     let secondary = (prod["secondary"] as? String) ?? ""
-                    let hint = (prod["hint"] as? String) ?? "2x tap: back"
-                    if phase == "due",
-                       let dueId = prod["reminderDueId"] as? String,
-                       let attemptId = prod["reminderDueAttemptId"] as? String,
-                       let gen = Self.intValue(prod["reminderDueGeneration"]) {
-                        activeReminderDue = (id: dueId, attemptId: attemptId, generation: gen)
-                        emitUplink("reminder_due.ack", [
-                            "reminderDueId": dueId,
-                            "reminderDueAttemptId": attemptId,
-                            "generation": gen,
-                            "outcome": "accepted",
-                        ])
-                        activeReaderTitle = "REMINDERS · DUE"
-                        surfaceMode = .detailCard
-                        let (sl, sr) = makeSpine(label: "REMINDER DUE")
-                        presentBaseSurface(GlassTemplates.joatReaderPage(
-                            spineLeft: sl,
-                            spineRight: sr,
-                            body: "REMINDER · \(title)\n\(primary)\n\n\(secondary)",
-                            hint: hint,
-                            menuItems: buildHomeMenu()
-                        ))
-                    } else {
+                    let monitoringArmed = (prod["monitoringArmed"] as? Bool) ?? false
+                    let phaseLabel = Self.productivityPhaseLabel(phase)
+                    let domainLabel = (domain == "calendar") ? "Calendar" : "Reminders"
+
+                    if Self.usesActionPillLayout(phase) {
+                        // Exact `HudPresenter.showActionPill` (`HudPresenter.ts:3460-3464`):
+                        // 5s receipt overlay returning cleanly to the underlying Reminders list or Home.
                         activeReminderDue = nil
-                        activeReaderTitle = "REMINDERS · STATUS"
-                        surfaceMode = .detailCard
-                        let (sl, sr) = makeSpine(label: "REMINDERS")
-                        presentBaseSurface(GlassTemplates.joatReaderPage(
-                            spineLeft: sl,
-                            spineRight: sr,
-                            body: "\(primary)\n\(title)\n\n\(secondary)",
-                            hint: hint,
-                            menuItems: buildHomeMenu()
-                        ))
+                        overlaySettleWork?.cancel()
+                        overlaySettleWork = nil
+                        let text = "\(phaseLabel) · \(title)\n\(primary)"
+                        let pages = G2FirmwareText.paginateMeasured(text, maxWidth: 568, lineCapacity: 7)
+                        activeAssistantOverlay = (text: text, presentation: "receipt", pages: pages, pageIndex: 0)
+                        if activeConfirm == nil && activePrompt == nil && !activeConversationOverlay {
+                            renderActiveAssistantOverlay()
+                        }
                         if phase != "verifying" {
+                            let expected = text
                             let work = DispatchWorkItem { [weak self] in
                                 guard let self else { return }
-                                self.reminderStatusTimer = nil
-                                if case .detailCard = self.surfaceMode,
-                                   self.activeReaderTitle == "REMINDERS · STATUS" {
-                                    self.surfaceMode = .home
-                                    self.renderHome(force: true)
+                                self.overlaySettleWork = nil
+                                if self.activeAssistantOverlay?.text == expected {
+                                    self.activeAssistantOverlay = nil
+                                    self.restoreCurrentBaseSurface()
                                 }
                             }
-                            reminderStatusTimer = work
+                            overlaySettleWork = work
                             DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
                         }
+                    } else {
+                        // Exact `HudPresenter.renderNativeProductivityPage` (`HudPresenter.ts:3388-3443`):
+                        // full-width (`inset: false`) text page with `["Reminders · PHASE", title, primary, secondary]`.
+                        if phase == "due",
+                           let dueId = prod["reminderDueId"] as? String,
+                           let attemptId = prod["reminderDueAttemptId"] as? String,
+                           let gen = Self.intValue(prod["reminderDueGeneration"]) {
+                            activeReminderDue = (id: dueId, attemptId: attemptId, generation: gen)
+                            emitUplink("reminder_due.ack", [
+                                "reminderDueId": dueId,
+                                "reminderDueAttemptId": attemptId,
+                                "generation": gen,
+                                "outcome": "accepted",
+                            ])
+                        } else {
+                            activeReminderDue = nil
+                        }
+                        let source = ["\(domainLabel) · \(phaseLabel)", title, primary, secondary]
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                            .joined(separator: "\n")
+                        let rawHint = Self.productivityActionHint(phase: phase, monitoringArmed: monitoringArmed)
+                        activeReaderTitle = (phase == "due") ? "REMINDERS · DUE" : "REMINDERS · STATUS"
+                        activeListPreview = source
+                        activeReaderRawHint = rawHint
+                        activeReaderInset = false
+                        activeReaderIsScrollBox = false
+                        activeReaderPages = G2FirmwareText.paginateMeasured(source, maxWidth: 568, lineCapacity: 7)
+                        activeReaderPageIndex = 0
+                        surfaceMode = .detailCard
+                        renderDetailCardReader()
                     }
                 } else {
                     homePanels["pomodoro"] = ["tab": "pomodoro", "pomodoro": prod]
                     if case .home = surfaceMode {
                         renderHome(force: false)
+                    } else if case .list(let title, _, _, _) = surfaceMode, title.uppercased().hasPrefix("POMODORO") {
+                        presentHomePanelList(tab: "pomodoro")
                     }
                 }
             }
@@ -910,7 +1143,241 @@ final class EnterpriseGlassesLink: PluginLink {
         return "Alert"
     }
 
-    // MARK: - Spine & Timekeeping Helpers
+    // MARK: - Spine, Surface Helpers & Text-Page Classification (`CapabilityMenu.ts` / `HudPresenter.ts`)
+
+    private static let textPageTitles: Set<String> = [
+        "MESSAGES · CONVERSATION", "MAIL · CONVERSATION",
+        "QUICKNOTES · NOTE", "QUICKNOTES · DETAIL", "QUICKNOTES · NEW NOTE",
+        "QUICKNOTES · CUE", "QUICKNOTES · PREP",
+        "NOTIFICATIONS · DETAIL", "NEWS · ARTICLE", "SEARCH · RESULT",
+        "MESSAGES · REVIEW", "MESSAGES · COMPOSE", "MESSAGES · SETUP", "MESSAGES · ACCESS",
+        "MESSAGES · RETRY", "MESSAGES · SENT", "MESSAGES · FAILED", "MESSAGES · CANCELLED",
+        "MESSAGES · UNCERTAIN",
+        "MAIL · REVIEW", "MAIL · COMPOSE", "MAIL · SETUP", "MAIL · ACCESS",
+        "MAIL · RETRY", "MAIL · SENT", "MAIL · FAILED", "MAIL · CANCELLED",
+        "MAIL · UNCERTAIN",
+        "ACTIVITY · EMPTY",
+        "PLANNING · REFRESH", "PLANNING · REMINDER", "REMINDERS · DETAIL", "AGENT TERMINAL · CHECK",
+    ]
+
+    private static let scrollBoxReaders: Set<String> = [
+        "NEWS · ARTICLE", "SEARCH · RESULT",
+        "MESSAGES · CONVERSATION", "MAIL · CONVERSATION",
+        "QUICKNOTES · NOTE", "QUICKNOTES · DETAIL",
+        "QUICKNOTES · CUE", "QUICKNOTES · PREP",
+    ]
+
+    private static let reviewReaderTitles: Set<String> = [
+        "MESSAGES · REVIEW", "MAIL · REVIEW", "AGENT TERMINAL · CHECK",
+    ]
+
+    private static func usesTextPage(_ normalizedTitle: String) -> Bool {
+        if textPageTitles.contains(normalizedTitle) { return true }
+        return normalizedTitle.range(of: #"^(PLANNING|CALENDAR|TASKS) · (EVENT|REMINDER)$"#, options: .regularExpression) != nil
+    }
+
+    private static func scrollsInBox(_ normalizedTitle: String) -> Bool {
+        scrollBoxReaders.contains(normalizedTitle)
+    }
+
+    private static func speakerPaged(_ normalizedTitle: String) -> Bool {
+        normalizedTitle.hasPrefix("MESSAGES") || normalizedTitle.hasPrefix("MAIL")
+    }
+
+    private static func liveNoteHint(pageCount: Int, rawHint: String) -> String {
+        if pageCount <= 1 { return G2FirmwareText.formatHint(rawHint) }
+        return G2FirmwareText.formatHint("\(rawHint) · swipe: page")
+    }
+
+    private static func scrollBoxHint(_ rawHint: String) -> String {
+        let trimmed = rawHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        return G2FirmwareText.formatHint(trimmed.isEmpty ? "swipe: scroll" : "swipe: scroll · \(trimmed)")
+    }
+
+    private static func answerPageHint(page: Int, count: Int) -> String {
+        count > 1 ? "\(page + 1)/\(count) · swipe: page · tap: dismiss" : "tap: dismiss"
+    }
+
+    private static func textPageHint(page: Int, count: Int, macHint: String, review: Bool = false) -> String {
+        let hint = G2FirmwareText.formatHint(macHint)
+        if count <= 1 { return hint }
+        let pageSwipes: Set<String> = ["swipe: previous", "swipe: more", "swipe: page"]
+        let clauses = hint.components(separatedBy: " · ").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let swipes = clauses.filter { $0.hasPrefix("swipe:") }
+        if swipes.contains(where: { !pageSwipes.contains($0) }) {
+            return "\(page + 1)/\(count) · \(hint)"
+        }
+        let back = page > 0 || swipes.contains(where: { $0 != "swipe: more" })
+        let more = page < count - 1 || swipes.contains(where: { $0 != "swipe: previous" })
+        let swipe: String? = (back && more) ? "swipe: page" : (more ? "swipe: more" : (back ? "swipe: previous" : nil))
+        let last = page == count - 1
+        let rest = clauses.filter { !$0.hasPrefix("swipe:") && (last || !review || !$0.hasPrefix("tap:")) }
+        var out = ["\(page + 1)/\(count)"]
+        if let swipe { out.append(swipe) }
+        out.append(contentsOf: rest)
+        return out.joined(separator: " · ")
+    }
+
+    private static func usesActionPillLayout(_ phase: String) -> Bool {
+        switch phase {
+        case "verifying", "saved", "monitoring", "completed", "cancelled", "not_saved": return true
+        default: return false
+        }
+    }
+
+    private static func productivityPhaseLabel(_ phase: String) -> String {
+        switch phase {
+        case "verifying": return "VERIFYING"
+        case "saved": return "SAVED"
+        case "monitoring": return "MONITORING"
+        case "completed": return "COMPLETED"
+        case "failed": return "FAILED"
+        case "check": return "UNCERTAIN"
+        case "cancelled": return "CANCELLED"
+        case "not_saved": return "NOT SAVED"
+        case "due": return "DUE NOW"
+        default: return phase.uppercased()
+        }
+    }
+
+    private static func productivityActionHint(phase: String, monitoringArmed: Bool) -> String {
+        if phase == "due" { return "tap: complete · 2x tap: Reminders" }
+        if phase == "saved" && monitoringArmed { return "2x tap: Reminders · monitoring next" }
+        return "2x tap: Reminders"
+    }
+
+    /// Exact 1:1 port of `TerminalPickerCard.composeTerminalPickerCard` (`TerminalPickerCard.ts:59-125`).
+    private static func composeTerminalPickerCard(
+        title: String,
+        items: [String],
+        explicit: [String: Any]?
+    ) -> (mode: String, dim: String, bright: String)? {
+        let norm = title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let isFleet = (norm == "AGENT TERMINAL")
+        let isAgent = norm.hasPrefix("AGENT TERMINAL · ")
+            && norm != "AGENT TERMINAL · CHECK"
+            && norm != "AGENT TERMINAL · RETRY"
+        guard isFleet || isAgent else { return nil }
+
+        if let explicit,
+           let mode = explicit["mode"] as? String, (mode == "fleet" || mode == "agent"),
+           let bright = explicit["bright"] as? String,
+           let dim = explicit["dim"] as? String {
+            return (mode: mode, dim: dim, bright: bright)
+        }
+
+        if isFleet {
+            var working = 0
+            var approvals = 0
+            var ready = 0
+            for row in items {
+                let lower = row.lowercased()
+                if lower.contains("approval") { approvals += 1 }
+                else if lower.contains("running") || lower.contains("working") || lower.contains("busy") { working += 1 }
+                else { ready += 1 }
+            }
+            let header = "MAC FLEET · \(items.count) LIVE"
+            let statusLine = approvals > 0
+                ? "◆ \(approvals) Approval needed"
+                : (working > 0 ? "■ \(working) Working now" : "● All agents ready")
+            let bright = [header, " ", statusLine, " ", " ", " "].joined(separator: "\n")
+            let dim = [
+                " ",
+                "● \(working) Working · ○ \(ready) Ready",
+                " ",
+                "◆ \(approvals) Approval\(approvals == 1 ? "" : "s")",
+                " ",
+                "» Tap right to open",
+            ].joined(separator: "\n")
+            return (mode: "fleet", dim: dim, bright: bright)
+        }
+
+        let laneLabel = String(norm.dropFirst("AGENT TERMINAL · ".count)).trimmingCharacters(in: .whitespaces)
+        let activeRow = items.first { $0.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("active") }
+        let savedCount = items.filter { row in
+            let t = row.trimmingCharacters(in: .whitespaces)
+            return !t.isEmpty && !t.hasPrefix("+") && !t.lowercased().hasPrefix("active")
+        }.count
+        let activeSummary: String = {
+            guard let activeRow else { return "Ready for new prompt" }
+            return activeRow.replacingOccurrences(of: #"(?i)^active\s*·\s*"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+        }()
+        let bright = [laneLabel.isEmpty ? "AGENT" : laneLabel, " ", activeRow != nil ? "● LIVE SESSION" : "○ READY", " ", " ", " "].joined(separator: "\n")
+        let dim = [
+            " ",
+            "\(savedCount) saved session\(savedCount == 1 ? "" : "s")",
+            " ",
+            activeSummary,
+            " ",
+            "» Tap session or + New",
+        ].joined(separator: "\n")
+        return (mode: "agent", dim: dim, bright: bright)
+    }
+
+    private func caseMatchesLiveNotes() -> Bool {
+        if case .liveVoiceAndNotes = surfaceMode { return lastQuickNotesMode }
+        return false
+    }
+
+    private func stopSurfaceTickers() {
+        timekeepingTicker?.cancel()
+        timekeepingTicker = nil
+        terminalTicker?.cancel()
+        terminalTicker = nil
+    }
+
+    private func armTimekeepingTicker() {
+        timekeepingTicker?.cancel()
+        timekeepingTicker = nil
+        guard session.isReady,
+              case .list(let title, _, _, _) = surfaceMode,
+              title.uppercased().hasPrefix("POMODORO"),
+              let pomo = homePanels["pomodoro"]?["pomodoro"] as? [String: Any] else { return }
+        let mode = (pomo["mode"] as? String) ?? ((pomo["phase"] as? String) == "timer" ? "timer" : "pomodoro")
+        let running: Bool = {
+            if mode == "stopwatch" { return (pomo["stopwatch"] as? [String: Any])?["running"] as? Bool ?? false }
+            if mode == "timer" {
+                if let t = pomo["timer"] as? [String: Any] { return (t["running"] as? Bool) ?? false }
+                return (pomo["running"] as? Bool) ?? false
+            }
+            return (pomo["running"] as? Bool) ?? false
+        }()
+        guard running else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.timekeepingTicker = nil
+            guard case .list(let t, let sel, _, _) = self.surfaceMode,
+                  t.uppercased().hasPrefix("POMODORO") else { return }
+            self.renderCurrentListPage(title: t, selectable: sel, hint: self.activeListHint)
+        }
+        timekeepingTicker = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+    }
+
+    private func armTerminalTicker() {
+        terminalTicker?.cancel()
+        terminalTicker = nil
+        guard session.isReady,
+              case .agentTerminal = surfaceMode,
+              terminalState == "running",
+              terminalApprovals == 0,
+              terminalInlinePrompt == nil else { return }
+        let elapsed = terminalThinkingSince.map { Int(Date().timeIntervalSince($0)) } ?? 0
+        let interval = elapsed < 60 ? 1.0 : 5.0
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.terminalTicker = nil
+            guard case .agentTerminal = self.surfaceMode,
+                  self.terminalState == "running",
+                  self.terminalApprovals == 0,
+                  self.terminalInlinePrompt == nil else { return }
+            self.terminalSpinnerIndex = (self.terminalSpinnerIndex + 1) % 4
+            self.renderAgentTerminal()
+        }
+        terminalTicker = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)
+    }
 
     private func currentClockString(now: Date = Date()) -> String {
         let cal = Calendar.current
@@ -928,12 +1395,29 @@ final class EnterpriseGlassesLink: PluginLink {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.session.isReady else { return }
             self.scheduleSpineClockTick()
-            if case .home = self.surfaceMode {
-                self.renderHome(force: false)
-            }
+            self.refreshVisibleSurfaceForSpineTick()
         }
         spineClockTimer = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func refreshVisibleSurfaceForSpineTick() {
+        if activeConfirm != nil { return }
+        if activePrompt != nil {
+            if terminalInlinePrompt != nil, case .agentTerminal = surfaceMode {
+                renderAgentTerminal()
+            } else {
+                renderPromptReplyCard()
+            }
+        } else if activeNotificationPopup != nil {
+            renderActiveNotificationCard()
+        } else if activeConversationOverlay {
+            renderAssistantConversationOverlay()
+        } else if activeAssistantOverlay != nil {
+            renderActiveAssistantOverlay()
+        } else {
+            restoreCurrentBaseSurface()
+        }
     }
 
     private func spineLabel(from title: String) -> String {
@@ -941,19 +1425,49 @@ final class EnterpriseGlassesLink: PluginLink {
         return first.isEmpty ? "JOAT" : first.uppercased()
     }
 
+    private static func pomodoroRemainingMs(_ pomo: [String: Any], nowMs: Double) -> Double {
+        let running = (pomo["running"] as? Bool) ?? false
+        if running, let endsAt = (pomo["endsAtUnixMs"] as? NSNumber)?.doubleValue {
+            return max(0, endsAt - nowMs)
+        }
+        return max(0, (pomo["remainingMs"] as? NSNumber)?.doubleValue ?? ((pomo["lengthMs"] as? NSNumber)?.doubleValue ?? 25 * 60_000))
+    }
+
+    private static func timerRemainingMs(_ timer: [String: Any], nowMs: Double) -> Double {
+        let running = (timer["running"] as? Bool) ?? false
+        if running, let endsAt = (timer["endsAtUnixMs"] as? NSNumber)?.doubleValue {
+            return max(0, endsAt - nowMs)
+        }
+        return max(0, (timer["remainingMs"] as? NSNumber)?.doubleValue ?? ((timer["lengthMs"] as? NSNumber)?.doubleValue ?? 300_000))
+    }
+
+    private static func stopwatchElapsedMs(_ sw: [String: Any], nowMs: Double) -> Double {
+        let base = max(0, (sw["elapsedMs"] as? NSNumber)?.doubleValue ?? 0)
+        let running = (sw["running"] as? Bool) ?? false
+        if running, let startedAt = (sw["startedAtUnixMs"] as? NSNumber)?.doubleValue {
+            return max(0, base + max(0, nowMs - startedAt))
+        }
+        return base
+    }
+
     private func activeActivityChips() -> [String] {
         var chips: [String] = []
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
         if let pomo = homePanels["pomodoro"]?["pomodoro"] as? [String: Any],
-           (pomo["running"] as? Bool) == true,
-           let remMs = (pomo["remainingMs"] as? NSNumber)?.doubleValue, remMs > 0 {
-            let mins = max(1, Int(ceil(remMs / 60_000.0)))
-            let phase = (pomo["phase"] as? String) == "break" ? "Break" : "Focus"
-            chips.append("\(phase) \(mins)m")
+           (pomo["running"] as? Bool) == true {
+            let remMs = Self.pomodoroRemainingMs(pomo, nowMs: nowMs)
+            if remMs > 0 {
+                let mins = max(1, Int(ceil(remMs / 60_000.0)))
+                let phase = (pomo["phase"] as? String) ?? "focus"
+                let word = (phase == "break" || phase == "long_break") ? "Break" : "Focus"
+                chips.append("\(word) \(mins)m")
+            }
         }
         if !navGeometry.isEmpty, navTotalM > 0, case .navigation = surfaceMode {
             // Navigation already shows remaining distance on its own pod.
         } else if !navGeometry.isEmpty, navTotalM > 0 {
-            chips.append("→ \(formatNavigationDistance(max(0, navTotalM - navProgressM)))")
+            let rem = navRemainingDistanceM ?? max(0, navTotalM - navProgressM)
+            chips.append("→ \(formatNavigationDistance(rem))")
         }
         return chips
     }
@@ -1034,7 +1548,7 @@ final class EnterpriseGlassesLink: PluginLink {
         case .navigation:
             return "NAVIGATION"
         case .agentTerminal:
-            return terminalLaneKey.isEmpty ? "AGENT TERMINAL" : terminalLaneKey.uppercased()
+            return Self.terminalHeadTitle(terminalFocus)
         case .prompt(_, _, let ownerKind, _):
             return ownerKind.isEmpty ? "JOAT" : ownerKind.uppercased()
         }
@@ -1063,11 +1577,10 @@ final class EnterpriseGlassesLink: PluginLink {
                 G2ImageContainerSpec(id: 19, name: "home-top", x: 0, y: 24, width: 150, height: 92, bmp4Data: topBMP),
                 G2ImageContainerSpec(id: 20, name: "home-bot", x: 18, y: 116, width: 132, height: 138, bmp4Data: botBMP),
             ]
-        case .list(let title, _, _, _):
-            let upper = title.uppercased()
-            if activeReminderCardDict != nil || (upper.hasPrefix("REMINDERS") && !upper.contains("SETUP")) {
+        case .list:
+            if let remCard = activeReminderCardDict {
                 let remBMP = G2HudRasterizer.shared.renderReminderCard(
-                    from: activeReminderCardDict,
+                    from: remCard,
                     clipTop: clipTop,
                     clipBottom: clipBottom,
                     dim: dim
@@ -1078,7 +1591,7 @@ final class EnterpriseGlassesLink: PluginLink {
             }
             return []
         case .navigation:
-            guard navGeometry.count >= 2 else { return [] }
+            guard navViewKind == "guidance", navGeometry.count >= 2 else { return [] }
             let geomPairs = navGeometry.map { (lat: $0.latitude, lon: $0.longitude) }
             let fixPair = navLastFixPoint.map { (lat: $0.latitude, lon: $0.longitude) }
             let (turnBMP, mapBMP) = G2HudRasterizer.shared.renderNavigationTiles(
@@ -1090,7 +1603,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 speedMps: navSpeedMps,
                 progressM: navProgressM,
                 maneuverAlongM: navManeuverAlongM,
-                maneuverLabel: navManeuverLabel ?? navigationStreetLabel(navViewTitle),
+                maneuverLabel: navManeuverLabel ?? navigationStreetLabel(navViewSecondary.isEmpty ? navViewTitle : navViewSecondary),
                 clipTop: clipTop,
                 clipBottom: clipBottom,
                 dim: dim
@@ -1195,7 +1708,8 @@ final class EnterpriseGlassesLink: PluginLink {
             guard let self else { return }
             self.notificationCardTimer = nil
             if self.activeNotificationPopup?.id == expectedId {
-                self.dismissNotificationPopupIfActive(restoreUnderlying: true, acknowledge: false)
+                // `HudPresenter.ts:2281-2289`: transient popup completing its full 5s display marks read.
+                self.dismissNotificationPopupIfActive(restoreUnderlying: true, acknowledge: true)
             }
         }
         notificationCardTimer = work
@@ -1276,9 +1790,25 @@ final class EnterpriseGlassesLink: PluginLink {
             homeNotificationsCount = homeNotificationCards.count
             emitUplink("input", ["event": ["containerName": "notification-dismiss", "traceId": popup.id]])
         }
-        if restoreUnderlying && activeConfirm == nil && activePrompt == nil && !activeConversationOverlay {
+        if restoreUnderlying && activeConfirm == nil && activePrompt == nil && !activeConversationOverlay && activeAssistantOverlay == nil {
             restoreCurrentBaseSurface()
         }
+    }
+
+    private func renderActiveAssistantOverlay() {
+        guard let overlay = activeAssistantOverlay else { return }
+        let idx = max(0, min(max(0, overlay.pages.count - 1), overlay.pageIndex))
+        let body = overlay.pages[safe: idx] ?? overlay.text
+        let hint = Self.answerPageHint(page: idx, count: max(1, overlay.pages.count))
+        let (sl, sr) = makeSpine(label: currentUnderlayTitle())
+        presenter.present(GlassTemplates.joatReaderPage(
+            spineLeft: sl,
+            spineRight: sr,
+            body: body,
+            hint: hint,
+            inset: false,
+            menuItems: buildHomeMenu()
+        ))
     }
 
     private func renderAssistantConversationOverlay() {
@@ -1309,22 +1839,39 @@ final class EnterpriseGlassesLink: PluginLink {
         ))
     }
 
-    /// Stage 1 Messages/Mail/capability reply draft in JOAT's floating box (`HudPresenter.ts:1522-1530`).
+    /// Stage 1 Messages/Mail/capability reply draft in JOAT's floating box or generic voice prompt page (`HudPresenter.ts:1504-1530`).
     private func renderPromptReplyCard() {
         guard let p = activePrompt else { return }
+        let (sl, sr) = makeSpine(label: currentUnderlayTitle())
+        let isLiveCard = (p.ownerKind == "messages" || p.ownerKind == "capability")
+        if !isLiveCard {
+            // Exact `HudPageBuilder.promptQuestionLayout` (`HudPageBuilder.ts:482-490`): full-width text page
+            let body = G2FirmwareText.paginateMeasured(p.question, maxWidth: 568, lineCapacity: 7).first ?? p.question
+            presenter.present(GlassTemplates.joatReaderPage(
+                spineLeft: sl,
+                spineRight: sr,
+                body: body,
+                hint: "speak your answer · 2x tap: cancel",
+                inset: false,
+                menuItems: buildHomeMenu()
+            ))
+            return
+        }
         var turns: [(role: String, text: String)] = [("assistant", p.question)]
         let spoken = activePromptPartial.trimmingCharacters(in: .whitespacesAndNewlines)
         if !spoken.isEmpty {
             turns.append(("user", spoken))
         }
-        let (sl, sr) = makeSpine(label: currentUnderlayTitle())
+        let footer = (p.ownerKind == "capability")
+            ? "tap: search · 2x tap: cancel"
+            : "tap: review · 2x tap: cancel"
         presenter.present(GlassTemplates.joatAssistantConversation(
             spineLeft: sl,
             spineRight: sr,
             turns: turns,
             state: "ready",
             showListeningGlyph: spoken.isEmpty,
-            footerText: "tap: review · 2x tap: cancel",
+            footerText: footer,
             underlay: currentBasePageSpec,
             underlayImagesForClipBottom: { [weak self] clipBottom in
                 self?.underlayClippedImages(clipTop: nil, clipBottom: clipBottom, dim: false) ?? []
@@ -1333,63 +1880,113 @@ final class EnterpriseGlassesLink: PluginLink {
         ))
     }
 
+    private func renderCurrentListPage(title: String, selectable: Bool, hint: String) {
+        let upper = title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let (sl, sr) = makeSpine(label: spineLabel(from: title))
+        if upper.hasPrefix("POMODORO"), let pomo = homePanels["pomodoro"]?["pomodoro"] as? [String: Any] {
+            let (tkDim, tkBright) = composeTimekeepingCard(from: pomo)
+            let rows = activeListItems.isEmpty ? ["Start focus"] : activeListItems
+            presentBaseSurface(GlassTemplates.joatTimekeepingSplitPage(
+                spineLeft: sl,
+                spineRight: sr,
+                dimText: tkDim,
+                brightText: tkBright,
+                items: rows,
+                hint: hint,
+                menuItems: buildTimekeepingMenu()
+            ))
+            armTimekeepingTicker()
+        } else if selectable, let card = activeTerminalCard {
+            presentBaseSurface(GlassTemplates.joatTerminalPickerPage(
+                spineLeft: sl,
+                spineRight: sr,
+                dimText: card.dim,
+                brightText: card.bright,
+                items: activeListItems,
+                hint: hint,
+                menuItems: buildHomeMenu()
+            ))
+        } else if let remCard = activeReminderCardDict {
+            let remBMP4 = G2HudRasterizer.shared.renderReminderCard(from: remCard)
+            presentBaseSurface(GlassTemplates.joatRemindersSplitPage(
+                spineLeft: sl,
+                spineRight: sr,
+                reminderCardBMP4: remBMP4,
+                items: activeListItems,
+                hint: hint,
+                menuItems: buildHomeMenu()
+            ))
+        } else {
+            presentBaseSurface(GlassTemplates.joatListPage(
+                spineLeft: sl,
+                spineRight: sr,
+                items: activeListItems,
+                hint: hint,
+                selectable: selectable,
+                menuItems: buildHomeMenu()
+            ))
+        }
+    }
+
+    private func renderDetailCardReader() {
+        let title = activeReaderTitle.isEmpty ? "JOAT" : activeReaderTitle
+        let upper = title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let (sl, sr) = makeSpine(label: spineLabel(from: title))
+        let isSavedQN = (upper == "QUICKNOTES · NOTE" || upper == "QUICKNOTES · DETAIL")
+        let menu = isSavedQN ? buildSavedQuickNoteMenu() : buildHomeMenu()
+        if activeReaderIsScrollBox {
+            let stretch = G2FirmwareText.scrollBoxStretch(
+                lines: activeReaderLines,
+                startLine: activeReaderScrollLine,
+                maxBytes: G2DisplayLimits.maxCreateTextBytes
+            )
+            let hint = Self.scrollBoxHint(activeReaderRawHint)
+            presentBaseSurface(GlassTemplates.joatReaderPage(
+                spineLeft: sl,
+                spineRight: sr,
+                body: stretch.text,
+                hint: hint,
+                inset: true,
+                scrollLines: 7,
+                menuItems: menu
+            ))
+        } else {
+            let count = max(1, activeReaderPages.count)
+            let idx = max(0, min(count - 1, activeReaderPageIndex))
+            let body = activeReaderPages[safe: idx] ?? (activeListPreview ?? " ")
+            let review = Self.reviewReaderTitles.contains(upper)
+            let hint = Self.textPageHint(page: idx, count: count, macHint: activeReaderRawHint, review: review)
+            presentBaseSurface(GlassTemplates.joatReaderPage(
+                spineLeft: sl,
+                spineRight: sr,
+                body: body,
+                hint: hint,
+                inset: activeReaderInset,
+                menuItems: menu
+            ))
+        }
+    }
+
     private func restoreCurrentBaseSurface() {
         switch surfaceMode {
         case .home:
+            stopSurfaceTickers()
             renderHome(force: false)
         case .liveVoiceAndNotes:
+            stopSurfaceTickers()
             renderLiveVoiceAndNotes()
         case .navigation:
+            stopSurfaceTickers()
             renderNavigation()
         case .agentTerminal:
             renderAgentTerminal()
         case .list(let title, let selectable, _, _):
-            let upper = title.uppercased()
-            let (sl, sr) = makeSpine(label: spineLabel(from: title))
-            if activeReminderCardDict != nil || (upper.hasPrefix("REMINDERS") && !upper.contains("SETUP")) {
-                let remBMP4 = G2HudRasterizer.shared.renderReminderCard(from: activeReminderCardDict)
-                presentBaseSurface(GlassTemplates.joatRemindersSplitPage(
-                    spineLeft: sl,
-                    spineRight: sr,
-                    reminderCardBMP4: remBMP4,
-                    items: activeListItems,
-                    hint: "tap: done · 2x tap: home",
-                    menuItems: buildHomeMenu()
-                ))
-            } else if upper.hasPrefix("POMODORO") {
-                let (tkDim, tkBright) = composeTimekeepingCard(from: homePanels["pomodoro"]?["pomodoro"] as? [String: Any])
-                presentBaseSurface(GlassTemplates.joatTimekeepingSplitPage(
-                    spineLeft: sl,
-                    spineRight: sr,
-                    dimText: tkDim,
-                    brightText: tkBright,
-                    items: activeListItems.isEmpty ? ["Start focus"] : activeListItems,
-                    hint: "tap: choose · 2x tap: back",
-                    menuItems: buildHomeMenu()
-                ))
-            } else {
-                presentBaseSurface(GlassTemplates.joatListPage(
-                    spineLeft: sl,
-                    spineRight: sr,
-                    items: activeListItems,
-                    hint: "2x tap: home",
-                    selectable: selectable,
-                    menuItems: buildHomeMenu()
-                ))
-            }
+            renderCurrentListPage(title: title, selectable: selectable, hint: activeListHint)
         case .detailCard:
-            let label = spineLabel(from: activeReaderTitle.isEmpty ? "JOAT" : activeReaderTitle)
-            let (sl, sr) = makeSpine(label: label)
-            let upper = activeReaderTitle.uppercased()
-            let isSavedQN = upper == "QUICKNOTES · NOTE" || upper == "QUICKNOTES · DETAIL"
-            presentBaseSurface(GlassTemplates.joatReaderPage(
-                spineLeft: sl,
-                spineRight: sr,
-                body: activeListPreview ?? "",
-                hint: "2x tap: back",
-                menuItems: isSavedQN ? buildSavedQuickNoteMenu() : buildHomeMenu()
-            ))
+            stopSurfaceTickers()
+            renderDetailCardReader()
         case .prompt:
+            stopSurfaceTickers()
             surfaceMode = .home
             renderHome(force: false)
         }
@@ -1420,7 +2017,7 @@ final class EnterpriseGlassesLink: PluginLink {
         let mins = (totalSec % 3600) / 60
         let secs = totalSec % 60
         if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, mins, secs)
+            return String(format: "%02d:%02d:%02d", hours, mins, secs)
         }
         return String(format: "%02d:%02d", mins, secs)
     }
@@ -1433,7 +2030,7 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private static func progressBar(fraction: Double, width: Int) -> String {
-        let unit = max(1, G2FirmwareText.width("━"))
+        let unit = max(1, G2FirmwareText.width("━"), G2FirmwareText.width("─"))
         let cells = max(1, width / unit)
         let clamped = max(0.0, min(1.0, fraction))
         let filled = Int((clamped * Double(cells)).rounded())
@@ -1445,25 +2042,23 @@ final class EnterpriseGlassesLink: PluginLink {
         let phase = (pomo["phase"] as? String) ?? "idle"
         let running = (pomo["running"] as? Bool) ?? false
         if activeMode != "pomodoro" && phase != "idle" && phase != "timer" {
-            let rem = (pomo["remainingMs"] as? NSNumber)?.doubleValue
-                ?? ((pomo["endsAtUnixMs"] as? NSNumber).map { max(0, $0.doubleValue - nowMs) })
-                ?? 0
+            let rem = pomodoroRemainingMs(pomo, nowMs: nowMs)
             let mins = max(1, Int(ceil(rem / 60_000.0)))
             let word = phase == "focus" ? "Focus" : "Break"
             badges.append(running ? "\(word) \(mins)m" : "\(word) \(mins)m ⏸")
         }
         if activeMode != "timer", let t = pomo["timer"] as? [String: Any], (t["active"] as? Bool) == true {
-            let rem = (t["remainingMs"] as? NSNumber)?.doubleValue ?? 0
+            let rem = timerRemainingMs(t, nowMs: nowMs)
             badges.append("Timer \(formatClockDuration(rem))")
         }
         if activeMode != "stopwatch", let sw = pomo["stopwatch"] as? [String: Any], (sw["active"] as? Bool) == true {
-            let elapsed = (sw["elapsedMs"] as? NSNumber)?.doubleValue ?? 0
+            let elapsed = stopwatchElapsedMs(sw, nowMs: nowMs)
             badges.append("SW \(formatClockDuration(elapsed))")
         }
         return badges.isEmpty ? "" : "Also: \(badges.joined(separator: " · "))"
     }
 
-    /// Exact 1:1 port of `TimekeepingCard.ts` (`pomodoro`, `timer`, and `stopwatch` modes).
+    /// Exact 1:1 port of `TimekeepingCard.ts` (`pomodoro`, `timer`, and `stopwatch` modes) with live wall-clock.
     private func composeTimekeepingCard(from pomo: [String: Any]?) -> (dim: String, bright: String) {
         let w = 240
         let nowMs = Date().timeIntervalSince1970 * 1000.0
@@ -1488,7 +2083,7 @@ final class EnterpriseGlassesLink: PluginLink {
             let sw = pomo["stopwatch"] as? [String: Any]
             let swActive = (sw?["active"] as? Bool) ?? false
             let swRunning = (sw?["running"] as? Bool) ?? false
-            let elapsed = (sw?["elapsedMs"] as? NSNumber)?.doubleValue ?? 0
+            let elapsed = sw.map { Self.stopwatchElapsedMs($0, nowMs: nowMs) } ?? 0
             let clock = G2FirmwareText.fitOneLine(Self.formatClockDuration(elapsed), maxWidth: w)
             let secFrac = swRunning ? (Double(Int(elapsed / 1000.0) % 60) / 60.0) : (elapsed > 0 ? 1.0 : 0.0)
             let bar = Self.progressBar(fraction: secFrac, width: w)
@@ -1517,7 +2112,11 @@ final class EnterpriseGlassesLink: PluginLink {
             let active = (t?["active"] as? Bool) ?? legacyTimer
             let running = (t?["running"] as? Bool) ?? (legacyTimer && ((pomo["running"] as? Bool) ?? false))
             let lengthMs = (t?["lengthMs"] as? NSNumber)?.doubleValue ?? (legacyTimer ? ((pomo["lengthMs"] as? NSNumber)?.doubleValue ?? 300_000) : 300_000)
-            let remMs = (t?["remainingMs"] as? NSNumber)?.doubleValue ?? (legacyTimer ? ((pomo["remainingMs"] as? NSNumber)?.doubleValue ?? lengthMs) : lengthMs)
+            let remMs: Double = {
+                if let t { return Self.timerRemainingMs(t, nowMs: nowMs) }
+                if legacyTimer { return Self.pomodoroRemainingMs(pomo, nowMs: nowMs) }
+                return lengthMs
+            }()
             let endsAt = (t?["endsAtUnixMs"] as? NSNumber)?.doubleValue ?? (legacyTimer ? (pomo["endsAtUnixMs"] as? NSNumber)?.doubleValue : nil)
             let clock = G2FirmwareText.fitOneLine(Self.formatClockDuration(active ? remMs : lengthMs), maxWidth: w)
             let fraction = (active && lengthMs > 0) ? max(0, min(1, 1.0 - remMs / lengthMs)) : 0
@@ -1542,7 +2141,7 @@ final class EnterpriseGlassesLink: PluginLink {
         let running = (pomo["running"] as? Bool) ?? false
         let lengthMs = (pomo["lengthMs"] as? NSNumber)?.doubleValue ?? (25 * 60_000)
         let idle = (phase == "idle" || phase == "timer")
-        let remainingMs = idle ? lengthMs : ((pomo["remainingMs"] as? NSNumber)?.doubleValue ?? lengthMs)
+        let remainingMs = idle ? lengthMs : Self.pomodoroRemainingMs(pomo, nowMs: nowMs)
         let clock = G2FirmwareText.fitOneLine(Self.formatClockDuration(remainingMs), maxWidth: w)
         let fraction = (!idle && lengthMs > 0) ? max(0, min(1, 1.0 - remainingMs / lengthMs)) : 0
         let bar = Self.progressBar(fraction: fraction, width: w)
@@ -1581,20 +2180,22 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private func navigationStreetLabel(_ instruction: String) -> String {
         let compact = instruction.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        let markers = [" onto ", " on to ", " into ", " toward ", " towards ", " at ", " to ", " on "]
-        let lower = compact.lowercased()
-        for m in markers {
-            if let r = lower.range(of: m) {
-                let tail = String(compact[r.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-                if !tail.isEmpty { return String(tail.prefix(28)) }
+        guard !compact.isEmpty else { return "" }
+        if let regex = try? NSRegularExpression(pattern: #"\b(?:onto|on to|into|on|toward|towards|at|to)\s+(.+?)[.\s]*$"#, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: compact, range: NSRange(compact.startIndex..., in: compact)),
+           let r = Range(match.range(at: 1), in: compact) {
+            let street = String(compact[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !street.isEmpty {
+                return street.count > 28 ? "\(String(street.prefix(27)).trimmingCharacters(in: .whitespaces))…" : street
             }
         }
-        return String(compact.prefix(28))
+        return compact.count > 28 ? "\(String(compact.prefix(27)).trimmingCharacters(in: .whitespaces))…" : compact
     }
 
     private func renderHome(force: Bool) {
         if force { presenter.reset() }
         let activeKey = homeTabOrder[safe: activeHomeTabIndex] ?? "notifications"
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
         let dateStr = Self.homeDateFormatter.string(from: Date())
         let weatherStr = "\(ambientTemp) \(ambientCond)".trimmingCharacters(in: .whitespaces)
         let unreadCount = max(ambientUnread, homeNotificationsCount)
@@ -1625,52 +2226,118 @@ final class EnterpriseGlassesLink: PluginLink {
                 paneLabels.append("")
                 paneValues.append("tap: read")
             }
-        } else if activeKey == "pomodoro", let pomo = homePanels["pomodoro"]?["pomodoro"] as? [String: Any] {
-            let mode = (pomo["mode"] as? String) ?? "pomodoro"
-            if mode == "stopwatch", let sw = pomo["stopwatch"] as? [String: Any], (sw["active"] as? Bool) == true {
-                let elapsed = (sw["elapsedMs"] as? NSNumber)?.doubleValue ?? 0
-                let running = (sw["running"] as? Bool) ?? false
-                let lapCount = (sw["lapCount"] as? Int) ?? ((sw["lapsMs"] as? [Any])?.count ?? 0)
-                paneLabels = ["Watch"]
-                paneValues = [Self.fitPaneLine("\(Self.formatClockDuration(elapsed))\(running ? "" : " · paused")", maxWidth: 318)]
-                if lapCount > 0 {
-                    paneLabels.append("Laps")
-                    paneValues.append("\(lapCount) recorded")
+        } else if activeKey == "pomodoro" {
+            // Exact 1:1 port of `OverviewText.pomodoroPaneGrid` (`OverviewText.ts:121-157, 254-257`)
+            let panel = homePanels["pomodoro"]
+            let empty = panel?["empty"] as? String
+            let rows = panel?["rows"] as? [String] ?? []
+            if let empty, !empty.isEmpty {
+                let headline = (panel?["headline"] as? String) ?? "Timer unavailable"
+                paneLabels = ["", ""]
+                paneValues = [Self.fitPaneLine(headline, maxWidth: 318), Self.fitPaneLine(empty, maxWidth: 318)]
+            } else if let pomo = panel?["pomodoro"] as? [String: Any] {
+                let mode = (pomo["mode"] as? String) ?? "pomodoro"
+                if mode == "stopwatch", let sw = pomo["stopwatch"] as? [String: Any], (sw["active"] as? Bool) == true {
+                    let elapsed = Self.stopwatchElapsedMs(sw, nowMs: nowMs)
+                    let running = (sw["running"] as? Bool) ?? false
+                    let lapCount = (sw["lapCount"] as? Int) ?? ((sw["lapsMs"] as? [Any])?.count ?? 0)
+                    paneLabels = ["Watch"]
+                    paneValues = [Self.fitPaneLine("\(Self.formatClockDuration(elapsed))\(running ? "" : " · paused")", maxWidth: 318)]
+                    if lapCount > 0 {
+                        paneLabels.append("Laps")
+                        paneValues.append("\(lapCount) recorded")
+                    }
+                    for r in rows { paneLabels.append(""); paneValues.append(Self.fitPaneLine(r, maxWidth: 318)) }
+                } else if mode == "timer", let t = pomo["timer"] as? [String: Any], (t["active"] as? Bool) == true {
+                    let lengthMs = (t["lengthMs"] as? NSNumber)?.doubleValue ?? 300_000
+                    let remMs = Self.timerRemainingMs(t, nowMs: nowMs)
+                    let running = (t["running"] as? Bool) ?? false
+                    let fraction = lengthMs > 0 ? max(0, min(1, 1.0 - remMs / lengthMs)) : 0
+                    paneLabels = ["Timer", "Left", ""]
+                    paneValues = [
+                        "Countdown",
+                        Self.fitPaneLine("\(Self.formatClockDuration(remMs))\(running ? "" : " · paused")", maxWidth: 318),
+                        Self.progressBar(fraction: fraction, width: 318),
+                    ]
+                    for r in rows { paneLabels.append(""); paneValues.append(Self.fitPaneLine(r, maxWidth: 318)) }
+                } else {
+                    let phase = (pomo["phase"] as? String) ?? "idle"
+                    let running = (pomo["running"] as? Bool) ?? false
+                    let lengthMs = (pomo["lengthMs"] as? NSNumber)?.doubleValue ?? (25 * 60_000)
+                    let completed = (pomo["completed"] as? Int) ?? 0
+                    let sets = (pomo["blocksPerSet"] as? Int) ?? 4
+                    let dots = (0..<sets).map { $0 < completed ? "●" : "○" }.joined(separator: sets > 6 ? "" : " ")
+                    let blockLabel: String = {
+                        if phase == "idle" {
+                            return "Ready · \(max(1, Int((lengthMs / 60_000.0).rounded()))) min focus"
+                        }
+                        let base: String
+                        if phase == "timer" {
+                            base = "Timer"
+                        } else if phase == "focus" {
+                            base = "Focus · block \(min(sets, completed + 1)) of \(sets)"
+                        } else {
+                            let phaseWord = phase == "long_break" ? "Long break" : "Break"
+                            base = "\(phaseWord) · \(completed) of \(sets) done"
+                        }
+                        return running ? base : "Paused · \(base)"
+                    }()
+                    if phase == "idle" {
+                        paneLabels = ["Timer", "", "Cycle"]
+                        paneValues = [Self.fitPaneLine(blockLabel, maxWidth: 318), "tap: start", Self.fitPaneLine(dots, maxWidth: 318)]
+                    } else {
+                        let remMs = Self.pomodoroRemainingMs(pomo, nowMs: nowMs)
+                        let minsLeft = max(0, Int(ceil(remMs / 60_000.0)))
+                        let fraction = lengthMs > 0 ? max(0, min(1, 1.0 - remMs / lengthMs)) : 0
+                        paneLabels = ["Timer", "Left", ""]
+                        paneValues = [
+                            Self.fitPaneLine(blockLabel, maxWidth: 318),
+                            Self.fitPaneLine("\(minsLeft) min left\(running ? "" : " · paused")", maxWidth: 318),
+                            Self.progressBar(fraction: fraction, width: 318),
+                        ]
+                        if phase != "timer" {
+                            paneLabels.append("Cycle")
+                            paneValues.append(Self.fitPaneLine(dots, maxWidth: 318))
+                        }
+                        for r in rows { paneLabels.append(""); paneValues.append(Self.fitPaneLine(r, maxWidth: 318)) }
+                    }
                 }
-            } else if mode == "timer", let t = pomo["timer"] as? [String: Any], (t["active"] as? Bool) == true {
-                let lengthMs = (t["lengthMs"] as? NSNumber)?.doubleValue ?? 300_000
-                let remMs = (t["remainingMs"] as? NSNumber)?.doubleValue ?? lengthMs
-                let running = (t["running"] as? Bool) ?? false
-                let fraction = lengthMs > 0 ? max(0, min(1, 1.0 - remMs / lengthMs)) : 0
-                paneLabels = ["Timer", "Left", ""]
-                paneValues = [
-                    "Countdown",
-                    Self.fitPaneLine("\(Self.formatClockDuration(remMs))\(running ? "" : " · paused")", maxWidth: 318),
-                    Self.progressBar(fraction: fraction, width: 318),
-                ]
             } else {
-                let phase = (pomo["phase"] as? String) ?? "idle"
-                let running = (pomo["running"] as? Bool) ?? false
-                let lengthMs = (pomo["lengthMs"] as? NSNumber)?.doubleValue ?? (25 * 60_000)
-                let remMs = (pomo["remainingMs"] as? NSNumber)?.doubleValue ?? lengthMs
-                let completed = (pomo["completed"] as? Int) ?? 0
-                let sets = (pomo["blocksPerSet"] as? Int) ?? 4
-                let minsLeft = max(0, Int(ceil(remMs / 60_000.0)))
-                let fraction = lengthMs > 0 ? max(0, min(1, 1.0 - remMs / lengthMs)) : 0
-                let bar = Self.progressBar(fraction: fraction, width: 318)
-                let dots = (0..<sets).map { $0 < completed ? "●" : "○" }.joined(separator: sets > 6 ? "" : " ")
-                let blockLabel = phase == "idle" ? "Ready · \(Int(lengthMs / 60_000)) min focus" : "\(phase.capitalized)\(running ? "" : " · paused")"
-                paneLabels = ["Timer", "Left", "", "Cycle"]
-                paneValues = [Self.fitPaneLine(blockLabel, maxWidth: 318), "\(minsLeft) min left", bar, Self.fitPaneLine(dots, maxWidth: 318)]
+                paneLabels = ["Timer", ""]
+                paneValues = ["Focus timer", "tap: open the tab to start"]
             }
         } else {
             let panel = homePanels[activeKey]
             let rows = panel?["rows"] as? [String] ?? []
-            let empty = (panel?["empty"] as? String) ?? "No items"
-            if rows.isEmpty {
+            let headline = panel?["headline"] as? String
+            let empty = panel?["empty"] as? String
+            if panel == nil {
+                paneLabels = [""]
+                paneValues = ["Waiting for JOAT on your Mac…"]
+            } else if rows.isEmpty {
+                let defaultEmpty: String
+                let defaultAction: String
+                switch activeKey {
+                case "news":
+                    defaultEmpty = empty ?? "No headlines yet."
+                    defaultAction = "tap: open · long tap: refresh"
+                case "planner":
+                    defaultEmpty = empty ?? "Nothing due this week."
+                    defaultAction = "tap: open reminders"
+                case "quicknotes":
+                    defaultEmpty = empty ?? "No notes yet."
+                    defaultAction = "tap: open"
+                default:
+                    defaultEmpty = empty ?? "No items"
+                    defaultAction = "tap: open"
+                }
                 paneLabels = ["", ""]
-                paneValues = [Self.fitPaneLine(empty, maxWidth: 318), "tap: open"]
+                paneValues = [Self.fitPaneLine(defaultEmpty, maxWidth: 318), defaultAction]
             } else {
+                if activeKey == "news", let headline, !headline.isEmpty {
+                    paneLabels.append("")
+                    paneValues.append(Self.fitPaneLine(headline, maxWidth: 318))
+                }
                 for row in rows.prefix(8) {
                     if row.hasPrefix("["), let close = row.firstIndex(of: "]") {
                         let tag = String(row[row.index(after: row.startIndex)..<close]).trimmingCharacters(in: .whitespaces)
@@ -1685,14 +2352,6 @@ final class EnterpriseGlassesLink: PluginLink {
             }
         }
 
-        // Transient voice receipts live in the hint strip — NEVER mixed into right-pane tab rows.
-        let homeHint: String = {
-            if let cue = cueBannerText, !cue.isEmpty {
-                return Self.fitPaneLine(cue, maxWidth: 572)
-            }
-            return "tap: open · swipe: tabs · “JOAT …”"
-        }()
-
         presentBaseSurface(GlassTemplates.joatHomeOverview(
             spineLeft: spineL,
             spineRight: spineR,
@@ -1701,7 +2360,7 @@ final class EnterpriseGlassesLink: PluginLink {
             activeTabIndex: activeHomeTabIndex,
             paneLabels: paneLabels,
             paneValues: paneValues,
-            hint: homeHint,
+            hint: "tap: open · swipe: tabs · “JOAT …”",
             menuItems: buildHomeMenu()
         ))
     }
@@ -1715,6 +2374,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 body: lastVoiceText,
                 cueBand: nil,
                 hint: lastVoiceHint,
+                inset: true,
                 menuItems: buildQuickNotesMenu()
             ))
             return
@@ -1722,102 +2382,880 @@ final class EnterpriseGlassesLink: PluginLink {
         renderAssistantConversationOverlay()
     }
 
+    // MARK: - Navigation 1:1 Native Rendering (`NavigationHud.ts:353-677` + `HudPresenter.ts:3152-3232`)
+
+    private static func navigationFoldWhitespace(_ text: String) -> String {
+        text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+    }
+
+    private static func navigationNativeDefaultHint(_ view: String) -> String {
+        switch view {
+        case "destination": return "tap: confirm · swipe: retry"
+        case "repair": return "swipe: choose · tap: confirm"
+        case "mode": return "swipe: choose · tap: continue"
+        case "preview": return "tap: start · up: mode · down: place"
+        case "guidance": return "2x tap: menu"
+        case "uncertain": return "Pause safely · route held"
+        case "wrong_way": return "Route resumes automatically"
+        case "off_route": return "Checking a new route…"
+        case "rerouting": return "Old directions paused"
+        case "arrived": return "tap: finish"
+        case "error": return "tap: retry · swipe: cancel"
+        default: return "2x tap: menu"
+        }
+    }
+
+    private static func navigationNativeHint(view: String, rawHint: String) -> String {
+        let sayRegex = try? NSRegularExpression(pattern: #"\bsay\b"#, options: [.caseInsensitive])
+        let controlRegex = try? NSRegularExpression(pattern: #"\b(?:tap|swipe|2x\s*tap|double-left|up:|down:)\b"#, options: [.caseInsensitive])
+        let segments = rawHint.components(separatedBy: "·")
+            .map { seg -> String in
+                var s = seg.replacingOccurrences(of: #"\s*/\s*say\b"#, with: "", options: [.regularExpression, .caseInsensitive])
+                s = s.replacingOccurrences(of: #"\bdouble-left\s+stops\b"#, with: "2x tap: stop", options: [.regularExpression, .caseInsensitive])
+                return s.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            .filter { seg in
+                guard !seg.isEmpty else { return false }
+                let nsRange = NSRange(seg.startIndex..., in: seg)
+                if let sayRegex, sayRegex.firstMatch(in: seg, range: nsRange) != nil { return false }
+                if view == "guidance" {
+                    return controlRegex?.firstMatch(in: seg, range: nsRange) != nil
+                }
+                return true
+            }
+        let joined = segments.joined(separator: " · ")
+        let chosen = joined.isEmpty ? navigationNativeDefaultHint(view) : joined
+        return G2FirmwareText.fitOneLine(String(chosen.prefix(96)), maxWidth: 544)
+    }
+
+    private static func navigationNativeHeading(view: String, mode: String) -> String {
+        switch view {
+        case "destination": return "CONFIRM DESTINATION"
+        case "repair": return "REPAIR DESTINATION"
+        case "mode": return "TRAVEL MODE"
+        case "preview":
+            let prefix = mode == "driving" ? "DRIVE" : (mode == "cycling" ? "CYCLE" : "WALK")
+            return "\(prefix) · ROUTE PREVIEW"
+        case "guidance":
+            let prefix = mode == "driving" ? "DRIVING" : (mode == "cycling" ? "CYCLING" : "WALKING")
+            return "\(prefix) · ACTIVE"
+        case "uncertain": return "UNCERTAIN"
+        case "wrong_way": return "WRONG WAY"
+        case "off_route": return "OFF ROUTE"
+        case "rerouting": return "REROUTING"
+        case "arrived": return "ARRIVED"
+        case "error": return "NAVIGATION ERROR"
+        default: return "NAVIGATION"
+        }
+    }
+
+    private static func maneuverArrow(_ maneuver: String) -> String {
+        switch maneuver {
+        case "turn_left": return "←"
+        case "turn_right": return "→"
+        case "slight_left": return "↖"
+        case "slight_right": return "↗"
+        case "u_turn": return "↓"
+        case "arrive": return "◆"
+        default: return "↑"
+        }
+    }
+
+    private static func maneuverTitle(_ maneuver: String) -> String {
+        switch maneuver {
+        case "turn_left": return "Turn left"
+        case "turn_right": return "Turn right"
+        case "slight_left": return "Keep left"
+        case "slight_right": return "Keep right"
+        case "u_turn": return "Make a U-turn"
+        case "arrive": return "Arrive"
+        case "depart": return "Start route"
+        default: return "Continue"
+        }
+    }
+
+    private static func navigationThenSegments(from rawHint: String) -> String {
+        let sayRegex = try? NSRegularExpression(pattern: #"\bsay\b"#, options: [.caseInsensitive])
+        let controlRegex = try? NSRegularExpression(pattern: #"\b(?:tap|swipe|2x\s*tap|double-left|up:|down:)\b"#, options: [.caseInsensitive])
+        return rawHint.components(separatedBy: "·")
+            .map { navigationFoldWhitespace($0) }
+            .filter { seg in
+                guard !seg.isEmpty else { return false }
+                let range = NSRange(seg.startIndex..., in: seg)
+                if sayRegex?.firstMatch(in: seg, range: range) != nil { return false }
+                if controlRegex?.firstMatch(in: seg, range: range) != nil { return false }
+                return true
+            }
+            .joined(separator: " · ")
+    }
+
+    private func navigationNativeFacts() -> String? {
+        guard ["uncertain", "wrong_way", "off_route", "rerouting"].contains(navViewKind) else {
+            return nil
+        }
+        guard let rem = navRemainingDistanceM else {
+            let isSetupStatus = (navViewKind == "uncertain" && navInteraction == "none" && navGeometry.count < 2)
+            return isSetupStatus ? nil : "Route held"
+        }
+        var facts: [String] = []
+        if !navMode.isEmpty {
+            facts.append(navMode == "driving" ? "Driving" : (navMode == "cycling" ? "Cycling" : "Walking"))
+        }
+        if navHasSpeed && navSpeedMps >= 0.35 {
+            facts.append("\(max(0, Int((navSpeedMps * 2.23693629).rounded()))) mph")
+        }
+        facts.append("\(formatNavigationDistance(rem)) left")
+        if navEtaMin.isFinite && navEtaMin >= 0 {
+            facts.append("\(Int(navEtaMin.rounded())) min")
+        }
+        return facts.joined(separator: " · ")
+    }
+
+    private func navigationNativeOptionRows() -> [String] {
+        let opts = navOptions.map { Self.navigationFoldWhitespace($0) }.filter { !$0.isEmpty }
+        guard !opts.isEmpty else { return [] }
+        let rows = 4 // `NAVIGATION_NATIVE_OPTION_ROWS = 7 - 3`
+        let selected = max(0, min(opts.count - 1, navSelectedIndex))
+        let start = min(max(0, selected - rows + 1), max(0, opts.count - rows))
+        let end = min(opts.count, start + rows)
+        return (start..<end).map { idx in
+            "\(idx == selected ? "▶ " : "  ")\(opts[idx])"
+        }
+    }
+
+    private func navigationTopManeuverBody(width: Int = 196) -> String {
+        let dist = navManeuverDistanceM.map { formatNavigationDistance($0) } ?? ""
+        let primary = Self.navigationFoldWhitespace(navViewTitle)
+        let leadParts = [dist, primary].filter { !$0.isEmpty }
+        let lead = leadParts.isEmpty ? "Continue" : leadParts.joined(separator: " · ")
+        var rows = [G2FirmwareText.fitOneLine(lead, maxWidth: width)]
+
+        var secondary = Self.navigationFoldWhitespace(navViewSecondary)
+        if !primary.isEmpty && secondary.lowercased().hasPrefix("\(primary.lowercased()) ") {
+            secondary = String(secondary.dropFirst(primary.count)).trimmingCharacters(in: .whitespaces)
+        }
+        let street = navigationStreetLabel(secondary)
+        let effectiveStreet = street.isEmpty ? secondary : street
+        let thenLine = Self.navigationThenSegments(from: navViewHint)
+
+        if !effectiveStreet.isEmpty && effectiveStreet.lowercased() != primary.lowercased() {
+            rows.append(G2FirmwareText.fitOneLine(effectiveStreet, maxWidth: width))
+        }
+        if !thenLine.isEmpty && rows.count < 3 {
+            rows.append(G2FirmwareText.fitOneLine(thenLine, maxWidth: width))
+        }
+        return rows.prefix(3).joined(separator: "\n")
+    }
+
+    private func navigationGuidanceTextBody(width: Int = 544) -> String {
+        var rows: [String] = [G2FirmwareText.fitOneLine(Self.navigationNativeHeading(view: navViewKind, mode: navMode), maxWidth: width)]
+        let arrow = Self.maneuverArrow(navManeuver)
+        let dist = navManeuverDistanceM.map { formatNavigationDistance($0) } ?? ""
+        let primary = Self.navigationFoldWhitespace(navViewTitle)
+        let leadPrefix = dist.isEmpty ? arrow : "\(arrow) \(dist)"
+        let lead = primary.isEmpty ? leadPrefix : "\(leadPrefix) · \(primary)"
+        let leadWrapped = G2FirmwareText.fitLines(lead, maxWidth: width, maxLines: 2).components(separatedBy: "\n")
+        rows.append(contentsOf: leadWrapped.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+
+        var secondary = Self.navigationFoldWhitespace(navViewSecondary)
+        if !primary.isEmpty && secondary.lowercased().hasPrefix("\(primary.lowercased()) ") {
+            secondary = String(secondary.dropFirst(primary.count)).trimmingCharacters(in: .whitespaces)
+        }
+        let thenLine = Self.navigationThenSegments(from: navViewHint)
+
+        let speedStr = (navHasSpeed && navSpeedMps >= 0.35) ? "\(max(0, Int((navSpeedMps * 2.23693629).rounded()))) mph" : "0 mph"
+        var factsParts = [speedStr]
+        if let rem = navRemainingDistanceM {
+            factsParts.append("\(formatNavigationDistance(rem)) left")
+        }
+        if navEtaMin.isFinite {
+            factsParts.append("\(max(0, Int(navEtaMin.rounded()))) min")
+        }
+        let factsLine = G2FirmwareText.fitOneLine(factsParts.joined(separator: " · "), maxWidth: width)
+
+        let reservedBottom = (thenLine.isEmpty ? 0 : 1) + 1
+        let secondaryBudget = max(0, 7 - rows.count - reservedBottom)
+        if !secondary.isEmpty && secondaryBudget > 0 {
+            let secWrapped = G2FirmwareText.fitLines(secondary, maxWidth: width, maxLines: min(2, secondaryBudget)).components(separatedBy: "\n")
+            rows.append(contentsOf: secWrapped.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+        }
+        if !thenLine.isEmpty && rows.count < 6 {
+            rows.append(G2FirmwareText.fitOneLine(thenLine, maxWidth: width))
+        }
+        if rows.count < 7 {
+            rows.append(factsLine)
+        }
+        return rows.prefix(7).joined(separator: "\n")
+    }
+
+    private func buildNavigationMenu() -> [G2MenuItemSpec] {
+        // Exact `HudPresenter.ts:3171`: "Stop navigation" leads, followed by Home capabilities.
+        [G2MenuItemSpec(itemId: MenuID.navEnd, itemName: "Stop navigation")] + buildHomeMenu()
+    }
+
     private func renderNavigation() {
-        let menu = [
-            G2MenuItemSpec(
-                itemId: MenuID.navModeGroup,
-                itemName: "Mode: \(navMode.capitalized)",
-                checkedIndex: navMode == "cycling" ? 2 : (navMode == "driving" ? 3 : 1),
-                subItems: [
-                    G2MenuSubItemSpec(itemId: MenuID.navModeWalk, itemName: "Walking"),
-                    G2MenuSubItemSpec(itemId: MenuID.navModeCycle, itemName: "Cycling"),
-                    G2MenuSubItemSpec(itemId: MenuID.navModeDrive, itemName: "Driving"),
-                ]
-            ),
-            G2MenuItemSpec(itemId: MenuID.navReroute, itemName: "Reroute"),
-            G2MenuItemSpec(itemId: MenuID.navEnd, itemName: "End Navigation"),
-        ]
+        let menu = buildNavigationMenu()
         let (sl, sr) = makeSpine(label: "NAVIGATION")
-        if navGeometry.count < 2 {
-            presentBaseSurface(GlassTemplates.joatReaderPage(
+        let hint = Self.navigationNativeHint(view: navViewKind, rawHint: navViewHint)
+
+        if navViewKind == "guidance" && navGeometry.count >= 2 {
+            let geomPairs = navGeometry.map { (lat: $0.latitude, lon: $0.longitude) }
+            let fixPair = navLastFixPoint.map { (lat: $0.latitude, lon: $0.longitude) }
+            let streetForMap = navManeuverLabel ?? navigationStreetLabel(navViewSecondary.isEmpty ? navViewTitle : navViewSecondary)
+            let (turnBMP, mapBMP) = G2HudRasterizer.shared.renderNavigationTiles(
+                maneuver: navManeuver,
+                mode: navMode,
+                geometry: geomPairs,
+                position: fixPair,
+                heading: navHeading,
+                speedMps: navHasSpeed ? navSpeedMps : nil,
+                progressM: navProgressM,
+                maneuverAlongM: navManeuverAlongM,
+                maneuverLabel: streetForMap.isEmpty ? nil : streetForMap
+            )
+
+            let modeWord = navMode == "driving" ? "Driving" : (navMode == "cycling" ? "Cycling" : "Walking")
+            let speedStr = (navHasSpeed && navSpeedMps >= 0.35)
+                ? "\(max(0, Int((navSpeedMps * 2.23693629).rounded()))) mph"
+                : "0 mph"
+            let speedRow = G2FirmwareText.fitOneLine("\(speedStr) · \(modeWord)", maxWidth: 188)
+
+            var leftParts: [String] = []
+            let remDist = navRemainingDistanceM ?? max(0, navTotalM - navProgressM)
+            if remDist.isFinite {
+                leftParts.append(formatNavigationDistance(remDist))
+            }
+            if navEtaMin.isFinite {
+                leftParts.append("\(max(0, Int(navEtaMin.rounded()))) min")
+            }
+            let leftRow = G2FirmwareText.fitOneLine(leftParts.isEmpty ? "—" : leftParts.joined(separator: " · "), maxWidth: 188)
+
+            let arrivalDate = Date().addingTimeInterval(max(0, navEtaMin) * 60.0)
+            let af = DateFormatter()
+            af.locale = Locale(identifier: "en_US")
+            af.dateFormat = "h:mm a"
+            let etaRow = navEtaMin.isFinite ? G2FirmwareText.fitOneLine(af.string(from: arrivalDate), maxWidth: 188) : "—"
+
+            let progress = navProgressFraction ?? (navTotalM > 0 ? max(0, min(1, navProgressM / navTotalM)) : 0)
+            let barRow = Self.progressBar(fraction: progress, width: 188)
+
+            presentBaseSurface(GlassTemplates.joatNavigationActive(
                 spineLeft: sl,
                 spineRight: sr,
-                body: "\(navViewTitle)\n\n\(navViewSecondary)",
-                hint: navViewHint,
+                turnBadgeBMP4: turnBMP,
+                schematicBMP4: mapBMP,
+                maneuverText: navigationTopManeuverBody(width: 196),
+                podLabels: "SPD\nLEFT\nETA",
+                podValues: [speedRow, leftRow, etaRow, barRow].joined(separator: "\n"),
+                hint: hint,
                 menuItems: menu
             ))
             return
         }
-        let geomPairs = navGeometry.map { (lat: $0.latitude, lon: $0.longitude) }
-        let fixPair = navLastFixPoint.map { (lat: $0.latitude, lon: $0.longitude) }
-        let (turnBMP, mapBMP) = G2HudRasterizer.shared.renderNavigationTiles(
-            maneuver: navManeuver,
-            mode: navMode,
-            geometry: geomPairs,
-            position: fixPair,
-            heading: navHeading,
-            speedMps: navSpeedMps,
-            progressM: navProgressM,
-            maneuverAlongM: navManeuverAlongM,
-            maneuverLabel: navManeuverLabel ?? navigationStreetLabel(navViewTitle)
-        )
-        let remDist = max(0, navTotalM - navProgressM)
-        let distStr = formatNavigationDistance(remDist)
-        let speedStr = navSpeedMps >= 0.35 ? "\(Int((navSpeedMps * 2.23693629).rounded())) mph" : "0 mph"
-        let etaStr = "\(Int(max(1, navEtaMin.rounded()))) min"
-        let arrivalDate = Date().addingTimeInterval(max(1, navEtaMin) * 60.0)
-        let af = DateFormatter()
-        af.locale = Locale(identifier: "en_US")
-        af.dateFormat = "h:mm a"
-        let progress = navTotalM > 0 ? max(0, min(1, navProgressM / navTotalM)) : 0
-        let filled = Int((progress * 8).rounded())
-        let bar = String(repeating: "━", count: filled) + String(repeating: "─", count: max(0, 8 - filled))
 
-        presentBaseSurface(GlassTemplates.joatNavigationActive(
+        if navViewKind == "guidance" {
+            presentBaseSurface(GlassTemplates.joatReaderPage(
+                spineLeft: sl,
+                spineRight: sr,
+                body: navigationGuidanceTextBody(width: 544),
+                hint: hint,
+                inset: true,
+                menuItems: menu
+            ))
+            return
+        }
+
+        // Pre-route (`destination`, `repair`, `mode`, `preview`), warnings (`uncertain`, `wrong_way`,
+        // `off_route`, `rerouting`), `arrived`, and `error`: exact 16px-inset text page (`NavigationHud.ts:664-676`).
+        var lines: [String] = [G2FirmwareText.fitOneLine(Self.navigationNativeHeading(view: navViewKind, mode: navMode), maxWidth: 544)]
+        let primary = Self.navigationFoldWhitespace(navViewTitle)
+        if !primary.isEmpty { lines.append(G2FirmwareText.fitOneLine(primary, maxWidth: 544)) }
+        let secondary = Self.navigationFoldWhitespace(navViewSecondary)
+        if !secondary.isEmpty { lines.append(G2FirmwareText.fitOneLine(secondary, maxWidth: 544)) }
+        if let facts = navigationNativeFacts() { lines.append(G2FirmwareText.fitOneLine(facts, maxWidth: 544)) }
+        if navViewKind == "repair" || navViewKind == "mode" {
+            // `navigationNativeOptionRows()` already fits each option with its exact `"▶ "` or `"  "` prefix.
+            lines.append(contentsOf: navigationNativeOptionRows())
+        }
+        let body = lines.prefix(7).joined(separator: "\n")
+        presentBaseSurface(GlassTemplates.joatReaderPage(
             spineLeft: sl,
             spineRight: sr,
-            turnBadgeBMP4: turnBMP,
-            schematicBMP4: mapBMP,
-            maneuverText: navViewSecondary.isEmpty ? navViewTitle : "\(navViewTitle)\n\(navViewSecondary)",
-            podLabels: "SPD\nLEFT\nETA",
-            podValues: "\(speedStr)\n\(distStr) · \(etaStr)\n\(af.string(from: arrivalDate))\n\(bar)",
-            hint: navViewHint,
+            body: body,
+            hint: hint,
+            inset: true,
             menuItems: menu
         ))
     }
 
+    // MARK: - Agent Terminal 1:1 Native Rendering (`NativeTerminalSurface.ts`)
+
+    private static let terminalWorkingPulses = ["■ □ □", "■ ■ □", "■ ■ ■", "□ ■ ■"]
+    private static let terminalWorkingBars = ["━━────", "━━━───", "──━━━─", "───━━━"]
+
+    private static func stripTerminalModelIds(_ value: String) -> String {
+        var s = value.replacingOccurrences(
+            of: #"\(\s*(?:gemini|claude|gpt|sonnet|opus|haiku|o[134])[^)]*\)"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        s = s.replacingOccurrences(
+            of: #"\b(?:gemini-[\w.-]+|claude-(?:sonnet|opus|haiku|3|4)[\w.-]*|sonnet-[\w.-]+|opus-[\w.-]+|haiku-[\w.-]+|gpt-[\w.-]+|o[134]-[\w.-]+)\b"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        s = s.replacingOccurrences(of: #"\s*·\s*·\s*"#, with: " · ", options: .regularExpression)
+        return s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    private static func terminalAgentTitle(_ focus: String) -> String {
+        let head = (focus.components(separatedBy: " · ").first ?? "")
+            .replacingOccurrences(of: #"\([^)]*\)"#, with: " ", options: .regularExpression)
+        let stripped = stripTerminalModelIds(head)
+        let lower = stripped.lowercased()
+        if lower.hasPrefix("claude") { return "Claude" }
+        if lower.hasPrefix("codex") { return "Codex" }
+        if lower.hasPrefix("antigravity") { return "Antigravity" }
+        if lower.hasPrefix("openclaw") { return "OpenClaw" }
+        if lower.hasPrefix("hermes") { return "Hermes" }
+        if stripped.isEmpty { return "Agent" }
+        return stripped.prefix(1).uppercased() + stripped.dropFirst()
+    }
+
+    private static func terminalHeadTitle(_ focus: String) -> String {
+        let t = terminalAgentTitle(focus)
+        return t == "Agent" ? "AGENT TERMINAL" : t.uppercased()
+    }
+
+    private static func cleanTerminalMarkdown(_ value: String) -> String {
+        var s = value.replacingOccurrences(
+            of: #"\[([^\]\n]+)\]\((?:https?:\/\/|file:\/\/)[^)\s]*\)"#,
+            with: "$1",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        s = s.replacingOccurrences(of: "`", with: "")
+        return s
+    }
+
+    private static func sanitizeWorkspaceLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+        guard !trimmed.isEmpty, trimmed != "/", trimmed != "~" else { return "" }
+        let parts = trimmed.split(separator: "/").map(String.init)
+        let base = (parts.last ?? "").trimmingCharacters(in: .whitespaces)
+        guard !base.isEmpty, base != "~" else { return "" }
+        return String(base.prefix(24))
+    }
+
+    private static func justifySingleLayerLine(left: String, right: String, maxWidth: Int) -> String {
+        let cleanLeft = left.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let cleanRight = right.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        if cleanRight.isEmpty { return G2FirmwareText.fitOneLine(cleanLeft.isEmpty ? " " : cleanLeft, maxWidth: maxWidth) }
+        if cleanLeft.isEmpty { return G2FirmwareText.fitOneLine(cleanRight, maxWidth: maxWidth) }
+        let minJoin = "\(cleanLeft)  ·  \(cleanRight)"
+        if G2FirmwareText.width(minJoin) > maxWidth {
+            let simple = "\(cleanLeft) · \(cleanRight)"
+            return G2FirmwareText.width(simple) <= maxWidth ? simple : G2FirmwareText.fitOneLine(simple, maxWidth: maxWidth)
+        }
+        var spaces = 3
+        var best = "\(cleanLeft)   \(cleanRight)"
+        while spaces < 48 {
+            let candidate = "\(cleanLeft)\(String(repeating: " ", count: spaces + 1))\(cleanRight)"
+            if G2FirmwareText.width(candidate) > maxWidth { break }
+            spaces += 1
+            best = candidate
+        }
+        return best
+    }
+
+    private static func formatTerminalToolLine(_ raw: String, maxWidth: Int = 532, prefix: String = ">> ") -> String {
+        let body = raw.replacingOccurrences(of: #"^\s*⏺\s*"#, with: "", options: .regularExpression)
+            .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !body.isEmpty else { return "\(prefix.trimmingCharacters(in: .whitespaces)) tool" }
+        let formatted: String
+        if let regex = try? NSRegularExpression(pattern: #"^([A-Za-z0-9_./-]+)\((.*)\)$"#),
+           let m = regex.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)),
+           let r1 = Range(m.range(at: 1), in: body),
+           let r2 = Range(m.range(at: 2), in: body) {
+            let tool = String(body[r1]).trimmingCharacters(in: .whitespaces)
+            let detail = String(body[r2]).trimmingCharacters(in: .whitespaces)
+            formatted = detail.isEmpty ? "\(prefix)\(tool)" : "\(prefix)\(tool) · \(detail)"
+        } else if let colon = body.firstIndex(of: ":"), colon > body.startIndex, !body[..<colon].contains(" ") {
+            let tool = String(body[..<colon]).trimmingCharacters(in: .whitespaces)
+            let detail = String(body[body.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            formatted = detail.isEmpty ? "\(prefix)\(tool)" : "\(prefix)\(tool) · \(detail)"
+        } else {
+            formatted = "\(prefix)\(body)"
+        }
+        return G2FirmwareText.fitOneLine(formatted, maxWidth: maxWidth)
+    }
+
+    private static func isApprovalLine(_ line: String) -> Bool {
+        line.range(of: #"^\s*\[approval\]"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static func parseApprovalSummary(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let regex = try? NSRegularExpression(
+            pattern: #"^\s*\[approval\]\s*(.+?)(?:\s*[—-]\s*say\s+['"“]?terminal\s+approve.*)?$"#,
+            options: [.caseInsensitive]
+        ),
+        let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+        let r = Range(match.range(at: 1), in: trimmed) else {
+            return nil
+        }
+        let body = String(trimmed[r]).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !body.isEmpty else { return nil }
+        if let colon = body.firstIndex(of: ":"), colon > body.startIndex, !body[..<colon].contains(" ") {
+            let kind = String(body[..<colon]).trimmingCharacters(in: .whitespaces)
+            let detail = String(body[body.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            return detail.isEmpty ? kind : "\(kind) · \(detail)"
+        }
+        return body
+    }
+
+    private static func wrapPrefixedBlock(_ text: String, firstPrefix: String, hangingPrefix: String, maxWidth: Int) -> [String] {
+        let prefixW = max(G2FirmwareText.width(firstPrefix), G2FirmwareText.width(hangingPrefix))
+        let contentW = max(48, maxWidth - prefixW)
+        let paragraphs = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        var out: [String] = []
+        var isFirst = true
+        for raw in paragraphs {
+            let clean = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            guard !clean.isEmpty else { continue }
+            for seg in G2FirmwareText.wrapWords(clean, maxWidth: contentW) {
+                let p = isFirst ? firstPrefix : hangingPrefix
+                isFirst = false
+                let candidate = "\(p)\(seg.trimmingCharacters(in: .whitespaces))"
+                out.append(G2FirmwareText.width(candidate) <= maxWidth ? candidate : G2FirmwareText.fitOneLine(candidate, maxWidth: maxWidth))
+            }
+        }
+        return out
+    }
+
+    private func formatTerminalRosterLine(promptActive: Bool, maxWidth: Int = 540) -> String {
+        let focusedTitle = Self.terminalAgentTitle(terminalFocus).lowercased()
+        struct LaneInfo { let key: String; let label: String; let state: String; let approvals: Int }
+        var lanes: [LaneInfo] = []
+        if !terminalLanesDetail.isEmpty {
+            for d in terminalLanesDetail.prefix(3) {
+                let key = ((d["key"] as? String) ?? (d["label"] as? String) ?? "").lowercased()
+                let label = (d["label"] as? String) ?? key
+                let st = ((d["state"] as? String) ?? "ready").lowercased()
+                let appr = Self.intValue(d["approvals"]) ?? 0
+                if !label.isEmpty { lanes.append(LaneInfo(key: key, label: label, state: st, approvals: appr)) }
+            }
+        } else {
+            for raw in terminalLanesRaw.prefix(3) {
+                let clean = Self.stripTerminalModelIds(raw)
+                let parts = clean.components(separatedBy: CharacterSet(charactersIn: ":·")).map { $0.trimmingCharacters(in: .whitespaces) }
+                guard let name = parts.first, !name.isEmpty else { continue }
+                let stRaw = (parts.dropFirst().first ?? "ready").lowercased()
+                let st: String = stRaw.contains("appr") ? "approval"
+                    : (stRaw.contains("run") || stRaw.contains("work") || stRaw.contains("busy")) ? "running"
+                    : (stRaw.contains("off") || stRaw.contains("setup") || stRaw.contains("unavail")) ? "offline"
+                    : "ready"
+                lanes.append(LaneInfo(key: name.lowercased(), label: Self.terminalAgentTitle(name), state: st, approvals: 0))
+            }
+        }
+        if lanes.isEmpty {
+            let focused = Self.terminalAgentTitle(terminalFocus)
+            lanes.append(LaneInfo(
+                key: focused.lowercased(),
+                label: focused,
+                state: terminalApprovals > 0 ? "approval" : (terminalState == "running" ? "running" : "ready"),
+                approvals: terminalApprovals
+            ))
+        }
+
+        func buildChips(compactNames: Bool) -> String {
+            lanes.map { lane -> String in
+                let title = Self.terminalAgentTitle(lane.label.isEmpty ? lane.key : lane.label)
+                let shortTitle = (compactNames && title == "Antigravity") ? "Antigrav" : title
+                let isFocused = (title.lowercased() == focusedTitle || lane.key.lowercased() == focusedTitle)
+                let appr = isFocused ? max(lane.approvals, terminalApprovals) : lane.approvals
+                let busy = isFocused ? (terminalState == "running" || lane.state == "running") : (lane.state == "running")
+                if isFocused {
+                    let upper = shortTitle.uppercased()
+                    if promptActive { return "● \(upper) · mic" }
+                    if appr > 0 { return "◆ \(upper) · \(appr) appr" }
+                    if busy { return "● \(upper) · work" }
+                    return "● \(upper) · ready"
+                }
+                if appr > 0 { return "◆ \(shortTitle) · \(appr) appr" }
+                if busy { return "◆ \(shortTitle) · work" }
+                if lane.state == "offline" { return "○ \(shortTitle) · off" }
+                return compactNames ? "○ \(shortTitle)" : "○ \(shortTitle) · idle"
+            }.joined(separator: "  ")
+        }
+
+        let fullLeft = buildChips(compactNames: false)
+        let compactLeft = buildChips(compactNames: true)
+        let workspace = Self.sanitizeWorkspaceLabel(terminalWorkspace)
+        if !workspace.isEmpty {
+            let shortRepo = workspace.count > 14 ? "\(String(workspace.prefix(13)))…" : workspace
+            for (left, right) in [(fullLeft, "[\(workspace)]"), (compactLeft, "[\(workspace)]"), (compactLeft, "[\(shortRepo)]")] {
+                if G2FirmwareText.width("\(left)  \(right)") <= maxWidth {
+                    return Self.justifySingleLayerLine(left: left, right: right, maxWidth: maxWidth)
+                }
+            }
+        }
+        if G2FirmwareText.width(fullLeft) <= maxWidth { return fullLeft }
+        if G2FirmwareText.width(compactLeft) <= maxWidth { return compactLeft }
+        return G2FirmwareText.fitOneLine(compactLeft, maxWidth: maxWidth)
+    }
+
+    private func countLatestTurnTools() -> Int {
+        if let explicit = terminalToolCount, explicit >= 0 { return explicit }
+        var count = 0
+        for msg in terminalMessages.reversed() {
+            if msg.role == "user" { break }
+            for line in msg.text.components(separatedBy: .newlines) where line.trimmingCharacters(in: .whitespaces).hasPrefix("⏺") {
+                count += 1
+            }
+        }
+        for line in terminalActivity.components(separatedBy: .newlines) where line.trimmingCharacters(in: .whitespaces).hasPrefix("⏺") {
+            count = max(count, 1)
+        }
+        return count
+    }
+
+    private func approvalSummaryText() -> String {
+        for msg in terminalMessages.reversed() {
+            for line in msg.text.components(separatedBy: .newlines).reversed() {
+                if let parsed = Self.parseApprovalSummary(line) { return parsed }
+            }
+        }
+        for line in terminalActivity.components(separatedBy: .newlines).reversed() {
+            if let parsed = Self.parseApprovalSummary(line) { return parsed }
+        }
+        let reason = Self.stripTerminalModelIds(terminalReason)
+        let act = Self.stripTerminalModelIds(terminalActivity)
+        let fallback = reason.isEmpty ? act : reason
+        if !fallback.isEmpty && fallback.lowercased() != "ready" { return fallback }
+        return "Tool execution requested"
+    }
+
+    private func extractWorkingStepLine(maxWidth: Int) -> String {
+        for raw in terminalActivity.components(separatedBy: .newlines).reversed() {
+            let clean = Self.cleanTerminalMarkdown(Self.stripTerminalModelIds(raw)).trimmingCharacters(in: .whitespaces)
+            if clean.isEmpty || Self.isApprovalLine(clean) { continue }
+            if clean.range(of: #"^(?:ready|idle|working[.…]*)$"#, options: [.regularExpression, .caseInsensitive]) != nil { continue }
+            if clean.hasPrefix("⏺") || clean.range(of: #"^[A-Za-z0-9_./-]+\(.*\)$"#, options: .regularExpression) != nil {
+                return Self.formatTerminalToolLine(clean, maxWidth: maxWidth, prefix: "» ")
+            }
+            let stripped = clean.replacingOccurrences(of: #"^(?:\[!\]|»)\s*"#, with: "", options: .regularExpression)
+            return G2FirmwareText.fitOneLine("» \(stripped)", maxWidth: maxWidth)
+        }
+        for msg in terminalMessages.reversed() {
+            if msg.role == "user" { break }
+            for line in msg.text.components(separatedBy: .newlines).reversed() {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("⏺") {
+                    return Self.formatTerminalToolLine(Self.cleanTerminalMarkdown(t), maxWidth: maxWidth, prefix: "» ")
+                }
+            }
+        }
+        return G2FirmwareText.fitOneLine("» Executing on Mac…", maxWidth: maxWidth)
+    }
+
+    private func buildTerminalLayeredRows(bodyWidth: Int = 532) -> [(layer: String, text: String)] {
+        let msgs: [(id: String, role: String, text: String)]
+        if !terminalMessages.isEmpty {
+            msgs = terminalMessages
+        } else if terminalState == "ready" || terminalState == "settled" {
+            let act = Self.stripTerminalModelIds(terminalActivity)
+            if act.isEmpty || act.lowercased().hasPrefix("ready") {
+                msgs = []
+            } else {
+                msgs = [("__activity", "status", act)]
+            }
+        } else {
+            let fallback = !Self.stripTerminalModelIds(terminalReason).isEmpty
+                ? Self.stripTerminalModelIds(terminalReason)
+                : Self.stripTerminalModelIds(terminalActivity)
+            if fallback.isEmpty || fallback.range(of: #"^(?:ready|working[.…]*)$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                msgs = []
+            } else {
+                msgs = [("__activity", "status", fallback)]
+            }
+        }
+
+        var rows: [(layer: String, text: String)] = []
+        for msg in msgs {
+            if msg.role == "user" {
+                let stripped = msg.text.replacingOccurrences(of: #"^\s*(?:YOU\s*>\s*|>\s*)"#, with: "", options: [.regularExpression, .caseInsensitive])
+                let cleaned = Self.cleanTerminalMarkdown(stripped)
+                for line in Self.wrapPrefixedBlock(cleaned, firstPrefix: "> ", hangingPrefix: "  ", maxWidth: bodyWidth) {
+                    rows.append((layer: "dim", text: line))
+                }
+            } else if msg.role == "status" {
+                for rawLine in msg.text.components(separatedBy: .newlines) {
+                    let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                    if trimmed.isEmpty || Self.isApprovalLine(trimmed) { continue }
+                    if trimmed.hasPrefix("⏺") {
+                        rows.append((layer: "dim", text: Self.formatTerminalToolLine(Self.cleanTerminalMarkdown(trimmed), maxWidth: bodyWidth)))
+                        continue
+                    }
+                    var norm = Self.cleanTerminalMarkdown(trimmed)
+                    norm = norm.replacingOccurrences(of: #"^(?:\[!\]|!)\s*"#, with: "", options: .regularExpression)
+                    norm = norm.replacingOccurrences(of: #"^\[resumed\]\s*"#, with: "Resumed ", options: [.regularExpression, .caseInsensitive])
+                    norm = norm.replacingOccurrences(of: #"\s*[—-]\s*say\s+['"“]?terminal\s+approve.*$"#, with: "", options: [.regularExpression, .caseInsensitive])
+                    norm = Self.stripTerminalModelIds(norm)
+                    guard !norm.isEmpty else { continue }
+                    for line in Self.wrapPrefixedBlock(norm, firstPrefix: "! ", hangingPrefix: "  ", maxWidth: bodyWidth) {
+                        rows.append((layer: "dim", text: line))
+                    }
+                }
+            } else {
+                let rawBody = msg.text.replacingOccurrences(of: #"^\s*AGENT\s*>\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
+                var msgRows: [(layer: String, text: String)] = []
+                for rawLine in rawBody.components(separatedBy: .newlines) {
+                    let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                    if trimmed.isEmpty {
+                        if let last = msgRows.last, last.layer != "blank" {
+                            msgRows.append((layer: "blank", text: " "))
+                        }
+                        continue
+                    }
+                    if Self.isApprovalLine(trimmed) { continue }
+                    if trimmed.hasPrefix("⏺") {
+                        if msgRows.last?.layer == "blank" { msgRows.removeLast() }
+                        msgRows.append((layer: "dim", text: Self.formatTerminalToolLine(Self.cleanTerminalMarkdown(trimmed), maxWidth: bodyWidth)))
+                        continue
+                    }
+                    let cleanLine = Self.cleanTerminalMarkdown(trimmed)
+                    guard !cleanLine.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+                    for wrapped in G2FirmwareText.wrapWords(cleanLine, maxWidth: bodyWidth) {
+                        msgRows.append((layer: "bright", text: wrapped))
+                    }
+                }
+                while msgRows.last?.layer == "blank" { msgRows.removeLast() }
+                rows.append(contentsOf: msgRows)
+            }
+        }
+        return rows
+    }
+
+    private func buildTerminalMenu() -> [G2MenuItemSpec] {
+        // Exact `NativeTerminalSurface.computeMenuLead` (`NativeTerminalSurface.ts:506-522`) + Home capabilities.
+        var lead: [G2MenuItemSpec] = []
+        if terminalSupportsSessionMenu {
+            let focused = Self.terminalAgentTitle(terminalFocus).lowercased()
+            var switches: [G2MenuItemSpec] = []
+            if focused != "claude" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentClaude, itemName: "Switch to Claude")) }
+            if focused != "codex" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentCodex, itemName: "Switch to Codex")) }
+            if focused != "antigravity" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentAntigravity, itemName: "Switch to Antigravity")) }
+            lead.append(contentsOf: switches.prefix(2))
+            lead.append(G2MenuItemSpec(itemId: MenuID.termNewSession, itemName: "+ New session"))
+        }
+        return lead + buildHomeMenu()
+    }
+
     private func renderAgentTerminal() {
-        let checked = terminalLaneKey == "codex" ? 2 : (terminalLaneKey == "antigravity" ? 3 : 1)
-        let menu = [
-            G2MenuItemSpec(
-                itemId: MenuID.termAgentGroup,
-                itemName: "Agent",
-                checkedIndex: checked,
-                subItems: [
-                    G2MenuSubItemSpec(itemId: MenuID.termAgentClaude, itemName: "Claude"),
-                    G2MenuSubItemSpec(itemId: MenuID.termAgentCodex, itemName: "Codex"),
-                    G2MenuSubItemSpec(itemId: MenuID.termAgentAntigravity, itemName: "Antigravity"),
-                ]
-            ),
-            G2MenuItemSpec(itemId: MenuID.termNewSession, itemName: "+ New Session"),
-            G2MenuItemSpec(itemId: MenuID.termVoicePrompt, itemName: "Voice Prompt"),
-            G2MenuItemSpec(itemId: MenuID.termBack, itemName: "Home"),
-        ]
-        let headWord = terminalLaneKey.isEmpty ? "AGENT TERMINAL" : terminalLaneKey.uppercased()
+        let prompt = terminalInlinePrompt
+        let approvals = (prompt == nil) ? terminalApprovals : 0
+        let isBlocked = (terminalState == "blocked" || terminalState == "unavailable" || terminalState == "approval_required")
+
+        let podTier: String
+        let podBc: Int
+        let podInset: Int
+        let bodyCap: Int
+        if prompt != nil || approvals > 0 || isBlocked {
+            podTier = "expanded"
+            let bw = approvals > 0 ? 2 : 1
+            podBc = approvals > 0 ? 15 : 12
+            podInset = 1 + bw
+            bodyCap = 3
+        } else if terminalState == "running" {
+            podTier = "working"
+            podBc = 12
+            podInset = 2
+            bodyCap = 4
+        } else {
+            podTier = "compact"
+            podBc = (terminalState == "failed") ? 10 : 5
+            podInset = 2
+            bodyCap = 5
+        }
+        let podMaxWidth = min(536, 552 - 2 * podInset - 4)
+
+        let allRows = buildTerminalLayeredRows(bodyWidth: 532)
+        let maxScroll = max(0, allRows.count - bodyCap)
+        terminalScrollFromTail = max(0, min(maxScroll, terminalScrollFromTail))
+        let endIdx = max(0, allRows.count - terminalScrollFromTail)
+        let startIdx = max(0, endIdx - bodyCap)
+        let older = startIdx
+        let newer = max(0, allRows.count - endIdx)
+
+        let agentTitle = Self.terminalAgentTitle(terminalFocus)
+        var visibleRows: [(layer: String, text: String)]
+        if startIdx < endIdx {
+            visibleRows = Array(allRows[startIdx..<endIdx])
+        } else if prompt == nil && approvals == 0 && terminalState != "running" {
+            visibleRows = [(layer: "dim", text: G2FirmwareText.fitOneLine("Tap to speak to \(agentTitle).", maxWidth: 532))]
+        } else {
+            visibleRows = []
+        }
+
+        if approvals > 0 {
+            visibleRows = visibleRows.map { $0.layer == "blank" ? (layer: "blank", text: " ") : (layer: "dim", text: $0.text) }
+        }
+        while visibleRows.count < bodyCap {
+            visibleRows.append((layer: "blank", text: " "))
+        }
+        let aligned = visibleRows.prefix(bodyCap)
+        terminalStreamDim = aligned.map { ($0.layer == "dim" && !$0.text.trimmingCharacters(in: .whitespaces).isEmpty) ? $0.text : " " }.joined(separator: "\n")
+        terminalStreamBright = aligned.map { ($0.layer == "bright" && !$0.text.trimmingCharacters(in: .whitespaces).isEmpty) ? $0.text : " " }.joined(separator: "\n")
+
+        let elapsedSec: Int? = terminalThinkingSince.map { max(0, Int(Date().timeIntervalSince($0))) }
+        let tools = countLatestTurnTools()
+
+        // Exact `NativeTerminalSurface.composePodText` (`NativeTerminalSurface.ts:1163-1285`)
+        if podTier == "expanded" {
+            if let prompt {
+                let header = prompt.transcribing
+                    ? G2FirmwareText.fitOneLine("■ ■ □ TRANSCRIBING… · 2x: cancel", maxWidth: podMaxWidth)
+                    : G2FirmwareText.fitOneLine("● LISTENING · tap: send · 2x: cancel", maxWidth: podMaxWidth)
+                let partial = prompt.partial.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                if partial.isEmpty {
+                    let placeholder = G2FirmwareText.fitOneLine("> Speak instruction for \(agentTitle)…", maxWidth: podMaxWidth)
+                    terminalPodBright = [header, " ", " "].joined(separator: "\n")
+                    terminalPodDim = [" ", placeholder, " "].joined(separator: "\n")
+                } else {
+                    let wrapped = Self.wrapPrefixedBlock(partial, firstPrefix: "> ", hangingPrefix: "  ", maxWidth: podMaxWidth)
+                    let tail: [String] = wrapped.count <= 2
+                        ? wrapped
+                        : ["> …\(wrapped[wrapped.count - 2].trimmingCharacters(in: .whitespaces))", wrapped[wrapped.count - 1]]
+                    let r2 = G2FirmwareText.fitOneLine(tail[safe: 0] ?? " ", maxWidth: podMaxWidth)
+                    let r3 = (tail[safe: 1] != nil) ? G2FirmwareText.fitOneLine(tail[1], maxWidth: podMaxWidth) : " "
+                    terminalPodBright = [header, r2, r3].joined(separator: "\n")
+                    terminalPodDim = [" ", " ", " "].joined(separator: "\n")
+                }
+            } else if approvals > 0 {
+                let title = approvals > 1
+                    ? "◆ APPROVE TOOL (1/\(approvals)) · ▶ TAP: ALLOW · SWIPE: DENY"
+                    : "◆ APPROVE TOOL · ▶ TAP: ALLOW · SWIPE: DENY"
+                let line1 = G2FirmwareText.fitOneLine(title, maxWidth: podMaxWidth)
+                let summary = Self.cleanTerminalMarkdown(approvalSummaryText())
+                let wrapped = G2FirmwareText.wrapWords(summary, maxWidth: podMaxWidth)
+                let line2 = G2FirmwareText.fitOneLine(wrapped.first ?? "Tool execution requested", maxWidth: podMaxWidth)
+                let rest = wrapped.count > 1 ? wrapped.dropFirst().joined(separator: " ") : "Confirm tool execution on glasses"
+                let line3 = G2FirmwareText.fitOneLine(rest, maxWidth: podMaxWidth)
+                terminalPodBright = [line1, line2, " "].joined(separator: "\n")
+                terminalPodDim = [" ", " ", line3].joined(separator: "\n")
+            } else {
+                let line1 = G2FirmwareText.fitOneLine("◆ CONNECTION NEEDED · tap: retry", maxWidth: podMaxWidth)
+                let rawReason = Self.stripTerminalModelIds(terminalReason)
+                let rawAct = Self.stripTerminalModelIds(terminalActivity)
+                let reason = Self.cleanTerminalMarkdown(!rawReason.isEmpty ? rawReason : (!rawAct.isEmpty ? rawAct : "Check JOAT Brain connection."))
+                let wrapped = G2FirmwareText.wrapWords(reason, maxWidth: podMaxWidth)
+                let line2 = G2FirmwareText.fitOneLine(wrapped.first ?? " ", maxWidth: podMaxWidth)
+                let line3 = wrapped.count > 1 ? G2FirmwareText.fitOneLine(wrapped.dropFirst().joined(separator: " "), maxWidth: podMaxWidth) : " "
+                terminalPodBright = [line1, " ", " "].joined(separator: "\n")
+                terminalPodDim = [" ", line2, line3].joined(separator: "\n")
+            }
+        } else if podTier == "working" {
+            let idx = abs(terminalSpinnerIndex) % Self.terminalWorkingPulses.count
+            let pulse = Self.terminalWorkingPulses[idx]
+            let bar = Self.terminalWorkingBars[idx % Self.terminalWorkingBars.count]
+            let sec = elapsedSec ?? 0
+            let clock = String(format: "%02d:%02d", sec / 60, sec % 60)
+            let stepTag = tools > 0 ? "  step \(tools)" : ""
+            let candidate = "\(pulse) WORKING · \(clock)   \(bar)\(stepTag)"
+            let line1 = G2FirmwareText.width(candidate) <= podMaxWidth
+                ? candidate
+                : G2FirmwareText.fitOneLine("\(pulse) WORKING · \(clock)  \(bar)", maxWidth: podMaxWidth)
+            let line2 = extractWorkingStepLine(maxWidth: podMaxWidth)
+            terminalPodBright = "\(line1)\n "
+            terminalPodDim = " \n\(line2)"
+        } else {
+            let scrollStatus: String = newer > 0
+                ? (older > 0 ? "▲ \(older) · ▼ \(newer) newer" : "▼ \(newer) newer")
+                : (older > 0 ? "▲ \(older) older · at bottom" : "")
+            if terminalState == "failed" {
+                let reason = Self.stripTerminalModelIds(terminalReason)
+                let left = reason.isEmpty ? "◆ RUN FAILED · tap: speak" : "◆ RUN FAILED · \(reason)"
+                terminalPodBright = Self.justifySingleLayerLine(left: left, right: scrollStatus, maxWidth: podMaxWidth)
+                terminalPodDim = " "
+            } else if let doneSec = terminalLastDoneSeconds {
+                let toolLabel = tools > 0 ? " · \(tools) \(tools == 1 ? "tool" : "tools")" : ""
+                let left = "● DONE in \(String(format: "%02d:%02d", doneSec / 60, doneSec % 60))\(toolLabel)"
+                terminalPodBright = Self.justifySingleLayerLine(left: left, right: scrollStatus, maxWidth: podMaxWidth)
+                terminalPodDim = " "
+            } else {
+                let userTurns = terminalMessages.filter { $0.role == "user" }.count
+                let turnsLabel = userTurns > 0 ? " · \(userTurns) \(userTurns == 1 ? "turn" : "turns")" : ""
+                let toolLabel = tools > 0 ? " · \(tools) \(tools == 1 ? "tool" : "tools")" : ""
+                let left = "● READY\(turnsLabel)\(toolLabel)"
+                terminalPodBright = " "
+                terminalPodDim = Self.justifySingleLayerLine(left: left, right: scrollStatus, maxWidth: podMaxWidth)
+            }
+        }
+
+        // Exact `NativeTerminalSurface.nativeTerminalFooter` (`NativeTerminalSurface.ts:665-733`)
+        terminalFooter = {
+            if let prompt {
+                return G2FirmwareText.fitOneLine(
+                    prompt.transcribing ? "■ ■ □ Transcribing… · 2x: cancel" : "● Listening · tap: done · 2x: cancel",
+                    maxWidth: 548
+                )
+            }
+            if approvals > 0 {
+                let switchHint = terminalSupportsSessionMenu ? " · menu: agent" : ""
+                return G2FirmwareText.fitOneLine("tap: approve · swipe: deny\(switchHint) · 2x: sessions", maxWidth: 548)
+            }
+            if terminalState == "running" {
+                let pulse = Self.terminalWorkingPulses[abs(terminalSpinnerIndex) % Self.terminalWorkingPulses.count]
+                let elapsed = (elapsedSec ?? 0) >= 1 ? " · \(elapsedSec!)s" : ""
+                let scrollCue = newer > 0 ? " · ▼ \(newer)" : (older > 0 ? " · swipe: scroll" : "")
+                let cand = "\(pulse) Working\(elapsed)\(scrollCue) · hold: stop · 2x: sessions"
+                if G2FirmwareText.width(cand) <= 548 { return cand }
+                return G2FirmwareText.fitOneLine("\(pulse) Working\(elapsed) · hold: stop · 2x: sessions", maxWidth: 548)
+            }
+            let primary = isBlocked ? "tap: retry" : "tap: speak"
+            var parts: [String] = []
+            if newer > 0 { parts.append("▼ \(newer) newer") }
+            parts.append(primary)
+            if older > 0 || newer > 0 { parts.append("swipe: scroll") }
+            if terminalSupportsSessionMenu { parts.append("menu: agent") }
+            parts.append("2x: sessions")
+            let full = parts.joined(separator: " · ")
+            if G2FirmwareText.width(full) <= 548 { return full }
+            return G2FirmwareText.fitOneLine(parts.filter { $0 != "menu: agent" }.joined(separator: " · "), maxWidth: 548)
+        }()
+
+        terminalRoster = formatTerminalRosterLine(promptActive: prompt != nil, maxWidth: 540)
+        terminalPodTier = podTier
+        terminalPodBorderColor = podBc
+        terminalPodTall = (podTier != "compact")
+
+        let headWord = Self.terminalHeadTitle(terminalFocus)
         let (sl, sr) = makeSpine(label: headWord)
-        presentBaseSurface(GlassTemplates.joatAgentTerminalDeck(
+        let spec = GlassTemplates.joatAgentTerminalDeck(
             spineLeft: sl,
             spineRight: sr,
             rosterBar: terminalRoster,
             podDim: terminalPodDim,
             podBright: terminalPodBright,
             podTall: terminalPodTall,
-            podApproval: terminalApprovals > 0,
+            podApproval: approvals > 0,
+            podTier: podTier,
+            podBorderColor: podBc,
             streamDim: terminalStreamDim,
             streamBright: terminalStreamBright,
             footer: terminalFooter,
-            menuItems: menu
-        ))
+            menuItems: buildTerminalMenu()
+        )
+        currentBasePageSpec = spec
+        if activeConfirm == nil && !activeConversationOverlay && activeNotificationPopup == nil && activeAssistantOverlay == nil {
+            if activePrompt == nil || terminalInlinePrompt != nil {
+                presenter.present(spec)
+            }
+        }
+        armTerminalTicker()
     }
 
     private func buildHomeMenu() -> [G2MenuItemSpec] {
@@ -1832,44 +3270,32 @@ final class EnterpriseGlassesLink: PluginLink {
         ]
     }
 
+    private func buildTimekeepingMenu() -> [G2MenuItemSpec] {
+        [
+            G2MenuItemSpec(itemId: MenuID.tkPomodoro, itemName: "Pomodoro"),
+            G2MenuItemSpec(itemId: MenuID.tkTimer, itemName: "Timer"),
+            G2MenuItemSpec(itemId: MenuID.tkStopwatch, itemName: "Stopwatch"),
+        ] + buildHomeMenu()
+    }
+
     private func buildQuickNotesMenu() -> [G2MenuItemSpec] {
-        let cuesOn = JOATSettings.shared.notes.aiCuesEnabled
-        let phoneMic = activeMicSource == "phone"
-        var items: [G2MenuItemSpec] = [
+        // Exact `HudPresenter.quickNotesMenuLead`: `Undo last input`, optional `AI cues`, `Prep notes`, + Home capabilities
+        var lead: [G2MenuItemSpec] = [
             G2MenuItemSpec(itemId: MenuID.qnUndo, itemName: "Undo last input"),
         ]
-        if cuesOn {
-            items.append(G2MenuItemSpec(itemId: MenuID.qnCuesView, itemName: "AI cues"))
+        if activeReaderCuesEnabled && JOATSettings.shared.notes.aiCuesEnabled {
+            lead.append(G2MenuItemSpec(itemId: MenuID.qnCuesView, itemName: "AI cues"))
         }
-        items.append(G2MenuItemSpec(itemId: MenuID.qnPrep, itemName: "Prep notes"))
-        items.append(G2MenuItemSpec(itemId: MenuID.qnSave, itemName: "Save QuickNote"))
-        items.append(G2MenuItemSpec(
-            itemId: MenuID.qnCuesGroup,
-            itemName: "AI Cues Toggle",
-            checkedIndex: cuesOn ? 1 : 2,
-            subItems: [
-                G2MenuSubItemSpec(itemId: MenuID.qnCuesOn, itemName: "AI Cues: ON"),
-                G2MenuSubItemSpec(itemId: MenuID.qnCuesOff, itemName: "AI Cues: OFF"),
-            ]
-        ))
-        items.append(G2MenuItemSpec(
-            itemId: MenuID.qnMicGroup,
-            itemName: "Mic Source",
-            checkedIndex: phoneMic ? 2 : 1,
-            subItems: [
-                G2MenuSubItemSpec(itemId: MenuID.qnMicGlasses, itemName: "Glasses 4-Mic"),
-                G2MenuSubItemSpec(itemId: MenuID.qnMicPhone, itemName: "Phone Room Mic"),
-            ]
-        ))
-        items.append(G2MenuItemSpec(itemId: MenuID.qnDiscard, itemName: "Discard"))
-        return items
+        lead.append(G2MenuItemSpec(itemId: MenuID.qnPrep, itemName: "Prep notes"))
+        return lead + buildHomeMenu()
     }
 
     private func buildSavedQuickNoteMenu() -> [G2MenuItemSpec] {
-        [
-            G2MenuItemSpec(itemId: MenuID.qnAdd, itemName: "Add to note"),
-            G2MenuItemSpec(itemId: MenuID.qnReminders, itemName: "Create reminders"),
-        ] + buildHomeMenu()
+        var lead = [G2MenuItemSpec(itemId: MenuID.qnAdd, itemName: "Add to note")]
+        if activeReaderCanCreateReminders {
+            lead.append(G2MenuItemSpec(itemId: MenuID.qnReminders, itemName: "Create reminders"))
+        }
+        return lead + buildHomeMenu()
     }
 
     private func buildCustomActionsMenu(_ actions: [GlassContainerAction]) -> [G2MenuItemSpec] {
@@ -1878,7 +3304,45 @@ final class EnterpriseGlassesLink: PluginLink {
         }
     }
 
-    // MARK: - Navigation Local Route Runner & BMP4 Map Updates
+    // MARK: - Navigation Local Route Runner (`NavigationProgress.ts` + `NavigationController.ts`)
+
+    private func applyNavigationMapObject(_ mapObj: [String: Any]) {
+        if let rawGeom = mapObj["geometry"] as? [[String: Any]] {
+            let pts = Self.parseNavPoints(rawGeom)
+            if pts.count >= 2 {
+                navGeometry = pts
+                if navTotalM <= 0 { navTotalM = Self.polylineDistanceM(pts) }
+            }
+        }
+        if let pos = mapObj["position"] as? [String: Any], let pt = Self.parseNavPoint(pos) {
+            navLastFixPoint = pt
+        }
+        if let h = (mapObj["heading"] as? NSNumber)?.doubleValue { navHeading = h }
+        if let s = (mapObj["speed"] as? NSNumber)?.doubleValue { navSpeedMps = s; navHasSpeed = true }
+        if let p = (mapObj["progressM"] as? NSNumber)?.doubleValue { navProgressM = p }
+        if let ma = (mapObj["maneuverAlongM"] as? NSNumber)?.doubleValue { navManeuverAlongM = ma }
+        if let ml = mapObj["maneuverLabel"] as? String, !ml.isEmpty { navManeuverLabel = ml }
+    }
+
+    private static func parseNavPoint(_ pt: [String: Any]) -> NavPoint? {
+        let lat = (pt["latitude"] as? NSNumber)?.doubleValue ?? (pt["lat"] as? NSNumber)?.doubleValue
+        let lon = (pt["longitude"] as? NSNumber)?.doubleValue ?? (pt["lon"] as? NSNumber)?.doubleValue
+        guard let lat, let lon, lat.isFinite, lon.isFinite else { return nil }
+        return NavPoint(lat, lon)
+    }
+
+    private static func parseNavPoints(_ raw: [[String: Any]]) -> [NavPoint] {
+        raw.compactMap { parseNavPoint($0) }
+    }
+
+    private static func polylineDistanceM(_ pts: [NavPoint]) -> Double {
+        guard pts.count >= 2 else { return 0 }
+        var total = 0.0
+        for i in 1..<pts.count {
+            total += NavigationMapTiles.moveMeters(pts[i - 1], pts[i])
+        }
+        return total
+    }
 
     private func handleNavigationOriginRequest(_ object: [String: Any]) {
         guard let sid = object["sessionId"] as? String,
@@ -1891,6 +3355,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 "generation": gen,
                 "latitude": latest.point.latitude,
                 "longitude": latest.point.longitude,
+                "accuracy": latest.accuracy ?? 25.0,
             ])
         } else if PhoneLocation.shared.isAuthorized {
             Task { @MainActor [weak self] in
@@ -1901,6 +3366,7 @@ final class EnterpriseGlassesLink: PluginLink {
                         "generation": gen,
                         "latitude": pt.latitude,
                         "longitude": pt.longitude,
+                        "accuracy": PhoneLocation.shared.latest?.accuracy ?? 25.0,
                     ])
                 } else {
                     self?.emitUplink("navigation.origin.failed", [
@@ -1928,44 +3394,98 @@ final class EnterpriseGlassesLink: PluginLink {
         emitUplink("navigation.action", payload)
     }
 
+    private func navigationLookahead(stepIdx: Int) -> String {
+        guard let nextStep = navSteps[safe: stepIdx],
+              let following = navSteps[safe: stepIdx + 1] else { return "" }
+        let arrow = Self.maneuverArrow(following.maneuver)
+        let street = navigationStreetLabel(following.instruction)
+        let label = street.isEmpty ? Self.maneuverTitle(following.maneuver) : street
+        let legM = max(0, following.alongM - nextStep.alongM)
+        return legM >= 5 ? "Then \(arrow) \(label) · \(formatNavigationDistance(legM))" : "Then \(arrow) \(label)"
+    }
+
     private func installNavigationRoute(_ object: [String: Any]) {
         guard let sid = object["sessionId"] as? String,
               let routeId = object["routeId"] as? String,
               let plan = object["plan"] as? [String: Any] else { return }
-        let rev = (object["revision"] as? Int) ?? 1
+        let rev = Self.intValue(object["revision"]) ?? 1
         navSessionId = sid
+        if let req = object["requestId"] as? String { navRequestId = req }
+        if let gen = Self.intValue(object["generation"]) { navGeneration = gen }
         navRouteId = routeId
         navRouteRevision = rev
+        navDestinationLabel = (object["destinationLabel"] as? String) ?? navDestinationLabel
         navLastStateSeq = 0
         navLastStepIdx = 0
         navProgressM = 0
-        if let eta = object["etaMinutes"] as? Double { navEtaMin = eta }
-        if let m = plan["mode"] as? String { navMode = m }
-        if let total = plan["totalDistanceM"] as? Double { navTotalM = total }
+        navFurthestProgressM = 0
+        navWrongWayCount = 0
+        navOffRouteCount = 0
+        navArrivalCount = 0
+        navRerouteRequested = false
+        navPausedForReroute = false
+        navLastAcceptedPoint = nil
+        navLastSpeedSample = nil
 
+        if let eta = (object["etaMinutes"] as? NSNumber)?.doubleValue {
+            navRouteEtaMin = eta
+            navEtaMin = eta
+        }
+        if let m = plan["mode"] as? String, !m.isEmpty { navMode = m }
+
+        if let pol = plan["policy"] as? [String: Any] {
+            if let v = (pol["corridorRadiusM"] as? NSNumber)?.doubleValue, v > 0 { navPolicyCorridorM = v }
+            if let v = Self.intValue(pol["offRouteSamples"]), v > 0 { navPolicyOffRouteSamples = v }
+            if let v = (pol["arrivalRadiusM"] as? NSNumber)?.doubleValue, v > 0 { navPolicyArrivalRadiusM = v }
+            if let v = Self.intValue(pol["arrivalSamples"]), v > 0 { navPolicyArrivalSamples = v }
+            if let v = (pol["wrongWayAngleDeg"] as? NSNumber)?.doubleValue, v > 90 { navPolicyWrongWayAngle = v }
+            if let v = (pol["wrongWayMinBacktrackM"] as? NSNumber)?.doubleValue, v > 0 { navPolicyWrongWayBacktrackM = v }
+            if let v = Self.intValue(pol["wrongWaySamples"]), v > 0 { navPolicyWrongWaySamples = v }
+            if let v = (pol["maxAccuracyM"] as? NSNumber)?.doubleValue, v > 0 { navPolicyMaxAccuracyM = v }
+        }
+
+        // Support BOTH real `NavigationMaps.swift` (`latitude`/`longitude`, `distanceAlongRouteM`)
+        // and legacy shorthand (`lat`/`lon`, `alongM`).
         let rawGeom = plan["geometry"] as? [[String: Any]] ?? []
-        navGeometry = rawGeom.compactMap { pt in
-            guard let lat = pt["lat"] as? Double, let lon = pt["lon"] as? Double else { return nil }
-            return NavPoint(lat, lon)
-        }
+        navGeometry = Self.parseNavPoints(rawGeom)
+        let computedTotal = Self.polylineDistanceM(navGeometry)
+
         let rawSteps = plan["steps"] as? [[String: Any]] ?? []
-        navSteps = rawSteps.map { s in
-            (
-                alongM: (s["alongM"] as? Double) ?? 0,
-                instruction: (s["instruction"] as? String) ?? "Continue",
-                maneuver: (s["maneuver"] as? String) ?? "straight"
-            )
+        navSteps = rawSteps.enumerated().map { idx, s in
+            let id = (s["id"] as? String) ?? "step-\(idx)"
+            let along = (s["distanceAlongRouteM"] as? NSNumber)?.doubleValue
+                ?? (s["alongM"] as? NSNumber)?.doubleValue
+                ?? 0
+            let instr = (s["instruction"] as? String) ?? "Continue"
+            let man = (s["maneuver"] as? String) ?? "continue"
+            return (id: id, alongM: along, instruction: instr, maneuver: man)
         }
+        let stepEndTotal = navSteps.last?.alongM ?? 0
+        if let explicitTotal = (plan["totalDistanceM"] as? NSNumber)?.doubleValue, explicitTotal > 0 {
+            navTotalM = explicitTotal
+        } else {
+            navTotalM = max(computedTotal, stepEndTotal)
+        }
+
         if let firstStep = navSteps.first {
-            navViewTitle = firstStep.instruction
+            navViewKind = "guidance"
+            navInteraction = "none"
             navManeuver = firstStep.maneuver
-            navManeuverLabel = navigationStreetLabel(firstStep.instruction)
-            navManeuverAlongM = navSteps.dropFirst().first?.alongM ?? navTotalM
-            navViewSecondary = "In \(formatNavigationDistance(navManeuverAlongM ?? navTotalM))"
+            navViewTitle = Self.maneuverTitle(firstStep.maneuver)
+            navViewSecondary = firstStep.instruction
+            navManeuverDistanceM = max(0, firstStep.alongM)
+            navRemainingDistanceM = max(0, navTotalM)
+            navProgressFraction = 0
+            navManeuverAlongM = firstStep.alongM
+            let st = navigationStreetLabel(firstStep.instruction)
+            navManeuverLabel = st.isEmpty ? nil : st
+            let look = navigationLookahead(stepIdx: 0)
+            navViewHint = look.isEmpty ? "double-left stops" : "\(look) · double-left stops"
         }
         if let firstPoint = navGeometry.first {
             navLastFixPoint = firstPoint
         }
+        surfaceMode = .navigation
         renderNavigation()
         emitUplink("navigation.route.ack", [
             "sessionId": sid, "routeId": routeId, "revision": rev, "outcome": "installed"
@@ -1975,66 +3495,241 @@ final class EnterpriseGlassesLink: PluginLink {
     private func processNavigationFix(_ object: [String: Any]) {
         guard let sid = navSessionId,
               let routeId = navRouteId,
-              let lat = object["latitude"] as? Double,
-              let lon = object["longitude"] as? Double,
-              !navGeometry.isEmpty else { return }
+              !navPausedForReroute,
+              let lat = (object["latitude"] as? NSNumber)?.doubleValue,
+              let lon = (object["longitude"] as? NSNumber)?.doubleValue,
+              navGeometry.count >= 2 else { return }
 
         let current = NavPoint(lat, lon)
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
         navLastFixPoint = current
-        navHeading = object["heading"] as? Double
-        navSpeedMps = (object["speed"] as? Double) ?? 0
-        var bestIdx = 0
-        var bestDist = Double.greatestFiniteMagnitude
-        for (idx, pt) in navGeometry.enumerated() {
-            let d = NavigationMapTiles.moveMeters(current, pt)
-            if d < bestDist {
-                bestDist = d
-                bestIdx = idx
+        if let h = (object["heading"] as? NSNumber)?.doubleValue, h.isFinite {
+            navHeading = h
+        }
+        if let rawSpd = (object["speed"] as? NSNumber)?.doubleValue, rawSpd.isFinite, rawSpd >= 0 {
+            navSpeedMps = rawSpd
+            navHasSpeed = true
+        } else if let prev = navLastSpeedSample {
+            let dt = (nowMs - prev.atMs) / 1000.0
+            if dt >= 0.4 && dt <= 30.0 {
+                let moved = NavigationMapTiles.moveMeters(prev.point, current)
+                navSpeedMps = moved < 1.5 ? 0 : min(65.0, moved / dt)
+                navHasSpeed = true
             }
         }
+        navLastSpeedSample = (point: current, atMs: nowMs)
 
-        var walkedAlong = 0.0
-        if bestIdx > 0 {
-            for i in 1...bestIdx {
-                walkedAlong += NavigationMapTiles.moveMeters(navGeometry[i - 1], navGeometry[i])
+        let accuracyM = (object["accuracy"] as? NSNumber)?.doubleValue ?? navPolicyMaxAccuracyM
+        if accuracyM < 0 || accuracyM > navPolicyMaxAccuracyM {
+            navWrongWayCount = 0; navOffRouteCount = 0; navArrivalCount = 0
+            navViewKind = "uncertain"
+            navInteraction = "none"
+            navViewTitle = "Finding your position"
+            navViewSecondary = "GPS accuracy is low"
+            navViewHint = "Pause safely · double-left stops"
+            renderNavigation()
+            navLastStateSeq += 1
+            emitUplink("navigation.state", [
+                "sessionId": sid, "routeId": routeId, "revision": navRouteRevision,
+                "sequence": navLastStateSeq, "state": "uncertain",
+            ])
+            return
+        }
+
+        // Exact tangent-plane segment projection matching `NavigationProgressTracker` (`NavigationProgress.ts:250-288`)
+        let origin = navGeometry[0]
+        let cosRef = cos(origin.latitude * .pi / 180.0)
+        let earthR = 6_371_000.0
+        func toXY(_ p: NavPoint) -> (x: Double, y: Double) {
+            (
+                x: (p.longitude - origin.longitude) * .pi / 180.0 * earthR * cosRef,
+                y: (p.latitude - origin.latitude) * .pi / 180.0 * earthR
+            )
+        }
+        let curXY = toXY(current)
+        let geomXY = navGeometry.map(toXY)
+        let destXY = geomXY.last!
+
+        var cumulative = 0.0
+        var bestAlong = 0.0
+        var bestCross = Double.greatestFiniteMagnitude
+        var bestSegDx = 0.0
+        var bestSegDy = 0.0
+        var bestSegLen = 1.0
+
+        for i in 0..<(geomXY.count - 1) {
+            let a = geomXY[i]
+            let b = geomXY[i + 1]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let len = hypot(dx, dy)
+            if len < 0.01 { continue }
+            let rx = curXY.x - a.x
+            let ry = curXY.y - a.y
+            let frac = max(0.0, min(1.0, (rx * dx + ry * dy) / (len * len)))
+            let px = a.x + dx * frac
+            let py = a.y + dy * frac
+            let cross = hypot(curXY.x - px, curXY.y - py)
+            if cross < bestCross {
+                bestCross = cross
+                bestAlong = cumulative + len * frac
+                bestSegDx = dx
+                bestSegDy = dy
+                bestSegLen = len
+            }
+            cumulative += len
+        }
+        let totalRouteM = max(1.0, navTotalM > 0 ? navTotalM : cumulative)
+        let corridor = navPolicyCorridorM + min(accuracyM, navPolicyMaxAccuracyM)
+        if bestCross > corridor {
+            navOffRouteCount += 1
+            navWrongWayCount = 0
+            navArrivalCount = 0
+            if navOffRouteCount >= navPolicyOffRouteSamples {
+                navViewKind = "off_route"
+                navInteraction = "none"
+                navViewTitle = "Off route"
+                navViewSecondary = "Stop when safe"
+                navViewHint = "Rerouting · double-left stops"
+                renderNavigation()
+                navLastStateSeq += 1
+                emitUplink("navigation.state", [
+                    "sessionId": sid, "routeId": routeId, "revision": navRouteRevision,
+                    "sequence": navLastStateSeq, "state": "off_route",
+                ])
+                if !navRerouteRequested {
+                    navRerouteRequested = true
+                    navPausedForReroute = true
+                    emitUplink("navigation.reroute.request", [
+                        "sessionId": sid,
+                        "routeId": routeId,
+                        "baseRevision": navRouteRevision,
+                        "requestId": "\(routeId):\(navRouteRevision):reroute",
+                        "latitude": lat,
+                        "longitude": lon,
+                    ])
+                }
+            } else {
+                navViewKind = "uncertain"
+                navInteraction = "none"
+                navViewTitle = "Finding your position"
+                navViewSecondary = "Route match is uncertain"
+                navViewHint = "Pause safely · double-left stops"
+                renderNavigation()
+            }
+            return
+        }
+        navOffRouteCount = 0
+
+        let remainingM = max(0.0, totalRouteM - bestAlong)
+        let endpointDistM = hypot(curXY.x - destXY.x, curXY.y - destXY.y)
+        if remainingM <= navPolicyArrivalRadiusM && endpointDistM <= navPolicyArrivalRadiusM {
+            navArrivalCount += 1
+            navLastAcceptedPoint = current
+            navFurthestProgressM = max(navFurthestProgressM, bestAlong)
+            if navArrivalCount >= navPolicyArrivalSamples {
+                navProgressM = bestAlong
+                navRemainingDistanceM = 0
+                navProgressFraction = 1
+                navEtaMin = 0
+                navViewKind = "arrived"
+                navInteraction = "stationary"
+                navManeuver = "arrive"
+                navViewTitle = "You have arrived"
+                navViewSecondary = navDestinationLabel.isEmpty ? "Destination" : navDestinationLabel
+                navViewHint = "tap: finish"
+                renderNavigation()
+                navLastStateSeq += 1
+                emitUplink("navigation.state", [
+                    "sessionId": sid, "routeId": routeId, "revision": navRouteRevision,
+                    "sequence": navLastStateSeq, "state": "arrived",
+                ])
+                return
+            }
+        } else {
+            navArrivalCount = 0
+        }
+
+        // Wrong-way check
+        if let prevPt = navLastAcceptedPoint {
+            let prevXY = toXY(prevPt)
+            let mx = curXY.x - prevXY.x
+            let my = curXY.y - prevXY.y
+            let disp = hypot(mx, my)
+            let backtrack = max(0.0, navFurthestProgressM - bestAlong)
+            let opposing: Bool = {
+                guard disp >= 4.0 else { return false }
+                let dot = mx * bestSegDx + my * bestSegDy
+                let angle = acos(max(-1.0, min(1.0, dot / (disp * bestSegLen)))) * 180.0 / .pi
+                return angle >= navPolicyWrongWayAngle
+            }()
+            if opposing && backtrack >= navPolicyWrongWayBacktrackM {
+                navWrongWayCount += 1
+            } else if !opposing {
+                navWrongWayCount = 0
             }
         }
-        navProgressM = walkedAlong
-        let remaining = max(0, navTotalM - walkedAlong)
-        let arrived = remaining <= 25.0
-        let offRoute = bestDist >= 45.0
+        navLastAcceptedPoint = current
+        navFurthestProgressM = max(navFurthestProgressM, bestAlong)
 
-        var stepIdx = 0
-        for (idx, step) in navSteps.enumerated() where walkedAlong >= step.alongM {
-            stepIdx = idx
+        if navWrongWayCount >= navPolicyWrongWaySamples {
+            navProgressM = bestAlong
+            navRemainingDistanceM = remainingM
+            navViewKind = "wrong_way"
+            navInteraction = "none"
+            navManeuver = "u_turn"
+            navViewTitle = "Wrong direction"
+            navViewSecondary = "Turn around when safe"
+            navViewHint = "Route resumes · double-left stops"
+            renderNavigation()
+            navLastStateSeq += 1
+            emitUplink("navigation.state", [
+                "sessionId": sid, "routeId": routeId, "revision": navRouteRevision,
+                "sequence": navLastStateSeq, "state": "wrong_way",
+            ])
+            return
         }
-        let activeStep = navSteps[safe: stepIdx] ?? (alongM: 0, instruction: navViewTitle, maneuver: "straight")
-        let nextManeuverAlong = navSteps[safe: stepIdx + 1]?.alongM ?? navTotalM
-        let nextDist = max(0, nextManeuverAlong - walkedAlong)
-        navViewTitle = activeStep.instruction
-        navManeuver = arrived ? "arrive" : activeStep.maneuver
-        navManeuverAlongM = nextManeuverAlong
-        navManeuverLabel = navigationStreetLabel(activeStep.instruction)
-        navViewSecondary = "In \(formatNavigationDistance(nextDist))"
+
+        // Active guidance step matching `NavigationProgressTracker.accept` (`step.distanceAlongRouteM > best.alongM + 2`)
+        let stepIdx = navSteps.firstIndex(where: { $0.alongM > bestAlong + 2.0 }) ?? max(0, navSteps.count - 1)
+        let activeStep = navSteps[safe: stepIdx] ?? (id: "step-0", alongM: totalRouteM, instruction: navViewSecondary, maneuver: "continue")
+        let maneuverDist = max(0.0, activeStep.alongM - bestAlong)
+        let total = max(1.0, bestAlong + remainingM)
+        let computedEta = max(1.0, (navRouteEtaMin * remainingM / total).rounded())
+
+        navProgressM = bestAlong
+        navRemainingDistanceM = remainingM
+        navManeuverDistanceM = maneuverDist
+        navEtaMin = computedEta
+        navProgressFraction = bestAlong / total
+        navViewKind = "guidance"
+        navInteraction = "none"
+        navManeuver = activeStep.maneuver
+        navViewTitle = Self.maneuverTitle(activeStep.maneuver)
+        navViewSecondary = activeStep.instruction
+        navManeuverAlongM = activeStep.alongM
+        let street = navigationStreetLabel(activeStep.instruction)
+        navManeuverLabel = street.isEmpty ? nil : street
+        let look = navigationLookahead(stepIdx: stepIdx)
+        navViewHint = look.isEmpty ? "double-left stops" : "\(look) · double-left stops"
 
         renderNavigation()
 
         navLastStateSeq += 1
-        let stateName = arrived ? "arrived" : (offRoute ? "offRoute" : "navigating")
-        if stepIdx != navLastStepIdx || arrived || offRoute || navLastStateSeq == 1 {
+        if stepIdx != navLastStepIdx || navLastStateSeq == 1 {
             navLastStepIdx = stepIdx
             emitUplink("navigation.state", [
                 "sessionId": sid,
                 "routeId": routeId,
                 "revision": navRouteRevision,
                 "sequence": navLastStateSeq,
-                "state": stateName,
-                "stepIndex": stepIdx,
-                "instruction": activeStep.instruction,
+                "state": "guidance",
+                "stepId": activeStep.id,
                 "maneuver": activeStep.maneuver,
-                "remainingDistanceM": remaining,
-                "etaMinutes": navEtaMin * (navTotalM > 0 ? remaining / navTotalM : 0),
-                "distanceToNextM": nextDist,
+                "maneuverDistanceM": Int(maneuverDist.rounded()),
+                "instruction": String(activeStep.instruction.trimmingCharacters(in: .whitespaces).prefix(128)),
+                "remainingDistanceM": Int(remainingM.rounded()),
+                "etaMinutes": Int(computedEta),
             ])
         }
     }
@@ -2059,14 +3754,21 @@ final class EnterpriseGlassesLink: PluginLink {
         }
     }
 
-    // MARK: - Agent Terminal Handling
+    // MARK: - Agent Terminal Handling (`GlassesTerminal.swift:803-824` + `NativeTerminalSurface.ts`)
 
     private func handleAgentTerminalView(_ object: [String: Any]) {
+        stopSurfaceTickers()
+        dismissNotificationPopupIfActive(restoreUnderlying: false)
+        activeConversationOverlay = false
+        activeAssistantOverlay = nil
+        let entering = { if case .agentTerminal = self.surfaceMode { return false } else { return true } }()
         surfaceMode = .agentTerminal
         if let reqId = object["openingRequestId"] as? String, !reqId.isEmpty {
             activeListRequestId = reqId
         }
         let term = (object["terminal"] as? [String: Any]) ?? object
+
+        let prevConversationId = terminalConversationId
         if let focusDict = term["focus"] as? [String: Any] {
             terminalFocus = (focusDict["label"] as? String)
                 ?? (focusDict["agentName"] as? String)
@@ -2076,76 +3778,85 @@ final class EnterpriseGlassesLink: PluginLink {
             if let st = focusDict["sessionTag"] as? String, !st.isEmpty { terminalSessionTag = st }
         } else if let focusStr = term["focus"] as? String, !focusStr.isEmpty {
             terminalFocus = focusStr
+            terminalLaneKey = Self.terminalAgentTitle(focusStr).lowercased()
         } else {
             terminalFocus = "Agent Terminal"
         }
-        terminalLaneKey = (term["laneKey"] as? String) ?? terminalLaneKey
-        terminalSessionTag = (term["sessionTag"] as? String) ?? terminalSessionTag
+        if let lk = term["laneKey"] as? String, !lk.isEmpty { terminalLaneKey = lk }
+        if let st = term["sessionTag"] as? String, !st.isEmpty { terminalSessionTag = st }
+        terminalConversationId = (term["conversationId"] as? String) ?? ""
+        if entering || (!prevConversationId.isEmpty && prevConversationId != terminalConversationId) {
+            terminalScrollFromTail = 0
+            terminalThinkingSince = nil
+            terminalLastDoneSeconds = nil
+            terminalSpinnerIndex = 1
+            if !entering { terminalInlinePrompt = nil }
+        }
 
-        if let lanes = term["lanes"] as? [[String: Any]], !lanes.isEmpty {
-            let labels = lanes.compactMap { lane -> String? in
-                let lbl = (lane["label"] as? String) ?? (lane["key"] as? String) ?? ""
-                guard !lbl.isEmpty else { return nil }
-                let isActive = ((lane["key"] as? String)?.lowercased() == terminalLaneKey.lowercased())
-                    || ((lane["active"] as? Bool) == true)
-                return isActive ? "[\(lbl)]" : lbl
-            }
-            terminalRoster = labels.isEmpty ? "[Claude]  Codex  Antigravity" : labels.joined(separator: "  ")
+        terminalWorkspace = (term["workspace"] as? String) ?? ""
+        terminalReason = (term["terminalReason"] as? String) ?? ""
+        if let actStr = term["activity"] as? String {
+            terminalActivity = actStr
+        } else if let actArr = term["activity"] as? [String] {
+            terminalActivity = actArr.joined(separator: "\n")
+        } else if let actDicts = term["activity"] as? [[String: Any]] {
+            terminalActivity = actDicts.compactMap { ($0["label"] as? String) ?? ($0["text"] as? String) }.joined(separator: "\n")
         } else {
-            let roster = term["roster"] as? [String] ?? []
-            terminalRoster = roster.isEmpty ? "[Claude]  Codex  Antigravity" : roster.joined(separator: "  ")
+            terminalActivity = ""
         }
 
-        let approvals = term["approvals"] as? [[String: Any]] ?? []
-        terminalApprovals = approvals.count
-        let stateText = (term["state"] as? String) ?? (term["telemetry"] as? String) ?? (term["status"] as? String) ?? "Ready"
-        let isWorking = stateText.lowercased().contains("run") || stateText.lowercased().contains("work") || stateText.lowercased().contains("think")
-        terminalPod = approvals.isEmpty ? stateText : "\(stateText) · \(approvals.count) approval(s)"
-        terminalPodTall = isWorking || !approvals.isEmpty
-        if !approvals.isEmpty {
-            terminalPodDim = "[APPROVAL REQUIRED]"
-            terminalPodBright = "\(approvals.count) pending · tap to approve"
-        } else if isWorking {
-            terminalPodDim = "■ ■ □"
-            terminalPodBright = stateText
+        if let lanesDetail = term["lanesDetail"] as? [[String: Any]] {
+            terminalLanesDetail = lanesDetail
+        } else if let lanesDicts = term["lanes"] as? [[String: Any]] {
+            terminalLanesDetail = lanesDicts
         } else {
-            terminalPodDim = ""
-            terminalPodBright = stateText
+            terminalLanesDetail = []
+        }
+        terminalLanesRaw = (term["lanes"] as? [String]) ?? (term["roster"] as? [String]) ?? []
+
+        // Real `GlassesTerminal.swift:815` sends `"approvals": Int` (NOT `[[String: Any]]`!)
+        terminalApprovals = Self.intValue(term["approvals"])
+            ?? (term["approvals"] as? [[String: Any]])?.count
+            ?? 0
+        terminalToolCount = Self.intValue(term["toolCount"])
+        terminalSupportsSessionMenu = (term["supportsSessionMenu"] as? Bool) ?? true
+
+        let rawState = ((term["state"] as? String) ?? (term["status"] as? String) ?? "ready").lowercased()
+        terminalState = rawState
+
+        if let msgDicts = term["messages"] as? [[String: Any]] {
+            terminalMessages = msgDicts.enumerated().compactMap { idx, m in
+                guard let text = (m["text"] as? String) ?? (m["summary"] as? String) else { return nil }
+                let id = (m["id"] as? String) ?? "m-\(idx)"
+                let role = ((m["role"] as? String) ?? "assistant").lowercased()
+                return (id: id, role: role, text: text)
+            }
+        } else if let msgStrings = term["messages"] as? [String] {
+            terminalMessages = msgStrings.enumerated().map { idx, t in
+                let role = t.hasPrefix(">") ? "user" : (t.hasPrefix("!") ? "status" : "assistant")
+                return (id: "m-\(idx)", role: role, text: t)
+            }
+        } else {
+            terminalMessages = []
         }
 
-        let rawMessages: [String] = {
-            if let msgs = term["messages"] as? [String] { return msgs }
-            if let msgDicts = term["messages"] as? [[String: Any]] {
-                return msgDicts.compactMap { ($0["text"] as? String) ?? ($0["summary"] as? String) }
+        let working = (terminalState == "running" && terminalApprovals == 0)
+        if working {
+            terminalLastDoneSeconds = nil
+            if terminalThinkingSince == nil {
+                terminalThinkingSince = Date()
+                terminalSpinnerIndex = 1
             }
-            return term["lines"] as? [String] ?? []
-        }()
-        let rawActivity: [String] = {
-            if let acts = term["activity"] as? [String] { return acts }
-            if let actDicts = term["activity"] as? [[String: Any]] {
-                return actDicts.compactMap { ($0["label"] as? String) ?? ($0["text"] as? String) }
+        } else {
+            if let since = terminalThinkingSince, (terminalState == "ready" || terminalState == "settled") {
+                terminalLastDoneSeconds = max(1, Int(Date().timeIntervalSince(since)))
+            } else if terminalState == "cancelled" || terminalState == "failed" || terminalMessages.isEmpty {
+                terminalLastDoneSeconds = nil
             }
-            return []
-        }()
-        let combined = rawMessages.isEmpty ? rawActivity : rawMessages
-        // Wrap every message into explicit 532px single lines BEFORE splitting dim/bright layers so both
-        // layers stay 1:1 row-aligned and never collide or trigger an LVGL scrollbar.
-        let bodyCap = terminalPodTall ? 3 : 4
-        var pairedRows: [(dim: String, bright: String)] = []
-        for line in combined.suffix(8) {
-            let isDim = line.hasPrefix(">") || line.hasPrefix("!") || line.hasPrefix("⏺")
-            let wrapped = G2FirmwareText.wrapWords(line, maxWidth: 532)
-            for row in wrapped {
-                if isDim {
-                    pairedRows.append((dim: row, bright: ""))
-                } else {
-                    pairedRows.append((dim: "", bright: row))
-                }
-            }
+            terminalThinkingSince = nil
+            terminalSpinnerIndex = 1
         }
-        let visibleRows = Array(pairedRows.suffix(bodyCap))
-        terminalStreamDim = visibleRows.map(\.dim).joined(separator: "\n")
-        terminalStreamBright = visibleRows.map(\.bright).joined(separator: "\n")
+
         renderAgentTerminal()
     }
 
@@ -2160,52 +3871,60 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func presentHomePanelList(tab: String) {
+        stopSurfaceTickers()
         let panel = homePanels[tab]
         let rev = Self.intValue(panel?["revision"]) ?? 0
         let rows = panel?["rows"] as? [String] ?? []
-        let empty = (panel?["empty"] as? String) ?? "No items"
+        let empty = (panel?["empty"] as? String) ?? (tab == "pomodoro" ? "Timer not loaded — hold to retry." : "No headlines yet — hold to refresh.")
         let reqId = "panel-\(tab)-\(rev)"
         let title = tab.uppercased()
         activeListRequestId = reqId
         activeListItems = rows
         activeListSelection = 0
-        let (sl, sr) = makeSpine(label: title)
+        activeReminderCardDict = nil
+        activeTerminalCard = nil
         if tab == "pomodoro" {
-            let (tkDim, tkBright) = composeTimekeepingCard(from: panel?["pomodoro"] as? [String: Any])
             let listRows = rows.isEmpty ? [empty] : rows
+            activeListItems = listRows
+            activeListHint = "tap: choose · 2x tap: back"
             surfaceMode = .list(title: title, selectable: true, contextLabel: "panel:\(tab)", controlStartIndex: nil)
-            presentBaseSurface(GlassTemplates.joatTimekeepingSplitPage(
-                spineLeft: sl,
-                spineRight: sr,
-                dimText: tkDim,
-                brightText: tkBright,
-                items: listRows,
-                hint: "tap: choose · 2x tap: back",
-                menuItems: buildHomeMenu()
-            ))
+            renderCurrentListPage(title: title, selectable: true, hint: activeListHint)
             return
         }
         if rows.isEmpty {
             activeReaderTitle = title
+            activeListPreview = empty
+            activeReaderRawHint = "2x tap: home"
+            activeReaderInset = true
+            activeReaderIsScrollBox = false
+            activeReaderPages = G2FirmwareText.paginateMeasured(empty, maxWidth: 544, lineCapacity: 7)
+            activeReaderPageIndex = 0
             surfaceMode = .detailCard
-            presentBaseSurface(GlassTemplates.joatReaderPage(
-                spineLeft: sl,
-                spineRight: sr,
-                body: empty,
-                hint: "2x tap: home",
-                menuItems: buildHomeMenu()
-            ))
+            renderDetailCardReader()
         } else {
+            activeListHint = "tap: select · 2x tap: home"
             surfaceMode = .list(title: title, selectable: true, contextLabel: "panel:\(tab)", controlStartIndex: nil)
-            presentBaseSurface(GlassTemplates.joatListPage(
-                spineLeft: sl,
-                spineRight: sr,
-                items: rows,
-                hint: "tap: select · 2x tap: home",
-                selectable: true,
-                menuItems: buildHomeMenu()
-            ))
+            renderCurrentListPage(title: title, selectable: true, hint: activeListHint)
         }
+    }
+
+    private func restoreCachedParentList(key: String) -> Bool {
+        guard let snap = cachedParentLists[key] else { return false }
+        stopSurfaceTickers()
+        activeListItems = snap.items
+        activeListSelection = 0
+        activeListHint = snap.hint
+        activeReminderCardDict = snap.reminderCard
+        activeTerminalCard = snap.terminalCard
+        activeListPreview = snap.terminalCard?.bright
+        surfaceMode = .list(
+            title: snap.title,
+            selectable: snap.selectable,
+            contextLabel: snap.contextLabel,
+            controlStartIndex: snap.controlStartIndex
+        )
+        renderCurrentListPage(title: snap.title, selectable: snap.selectable, hint: snap.hint)
+        return true
     }
 
     private static func intValue(_ any: Any?) -> Int? {
@@ -2249,11 +3968,17 @@ final class EnterpriseGlassesLink: PluginLink {
         presenter.reset()
         restoreCurrentBaseSurface()
         if activePrompt != nil {
-            renderPromptReplyCard()
+            if terminalInlinePrompt != nil, case .agentTerminal = surfaceMode {
+                renderAgentTerminal()
+            } else {
+                renderPromptReplyCard()
+            }
         } else if activeNotificationPopup != nil {
             renderActiveNotificationCard()
         } else if activeConversationOverlay {
             renderAssistantConversationOverlay()
+        } else if activeAssistantOverlay != nil {
+            renderActiveAssistantOverlay()
         }
         if JOATSettings.currentMicModeRaw() == "glasses" || activePrompt != nil || lastQuickNotesMode {
             setMicOpen(true, source: activeMicSource)
@@ -2354,7 +4079,7 @@ final class EnterpriseGlassesLink: PluginLink {
             return
         }
 
-        // Foreground modal confirmation / retry
+        // Foreground modal confirmation / retry (`EventRouter.ts:412-432`)
         if let confirm = activeConfirm {
             if ev == "click" {
                 acceptActiveConfirm(confirm)
@@ -2366,7 +4091,11 @@ final class EnterpriseGlassesLink: PluginLink {
                     declineActiveConfirm(confirm)
                 }
                 return
+            } else if !confirm.canRetry && (ev == "scrollUp" || ev == "scrollDown") {
+                declineActiveConfirm(confirm)
+                return
             }
+            return
         }
 
         // Floating Notification Card (`NotificationCard.ts` + `HudPresenter.ts:2366-2411`)
@@ -2394,9 +4123,14 @@ final class EnterpriseGlassesLink: PluginLink {
             }
         }
 
-        // Stage 1 Prompt / Reply Draft handling (floating JOAT conversation box)
+        // Stage 1 Prompt / Reply Draft / Inline Terminal Prompt (`EventRouter.ts` + `NativeTerminalSurface.ts`)
         if let prompt = activePrompt {
             if ev == "click" {
+                if var tip = terminalInlinePrompt {
+                    tip.transcribing = true
+                    terminalInlinePrompt = tip
+                    renderAgentTerminal()
+                }
                 activePrompt = nil
                 setMicOpen(JOATSettings.currentMicModeRaw() == "glasses", source: "glasses")
                 emitUplink("input", [
@@ -2410,6 +4144,8 @@ final class EnterpriseGlassesLink: PluginLink {
                 ])
                 return
             } else if ev == "doubleClick" {
+                let wasInline = terminalInlinePrompt != nil
+                terminalInlinePrompt = nil
                 activePrompt = nil
                 activePromptPartial = ""
                 setMicOpen(JOATSettings.currentMicModeRaw() == "glasses", source: "glasses")
@@ -2417,7 +4153,36 @@ final class EnterpriseGlassesLink: PluginLink {
                     "promptId": prompt.id,
                     "connectionGeneration": prompt.gen,
                 ])
+                if wasInline, case .agentTerminal = surfaceMode {
+                    renderAgentTerminal()
+                } else {
+                    restoreCurrentBaseSurface()
+                }
+                return
+            }
+        }
+
+        // Assistant Overlay text page (`HudPresenter.ts:2051-2069`)
+        if var overlay = activeAssistantOverlay {
+            if ev == "click" || ev == "doubleClick" {
+                overlaySettleWork?.cancel()
+                overlaySettleWork = nil
+                activeAssistantOverlay = nil
                 restoreCurrentBaseSurface()
+                return
+            } else if ev == "scrollDown" {
+                if overlay.pageIndex + 1 < overlay.pages.count {
+                    overlay.pageIndex += 1
+                    activeAssistantOverlay = overlay
+                    renderActiveAssistantOverlay()
+                }
+                return
+            } else if ev == "scrollUp" {
+                if overlay.pageIndex > 0 {
+                    overlay.pageIndex -= 1
+                    activeAssistantOverlay = overlay
+                    renderActiveAssistantOverlay()
+                }
                 return
             }
         }
@@ -2456,6 +4221,8 @@ final class EnterpriseGlassesLink: PluginLink {
                     "selectedName": "quicknotes-hold-start",
                     "requestId": activeListRequestId ?? "",
                 ]])
+            } else if case .agentTerminal = surfaceMode, terminalState == "running" {
+                emitUplink("terminal.action", ["action": "cancel_terminal", "laneKey": terminalLaneKey])
             } else {
                 emitUplink("input", ["event": ["containerName": "assistant-conversation", "selectedName": "ptt_start", "eventType": "longPress"]])
             }
@@ -2466,6 +4233,8 @@ final class EnterpriseGlassesLink: PluginLink {
                     "selectedName": "quicknotes-hold-end",
                     "requestId": activeListRequestId ?? "",
                 ]])
+            } else if case .agentTerminal = surfaceMode, terminalState == "running" {
+                break
             } else {
                 emitUplink("input", ["event": ["containerName": "assistant-conversation", "selectedName": "ptt_end", "eventType": "longPressRelease"]])
             }
@@ -2475,13 +4244,44 @@ final class EnterpriseGlassesLink: PluginLink {
                 renderHome(force: false)
             } else if case .list = surfaceMode, !activeListItems.isEmpty {
                 activeListSelection = max(0, activeListSelection - 1)
+            } else if case .detailCard = surfaceMode {
+                if activeReaderIsScrollBox {
+                    if activeReaderScrollLine > 0 {
+                        activeReaderScrollLine = max(0, activeReaderScrollLine - 7)
+                        renderDetailCardReader()
+                    }
+                } else if activeReaderPageIndex > 0 {
+                    activeReaderPageIndex -= 1
+                    renderDetailCardReader()
+                }
+            } else if case .liveVoiceAndNotes = surfaceMode, lastQuickNotesMode {
+                if activeReaderPageIndex > 0 {
+                    activeReaderPageIndex -= 1
+                    lastVoiceText = activeReaderPages[safe: activeReaderPageIndex] ?? lastVoiceText
+                    lastVoiceHint = Self.liveNoteHint(pageCount: activeReaderPages.count, rawHint: activeReaderRawHint)
+                    renderLiveVoiceAndNotes()
+                }
             } else if case .navigation = surfaceMode {
-                if navViewKind == "destination" {
+                guard navInteraction != "none" else { return }
+                if navViewKind == "repair" || navViewKind == "mode" {
+                    let next = max(0, navSelectedIndex - 1)
+                    if next != navSelectedIndex {
+                        navSelectedIndex = next
+                        renderNavigation()
+                    }
+                } else if navViewKind == "destination" {
                     emitNavigationAction("retry_destination")
                 } else if navViewKind == "preview" {
                     emitNavigationAction("change_mode")
                 } else if navViewKind == "error" {
                     emitNavigationAction("cancel")
+                }
+            } else if case .agentTerminal = surfaceMode {
+                if terminalApprovals > 0 {
+                    emitUplink("terminal.action", ["action": "deny_terminal", "laneKey": terminalLaneKey])
+                } else {
+                    terminalScrollFromTail += 1
+                    renderAgentTerminal()
                 }
             }
         case "scrollDown":
@@ -2490,13 +4290,45 @@ final class EnterpriseGlassesLink: PluginLink {
                 renderHome(force: false)
             } else if case .list = surfaceMode, !activeListItems.isEmpty {
                 activeListSelection = min(activeListItems.count - 1, activeListSelection + 1)
+            } else if case .detailCard = surfaceMode {
+                if activeReaderIsScrollBox {
+                    let nextLine = activeReaderScrollLine + 7
+                    if nextLine < activeReaderLines.count {
+                        activeReaderScrollLine = nextLine
+                        renderDetailCardReader()
+                    }
+                } else if activeReaderPageIndex + 1 < activeReaderPages.count {
+                    activeReaderPageIndex += 1
+                    renderDetailCardReader()
+                }
+            } else if case .liveVoiceAndNotes = surfaceMode, lastQuickNotesMode {
+                if activeReaderPageIndex + 1 < activeReaderPages.count {
+                    activeReaderPageIndex += 1
+                    lastVoiceText = activeReaderPages[safe: activeReaderPageIndex] ?? lastVoiceText
+                    lastVoiceHint = Self.liveNoteHint(pageCount: activeReaderPages.count, rawHint: activeReaderRawHint)
+                    renderLiveVoiceAndNotes()
+                }
             } else if case .navigation = surfaceMode {
-                if navViewKind == "destination" {
+                guard navInteraction != "none" else { return }
+                if navViewKind == "repair" || navViewKind == "mode" {
+                    let next = min(max(0, navOptions.count - 1), navSelectedIndex + 1)
+                    if next != navSelectedIndex {
+                        navSelectedIndex = next
+                        renderNavigation()
+                    }
+                } else if navViewKind == "destination" {
                     emitNavigationAction("retry_destination")
                 } else if navViewKind == "preview" {
                     emitNavigationAction("change_destination")
                 } else if navViewKind == "error" {
                     emitNavigationAction("cancel")
+                }
+            } else if case .agentTerminal = surfaceMode {
+                if terminalApprovals > 0 {
+                    emitUplink("terminal.action", ["action": "deny_terminal", "laneKey": terminalLaneKey])
+                } else if terminalScrollFromTail > 0 {
+                    terminalScrollFromTail -= 1
+                    renderAgentTerminal()
                 }
             }
         case "click":
@@ -2509,15 +4341,12 @@ final class EnterpriseGlassesLink: PluginLink {
                 } else {
                     openCapabilityFromGlass(tab)
                 }
-            } else if case .list(let title, _, let contextLabel, _) = surfaceMode {
+            } else if case .list(let title, _, _, _) = surfaceMode {
                 let idx = Self.intValue(event.details["selectedItemIndex"])
                     ?? Self.intValue(event.details["selectedIndex"])
                     ?? activeListSelection
                 activeListSelection = idx
-                if contextLabel == "navigation", let choiceId = navChoiceIds[safe: idx] {
-                    let actionName = (navViewKind == "mode") ? "select_mode" : "select_destination"
-                    emitNavigationAction(actionName, choiceId: choiceId)
-                } else if !customDetailActions.isEmpty, let action = customDetailActions[safe: idx] {
+                if !customDetailActions.isEmpty, let action = customDetailActions[safe: idx] {
                     onExecuteContainerAction?(action)
                 } else {
                     let selected = capdataSelectedName(for: title)
@@ -2560,12 +4389,26 @@ final class EnterpriseGlassesLink: PluginLink {
                     ])
                 }
             } else if case .navigation = surfaceMode {
-                if navViewKind == "destination" {
+                guard navInteraction != "none" else { return }
+                switch navViewKind {
+                case "destination":
                     emitNavigationAction("confirm_destination")
-                } else if navViewKind == "preview" {
+                case "repair":
+                    if let cid = navChoiceIds[safe: navSelectedIndex] {
+                        emitNavigationAction("select_destination", choiceId: cid)
+                    }
+                case "mode":
+                    if let cid = navChoiceIds[safe: navSelectedIndex] {
+                        emitNavigationAction("select_mode", choiceId: cid)
+                    }
+                case "preview":
                     emitNavigationAction("start")
-                } else if navViewKind == "error" {
+                case "arrived":
+                    emitNavigationAction("finish")
+                case "error":
                     emitNavigationAction("retry")
+                default:
+                    break
                 }
             } else if case .liveVoiceAndNotes = surfaceMode, lastQuickNotesMode {
                 emitUplink("input", [
@@ -2576,8 +4419,14 @@ final class EnterpriseGlassesLink: PluginLink {
                         "requestId": activeListRequestId ?? "",
                     ]
                 ])
-            } else if case .agentTerminal = surfaceMode, terminalApprovals > 0 {
-                emitUplink("terminal.action", ["action": "approve_terminal", "laneKey": terminalLaneKey])
+            } else if case .agentTerminal = surfaceMode {
+                if terminalApprovals > 0 {
+                    emitUplink("terminal.action", ["action": "approve_terminal", "laneKey": terminalLaneKey])
+                } else if terminalState == "blocked" || terminalState == "unavailable" || terminalState == "approval_required" {
+                    emitUplink("terminal.action", ["action": "retry_terminal", "laneKey": terminalLaneKey])
+                } else if terminalState != "running" {
+                    emitUplink("terminal.action", ["action": "begin_terminal_input", "laneKey": terminalLaneKey])
+                }
             }
         case "doubleClick":
             switch surfaceMode {
@@ -2588,7 +4437,8 @@ final class EnterpriseGlassesLink: PluginLink {
                 surfaceMode = .home
                 renderHome(force: true)
             case .list(let title, _, _, _):
-                let upper = title.uppercased()
+                stopSurfaceTickers()
+                let upper = title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                 if upper.hasPrefix("QUICKNOTES · ") && upper != "QUICKNOTES · LIST" {
                     emitUplink("input", [
                         "event": [
@@ -2597,11 +4447,33 @@ final class EnterpriseGlassesLink: PluginLink {
                             "requestId": activeListRequestId ?? "",
                         ]
                     ])
-                } else {
+                } else if upper == "REMINDERS · ACTIONS" || upper == "REMINDERS · DELETE?" || upper == "REMINDERS · DUE" || upper == "REMINDERS · DETAIL" {
                     emitUplink("input", [
                         "event": [
                             "containerName": "capability-lifecycle",
-                            "selectedName": "surface-home",
+                            "selectedName": "planning-back",
+                            "requestId": activeListRequestId ?? "",
+                        ]
+                    ])
+                } else if upper.hasPrefix("AGENT TERMINAL · "),
+                          upper != "AGENT TERMINAL · CHECK",
+                          upper != "AGENT TERMINAL · RETRY" {
+                    emitUplink("input", [
+                        "event": [
+                            "containerName": "capability-lifecycle",
+                            "selectedName": "terminal-agents",
+                            "requestId": activeListRequestId ?? "",
+                        ]
+                    ])
+                    if !restoreCachedParentList(key: "AGENT TERMINAL") {
+                        openCapabilityFromGlass("Agent Terminal")
+                    }
+                } else {
+                    let lifecycleName: String = upper == "AGENT TERMINAL" ? "terminal-home" : "surface-home"
+                    emitUplink("input", [
+                        "event": [
+                            "containerName": "capability-lifecycle",
+                            "selectedName": lifecycleName,
                             "requestId": activeListRequestId ?? "",
                         ]
                     ])
@@ -2609,7 +4481,7 @@ final class EnterpriseGlassesLink: PluginLink {
                     renderHome(force: true)
                 }
             case .detailCard:
-                let upper = activeReaderTitle.uppercased()
+                let upper = activeReaderTitle.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                 if upper == "QUICKNOTES · DETAIL" {
                     openCapabilityFromGlass("QuickNotes", requestId: activeListRequestId)
                 } else if upper.hasPrefix("QUICKNOTES · ") {
@@ -2624,10 +4496,38 @@ final class EnterpriseGlassesLink: PluginLink {
                         surfaceMode = .home
                         renderHome(force: true)
                     }
+                } else if upper == "REMINDERS · DETAIL" || upper == "REMINDERS · DUE" || upper == "REMINDERS · STATUS" {
+                    emitUplink("input", [
+                        "event": [
+                            "containerName": "capability-lifecycle",
+                            "selectedName": "planning-back",
+                            "requestId": activeListRequestId ?? "",
+                        ]
+                    ])
+                } else if upper == "NEWS · ARTICLE" {
+                    presentHomePanelList(tab: "news")
                 } else if upper.hasPrefix("MESSAGES") {
-                    openCapabilityFromGlass("Messages", requestId: activeListRequestId)
+                    emitUplink("input", [
+                        "event": [
+                            "containerName": "capability-lifecycle",
+                            "selectedName": "messages-list",
+                            "requestId": activeListRequestId ?? "",
+                        ]
+                    ])
+                    if !restoreCachedParentList(key: "MESSAGES") {
+                        openCapabilityFromGlass("Messages", requestId: activeListRequestId)
+                    }
                 } else if upper.hasPrefix("MAIL") {
-                    openCapabilityFromGlass("Mail", requestId: activeListRequestId)
+                    emitUplink("input", [
+                        "event": [
+                            "containerName": "capability-lifecycle",
+                            "selectedName": "mail-list",
+                            "requestId": activeListRequestId ?? "",
+                        ]
+                    ])
+                    if !restoreCachedParentList(key: "MAIL") {
+                        openCapabilityFromGlass("Mail", requestId: activeListRequestId)
+                    }
                 } else {
                     emitUplink("input", [
                         "event": [
@@ -2653,15 +4553,21 @@ final class EnterpriseGlassesLink: PluginLink {
                     renderHome(force: true)
                 }
             case .agentTerminal:
+                stopSurfaceTickers()
+                terminalInlinePrompt = nil
                 emitUplink("input", [
                     "event": [
                         "containerName": "capability-lifecycle",
-                        "selectedName": "terminal-home",
+                        "selectedName": "terminal-sessions",
                         "requestId": activeListRequestId ?? "",
                     ]
                 ])
-                surfaceMode = .home
-                renderHome(force: true)
+                if !restoreCachedParentList(key: "AGENT TERMINAL · SESSION") {
+                    if !restoreCachedParentList(key: "AGENT TERMINAL") {
+                        surfaceMode = .home
+                        renderHome(force: true)
+                    }
+                }
             case .prompt:
                 surfaceMode = .home
                 renderHome(force: true)
@@ -2687,8 +4593,13 @@ final class EnterpriseGlassesLink: PluginLink {
             openCapabilityFromGlass("Agent Terminal")
         case MenuID.homePomodoro:
             activeHomeTabIndex = homeTabOrder.firstIndex(of: "pomodoro") ?? 3
-            surfaceMode = .home
-            renderHome(force: false)
+            presentHomePanelList(tab: "pomodoro")
+        case MenuID.tkPomodoro:
+            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "timekeeping-mode-pomodoro", "requestId": activeListRequestId ?? ""]])
+        case MenuID.tkTimer:
+            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "timekeeping-mode-timer", "requestId": activeListRequestId ?? ""]])
+        case MenuID.tkStopwatch:
+            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "timekeeping-mode-stopwatch", "requestId": activeListRequestId ?? ""]])
         case MenuID.qnUndo:
             emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "quicknotes-undo", "requestId": activeListRequestId ?? ""]])
         case MenuID.qnCuesView:
@@ -2720,6 +4631,12 @@ final class EnterpriseGlassesLink: PluginLink {
             emitNavigationAction("cancel")
             surfaceMode = .home
             renderHome(force: true)
+        case MenuID.termAgentClaude:
+            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "terminal-switch-claude", "requestId": activeListRequestId ?? ""]])
+        case MenuID.termAgentCodex:
+            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "terminal-switch-codex", "requestId": activeListRequestId ?? ""]])
+        case MenuID.termAgentAntigravity:
+            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "terminal-switch-antigravity", "requestId": activeListRequestId ?? ""]])
         case MenuID.termNewSession:
             emitUplink("input", [
                 "event": [
@@ -2791,10 +4708,11 @@ final class EnterpriseGlassesLink: PluginLink {
     // MARK: - Audio Capture (Zero-Hop G2 PCM + Phone Room Mic Fallback)
 
     private func setMicOpen(_ open: Bool, source: String) {
+        let changed = (micIsCurrentlyOpen != open)
         micIsCurrentlyOpen = open
         activeMicSource = source == "phone" ? "phone" : "glasses"
-        if case .home = surfaceMode {
-            renderHome(force: false)
+        if changed && session.isReady {
+            refreshVisibleSurfaceForSpineTick()
         }
         emitUplink("device", [
             "deviceRole": "glasses",

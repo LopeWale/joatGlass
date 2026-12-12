@@ -1167,6 +1167,176 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertTrue(swDim.contains("STOPWATCH"), "Stopwatch mode must render STOPWATCH status")
         XCTAssertTrue(swBright.hasPrefix("01:14"), "Stopwatch mode must render 01:14 elapsed")
     }
+
+    func testAllSurfacesHubPluginParityAndRealWireSchemas() async {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("joat-xc-parity-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sig64 = Data(repeating: 0x44, count: 64).base64EncodedString()
+        let lic = "{\"format\":\"enterprise-sdk-license-v1\",\"app_id\":\"com.joat.brain\",\"licenses\":[{\"sn\":\"G2SN0012345678\",\"signature\":\"\(sig64)\"}]}".data(using: .utf8)!
+        let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
+        _ = try? store.saveImportedLicense(jsonData: lic)
+        let mockSDK = MockXCTestG2SDK()
+        let session = EnterpriseG2SessionManager(
+            licenseStore: store, settings: .shared,
+            sdkFactory: { _, _, _, onEv, onBiz, onHub, onOta in
+                mockSDK.onEvent = onEv
+                mockSDK.onBusinessEvent = onBiz
+                mockSDK.onEvenHubEvent = onHub
+                mockSDK.onOtaEvent = onOta
+                return mockSDK
+            }
+        )
+        session.bootIfPossible()
+        let link = EnterpriseGlassesLink(session: session)
+        var uplinks: [(String, [String: Any])] = []
+        link.onUplink = { kind, obj, _ in uplinks.append((kind, obj)) }
+
+        let leftID = UUID(), rightID = UUID()
+        for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, leftID), (.right, rightID), (nil, nil)] {
+            mockSDK.onEvent?(EnterpriseConnectionEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+                side: side, endpointID: ep, sessionGeneration: 21, attemptGeneration: 1, phase: .ready, failure: nil
+            ))
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        var hb: UInt32 = 1
+        func hubEv(_ ev: String, details: [String: Any] = [:]) {
+            hb += 1
+            mockSDK.onEvenHubEvent?(EnterpriseHubEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+                endpointID: leftID, side: "left", sessionGeneration: 21, attemptGeneration: 1,
+                operation: UInt64(hb), phase: "active", event: ev, failure: nil, heartbeatCount: hb, details: details
+            ))
+        }
+
+        // 1. Real NavigationMaps.swift route schema + dynamic ETA + inset hint + navigation.state 'guidance'
+        link.send([
+            "kind": "navigation.route",
+            "sessionId": "nav-xc-p1", "requestId": "req-r1", "generation": 1,
+            "routeId": "rt-xc-1", "revision": 1, "destinationLabel": "Corner Bakery", "etaMinutes": 13.0,
+            "plan": [
+                "mode": "walking",
+                "geometry": [
+                    ["latitude": 41.92350, "longitude": -87.64620],
+                    ["latitude": 41.92490, "longitude": -87.64620],
+                    ["latitude": 41.92541, "longitude": -87.64620],
+                    ["latitude": 41.92541, "longitude": -87.64331],
+                ],
+                "steps": [
+                    ["id": "step-1", "maneuver": "turn_right", "instruction": "Turn right onto W Fullerton Ave", "distanceAlongRouteM": 212.0],
+                    ["id": "step-2", "maneuver": "arrive", "instruction": "Arrive at Corner Bakery", "distanceAlongRouteM": 530.0],
+                ],
+            ],
+        ])
+        link.send([
+            "kind": "navigation.fix", "sessionId": "nav-xc-p1",
+            "latitude": 41.92490, "longitude": -87.64620, "accuracy": 8.0, "heading": 0.0, "speed": 1.34,
+        ])
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let navVal = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "nav-val" })?.content ?? ""
+        let navHint = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "hint" })
+        XCTAssertTrue(navVal.contains("3 mph · Walking"))
+        XCTAssertTrue(navVal.contains("9 min"))
+        XCTAssertEqual(navHint?.x, 12)
+        XCTAssertEqual(navHint?.width, 552)
+        XCTAssertTrue(uplinks.contains { $0.0 == "navigation.state" && ($0.1["state"] as? String) == "guidance" && ($0.1["stepId"] as? String) == "step-1" })
+
+        // off_route resets stale speedMps & emits navigation.view.ack 'bridge_acknowledged'
+        link.send([
+            "kind": "navigation.view", "sessionId": "nav-xc-p1", "requestId": "req-off", "generation": 2,
+            "navigation": [
+                "view": "off_route", "primary": "Off route", "secondary": "Stop when safe",
+                "hint": "Checking a new route…", "interaction": "none", "mode": "cycling",
+                "remainingDistanceM": 1180.0, "etaMinutes": 9.0,
+            ],
+        ])
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let offBody = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? ""
+        XCTAssertFalse(offBody.contains("3 mph"))
+        XCTAssertTrue(uplinks.contains { $0.0 == "navigation.view.ack" && ($0.1["outcome"] as? String) == "bridge_acknowledged" })
+
+        // repair cursor + 2-space indent + choose + arrived finish
+        link.send([
+            "kind": "navigation.view", "sessionId": "nav-xc-p1", "requestId": "req-rep", "generation": 3,
+            "navigation": [
+                "view": "repair", "primary": "Which Corner Bakery?", "secondary": "We heard Corner Bakery",
+                "hint": "swipe: choose · tap: confirm", "interaction": "stationary",
+                "options": ["2301 N Lincoln Ave", "W Chicago Ave"], "choiceIds": ["c1", "c2"], "selectedIndex": 0,
+            ],
+        ])
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let rep0 = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? ""
+        XCTAssertTrue(rep0.contains("▶ 2301 N Lincoln Ave") && rep0.contains("\n  W Chicago Ave"))
+        hubEv("scrollDown")
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        hubEv("click")
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(uplinks.contains { $0.0 == "navigation.action" && ($0.1["action"] as? String) == "select_destination" && ($0.1["choiceId"] as? String) == "c2" })
+
+        link.send([
+            "kind": "navigation.view", "sessionId": "nav-xc-p1", "requestId": "req-arr", "generation": 4,
+            "navigation": ["view": "arrived", "primary": "You have arrived", "secondary": "Corner Bakery", "hint": "tap: finish", "interaction": "stationary"],
+        ])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        hubEv("click")
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(uplinks.contains { $0.0 == "navigation.action" && ($0.1["action"] as? String) == "finish" })
+
+        // 2. Agent Terminal Fleet Picker, Approval `approvals: 1` Int (`podH=87`), 3-step Back
+        link.send([
+            "kind": "hud.list", "title": "AGENT TERMINAL", "requestId": "tf-xc",
+            "items": ["● Claude · Ready", "○ Codex · Ready"], "hint": "tap: sessions · left x2: home",
+            "terminalCard": ["mode": "fleet", "bright": "MAC FLEET · 2 LIVE\n \n \n \n \n ", "dim": " \n● 0 Working · ○ 2 Ready\n \n \n \n "],
+        ])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "tp-frame" }) == true)
+        link.send([
+            "kind": "hud.list", "title": "AGENT TERMINAL · CLAUDE", "requestId": "ts-xc",
+            "items": ["+ New session", "Active · audit"], "hint": "tap: open · left x2: agents",
+            "terminalCard": ["mode": "agent", "bright": "CLAUDE\n \n● LIVE SESSION\n \n \n ", "dim": " \n1 saved session\n \n \n \n "],
+        ])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        link.send([
+            "kind": "agent_terminal.view",
+            "terminal": [
+                "conversationId": "c1", "focus": "Claude", "workspace": "/tmp/joatGlass",
+                "state": "ready", "activity": "[approval] Bash: git push", "approvals": 1, "toolCount": 2,
+                "lanesDetail": [["key": "claude", "label": "Claude", "state": "approval", "approvals": 1]],
+                "messages": [["id": "m1", "role": "user", "text": "Push changes"]],
+            ],
+        ])
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(link.presenter.activeSpec?.textContainers.first(where: { $0.name == "terminal-pod-dm" })?.height, 87)
+        hubEv("doubleClick")
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        hubEv("doubleClick")
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        hubEv("doubleClick")
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let backNames = uplinks.compactMap { ($0.1["event"] as? [String: Any])?["selectedName"] as? String }
+        XCTAssertTrue(backNames.contains("terminal-sessions") && backNames.contains("terminal-agents") && backNames.contains("terminal-home"))
+
+        // 3. Reminders without card (no rem-card), ScrollBox 197px, GesturePolicy.formatHint
+        link.send([
+            "kind": "hud.list", "title": "REMINDERS · 2 OPEN", "requestId": "rem-plain",
+            "items": ["Task A", "Task B"], "hint": "tap: actions · left x2: home",
+        ])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(link.presenter.activeSpec?.imageContainers.contains(where: { $0.name == "rem-card" }) == true)
+        link.send([
+            "kind": "hud.list", "title": "MESSAGES · CONVERSATION", "requestId": "msg-sb",
+            "items": [String](), "body": "Alex: Hello\nYou: Hi", "contextLabel": "MESSAGES · Alex", "hint": "swipe: scroll · tap: reply · left x2: back",
+        ])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let msgMain = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })
+        XCTAssertEqual(msgMain?.height, 197)
+        XCTAssertFalse(msgMain?.content.contains("MESSAGES · Alex") ?? true)
+        XCTAssertEqual(G2FirmwareText.formatHint("swipe: scroll · tap: reply · left x2: back"), "tap: reply · swipe: scroll · 2x tap: back")
+    }
 }
 
 private extension G2TextContainerSpec {

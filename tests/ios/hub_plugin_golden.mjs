@@ -65,6 +65,7 @@ const ALLOWED_FRAME_CHILDREN = new Map([
   ['note-frame', new Set(['note-head', 'note-meta', 'note-body'])],
   ['conversation', new Set(['wearer-turns', 'joat-turns', 'generation'])],
   ['tk-frame', new Set(['tk-dim', 'tk-bright'])],
+  ['tp-frame', new Set(['tp-dim', 'tp-bright'])],
   ['nav-pod', new Set(['nav-lbl', 'nav-val'])],
   ['terminal-card', new Set(['terminal-dim', 'terminal-bright'])],
   ['terminal-pod-dm', new Set(['terminal-pod-br'])],
@@ -73,6 +74,7 @@ const ALLOWED_FRAME_CHILDREN = new Map([
 const ALLOWED_SAME_SLOT_PAIRS = new Set([
   'joat-turns|wearer-turns',
   'tk-bright|tk-dim',
+  'tp-bright|tp-dim',
   'terminal-bright|terminal-dim',
 ]);
 
@@ -118,8 +120,12 @@ async function loadHubModules() {
     ReminderCard,
     TimekeepingCard,
     NavigationCard,
+    NavigationHud,
+    TerminalPickerCard,
     NativeTerminalSurface,
     FirmwareText,
+    HeaderImage,
+    NavigationProgress,
   ] = await Promise.all([
     load('NotificationCard.ts'),
     load('AssistantConversationSurface.ts'),
@@ -130,8 +136,12 @@ async function loadHubModules() {
     load('ReminderCard.ts'),
     load('TimekeepingCard.ts'),
     load('NavigationCard.ts'),
+    load('NavigationHud.ts'),
+    load('TerminalPickerCard.ts'),
     load('NativeTerminalSurface.ts'),
     load('FirmwareText.ts'),
+    load('HeaderImage.ts'),
+    load('NavigationProgress.ts'),
   ]);
   return {
     srv,
@@ -144,8 +154,12 @@ async function loadHubModules() {
     ReminderCard,
     TimekeepingCard,
     NavigationCard,
+    NavigationHud,
+    TerminalPickerCard,
     NativeTerminalSurface,
     FirmwareText,
+    HeaderImage,
+    NavigationProgress,
   };
 }
 
@@ -288,6 +302,12 @@ function buildGoldenContracts(hub) {
       dim: { id: 13, x: term.bodyX, width: term.bodyWidth, textColor: 2 },
       bright: { id: 14, x: term.bodyX, width: term.bodyWidth, textColor: 4 },
       foot: { id: 4, x: term.footX, y: term.footY, width: term.footWidth, height: term.footHeight, paddingLength: term.footPadding },
+    },
+    terminalPicker: {
+      frame: { id: 35, x: hub.TerminalPickerCard.TERMINAL_PICKER_CARD.x, y: hub.TerminalPickerCard.TERMINAL_PICKER_CARD.y, width: hub.TerminalPickerCard.TERMINAL_PICKER_CARD.width, height: hub.TerminalPickerCard.TERMINAL_PICKER_CARD.height, borderWidth: 1, borderColor: 6, borderRadius: 4 },
+      dim: { id: 36, x: hub.TerminalPickerCard.TERMINAL_PICKER_CARD.textX, y: hub.TerminalPickerCard.TERMINAL_PICKER_CARD.textY, width: hub.TerminalPickerCard.TERMINAL_PICKER_CARD.textWidth, height: hub.TerminalPickerCard.TERMINAL_PICKER_CARD.textHeight, textColor: 2 },
+      bright: { id: 37, x: hub.TerminalPickerCard.TERMINAL_PICKER_CARD.textX, y: hub.TerminalPickerCard.TERMINAL_PICKER_CARD.textY, width: hub.TerminalPickerCard.TERMINAL_PICKER_CARD.textWidth, height: hub.TerminalPickerCard.TERMINAL_PICKER_CARD.textHeight, textColor: 4 },
+      list: { x: remList.x, y: 35, width: remList.width, height: 216 },
     },
   };
 }
@@ -752,7 +772,37 @@ function verifyTrace(trace, golden, hub) {
     assert(cpMap.get('20_messages_stage2_review')?.state?.modalActive === true, `[20_messages_stage2_review] modalActive must be true`);
   }
 
-  // 3f. Reminders Split Card
+  // 3f. Reminders: List without card, Split Card with card, Detail text page, Productivity due/saved
+  const remNoCard = pageAt('09a_reminders_list_no_card');
+  if (remNoCard) {
+    assert(!findByName(remNoCard, 'image', 'rem-card'), '[09a_reminders_list_no_card] MUST NOT draw bogus empty rem-card when reminderCard is absent!');
+    checkBoxMatch('09a_reminders_list_no_card', findByName(remNoCard, 'list', 'list'), golden.listPage.list, ['x', 'y', 'width', 'height']);
+    const hint = findByName(remNoCard, 'text', 'hint')?.content ?? '';
+    assert(hint.includes('2x tap: home') && !hint.includes('left x2'), `[09a_reminders_list_no_card] hint not normalized by formatHint: ${JSON.stringify(hint)}`);
+  }
+  const remDetail = pageAt('09b_reminders_detail');
+  if (remDetail) {
+    assert((remDetail.listObjects ?? []).length === 0, '[09b_reminders_detail] REMINDERS · DETAIL MUST render as text page, NOT ListContainer!');
+    checkBoxMatch('09b_reminders_detail', findByName(remDetail, 'text', 'main'), golden.readerPage.main, ['id', 'x', 'y', 'width', 'height', 'paddingLength', 'textColor']);
+    const hint = findByName(remDetail, 'text', 'hint')?.content ?? '';
+    assert(hint.includes('2x tap: back') && !hint.includes('left x2'), `[09b_reminders_detail] hint not normalized: ${JSON.stringify(hint)}`);
+  }
+  const remProdDue = pageAt('09c_reminders_productivity_due');
+  if (remProdDue) {
+    const main = findByName(remProdDue, 'text', 'main');
+    const hint = findByName(remProdDue, 'text', 'hint');
+    assert(main?.xPosition === 0 && main?.width === 576, `[09c_reminders_productivity_due] productivity due page must be inset:false (x=0,w=576), got (${main?.xPosition},${main?.width})`);
+    assert((main?.content ?? '').startsWith('Reminders · DUE NOW'), `[09c_reminders_productivity_due] expected 'Reminders · DUE NOW', got ${JSON.stringify(main?.content)}`);
+    assert((hint?.content ?? '').includes('tap: complete') && (hint?.content ?? '').includes('2x tap: Reminders'), `[09c_reminders_productivity_due] unexpected hint ${JSON.stringify(hint?.content)}`);
+  }
+  const remProdSaved = pageAt('09d_reminders_productivity_saved');
+  if (remProdSaved) {
+    const main = findByName(remProdSaved, 'text', 'main');
+    const hint = findByName(remProdSaved, 'text', 'hint');
+    assert(main?.xPosition === 0 && main?.width === 576, `[09d_reminders_productivity_saved] receipt overlay must be inset:false (x=0,w=576)`);
+    assert((main?.content ?? '').startsWith('SAVED · Pick up espresso beans'), `[09d_reminders_productivity_saved] unexpected receipt ${JSON.stringify(main?.content)}`);
+    assert((hint?.content ?? '').trim() === 'tap: dismiss', `[09d_reminders_productivity_saved] expected 'tap: dismiss', got ${JSON.stringify(hint?.content)}`);
+  }
   const remPage = pageAt('09_reminders_split');
   if (remPage) {
     checkBoxMatch('09_reminders_split', findByName(remPage, 'image', 'rem-card'), golden.remindersSplit.card, ['id', 'x', 'y', 'width', 'height']);
@@ -782,7 +832,48 @@ function verifyTrace(trace, golden, hub) {
     }
   }
 
-  // 3h. Navigation Active HUD
+  // 3h. Navigation: FULL flow (saved places + ALL pre-route views + REAL NavigationMaps.swift active HUD + off_route + arrived + uplinks!)
+  const navSaved = pageAt('11a_nav_saved_places');
+  if (navSaved) {
+    checkBoxMatch('11a_nav_saved_places', findByName(navSaved, 'list', 'list'), golden.listPage.list, ['x', 'y', 'width', 'height']);
+    const hint = findByName(navSaved, 'text', 'hint')?.content ?? '';
+    assert(hint === 'tap: choose · 2x tap: back', `[11a_nav_saved_places] expected formatted hint 'tap: choose · 2x tap: back', got ${JSON.stringify(hint)}`);
+  }
+  const navDest = pageAt('11b_nav_destination');
+  if (navDest) {
+    assert((navDest.listObjects ?? []).length === 0, '[11b_nav_destination] destination view must be text page');
+    checkBoxMatch('11b_nav_destination', findByName(navDest, 'text', 'main'), golden.readerPage.main, ['id', 'x', 'y', 'width', 'height']);
+    const body = findByName(navDest, 'text', 'main')?.content ?? '';
+    const hint = findByName(navDest, 'text', 'hint')?.content ?? '';
+    assert(body.startsWith('CONFIRM DESTINATION\nCorner Bakery'), `[11b_nav_destination] body mismatch: ${JSON.stringify(body)}`);
+    assert(!/\bsay\b/i.test(hint), `[11b_nav_destination] voice prompt 'say' was not stripped from hint: ${JSON.stringify(hint)}`);
+  }
+  const navRepair = pageAt('11c_nav_repair');
+  if (navRepair) {
+    assert((navRepair.listObjects ?? []).length === 0, '[11c_nav_repair] repair view MUST be 16px-inset text page with inline ▶ cursor, NOT ListContainer!');
+    checkBoxMatch('11c_nav_repair', findByName(navRepair, 'text', 'main'), golden.readerPage.main, ['id', 'x', 'y', 'width', 'height']);
+    const body = findByName(navRepair, 'text', 'main')?.content ?? '';
+    const hint = findByName(navRepair, 'text', 'hint')?.content ?? '';
+    assert(body.startsWith('REPAIR DESTINATION\nWhich Corner Bakery?'), `[11c_nav_repair] heading/primary mismatch: ${JSON.stringify(body)}`);
+    assert(body.includes('▶ 2301 N Lincoln Ave · 0.8 mi'), `[11c_nav_repair] missing inline ▶ cursor on option 0: ${JSON.stringify(body)}`);
+    assert(!/\bsay\b/i.test(hint), `[11c_nav_repair] 'say first' not stripped from hint: ${JSON.stringify(hint)}`);
+  }
+  const navRepairMoved = pageAt('11c2_nav_repair_cursor_moved');
+  if (navRepairMoved) {
+    const body = findByName(navRepairMoved, 'text', 'main')?.content ?? '';
+    assert(body.includes('▶ W Chicago Ave · 3.0 mi') && !body.includes('▶ 2301 N Lincoln Ave'), `[11c2_nav_repair_cursor_moved] swipeDown did not advance inline ▶ cursor: ${JSON.stringify(body)}`);
+  }
+  const navMode = pageAt('11d_nav_mode');
+  if (navMode) {
+    assert((navMode.listObjects ?? []).length === 0, '[11d_nav_mode] mode view MUST be 16px-inset text page with inline ▶ cursor, NOT ListContainer!');
+    const body = findByName(navMode, 'text', 'main')?.content ?? '';
+    assert(body.startsWith('TRAVEL MODE\nChoose travel mode') && body.includes('▶ Walk · 18 min'), `[11d_nav_mode] body mismatch: ${JSON.stringify(body)}`);
+  }
+  const navPreview = pageAt('11e_nav_preview');
+  if (navPreview) {
+    const body = findByName(navPreview, 'text', 'main')?.content ?? '';
+    assert(body.startsWith('WALK · ROUTE PREVIEW\nCorner Bakery'), `[11e_nav_preview] body mismatch: ${JSON.stringify(body)}`);
+  }
   const navPage = pageAt('11_navigation_active');
   if (navPage) {
     checkBoxMatch('11_navigation_active', findByName(navPage, 'image', 'nav-turn'), golden.navigationActive.turn, ['id', 'x', 'y', 'width', 'height']);
@@ -791,28 +882,128 @@ function verifyTrace(trace, golden, hub) {
     checkBoxMatch('11_navigation_active', findByName(navPage, 'text', 'nav-lbl'), golden.navigationActive.labels, ['id', 'x', 'y', 'width', 'height', 'textColor']);
     checkBoxMatch('11_navigation_active', findByName(navPage, 'text', 'nav-val'), golden.navigationActive.values, ['id', 'x', 'y', 'width', 'height', 'textColor']);
     checkBoxMatch('11_navigation_active', findByName(navPage, 'image', 'nav-map'), golden.navigationActive.map, ['id', 'x', 'y', 'width', 'height']);
+    const navMain = findByName(navPage, 'text', 'main')?.content ?? '';
+    const navVal = findByName(navPage, 'text', 'nav-val')?.content ?? '';
+    const navHint = findByName(navPage, 'text', 'hint')?.content ?? '';
+    assert(navMain.includes('Turn right') && navMain.includes('W Fullerton Ave') && navMain.includes('Then ← N Halsted St'), `[11_navigation_active] top maneuver body missing distance/street/lookahead: ${JSON.stringify(navMain)}`);
+    assert(navVal.includes('3 mph · Walking'), `[11_navigation_active] SPD row missing '· Walking': ${JSON.stringify(navVal)}`);
+    const barRow = navVal.split('\n')[3] ?? '';
+    assert(barRow.length === 9 && /^[━─]+$/.test(barRow), `[11_navigation_active] expected 9-cell progress bar (width=188), got len=${barRow.length} ${JSON.stringify(barRow)}`);
+    assert(navHint === '2x tap: stop' || navHint === '2x tap: menu', `[11_navigation_active] unexpected guidance hint: ${JSON.stringify(navHint)}`);
+    const navHintBox = findByName(navPage, 'text', 'hint');
+    assert(navHintBox?.xPosition === 12 && navHintBox?.width === 552, `[11_navigation_active] hint must match inset x=12, width=552, got ${navHintBox?.xPosition}/${navHintBox?.width}`);
+  }
+  const navOff = pageAt('11g_nav_off_route');
+  if (navOff) {
+    const body = findByName(navOff, 'text', 'main')?.content ?? '';
+    assert(body.startsWith('OFF ROUTE\nOff route\nStop when safe') && body.includes('Cycling · '), `[11g_nav_off_route] missing OFF ROUTE heading/facts: ${JSON.stringify(body)}`);
+  }
+  const navArr = pageAt('11h_nav_arrived');
+  if (navArr) {
+    const body = findByName(navArr, 'text', 'main')?.content ?? '';
+    const hint = findByName(navArr, 'text', 'hint')?.content ?? '';
+    assert(body.startsWith('ARRIVED\nYou have arrived'), `[11h_nav_arrived] body mismatch: ${JSON.stringify(body)}`);
+    assert(hint === 'tap: finish', `[11h_nav_arrived] hint expected 'tap: finish', got ${JSON.stringify(hint)}`);
+  }
+  const uplinks = trace.uplinks ?? [];
+  assert(
+    uplinks.some((u) => u.kind === 'navigation.view.ack' && u.payload?.outcome === 'bridge_acknowledged'),
+    '[navigation.view.ack] MUST send outcome="bridge_acknowledged" (real Navigation.swift schema)!',
+  );
+  assert(
+    uplinks.some((u) => u.kind === 'navigation.state' && u.payload?.state === 'guidance' && u.payload?.stepId === 'step-1' && u.payload?.maneuverDistanceM !== undefined),
+    '[navigation.state] MUST send real Navigation.swift schema (state="guidance", stepId, maneuverDistanceM)!',
+  );
+  assert(
+    uplinks.some((u) => u.kind === 'navigation.action' && u.payload?.action === 'finish'),
+    '[11h_nav_arrived] tap on arrived view MUST emit navigation.action "finish"!',
+  );
+
+  // 3h2. Assistant Overlay, Messages/Mail ScrollBox & No Duplicate contextLabel, Mail Setup, News Article ScrollBox
+  const ovAns = pageAt('17b_assistant_overlay_answer');
+  if (ovAns) {
+    const main = findByName(ovAns, 'text', 'main');
+    const hint = findByName(ovAns, 'text', 'hint');
+    assert(main?.xPosition === 0 && main?.width === 576, `[17b_assistant_overlay_answer] answer overlay must be inset:false (x=0,w=576)`);
+    assert((hint?.content ?? '').trim() === 'tap: dismiss', `[17b_assistant_overlay_answer] expected 'tap: dismiss', got ${JSON.stringify(hint?.content)}`);
+  }
+  const msgConv = pageAt('18b_messages_reader');
+  if (msgConv) {
+    const main = findByName(msgConv, 'text', 'main');
+    const hint = findByName(msgConv, 'text', 'hint');
+    assert(main?.xPosition === 12 && main?.width === 552 && main?.height === 197, `[18b_messages_reader] MESSAGES · CONVERSATION must be 7-line ScrollBox (12,35,552x197), got (${main?.xPosition},${main?.yPosition},${main?.width}x${main?.height})`);
+    const occurrences = ((main?.content ?? '').match(/Alex Rivera/g) ?? []).length;
+    assert(occurrences === 1, `[18b_messages_reader] contextLabel duplicated 'Alex Rivera' (${occurrences} times)!`);
+    assert((hint?.content ?? '').includes('swipe: scroll') && (hint?.content ?? '').includes('2x tap: back'), `[18b_messages_reader] unexpected ScrollBox hint: ${JSON.stringify(hint?.content)}`);
+  }
+  const mailSetup = pageAt('18c_mail_setup');
+  if (mailSetup) {
+    assert((mailSetup.listObjects ?? []).length === 0, '[18c_mail_setup] MAIL · SETUP must render as 16px-inset text page, NOT ListContainer!');
+    checkBoxMatch('18c_mail_setup', findByName(mailSetup, 'text', 'main'), golden.readerPage.main, ['id', 'x', 'y', 'width', 'height']);
+  }
+  const newsArt = pageAt('21b_news_article');
+  if (newsArt) {
+    const main = findByName(newsArt, 'text', 'main');
+    const hint = findByName(newsArt, 'text', 'hint');
+    assert(main?.xPosition === 12 && main?.width === 552 && main?.height === 197, `[21b_news_article] NEWS · ARTICLE must be 7-line ScrollBox (12,35,552x197)`);
+    assert((hint?.content ?? '') === 'swipe: scroll · 2x tap: back', `[21b_news_article] unexpected ScrollBox hint: ${JSON.stringify(hint?.content)}`);
   }
 
-  // 3i. Confirmation Generic Gate
+  // 3i. Confirmation Generic Gate + Terminal Input Gate
   const confPage = pageAt('26_confirmation_generic');
   if (confPage) {
     checkBoxMatch('26_confirmation_generic', findByName(confPage, 'text', 'main'), golden.confirmationPage.main, ['id', 'x', 'y', 'width', 'height', 'paddingLength', 'textColor']);
     checkBoxMatch('26_confirmation_generic', findByName(confPage, 'text', 'context'), golden.confirmationPage.context, ['id', 'x', 'y', 'width', 'height', 'paddingLength', 'textColor']);
     checkBoxMatch('26_confirmation_generic', findByName(confPage, 'text', 'tray'), golden.confirmationPage.tray, ['id', 'x', 'y', 'width', 'height', 'paddingLength']);
     checkBoxMatch('26_confirmation_generic', findByName(confPage, 'text', 'hint'), golden.confirmationPage.hint, ['id', 'x', 'y', 'width', 'height', 'paddingLength', 'textColor']);
+    const ctx = findByName(confPage, 'text', 'context')?.content ?? '';
+    assert(ctx === 'TAP · confirm   SWIPE · cancel', `[26_confirmation_generic] expected 'TAP · confirm   SWIPE · cancel', got ${JSON.stringify(ctx)}`);
+  }
+  const confTerm = pageAt('26b_confirmation_terminal_input');
+  if (confTerm) {
+    const main = findByName(confTerm, 'text', 'main')?.content ?? '';
+    const ctx = findByName(confTerm, 'text', 'context')?.content ?? '';
+    assert(main.startsWith('CHECK WHAT WAS HEARD'), `[26b_confirmation_terminal_input] expected 'CHECK WHAT WAS HEARD', got ${JSON.stringify(main)}`);
+    assert(ctx === 'TAP · send   SWIPE · say it again', `[26b_confirmation_terminal_input] expected 'TAP · send   SWIPE · say it again', got ${JSON.stringify(ctx)}`);
   }
 
-  // 3j. Agent Terminal (Ready, Working, Approval)
-  for (const cpName of ['27_terminal_working', '28_terminal_approval']) {
-    const p = pageAt(cpName);
+  // 3j. Agent Terminal: ALL 3 LEVELS (Fleet Picker + Session Picker + Compact/Working/Approval/InlinePrompt!)
+  for (const tpName of ['27a_terminal_fleet_picker', '27b_terminal_session_picker']) {
+    const p = pageAt(tpName);
     if (!p) continue;
-    checkBoxMatch(cpName, findByName(p, 'text', 'terminal-roster'), golden.agentTerminal.roster, ['id', 'x', 'y', 'width', 'height', 'paddingLength', 'borderWidth', 'borderColor']);
-    checkBoxMatch(cpName, findByName(p, 'text', 'terminal-pod-dm'), golden.agentTerminal.podDim, ['id', 'x', 'y', 'width', 'paddingLength', 'borderRadius']);
-    checkBoxMatch(cpName, findByName(p, 'text', 'terminal-card'), golden.agentTerminal.card, ['id', 'x', 'width', 'borderWidth', 'borderColor']);
-    checkBoxMatch(cpName, findByName(p, 'text', 'terminal-dim'), golden.agentTerminal.dim, ['id', 'x', 'width', 'textColor']);
-    checkBoxMatch(cpName, findByName(p, 'text', 'terminal-bright'), golden.agentTerminal.bright, ['id', 'x', 'width', 'textColor']);
-    checkBoxMatch(cpName, findByName(p, 'text', 'terminal-foot'), golden.agentTerminal.foot, ['id', 'x', 'y', 'width', 'height', 'paddingLength']);
+    checkBoxMatch(tpName, findByName(p, 'text', 'tp-frame'), golden.terminalPicker.frame, ['id', 'x', 'y', 'width', 'height', 'borderWidth', 'borderColor', 'borderRadius']);
+    checkBoxMatch(tpName, findByName(p, 'text', 'tp-dim'), golden.terminalPicker.dim, ['id', 'x', 'y', 'width', 'height', 'textColor']);
+    checkBoxMatch(tpName, findByName(p, 'text', 'tp-bright'), golden.terminalPicker.bright, ['id', 'x', 'y', 'width', 'height', 'textColor']);
+    checkBoxMatch(tpName, findByName(p, 'list', 'list'), golden.terminalPicker.list, ['x', 'y', 'width', 'height']);
   }
+  const termTiers = [
+    { cp: '27c_terminal_compact_ready', podH: 31, podBw: 1, podBc: 5, cardY: 95, bodyH: 135, expectRoster: '● CLAUDE · ready', expectPodDim: '● READY' },
+    { cp: '27_terminal_working', podH: 58, podBw: 1, podBc: 12, cardY: 122, bodyH: 108, expectRoster: '● CLAUDE · work', expectPodBright: 'WORKING ·' },
+    { cp: '28_terminal_approval', podH: 87, podBw: 2, podBc: 15, cardY: 150, bodyH: 81, expectRoster: '◆ CLAUDE · 1 appr', expectPodBright: '◆ APPROVE TOOL' },
+    { cp: '28b_terminal_inline_prompt', podH: 85, podBw: 1, podBc: 12, cardY: 150, bodyH: 81, expectRoster: '● CLAUDE · mic', expectPodBright: '● LISTENING' },
+  ];
+  for (const t of termTiers) {
+    const p = pageAt(t.cp);
+    if (!p) continue;
+    checkBoxMatch(t.cp, findByName(p, 'text', 'terminal-roster'), golden.agentTerminal.roster, ['id', 'x', 'y', 'width', 'height', 'paddingLength', 'borderWidth', 'borderColor']);
+    checkBoxMatch(t.cp, findByName(p, 'text', 'terminal-pod-dm'), { ...golden.agentTerminal.podDim, height: t.podH, borderWidth: t.podBw, borderColor: t.podBc }, ['id', 'x', 'y', 'width', 'height', 'borderWidth', 'borderColor', 'paddingLength', 'borderRadius']);
+    checkBoxMatch(t.cp, findByName(p, 'text', 'terminal-card'), { ...golden.agentTerminal.card, y: t.cardY }, ['id', 'x', 'y', 'width', 'borderWidth', 'borderColor']);
+    checkBoxMatch(t.cp, findByName(p, 'text', 'terminal-dim'), { ...golden.agentTerminal.dim, height: t.bodyH }, ['id', 'x', 'width', 'height', 'textColor']);
+    checkBoxMatch(t.cp, findByName(p, 'text', 'terminal-bright'), { ...golden.agentTerminal.bright, height: t.bodyH }, ['id', 'x', 'width', 'height', 'textColor']);
+    checkBoxMatch(t.cp, findByName(p, 'text', 'terminal-foot'), golden.agentTerminal.foot, ['id', 'x', 'y', 'width', 'height', 'paddingLength']);
+    const roster = findByName(p, 'text', 'terminal-roster')?.content ?? '';
+    const podDim = findByName(p, 'text', 'terminal-pod-dm')?.content ?? '';
+    const podBr = findByName(p, 'text', 'terminal-pod-br')?.content ?? '';
+    assert(roster.includes(t.expectRoster) && roster.includes('[joatGlass]'), `[${t.cp}] roster mismatch: ${JSON.stringify(roster)}`);
+    if (t.expectPodDim) assert(podDim.includes(t.expectPodDim), `[${t.cp}] podDim missing '${t.expectPodDim}': ${JSON.stringify(podDim)}`);
+    if (t.expectPodBright) assert(podBr.includes(t.expectPodBright), `[${t.cp}] podBright missing '${t.expectPodBright}': ${JSON.stringify(podBr)}`);
+  }
+  assert(
+    uplinks.some((u) => u.kind === 'input' && u.payload?.event?.selectedName === 'terminal-sessions') &&
+    uplinks.some((u) => u.kind === 'input' && u.payload?.event?.selectedName === 'terminal-agents') &&
+    uplinks.some((u) => u.kind === 'input' && u.payload?.event?.selectedName === 'terminal-home'),
+    '[Agent Terminal Back] 3x doubleClick must emit terminal-sessions -> terminal-agents -> terminal-home!',
+  );
 
   // 3k. Overlay Cleanup & Restoration Checks
   for (const cleanCp of ['17_home_restored_after_joat', '21_messages_restored_after_confirm', '29_clean_final_home']) {
@@ -832,10 +1023,329 @@ function verifyTrace(trace, golden, hub) {
   return { failures, warnings, counts, golden };
 }
 
+function sdkPageToWirePage(sdkPage) {
+  return {
+    textObjects: (sdkPage.textObject ?? []).map((t) => ({
+      containerId: t.containerID,
+      containerName: t.containerName,
+      xPosition: t.xPosition,
+      yPosition: t.yPosition,
+      width: t.width,
+      height: t.height,
+      borderWidth: t.borderWidth ?? 0,
+      borderColor: t.borderColor ?? 0,
+      borderRadius: t.borderRadius ?? 0,
+      paddingLength: t.paddingLength ?? 0,
+      content: t.content ?? '',
+      isEventCapture: t.isEventCapture === 1,
+      ...(t.textColor !== undefined ? { textColor: t.textColor } : {}),
+      ...(t.zOrderIndex !== undefined ? { zOrderIndex: t.zOrderIndex } : {}),
+    })),
+    listObjects: (sdkPage.listObject ?? []).map((l) => ({
+      containerId: l.containerID,
+      containerName: l.containerName,
+      xPosition: l.xPosition,
+      yPosition: l.yPosition,
+      width: l.width,
+      height: l.height,
+      borderWidth: l.borderWidth ?? 0,
+      borderColor: l.borderColor ?? 0,
+      borderRadius: l.borderRadius ?? 0,
+      paddingLength: l.paddingLength ?? 0,
+      isEventCapture: l.isEventCapture === 1,
+      ...(l.zOrderIndex !== undefined ? { zOrderIndex: l.zOrderIndex } : {}),
+      itemContainer: {
+        itemNames: l.itemContainer?.itemName ?? [],
+        itemWidth: l.itemContainer?.itemWidth ?? 0,
+        isItemSelectBorderEnabled: l.itemContainer?.isItemSelectBorderEn === 1,
+      },
+    })),
+    imageObjects: (sdkPage.imageObject ?? []).map((i) => ({
+      containerId: i.containerID,
+      containerName: i.containerName,
+      xPosition: i.xPosition,
+      yPosition: i.yPosition,
+      width: i.width,
+      height: i.height,
+      ...(i.zOrderIndex !== undefined ? { zOrderIndex: i.zOrderIndex } : {}),
+    })),
+  };
+}
+
+/**
+ * Generates REAL authoritative `apps/hub-plugin` reference pages keyed by checkpoint name
+ * so `verify_enterprise_golden_and_sim.py` renders side-by-side optical PNG comparisons
+ * (LEFT = apps/hub-plugin | RIGHT = EnterpriseGlassesLink) in real `evenhub-simulator`.
+ */
+async function buildHubPluginReferencePages(hub, trace) {
+  const builder = new hub.HudPageBuilderMod.HudPageBuilder(true);
+  const nowMs = trace.timekeepingNowMs ?? Date.now();
+  const cpMap = new Map((trace.checkpoints ?? []).map((c) => [c.name, c.page]));
+
+  // Use apps/hub-plugin's REAL `HeaderImage.withImageHeader` (unique zOrderIndex guaranteed!),
+  // then copy only the raster BMP4 payloads onto matching image container slots so the simulator
+  // displays the exact hub-plugin container tree side-by-side with Enterprise BLE.
+  function finalizeHubPage(sdkPage, cpName) {
+    const ent = cpMap.get(cpName);
+    const hasHdr = (ent?.imageObjects ?? []).some((im) => im.containerName === 'hdr-left');
+    const finalSdkPage = hasHdr ? hub.HeaderImage.withImageHeader(sdkPage) : sdkPage;
+    const wirePage = sdkPageToWirePage(finalSdkPage);
+    if (!ent) return wirePage;
+    const entByName = new Map((ent.imageObjects ?? []).map((im) => [im.containerName, im]));
+    for (const im of wirePage.imageObjects) {
+      const src = entByName.get(im.containerName);
+      if (src?.bmp4Base64) im.bmp4Base64 = src.bmp4Base64;
+    }
+    return wirePage;
+  }
+
+  const out = {};
+
+  // 1. Navigation Pre-route & Active views (directly from `NavigationHud.navigationNativeBody` + `NavigationCard.withNavigationSchematic`!)
+  const navSpecs = [
+    ['11b_nav_destination', { view: 'destination', primary: 'Corner Bakery', secondary: '2301 N Lincoln Ave, Chicago', hint: 'tap / say confirm · swipe: retry', interaction: 'stationary', options: [], selectedIndex: 0 }],
+    ['11c_nav_repair', { view: 'repair', primary: 'Which Corner Bakery?', secondary: 'We heard “Corner Bakery.”', hint: 'swipe: choose · tap: confirm · say first', interaction: 'stationary', options: ['2301 N Lincoln Ave · 0.8 mi', 'W Chicago Ave · 3.0 mi', 'None of these · retry'], selectedIndex: 0 }],
+    ['11d_nav_mode', { view: 'mode', primary: 'Choose travel mode', secondary: 'Corner Bakery · 0.8 mi', hint: 'swipe: choose · tap: continue', interaction: 'stationary', options: ['Walk · 18 min', 'Cycle · 7 min', 'Drive · 4 min'], selectedIndex: 0 }],
+    ['11e_nav_preview', { view: 'preview', primary: 'Corner Bakery', secondary: '0.8 mi · 18 min · via Lincoln Ave', hint: 'tap: start · up: mode · down: place', interaction: 'stationary', options: [], selectedIndex: 0, mode: 'walking' }],
+    ['11g_nav_off_route', { view: 'off_route', primary: 'Off route', secondary: 'Stop when safe', hint: 'Checking a new route…', interaction: 'none', options: [], selectedIndex: 0, mode: 'cycling', remainingDistanceM: 1180, etaMinutes: 9 }],
+    ['11h_nav_arrived', { view: 'arrived', primary: 'You have arrived', secondary: 'Corner Bakery · on your right', hint: 'tap: finish', interaction: 'stationary', options: [], selectedIndex: 0, mode: 'walking' }],
+  ];
+  for (const [cpName, model] of navSpecs) {
+    const native = hub.NavigationHud.navigationNativeBody(model, { schematic: false, nowMs });
+    const layout = builder.textPageLayout(native.body, { status: 'NAVIGATION', hint: native.hint }, { inset: true });
+    out[cpName] = finalizeHubPage(layout, cpName);
+  }
+
+  // Active Navigation driven by REAL `NavigationProgressTracker` on the EXACT same route + fix as `run_enterprise_live_seam.swift`!
+  const navRoutePlan = {
+    mode: 'walking',
+    geometry: [
+      { latitude: 41.92350, longitude: -87.64620 },
+      { latitude: 41.92420, longitude: -87.64620 },
+      { latitude: 41.92490, longitude: -87.64620 },
+      { latitude: 41.92541, longitude: -87.64620 },
+      { latitude: 41.92541, longitude: -87.64473 },
+      { latitude: 41.92541, longitude: -87.64331 },
+      { latitude: 41.92610, longitude: -87.64331 },
+    ],
+    steps: [
+      { id: 'step-1', maneuver: 'turn_right', instruction: 'Turn right onto W Fullerton Ave', distanceAlongRouteM: 212.0 },
+      { id: 'step-2', maneuver: 'turn_left', instruction: 'Turn left onto N Halsted St', distanceAlongRouteM: 450.0 },
+      { id: 'step-3', maneuver: 'arrive', instruction: 'Arrive at Corner Bakery', distanceAlongRouteM: 530.0 },
+    ],
+    policy: {
+      maxAccuracyM: 45.0, staleAfterMs: 15_000.0, corridorRadiusM: 25.0,
+      ambiguityMarginM: 8.0, ambiguityProgressDeltaM: 40.0, searchBackM: 80.0,
+      searchForwardM: 250.0, minCourseDisplacementM: 4.0, wrongWayAngleDeg: 120.0,
+      wrongWayMinBacktrackM: 25.0, wrongWaySamples: 3, offRouteSamples: 3,
+      arrivalRadiusM: 25.0, arrivalSamples: 2, uTurnSuppressionM: 30.0,
+    },
+  };
+  const tracker = new hub.NavigationProgress.NavigationProgressTracker(navRoutePlan);
+  const trackedState = tracker.accept({ latitude: 41.92490, longitude: -87.64620, accuracy: 8.0, heading: 0.0, speed: 1.34, timestamp: nowMs }, nowMs);
+  const totalNavM = Math.max(1, (trackedState.progressM ?? 0) + (trackedState.remainingDistanceM ?? 375));
+  const navActiveModel = {
+    view: 'guidance',
+    primary: 'Turn right',
+    secondary: trackedState.instruction ?? 'Turn right onto W Fullerton Ave',
+    hint: 'Then ← N Halsted St · 780 ft · double-left stops',
+    interaction: 'none',
+    options: [],
+    selectedIndex: 0,
+    mode: 'walking',
+    maneuver: trackedState.maneuver ?? 'turn_right',
+    maneuverDistanceM: trackedState.maneuverDistanceM ?? 56,
+    remainingDistanceM: trackedState.remainingDistanceM ?? 374,
+    etaMinutes: Math.max(1, Math.round(13.0 * (trackedState.remainingDistanceM ?? 374) / totalNavM)),
+    progress: (trackedState.progressM ?? 0) / totalNavM,
+    speedMps: 1.34,
+    map: { geometry: navRoutePlan.geometry },
+  };
+  const navActiveNative = hub.NavigationHud.navigationNativeBody(navActiveModel, { schematic: true, nowMs });
+  const navBaseLayout = builder.textPageLayout(navActiveNative.body, { status: 'NAVIGATION', hint: navActiveNative.hint }, { inset: true });
+  const navActiveLayout = hub.NavigationCard.withNavigationSchematic(navBaseLayout, {
+    podLabels: navActiveNative.podLabels,
+    podValues: navActiveNative.podValues,
+  });
+  out['11_navigation_active'] = finalizeHubPage(navActiveLayout, '11_navigation_active');
+
+  // 2. Agent Terminal Fleet Picker + Session Picker (directly from `TerminalPickerCard.ts`!)
+  const fleetCard = hub.TerminalPickerCard.composeTerminalPickerCard('AGENT TERMINAL', ['● Claude · Ready', '○ Codex · Ready', '○ Antigravity · Ready']);
+  const fleetBase = builder.listLayout(['● Claude · Ready', '○ Codex · Ready', '○ Antigravity · Ready'], { title: 'AGENT TERMINAL', hint: 'tap: sessions · left x2: home' });
+  out['27a_terminal_fleet_picker'] = finalizeHubPage(hub.TerminalPickerCard.withTerminalPickerCard(fleetBase, fleetCard), '27a_terminal_fleet_picker');
+
+  const sessCard = hub.TerminalPickerCard.composeTerminalPickerCard('AGENT TERMINAL · CLAUDE', ['+ New session', 'Active · joatGlass parity audit', 'Yesterday · BLE scheduler fix']);
+  const sessBase = builder.listLayout(['+ New session', 'Active · joatGlass parity audit', 'Yesterday · BLE scheduler fix'], { title: 'AGENT TERMINAL · CLAUDE', hint: 'tap: open · left x2: agents' });
+  out['27b_terminal_session_picker'] = finalizeHubPage(hub.TerminalPickerCard.withTerminalPickerCard(sessBase, sessCard), '27b_terminal_session_picker');
+
+  // 3. Agent Terminal Level 3 — driven directly by REAL `hub.NativeTerminalSurface.NativeTerminalSurface`!
+  async function renderRealTerminalSurface(model, inlinePrompt = null) {
+    let lastPage = null;
+    const fakeClient = {
+      require: () => ({
+        textContainerUpgrade: async (u) => {
+          if (lastPage?.textObject) {
+            const match = lastPage.textObject.find((t) => t.containerID === u.containerID);
+            if (match) match.content = u.content;
+          }
+          return true;
+        },
+      }),
+    };
+    const surf = new hub.NativeTerminalSurface.NativeTerminalSurface(
+      fakeClient,
+      (page) => builder.nativeTerminalLayout(page),
+      async (page) => { lastPage = page; return true; },
+      { imageHeader: () => true },
+    );
+    await surf.present(model);
+    if (inlinePrompt) {
+      await surf.showPrompt(inlinePrompt.id, inlinePrompt.question);
+      if (inlinePrompt.partial) await surf.showPromptPartial(inlinePrompt.id, inlinePrompt.partial);
+    }
+    return lastPage;
+  }
+
+  out['27c_terminal_compact_ready'] = finalizeHubPage(await renderRealTerminalSurface({
+    conversationId: 'conv-claude-1',
+    focus: 'Claude',
+    workspace: '/Users/joatakinwale/Developer/joatGlass',
+    state: 'ready',
+    activity: 'Ready',
+    approvals: 0,
+    toolCount: 2,
+    supportsSessionMenu: true,
+    lanes: ['Claude: ready', 'Codex: ready', 'Antigravity: ready'],
+    lanesDetail: [
+      { key: 'claude', label: 'Claude', state: 'ready', approvals: 0 },
+      { key: 'codex', label: 'Codex', state: 'ready', approvals: 0 },
+      { key: 'antigravity', label: 'Antigravity', state: 'ready', approvals: 0 },
+    ],
+    messages: [
+      { id: 'm1', role: 'user', text: 'Audit EnterpriseGlassesLink against hub-plugin' },
+      { id: 'm2', role: 'assistant', text: '⏺ Read(NavigationHud.ts)\nFound the latitude/longitude schema mismatch and restored full parity.' },
+    ],
+  }), '27c_terminal_compact_ready');
+
+  out['27_terminal_working'] = finalizeHubPage(await renderRealTerminalSurface({
+    conversationId: 'conv-claude-1',
+    focus: 'Claude',
+    workspace: '/Users/joatakinwale/Developer/joatGlass',
+    state: 'running',
+    activity: '⏺ Bash(swift test --filter EnterpriseG2HMITests)',
+    approvals: 0,
+    toolCount: 3,
+    supportsSessionMenu: true,
+    lanes: ['Claude: running', 'Codex: ready', 'Antigravity: ready'],
+    lanesDetail: [
+      { key: 'claude', label: 'Claude', state: 'running', approvals: 0 },
+      { key: 'codex', label: 'Codex', state: 'ready', approvals: 0 },
+      { key: 'antigravity', label: 'Antigravity', state: 'ready', approvals: 0 },
+    ],
+    messages: [
+      { id: 'm1', role: 'user', text: 'Audit EnterpriseGlassesLink layout against hub-plugin golden contracts' },
+      { id: 'm2', role: 'assistant', text: '⏺ Bash(node tests/ios/hub_plugin_golden.mjs)\nInspecting GlassHMI.swift, EnterpriseGlassesLink.swift, and G2HudRasterizer.swift for LVGL wrap limits.' },
+    ],
+  }), '27_terminal_working');
+
+  out['28_terminal_approval'] = finalizeHubPage(await renderRealTerminalSurface({
+    conversationId: 'conv-claude-1',
+    focus: 'Claude',
+    workspace: '/Users/joatakinwale/Developer/joatGlass',
+    state: 'ready',
+    activity: '[approval] Bash: git push origin main',
+    approvals: 1,
+    toolCount: 3,
+    supportsSessionMenu: true,
+    lanes: ['Claude: approval', 'Codex: ready', 'Antigravity: ready'],
+    lanesDetail: [
+      { key: 'claude', label: 'Claude', state: 'approval', approvals: 1 },
+      { key: 'codex', label: 'Codex', state: 'ready', approvals: 0 },
+      { key: 'antigravity', label: 'Antigravity', state: 'ready', approvals: 0 },
+    ],
+    messages: [
+      { id: 'm1', role: 'user', text: 'Push verified fixes and build TestFlight release' },
+      { id: 'm2', role: 'status', text: '[approval] Bash: git push origin main — say terminal approve' },
+      { id: 'm3', role: 'assistant', text: 'Waiting for temple tap to approve execution.' },
+    ],
+  }), '28_terminal_approval');
+
+  out['28b_terminal_inline_prompt'] = finalizeHubPage(await renderRealTerminalSurface({
+    conversationId: 'conv-claude-1',
+    focus: 'Claude',
+    workspace: '/Users/joatakinwale/Developer/joatGlass',
+    state: 'ready',
+    activity: 'Ready',
+    approvals: 0,
+    toolCount: 3,
+    supportsSessionMenu: true,
+    lanes: ['Claude: ready', 'Codex: ready', 'Antigravity: ready'],
+    lanesDetail: [
+      { key: 'claude', label: 'Claude', state: 'ready', approvals: 0 },
+      { key: 'codex', label: 'Codex', state: 'ready', approvals: 0 },
+      { key: 'antigravity', label: 'Antigravity', state: 'ready', approvals: 0 },
+    ],
+    messages: [
+      { id: 'm1', role: 'user', text: 'Push verified fixes' },
+      { id: 'm2', role: 'assistant', text: 'All checks passed.' },
+    ],
+  }, { id: 'p-term-1', question: 'What should Claude do?', partial: 'Run the full TestFlight upload' }), '28b_terminal_inline_prompt');
+
+  // 4. Reminders without card, Reminders Detail, Timekeeping Pomodoro, Messages ScrollBox, Confirmation Generic & Terminal, QuickNotes Live
+  const remNoCardLayout = builder.listLayout(
+    ['[10:00 AM] Architecture Review with Hardware Team', '[2:30 PM] Review iOS TestFlight crash logs', '[5:30 PM] Pick up prescription at Walgreens'],
+    { title: 'REMINDERS · 3 OPEN', hint: 'tap: actions · left x2: home' },
+  );
+  out['09a_reminders_list_no_card'] = finalizeHubPage(remNoCardLayout, '09a_reminders_list_no_card');
+
+  const remDetailLayout = builder.textPageLayout(
+    'Architecture Review with Hardware Team\nDue: Today at 10:00 AM\nList: Engineering\nNotes: Review Even G2 Enterprise BLE packet timing and golden parity suite.',
+    { status: 'REMINDERS', hint: 'left x2: back' },
+    { inset: true },
+  );
+  out['09b_reminders_detail'] = finalizeHubPage(remDetailLayout, '09b_reminders_detail');
+
+  const pomoBase = builder.listLayout(['Pause focus', 'Skip break', 'Reset block', 'Switch to Timer', 'Switch to Stopwatch'], { title: 'POMODORO', hint: 'tap: choose · 2x tap: home' });
+  const pomoSplit = hub.TimekeepingCard.withTimekeepingCard(pomoBase, {
+    mode: 'pomodoro', phase: 'focus', running: true, lengthMs: 25 * 60_000, remainingMs: 18 * 60_000, completed: 1, blocksPerSet: 4, endsAtUnixMs: nowMs + 18 * 60_000,
+  }, nowMs);
+  out['23_timekeeping_pomodoro'] = finalizeHubPage(pomoSplit, '23_timekeeping_pomodoro');
+
+  const msgConvLayout = builder.textPageLayout(
+    'Alex Rivera\nAlex: Gate changed from B14 to C22.\nYou: Thanks! Heading there right now.\nAlex: Boarding group 2 starts in 12 minutes.',
+    { status: 'MESSAGES', hint: 'swipe: scroll · tap: reply · left x2: back' },
+    { inset: true, scrollLines: 7 },
+  );
+  out['18b_messages_reader'] = finalizeHubPage(msgConvLayout, '18b_messages_reader');
+
+  const confGenLayout = builder.confirmationLayout(
+    'Delete all 14 archived quick notes from March 2026 permanently? This action cannot be undone from the glasses or the iPhone app, and all linked audio recordings will be removed.',
+    'JOAT',
+  );
+  out['26_confirmation_generic'] = finalizeHubPage(confGenLayout, '26_confirmation_generic');
+
+  const confTermLayout = builder.confirmationLayout(
+    'Run swift test on EnterpriseG2HMITests?',
+    'JOAT',
+    'terminal_input',
+  );
+  out['26b_confirmation_terminal_input'] = finalizeHubPage(confTermLayout, '26b_confirmation_terminal_input');
+
+  const qnLiveLayout = builder.textPageLayout(
+    'We should ship the Enterprise SDK verification harness before Friday and make sure every surface matches the golden hub-plugin geometry.',
+    { status: 'QUICKNOTES', hint: 'tap: record · hold: talk · menu: options' },
+    { inset: true },
+  );
+  out['22a_quicknotes_live'] = finalizeHubPage(qnLiveLayout, '22a_quicknotes_live');
+
+  return out;
+}
+
 // CLI entrypoint
 const args = process.argv.slice(2);
 const verifyIdx = args.indexOf('--verify-trace');
 const emitIdx = args.indexOf('--emit-golden');
+const emitHubIdx = args.indexOf('--emit-hub-pages');
 const reportIdx = args.indexOf('--out-report');
 
 const hub = await loadHubModules();
@@ -847,6 +1357,11 @@ try {
   }
   if (verifyIdx !== -1 && args[verifyIdx + 1]) {
     const trace = JSON.parse(fs.readFileSync(args[verifyIdx + 1], 'utf8'));
+    if (emitHubIdx !== -1 && args[emitHubIdx + 1]) {
+      const hubPages = await buildHubPluginReferencePages(hub, trace);
+      fs.writeFileSync(args[emitHubIdx + 1], JSON.stringify(hubPages));
+      console.log(`Wrote ${Object.keys(hubPages).length} canonical hub-plugin simulator reference pages to ${args[emitHubIdx + 1]}`);
+    }
     const result = verifyTrace(trace, golden, hub);
     const totalChecks = Object.values(result.counts).reduce((a, b) => a + b, 0);
     const summary = {

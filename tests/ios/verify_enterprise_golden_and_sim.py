@@ -39,7 +39,7 @@ import tempfile
 import time
 import urllib.request
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[2]
 SIM_BIN = Path("/Users/joatakinwale/.local/bin/evenhub-simulator")
@@ -364,7 +364,7 @@ def audit_optical_screenshots(checkpoints: list[dict], png_map: dict[str, Image.
         has_confirm_ctx = any(t.get("containerName") == "context" for t in texts)
         for t in texts:
             cname = t.get("containerName", "")
-            if cname in ("rule", "note-frame", "conversation", "tk-frame", "nav-pod", "terminal-card"):
+            if cname in ("rule", "note-frame", "conversation", "tk-frame", "tp-frame", "nav-pod", "terminal-card"):
                 continue
             if cname == "main" and not has_nav_pod and not has_confirm_ctx:
                 continue  # reader/QuickNotes main may legitimately scroll
@@ -428,7 +428,12 @@ def audit_optical_screenshots(checkpoints: list[dict], png_map: dict[str, Image.
     return failures, counts
 
 
-def run_simulator_replay(trace: dict, out_dir: Path, copy_to_dir: Path | None = None) -> tuple[list[str], dict[str, int]]:
+def run_simulator_replay(
+    trace: dict,
+    out_dir: Path,
+    hub_pages: dict | None = None,
+    copy_to_dir: Path | None = None,
+) -> tuple[list[str], dict[str, int]]:
     # Render EVERY visually distinct checkpoint (skip pure idempotency duplicate no-op)
     render_cps = [cp for cp in trace["checkpoints"] if cp["name"] != "06_home_idempotency"]
     # Decode BMP4 base64 tiles into PNG base64 for evenhub-simulator
@@ -439,7 +444,18 @@ def run_simulator_replay(trace: dict, out_dir: Path, copy_to_dir: Path | None = 
             bmp_b64 = img_obj.pop("bmp4Base64", None)
             if bmp_b64:
                 img_obj["pngBase64"] = decode_bmp4_to_png_b64(bmp_b64)
-        sim_payload.append({"name": cp["name"], "page": page_copy})
+        sim_payload.append({"name": cp["name"], "kind": "enterprise", "page": page_copy})
+
+    # Append canonical apps/hub-plugin reference pages for side-by-side optical rendering!
+    hub_keys: list[str] = []
+    for name, ref_page in (hub_pages or {}).items():
+        page_copy = json.loads(json.dumps(ref_page))
+        for img_obj in page_copy.get("imageObjects", []):
+            bmp_b64 = img_obj.pop("bmp4Base64", None)
+            if bmp_b64:
+                img_obj["pngBase64"] = decode_bmp4_to_png_b64(bmp_b64)
+        hub_keys.append(name)
+        sim_payload.append({"name": f"hubref_{name}", "baseName": name, "kind": "hubref", "page": page_copy})
 
     out_dir.mkdir(parents=True, exist_ok=True)
     if copy_to_dir:
@@ -477,6 +493,11 @@ def run_simulator_replay(trace: dict, out_dir: Path, copy_to_dir: Path | None = 
         )
         sim_proc = None
         png_map: dict[str, Image.Image] = {}
+        ent_optical_map: dict[str, Image.Image] = {}
+        hub_optical_map: dict[str, Image.Image] = {}
+        ent_alpha_map: dict[str, Image.Image] = {}
+        hub_alpha_map: dict[str, Image.Image] = {}
+        rebuild_failures: list[str] = []
         try:
             wait_port(PLUGIN_PORT, 20.0)
             sim_proc = subprocess.Popen(
@@ -488,11 +509,19 @@ def run_simulator_replay(trace: dict, out_dir: Path, copy_to_dir: Path | None = 
             )
             wait_port(SIM_PORT, 20.0)
 
-            for idx, cp in enumerate(render_cps):
-                name = cp["name"]
+            for idx, entry in enumerate(sim_payload):
+                name = entry["name"]
                 if idx > 0:
                     http_json(f"http://127.0.0.1:{SIM_PORT}/api/input", {"action": "click"})
-                wait_console_marker(SIM_PORT, f"[seam-rendered:{idx}:{name}:", timeout_s=15.0)
+                marker_prefix = f"[seam-rendered:{idx}:{name}:"
+                console_text = wait_console_marker(SIM_PORT, marker_prefix, timeout_s=15.0)
+                ok_token = ""
+                for line in reversed(console_text.splitlines()):
+                    if marker_prefix in line:
+                        ok_token = line.split("ok=", 1)[-1].split("]", 1)[0].strip()
+                        break
+                if ok_token not in ("0", "true"):
+                    rebuild_failures.append(f"[SIM:{name}] page rebuild rejected by evenhub-simulator (ok={ok_token})")
                 time.sleep(0.25)
 
                 raw_png = fetch_glasses_screenshot(SIM_PORT, timeout_s=15.0)
@@ -501,13 +530,22 @@ def run_simulator_replay(trace: dict, out_dir: Path, copy_to_dir: Path | None = 
                 zeros = Image.new("L", rgba_img.size, 0)
                 optical = Image.merge("RGB", (zeros, alpha, zeros))
 
-                save_path = out_dir / f"seam_{name}.png"
-                optical.save(save_path)
-                if copy_to_dir:
-                    optical.save(copy_to_dir / f"seam_{name}.png")
-                png_map[name] = alpha
-                lit = count_lit(alpha, (0, 0, alpha.width, alpha.height))
-                print(f"  [SIM {idx + 1:02d}/{len(render_cps):02d}] {name}: {optical.size} lit={lit} -> {save_path.name}", flush=True)
+                if entry["kind"] == "enterprise":
+                    save_path = out_dir / f"seam_{name}.png"
+                    optical.save(save_path)
+                    if copy_to_dir:
+                        optical.save(copy_to_dir / f"seam_{name}.png")
+                    png_map[name] = alpha
+                    ent_alpha_map[name] = alpha
+                    ent_optical_map[name] = optical
+                    lit = count_lit(alpha, (0, 0, alpha.width, alpha.height))
+                    print(f"  [SIM {idx + 1:02d}/{len(sim_payload):02d}] {name}: {optical.size} lit={lit} ok={ok_token} -> {save_path.name}", flush=True)
+                else:
+                    base_name = entry["baseName"]
+                    hub_alpha_map[base_name] = alpha
+                    hub_optical_map[base_name] = optical
+                    lit = count_lit(alpha, (0, 0, alpha.width, alpha.height))
+                    print(f"  [HUB {idx + 1:02d}/{len(sim_payload):02d}] {base_name}: {optical.size} lit={lit} ok={ok_token}", flush=True)
         finally:
             if sim_proc is not None:
                 sim_proc.terminate()
@@ -521,7 +559,39 @@ def run_simulator_replay(trace: dict, out_dir: Path, copy_to_dir: Path | None = 
             except subprocess.TimeoutExpired:
                 vite_proc.kill()
 
-    return audit_optical_screenshots(render_cps, png_map)
+    # Stitch crisp side-by-side comparison PNGs (LEFT = apps/hub-plugin | RIGHT = Enterprise BLE)
+    compare_dir = out_dir / "side_by_side"
+    compare_dir.mkdir(parents=True, exist_ok=True)
+    for base_name in hub_keys:
+        hub_img = hub_optical_map.get(base_name)
+        ent_img = ent_optical_map.get(base_name)
+        if hub_img is None or ent_img is None:
+            continue
+        hub_a = hub_alpha_map[base_name].tobytes()
+        ent_a = ent_alpha_map[base_name].tobytes()
+        diff_px = sum(1 for x, y in zip(hub_a, ent_a) if abs(x - y) > 25)
+        print(f"  [PARITY] {base_name}: diffPx={diff_px}", flush=True)
+        w, h = hub_img.size
+        header_h = 28
+        gap = 8
+        canvas = Image.new("RGB", (w * 2 + gap, h + header_h), (8, 12, 8))
+        draw = ImageDraw.Draw(canvas)
+        draw.text((8, 7), f"HUB-PLUGIN (AUTHORITATIVE) · {base_name}", fill=(120, 255, 120))
+        draw.text((w + gap + 8, 7), f"ENTERPRISE BLE · {base_name} (diffPx={diff_px})", fill=(120, 255, 120))
+        draw.line([(w + gap // 2, 0), (w + gap // 2, h + header_h)], fill=(60, 140, 60), width=2)
+        draw.line([(0, header_h - 1), (w * 2 + gap, header_h - 1)], fill=(40, 90, 40), width=1)
+        canvas.paste(hub_img, (0, header_h))
+        canvas.paste(ent_img, (w + gap, header_h))
+        cmp_path = compare_dir / f"compare_{base_name}.png"
+        canvas.save(cmp_path)
+        if copy_to_dir:
+            canvas.save(copy_to_dir / f"compare_{base_name}.png")
+    if hub_keys:
+        print(f"  [COMPARE] Wrote {len(hub_keys)} side-by-side hub-plugin vs Enterprise PNGs -> {compare_dir}", flush=True)
+
+    opt_failures, opt_counts = audit_optical_screenshots(render_cps, png_map)
+    opt_counts["simulatorRebuildChecks"] = len(sim_payload)
+    return rebuild_failures + opt_failures, opt_counts
 
 
 def main() -> None:
@@ -535,6 +605,7 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     trace_path = args.reuse_trace if args.reuse_trace else (args.out_dir / "enterprise_live_seam_trace.json")
     golden_report_path = args.out_dir / "golden_audit_report.json"
+    hub_pages_path = args.out_dir / "hub_plugin_reference_pages.json"
 
     env = os.environ.copy()
     env["DEVELOPER_DIR"] = "/Applications/Xcode.app/Contents/Developer"
@@ -542,7 +613,7 @@ def main() -> None:
     env["no_proxy"] = "127.0.0.1,localhost"
 
     if args.reuse_trace is None:
-        print("=== STEP 1: Running REAL EnterpriseGlassesLink Live-Seam Harness (29 checkpoints) ===", flush=True)
+        print("=== STEP 1: Running REAL EnterpriseGlassesLink Live-Seam Harness ===", flush=True)
         subprocess.run(
             ["xcrun", "swift", str(ROOT / "tests/ios/run_enterprise_live_seam.swift"), str(trace_path)],
             cwd=ROOT,
@@ -556,6 +627,7 @@ def main() -> None:
             "node",
             str(ROOT / "tests/ios/hub_plugin_golden.mjs"),
             "--verify-trace", str(trace_path),
+            "--emit-hub-pages", str(hub_pages_path),
             "--out-report", str(golden_report_path),
         ],
         cwd=ROOT,
@@ -563,13 +635,14 @@ def main() -> None:
     )
 
     trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    hub_pages = json.loads(hub_pages_path.read_text(encoding="utf-8")) if hub_pages_path.exists() else {}
     optical_failures: list[str] = []
     optical_counts: dict[str, int] = {}
 
     if not args.skip_sim:
-        print("\n=== STEP 3: Replaying ALL EnterpriseGlassesLink Checkpoints in REAL evenhub-simulator ===", flush=True)
+        print("\n=== STEP 3: Replaying ALL Enterprise & Hub-Plugin Reference Screens in REAL evenhub-simulator ===", flush=True)
         optical_failures, optical_counts = run_simulator_replay(
-            trace, args.out_dir / "screenshots", copy_to_dir=args.copy_artifacts
+            trace, args.out_dir / "screenshots", hub_pages=hub_pages, copy_to_dir=args.copy_artifacts
         )
         total_opt = sum(optical_counts.values())
         print(f"\nOPTICAL SIMULATOR AUDIT: {total_opt} pixel checks executed, {len(optical_failures)} failures", flush=True)
