@@ -49,10 +49,24 @@ final class EnterpriseGlassesLink: PluginLink {
     private var lastVoiceHint = "tap: menu · hold: talk"
     private var lastQuickNotesMode = false
     private var conversationTurns: [(role: String, text: String)] = []
+    private var activeConversationOverlay = false
+    private var conversationState = "ready"
+    private var conversationScrollFromTail = 0
+    private var conversationContinuePrompt = false
     private var activeReminderCardDict: [String: Any]?
     private var spineClockTimer: DispatchWorkItem?
     private var notificationCardTimer: DispatchWorkItem?
-    private var activeNotificationPopup: (traceId: String, header: String, body: String)?
+
+    private struct NotificationPopupState {
+        let id: String
+        let app: String
+        let sender: String
+        let body: String
+        let atMs: Double
+        let browsing: Bool
+    }
+    private var activeNotificationPopup: NotificationPopupState?
+    private var currentBasePageSpec: G2PageSpec?
     private var micIsCurrentlyOpen = false
     private var imuTraceEnabled = false
 
@@ -153,6 +167,7 @@ final class EnterpriseGlassesLink: PluginLink {
         static let homeQuickNotes = 106
         static let homePomodoro = 107
 
+        static let qnUndo = 200
         static let qnSave = 201
         static let qnCuesGroup = 202
         static let qnCuesOn = 2021
@@ -162,6 +177,9 @@ final class EnterpriseGlassesLink: PluginLink {
         static let qnMicPhone = 2032
         static let qnReminders = 204
         static let qnDiscard = 205
+        static let qnPrep = 206
+        static let qnCuesView = 207
+        static let qnAdd = 208
 
         static let navModeGroup = 301
         static let navModeWalk = 3011
@@ -221,6 +239,9 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.notificationCardTimer?.cancel()
             self?.notificationCardTimer = nil
             self?.activeNotificationPopup = nil
+            self?.activeConversationOverlay = false
+            self?.conversationScrollFromTail = 0
+            self?.currentBasePageSpec = nil
             self?.recentSpeakerSamples.removeAll()
             self?.stopPhoneMic()
             self?.presenter.reset()
@@ -244,22 +265,36 @@ final class EnterpriseGlassesLink: PluginLink {
         case .started(_, let title):
             activeToolTitle = title
             activeToolStep = "Running on iPhone…"
-            if case .liveVoiceAndNotes = surfaceMode {
+            if activeConversationOverlay {
+                renderAssistantConversationOverlay()
+            } else if case .liveVoiceAndNotes = surfaceMode {
                 renderLiveVoiceAndNotes()
             }
         case .progress(_, let step):
             activeToolStep = step
-            if case .liveVoiceAndNotes = surfaceMode {
+            if activeConversationOverlay {
+                renderAssistantConversationOverlay()
+            } else if case .liveVoiceAndNotes = surfaceMode {
                 renderLiveVoiceAndNotes()
             }
         case .finished(_, let outcome):
             activeToolTitle = nil
             activeToolStep = nil
             if let spec = outcome.glassContainer {
+                activeConversationOverlay = false
                 presentCustomGlassContainer(spec)
+            } else if activeConversationOverlay {
+                renderAssistantConversationOverlay()
             } else if case .liveVoiceAndNotes = surfaceMode {
                 renderLiveVoiceAndNotes()
             }
+        }
+    }
+
+    private func presentBaseSurface(_ spec: G2PageSpec) {
+        currentBasePageSpec = spec
+        if activeConfirm == nil && activePrompt == nil && !activeConversationOverlay && activeNotificationPopup == nil {
+            presenter.present(spec)
         }
     }
 
@@ -273,7 +308,7 @@ final class EnterpriseGlassesLink: PluginLink {
             let menu = buildCustomActionsMenu(actions)
             let (sl, sr) = makeSpine(label: spineLabel(from: title))
             let fullBody = (subtitle?.isEmpty == false) ? "\(subtitle!)\n\n\(body)" : body
-            presenter.present(GlassTemplates.joatReaderPage(
+            presentBaseSurface(GlassTemplates.joatReaderPage(
                 spineLeft: sl,
                 spineRight: sr,
                 body: fullBody,
@@ -287,7 +322,7 @@ final class EnterpriseGlassesLink: PluginLink {
             activeListSelection = 0
             customDetailActions = actions
             let (sl, sr) = makeSpine(label: spineLabel(from: title))
-            presenter.present(GlassTemplates.joatListPage(
+            presentBaseSurface(GlassTemplates.joatListPage(
                 spineLeft: sl,
                 spineRight: sr,
                 items: items,
@@ -392,6 +427,7 @@ final class EnterpriseGlassesLink: PluginLink {
 
         case "hud.list":
             dismissNotificationPopupIfActive(restoreUnderlying: false)
+            activeConversationOverlay = false
             let title = (object["title"] as? String) ?? "JOAT"
             let items = object["items"] as? [String] ?? []
             let body = (object["body"] as? String) ?? ""
@@ -421,12 +457,14 @@ final class EnterpriseGlassesLink: PluginLink {
                 surfaceMode = .detailCard
                 let (sl, sr) = makeSpine(label: spineLabel(from: title))
                 let fullBody = (contextLabel?.isEmpty == false) ? "\(contextLabel!)\n\n\(body)" : body
-                presenter.present(GlassTemplates.joatReaderPage(
+                let upper = title.uppercased()
+                let isSavedQN = upper == "QUICKNOTES · NOTE" || (upper == "QUICKNOTES · DETAIL" && !selectable)
+                presentBaseSurface(GlassTemplates.joatReaderPage(
                     spineLeft: sl,
                     spineRight: sr,
                     body: fullBody,
                     hint: hint,
-                    menuItems: buildHomeMenu()
+                    menuItems: isSavedQN ? buildSavedQuickNoteMenu() : buildHomeMenu()
                 ))
                 return
             }
@@ -442,7 +480,7 @@ final class EnterpriseGlassesLink: PluginLink {
             let (sl, sr) = makeSpine(label: spineLabel(from: title))
             if activeReminderCardDict != nil || (upperTitle.hasPrefix("REMINDERS") && !upperTitle.contains("SETUP")) {
                 let remBMP4 = G2HudRasterizer.shared.renderReminderCard(from: activeReminderCardDict)
-                presenter.present(GlassTemplates.joatRemindersSplitPage(
+                presentBaseSurface(GlassTemplates.joatRemindersSplitPage(
                     spineLeft: sl,
                     spineRight: sr,
                     reminderCardBMP4: remBMP4,
@@ -452,7 +490,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 ))
             } else if upperTitle.hasPrefix("POMODORO") {
                 let (tkDim, tkBright) = composeTimekeepingCard(from: homePanels["pomodoro"]?["pomodoro"] as? [String: Any])
-                presenter.present(GlassTemplates.joatTimekeepingSplitPage(
+                presentBaseSurface(GlassTemplates.joatTimekeepingSplitPage(
                     spineLeft: sl,
                     spineRight: sr,
                     dimText: tkDim,
@@ -462,7 +500,7 @@ final class EnterpriseGlassesLink: PluginLink {
                     menuItems: buildHomeMenu()
                 ))
             } else {
-                presenter.present(GlassTemplates.joatListPage(
+                presentBaseSurface(GlassTemplates.joatListPage(
                     spineLeft: sl,
                     spineRight: sr,
                     items: items,
@@ -488,74 +526,69 @@ final class EnterpriseGlassesLink: PluginLink {
                 return
             }
             if containerId == 2 || contentKind == "notification" {
-                // QuickNotes live AI cues belong ONLY to the QuickNotes cue band.
-                if case .liveVoiceAndNotes = surfaceMode, lastQuickNotesMode {
-                    cueBannerText = text.isEmpty ? nil : text
-                    renderLiveVoiceAndNotes()
-                    return
-                }
-                // Incoming notification cards NEVER mix into News / Reminders / Pomodoro / QuickNotes
-                // on Home's right pane: pop a transient 5-second Notification Card modal instead.
+                // Notifications and QuickNotes AI cues pop up as the floating NotificationCard
+                // over the dimmed underlying page (NotificationCard.ts + QuickNotes.swift:1366),
+                // NEVER mixing into Home's News/Reminders/Pomodoro/QuickNotes right pane or
+                // shrinking QuickNotes' transcript.
                 if text.isEmpty {
                     if let popup = activeNotificationPopup,
-                       traceId.isEmpty || popup.traceId == traceId {
+                       traceId.isEmpty || popup.id == traceId {
                         dismissNotificationPopupIfActive(restoreUnderlying: true)
                     }
                     return
                 }
-                if activeConfirm == nil && activePrompt == nil {
+                if activeConfirm == nil && activePrompt == nil && !activeConversationOverlay {
                     presentTransientNotificationPopup(traceId: traceId, rawText: text)
                 }
             } else if !text.isEmpty || !contentKind.isEmpty {
                 let isQN = text.contains("QUICKNOTES") || contentKind == "quicknotes"
-                lastQuickNotesMode = isQN
-                lastVoiceStatus = isQN ? "QUICKNOTES" : "JOAT"
-                lastVoiceText = text
-                conversationTurns = [("assistant", text)]
-                surfaceMode = .liveVoiceAndNotes
-                renderLiveVoiceAndNotes()
+                if isQN {
+                    lastQuickNotesMode = true
+                    lastVoiceStatus = "QUICKNOTES"
+                    lastVoiceText = text
+                    surfaceMode = .liveVoiceAndNotes
+                    renderLiveVoiceAndNotes()
+                } else {
+                    lastQuickNotesMode = false
+                    conversationTurns = [("assistant", text)]
+                    conversationState = "ready"
+                    conversationScrollFromTail = 0
+                    conversationContinuePrompt = false
+                    activeConversationOverlay = true
+                    renderAssistantConversationOverlay()
+                }
             }
 
         case "assistant.conversation":
             dismissNotificationPopupIfActive(restoreUnderlying: false)
             let op = (object["operation"] as? String) ?? "replace"
             if op == "dismiss" {
+                activeConversationOverlay = false
                 conversationTurns.removeAll()
-                if case .liveVoiceAndNotes = surfaceMode, !lastQuickNotesMode {
-                    surfaceMode = .home
-                    renderHome(force: true)
-                }
+                conversationScrollFromTail = 0
+                conversationContinuePrompt = false
+                restoreCurrentBaseSurface()
                 return
             }
             let turns = object["turns"] as? [[String: String]] ?? []
             let state = (object["state"] as? String) ?? "ready"
-            let listening = (object["listening"] as? Bool) ?? false
-            conversationTurns = turns.suffix(4).map { t in
+            var parsedTurns = turns.suffix(8).map { t in
                 ((t["role"] ?? "assistant"), (t["text"] ?? ""))
             }
-            if conversationTurns.isEmpty,
-               let user = object["user"] as? String ?? object["assistant"] as? String {
+            if parsedTurns.isEmpty {
                 if let u = object["user"] as? String, !u.isEmpty {
-                    conversationTurns.append(("user", u))
+                    parsedTurns.append(("user", u))
                 }
                 if let a = object["assistant"] as? String, !a.isEmpty {
-                    conversationTurns.append(("assistant", a))
+                    parsedTurns.append(("assistant", a))
                 }
             }
-            let rendered = turns.suffix(4).map { turn -> String in
-                let role = turn["role"] == "user" ? "You" : "JOAT"
-                return "\(role): \(turn["text"] ?? "")"
-            }.joined(separator: "\n\n")
-            lastQuickNotesMode = false
-            lastVoiceStatus = "JOAT · \(state)\(listening ? " · Listening" : "")"
-            lastVoiceText = rendered.isEmpty ? "Listening…" : rendered
-            if state == "thinking" || state == "answering" {
-                lastVoiceHint = "■ □"
-            } else {
-                lastVoiceHint = listening ? "Speak follow-up · 2x tap: dismiss" : "hold: ask · 2x tap: home"
-            }
-            surfaceMode = .liveVoiceAndNotes
-            renderLiveVoiceAndNotes()
+            conversationTurns = parsedTurns
+            conversationState = state
+            conversationScrollFromTail = 0
+            conversationContinuePrompt = false
+            activeConversationOverlay = true
+            renderAssistantConversationOverlay()
 
         case "assistant.overlay":
             let op = (object["operation"] as? String) ?? "replace"
@@ -596,6 +629,7 @@ final class EnterpriseGlassesLink: PluginLink {
 
         case "prompt.present":
             dismissNotificationPopupIfActive(restoreUnderlying: false)
+            activeConversationOverlay = false
             let pid = (object["promptId"] as? String) ?? (object["id"] as? String) ?? ""
             let question = (object["question"] as? String) ?? "Speak now"
             let binding = (object["presentationBinding"] as? String) ?? (object["binding"] as? String) ?? ""
@@ -607,15 +641,8 @@ final class EnterpriseGlassesLink: PluginLink {
             let src = (object["source"] as? String) ?? activeMicSource
             activePrompt = (pid, question, binding, gen, ownerKind, ownerId)
             activePromptPartial = ""
-            surfaceMode = .prompt(id: pid, question: question, ownerKind: ownerKind, ownerId: ownerId)
             setMicOpen(true, source: src)
-            let (sl, sr) = makeSpine(label: ownerKind.isEmpty ? "DICTATION" : ownerKind.uppercased())
-            presenter.present(GlassTemplates.joatReaderPage(
-                spineLeft: sl,
-                spineRight: sr,
-                body: "\(question)\n\nListening…",
-                hint: "speak your answer · tap: review · 2x tap: cancel"
-            ))
+            renderPromptReplyCard()
             emitUplink("prompt.ack", [
                 "promptId": pid,
                 "presentationBinding": binding,
@@ -626,30 +653,24 @@ final class EnterpriseGlassesLink: PluginLink {
         case "prompt.partial":
             let text = (object["text"] as? String) ?? ""
             activePromptPartial = text
-            if let p = activePrompt {
-                let (sl, sr) = makeSpine(label: p.ownerKind.isEmpty ? "DICTATION" : p.ownerKind.uppercased())
-                presenter.present(GlassTemplates.joatReaderPage(
-                    spineLeft: sl,
-                    spineRight: sr,
-                    body: "\(p.question)\n\n\(text.isEmpty ? "Listening…" : text)",
-                    hint: "speak your answer · tap: review · 2x tap: cancel"
-                ))
+            if activePrompt != nil {
+                renderPromptReplyCard()
             }
 
         case "prompt.cancel":
             activePrompt = nil
             activePromptPartial = ""
             setMicOpen(JOATSettings.currentMicModeRaw() == "glasses", source: "glasses")
-            if case .prompt = surfaceMode {
-                surfaceMode = .home
-                renderHome(force: true)
-            }
+            restoreCurrentBaseSurface()
 
         case "confirm.request":
-            // Cancel any transient notification popup so its 5s timer cannot dismiss Confirm.
+            // Cancel any transient notification popup or Stage 1 prompt so Confirm owns the modal stack.
             notificationCardTimer?.cancel()
             notificationCardTimer = nil
             activeNotificationPopup = nil
+            activePrompt = nil
+            activePromptPartial = ""
+            activeConversationOverlay = false
             let actionId = (object["actionId"] as? String) ?? ""
             let challengeId = (object["challengeId"] as? String) ?? ""
             let sessionId = (object["sessionId"] as? String) ?? ""
@@ -668,23 +689,63 @@ final class EnterpriseGlassesLink: PluginLink {
             if canRetry {
                 modalMenu.insert(G2MenuItemSpec(itemId: MenuID.modalRetry, itemName: "Retry"), at: 1)
             }
-            let (sl, sr) = makeSpine(label: diagKind == "messages" ? "REVIEW" : "CONFIRM")
-            let modalTitle = diagKind == "terminal" ? "CHECK WHAT WAS HEARD" : (diagKind == "messages" ? "REVIEW DRAFT" : "CONFIRM ACTION")
-            presenter.pushModal(GlassTemplates.joatConfirmationPage(
-                spineLeft: sl,
-                spineRight: sr,
-                title: modalTitle,
-                question: prompt,
-                choices: canRetry ? "TAP · confirm   2X TAP · retry" : "TAP · confirm   2X TAP · cancel",
-                hint: canRetry ? "tap: confirm · 2x tap: retry" : "8 seconds · timeout cancels",
-                menuItems: modalMenu
-            ))
+            if let draft = Self.parseMessageDraft(prompt) {
+                let (sl, sr) = makeSpine(label: currentUnderlayTitle())
+                presenter.pushModal(GlassTemplates.joatAssistantConversation(
+                    spineLeft: sl,
+                    spineRight: sr,
+                    turns: [
+                        ("assistant", draft.question),
+                        ("user", draft.body),
+                    ],
+                    state: "ready",
+                    footerText: "tap: confirm · 2x tap: retry",
+                    underlay: currentBasePageSpec,
+                    underlayImagesForClipBottom: { [weak self] clipBottom in
+                        self?.underlayClippedImages(clipTop: nil, clipBottom: clipBottom, dim: false) ?? []
+                    },
+                    menuItems: modalMenu
+                ))
+            } else if diagKind == "messages" || diagKind == "mail" {
+                let (sl, sr) = makeSpine(label: currentUnderlayTitle())
+                presenter.pushModal(GlassTemplates.joatAssistantConversation(
+                    spineLeft: sl,
+                    spineRight: sr,
+                    turns: [
+                        ("assistant", diagKind == "mail" ? "Send email?" : "Send message?"),
+                        ("user", prompt),
+                    ],
+                    state: "ready",
+                    footerText: canRetry ? "tap: confirm · 2x tap: retry" : "tap: confirm · 2x tap: cancel",
+                    underlay: currentBasePageSpec,
+                    underlayImagesForClipBottom: { [weak self] clipBottom in
+                        self?.underlayClippedImages(clipTop: nil, clipBottom: clipBottom, dim: false) ?? []
+                    },
+                    menuItems: modalMenu
+                ))
+            } else {
+                let (sl, sr) = makeSpine(label: currentUnderlayTitle())
+                let modalTitle = diagKind == "terminal" ? "CHECK WHAT WAS HEARD" : "CONFIRM ACTION"
+                let choices = diagKind == "terminal"
+                    ? "TAP · send   SWIPE · say it again"
+                    : (canRetry ? "TAP · confirm   2X TAP · retry" : "TAP · confirm   2X TAP · cancel")
+                presenter.pushModal(GlassTemplates.joatConfirmationPage(
+                    spineLeft: sl,
+                    spineRight: sr,
+                    title: modalTitle,
+                    question: prompt,
+                    choices: choices,
+                    hint: "8 seconds · timeout cancels",
+                    menuItems: modalMenu
+                ))
+            }
 
         case "confirm.cancel":
             let actionId = object["actionId"] as? String
             if actionId == nil || activeConfirm?.actionId == actionId {
                 activeConfirm = nil
                 presenter.popModal()
+                restoreCurrentBaseSurface()
             }
 
         case "navigation.origin.request":
@@ -712,7 +773,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 activeListSelection = 0
                 surfaceMode = .list(title: navViewTitle, selectable: true, contextLabel: "navigation", controlStartIndex: nil)
                 let (sl, sr) = makeSpine(label: "NAVIGATION")
-                presenter.present(GlassTemplates.joatListPage(
+                presentBaseSurface(GlassTemplates.joatListPage(
                     spineLeft: sl,
                     spineRight: sr,
                     items: navOptions,
@@ -780,7 +841,7 @@ final class EnterpriseGlassesLink: PluginLink {
                         activeReaderTitle = "REMINDERS · DUE"
                         surfaceMode = .detailCard
                         let (sl, sr) = makeSpine(label: "REMINDER DUE")
-                        presenter.present(GlassTemplates.joatReaderPage(
+                        presentBaseSurface(GlassTemplates.joatReaderPage(
                             spineLeft: sl,
                             spineRight: sr,
                             body: "REMINDER · \(title)\n\(primary)\n\n\(secondary)",
@@ -792,7 +853,7 @@ final class EnterpriseGlassesLink: PluginLink {
                         activeReaderTitle = "REMINDERS · STATUS"
                         surfaceMode = .detailCard
                         let (sl, sr) = makeSpine(label: "REMINDERS")
-                        presenter.present(GlassTemplates.joatReaderPage(
+                        presentBaseSurface(GlassTemplates.joatReaderPage(
                             spineLeft: sl,
                             spineRight: sr,
                             body: "\(primary)\n\(title)\n\n\(secondary)",
@@ -916,43 +977,291 @@ final class EnterpriseGlassesLink: PluginLink {
         return String(single.prefix(maxChars - 1)).trimmingCharacters(in: .whitespaces) + "…"
     }
 
-    private func presentTransientNotificationPopup(traceId: String, rawText: String) {
-        notificationCardTimer?.cancel()
-        notificationCardTimer = nil
-        let lines = rawText.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        let headLine = lines.first ?? "Notification"
-        let bodyLine = lines.dropFirst().joined(separator: " ")
-        let meta: String
-        let body: String
-        if let card = homeNotificationCards.first(where: { (($0["id"] as? String) ?? "") == traceId }) {
-            let app = ((card["app"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
-            let sender = ((card["sender"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
-            let cardBody = (((card["body"] as? String) ?? (card["summary"] as? String) ?? ""))
-                .split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
-            meta = app.isEmpty ? "Notification · Now" : "\(app) · Now"
-            body = sender.isEmpty ? cardBody : "\(sender): \(cardBody)"
-        } else {
-            meta = "\(headLine) · Now"
-            body = bodyLine.isEmpty ? headLine : bodyLine
+    /// Exact port of `HudPresenter.parseMessageDraft` (`HudPresenter.ts:437-448`).
+    static func parseMessageDraft(_ prompt: String) -> (question: String, body: String)? {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        func stripQuotes(_ raw: String) -> String? {
+            if raw.hasPrefix("“") && raw.hasSuffix("”") && raw.count >= 2 {
+                return String(raw.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if raw.hasPrefix("\"") && raw.hasSuffix("\"") && raw.count >= 2 {
+                return String(raw.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return nil
         }
-        activeNotificationPopup = (traceId: traceId, header: meta, body: body)
-        let (sl, sr) = makeSpine(label: "NOTIFICATION")
-        presenter.pushModal(GlassTemplates.joatNotificationCard(
+        if trimmed.hasPrefix("Send to "), let qMark = trimmed.range(of: "? ") {
+            let recipient = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 8)..<qMark.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            var rest = String(trimmed[qMark.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if rest.hasPrefix("(reviewed) ") {
+                rest = String(rest.dropFirst("(reviewed) ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if !recipient.isEmpty, let body = stripQuotes(rest), !body.isEmpty {
+                return (question: "What do you want to say to \(recipient)?", body: body)
+            }
+        }
+        for verb in ["Reply", "Email"] {
+            let prefix = "\(verb) ("
+            if trimmed.hasPrefix(prefix),
+               let closeParen = trimmed.range(of: ") to "),
+               let qMark = trimmed.range(of: "? ", range: closeParen.upperBound..<trimmed.endIndex) {
+                let account = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: prefix.count)..<closeParen.lowerBound])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let recipient = String(trimmed[closeParen.upperBound..<qMark.lowerBound])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                var rest = String(trimmed[qMark.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if rest.hasPrefix("(reviewed) ") {
+                    rest = String(rest.dropFirst("(reviewed) ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if !account.isEmpty, !recipient.isEmpty, let body = stripQuotes(rest), !body.isEmpty {
+                    return (question: "\(verb) (\(account)) to \(recipient)?", body: body)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func currentUnderlayTitle() -> String {
+        switch surfaceMode {
+        case .home:
+            return "JOAT"
+        case .liveVoiceAndNotes:
+            return lastQuickNotesMode ? "QUICKNOTES" : "JOAT"
+        case .list(let title, _, _, _):
+            return spineLabel(from: title)
+        case .detailCard:
+            return spineLabel(from: activeReaderTitle.isEmpty ? "JOAT" : activeReaderTitle)
+        case .navigation:
+            return "NAVIGATION"
+        case .agentTerminal:
+            return terminalLaneKey.isEmpty ? "AGENT TERMINAL" : terminalLaneKey.uppercased()
+        case .prompt(_, _, let ownerKind, _):
+            return ownerKind.isEmpty ? "JOAT" : ownerKind.uppercased()
+        }
+    }
+
+    private func homeTabSpecs() -> [(key: String, label: String)] {
+        homeTabOrder.map { (key: $0, label: homeTabDisplayName($0)) }
+    }
+
+    private func underlayClippedImages(clipTop: Int?, clipBottom: Int?, dim: Bool) -> [G2ImageContainerSpec] {
+        switch surfaceMode {
+        case .home:
+            let dateStr = Self.homeDateFormatter.string(from: Date())
+            let weatherStr = "\(ambientTemp) \(ambientCond)".trimmingCharacters(in: .whitespaces)
+            let unreadCount = max(ambientUnread, homeNotificationsCount)
+            let (topBMP, botBMP) = G2HudRasterizer.shared.renderHomeStaticTiles(
+                date: dateStr,
+                weather: weatherStr,
+                unread: unreadCount,
+                tabs: homeTabSpecs(),
+                clipTop: clipTop,
+                clipBottom: clipBottom,
+                dim: dim
+            )
+            return [
+                G2ImageContainerSpec(id: 19, name: "home-top", x: 0, y: 24, width: 150, height: 92, bmp4Data: topBMP),
+                G2ImageContainerSpec(id: 20, name: "home-bot", x: 18, y: 116, width: 132, height: 138, bmp4Data: botBMP),
+            ]
+        case .list(let title, _, _, _):
+            let upper = title.uppercased()
+            if activeReminderCardDict != nil || (upper.hasPrefix("REMINDERS") && !upper.contains("SETUP")) {
+                let remBMP = G2HudRasterizer.shared.renderReminderCard(
+                    from: activeReminderCardDict,
+                    clipTop: clipTop,
+                    clipBottom: clipBottom,
+                    dim: dim
+                )
+                return [
+                    G2ImageContainerSpec(id: 19, name: "rem-card", x: 0, y: 35, width: 288, height: 144, bmp4Data: remBMP),
+                ]
+            }
+            return []
+        case .navigation:
+            guard navGeometry.count >= 2 else { return [] }
+            let geomPairs = navGeometry.map { (lat: $0.latitude, lon: $0.longitude) }
+            let fixPair = navLastFixPoint.map { (lat: $0.latitude, lon: $0.longitude) }
+            let (turnBMP, mapBMP) = G2HudRasterizer.shared.renderNavigationTiles(
+                maneuver: navManeuver,
+                mode: navMode,
+                geometry: geomPairs,
+                position: fixPair,
+                heading: navHeading,
+                speedMps: navSpeedMps,
+                progressM: navProgressM,
+                maneuverAlongM: navManeuverAlongM,
+                maneuverLabel: navManeuverLabel ?? navigationStreetLabel(navViewTitle),
+                clipTop: clipTop,
+                clipBottom: clipBottom,
+                dim: dim
+            )
+            return [
+                G2ImageContainerSpec(id: 25, name: "nav-turn", x: 16, y: 38, width: 56, height: 56, bmp4Data: turnBMP),
+                G2ImageContainerSpec(id: 20, name: "nav-map", x: 296, y: 56, width: 264, height: 144, bmp4Data: mapBMP),
+            ]
+        default:
+            return []
+        }
+    }
+
+    private static func notificationAge(atMs: Double, nowMs: Double = Date().timeIntervalSince1970 * 1000.0) -> String {
+        let sec = max(0, (nowMs - atMs) / 1000.0)
+        if sec < 60 { return "Now" }
+        if sec < 3600 { return "\(Int(sec / 60))m ago" }
+        if sec < 86_400 { return "\(Int(sec / 3600))h ago" }
+        return "\(Int(sec / 86_400))d ago"
+    }
+
+    private func popupState(fromCard card: [String: Any], browsing: Bool) -> NotificationPopupState {
+        let id = (card["id"] as? String) ?? (card["traceId"] as? String) ?? ""
+        let app = ((card["app"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sender = ((card["sender"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = (((card["body"] as? String) ?? (card["summary"] as? String) ?? ""))
+            .split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+        let atMs = (card["at"] as? NSNumber)?.doubleValue ?? (Date().timeIntervalSince1970 * 1000.0)
+        return NotificationPopupState(
+            id: id,
+            app: app.isEmpty ? "Notification" : app,
+            sender: sender,
+            body: body.isEmpty ? " " : body,
+            atMs: atMs,
+            browsing: browsing
+        )
+    }
+
+    private func popupStateFromRenderedText(traceId: String, rawText: String) -> NotificationPopupState {
+        if !traceId.isEmpty,
+           let matched = homeNotificationCards.first(where: {
+               (($0["id"] as? String) ?? ($0["traceId"] as? String) ?? "").lowercased() == traceId.lowercased()
+           }) {
+            return popupState(fromCard: matched, browsing: false)
+        }
+        let lines = rawText.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let rawHead = (lines.first ?? "").replacingOccurrences(of: "^!!\\s*", with: "", options: .regularExpression)
+        let parts = rawHead.components(separatedBy: " · ")
+        let app: String
+        let sender: String
+        if parts.count > 1 {
+            app = (parts.last ?? "").replacingOccurrences(of: "\\s*\\(\\d+\\)$", with: "", options: .regularExpression)
+            sender = parts.first ?? ""
+        } else {
+            app = "Notification"
+            sender = rawHead
+        }
+        let body = lines.dropFirst().joined(separator: " ")
+        return NotificationPopupState(
+            id: traceId,
+            app: app.isEmpty ? "Notification" : app,
+            sender: body.isEmpty ? "" : sender,
+            body: body.isEmpty ? rawHead : body,
+            atMs: Date().timeIntervalSince1970 * 1000.0,
+            browsing: false
+        )
+    }
+
+    private func renderActiveNotificationCard() {
+        guard let popup = activeNotificationPopup else { return }
+        let idx = homeNotificationCards.firstIndex {
+            let cid = (($0["id"] as? String) ?? ($0["traceId"] as? String) ?? "").lowercased()
+            return !popup.id.isEmpty && cid == popup.id.lowercased()
+        } ?? 0
+        let count = max(1, homeNotificationCards.count)
+        let age = Self.notificationAge(atMs: popup.atMs)
+        let meta = count > 1 ? "\(age) · \(idx + 1)/\(count)" : age
+        let senderAndBody = popup.sender.isEmpty ? popup.body : "\(popup.sender): \(popup.body)"
+        let (sl, sr) = makeSpine(label: currentUnderlayTitle())
+        presenter.present(GlassTemplates.joatNotificationCard(
             spineLeft: sl,
             spineRight: sr,
-            metaHeader: meta,
-            body: body,
+            app: popup.app,
+            meta: meta,
+            senderAndBody: senderAndBody,
+            underlay: currentBasePageSpec,
+            underlayImagesForClipTop: { [weak self] clipTop in
+                self?.underlayClippedImages(clipTop: clipTop, clipBottom: nil, dim: true) ?? []
+            },
             menuItems: buildHomeMenu()
         ))
+    }
+
+    private func armNotificationAutoHideTimer() {
+        notificationCardTimer?.cancel()
+        notificationCardTimer = nil
+        guard let popup = activeNotificationPopup, !popup.browsing else { return }
+        let expectedId = popup.id
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.notificationCardTimer = nil
-            if self.activeNotificationPopup != nil {
-                self.dismissNotificationPopupIfActive(restoreUnderlying: true)
+            if self.activeNotificationPopup?.id == expectedId {
+                self.dismissNotificationPopupIfActive(restoreUnderlying: true, acknowledge: false)
             }
         }
         notificationCardTimer = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
+    }
+
+    private func presentTransientNotificationPopup(traceId: String, rawText: String) {
+        activeNotificationPopup = popupStateFromRenderedText(traceId: traceId, rawText: rawText)
+        renderActiveNotificationCard()
+        armNotificationAutoHideTimer()
+    }
+
+    /// Home's Notifications tab: opens the newest unread card floating over dimmed Home (`HudPresenter.ts:2238`).
+    private func browseNotifications() {
+        guard let first = homeNotificationCards.first else {
+            return
+        }
+        activeNotificationPopup = popupState(fromCard: first, browsing: true)
+        notificationCardTimer?.cancel()
+        notificationCardTimer = nil
+        renderActiveNotificationCard()
+    }
+
+    /// Tap on a floating NotificationCard: marks it read, steps to the next unread, or closes (`HudPresenter.ts:2366`).
+    private func tapNotificationCard() {
+        guard let popup = activeNotificationPopup else { return }
+        if !popup.id.isEmpty {
+            homeNotificationCards.removeAll {
+                (($0["id"] as? String) ?? ($0["traceId"] as? String) ?? "").lowercased() == popup.id.lowercased()
+            }
+            homeNotificationsCount = homeNotificationCards.count
+            emitUplink("input", ["event": ["containerName": "notification-dismiss", "traceId": popup.id]])
+        }
+        if let next = homeNotificationCards.first {
+            activeNotificationPopup = popupState(fromCard: next, browsing: popup.browsing)
+            renderActiveNotificationCard()
+            armNotificationAutoHideTimer()
+        } else {
+            dismissNotificationPopupIfActive(restoreUnderlying: true, acknowledge: false)
+        }
+    }
+
+    /// Double-tap on NotificationCard: marks shown & remaining unread read and restores underlying page (`HudPresenter.ts:2394`).
+    private func dismissAllNotificationCards() {
+        notificationCardTimer?.cancel()
+        notificationCardTimer = nil
+        guard let popup = activeNotificationPopup else { return }
+        activeNotificationPopup = nil
+        var seen = Set<String>()
+        var ids: [String] = []
+        if !popup.id.isEmpty {
+            seen.insert(popup.id.lowercased())
+            ids.append(popup.id)
+        }
+        for card in homeNotificationCards {
+            let cid = (card["id"] as? String) ?? (card["traceId"] as? String) ?? ""
+            if !cid.isEmpty, seen.insert(cid.lowercased()).inserted {
+                ids.append(cid)
+            }
+        }
+        homeNotificationCards.removeAll()
+        homeNotificationsCount = 0
+        for id in ids {
+            emitUplink("input", ["event": ["containerName": "notification-dismiss", "traceId": id]])
+        }
+        restoreCurrentBaseSurface()
     }
 
     private func dismissNotificationPopupIfActive(restoreUnderlying: Bool, acknowledge: Bool = false) {
@@ -960,13 +1269,129 @@ final class EnterpriseGlassesLink: PluginLink {
         notificationCardTimer = nil
         guard let popup = activeNotificationPopup else { return }
         activeNotificationPopup = nil
-        if acknowledge && !popup.traceId.isEmpty {
-            homeNotificationCards.removeAll { (($0["id"] as? String) ?? "") == popup.traceId }
+        if acknowledge && !popup.id.isEmpty {
+            homeNotificationCards.removeAll {
+                (($0["id"] as? String) ?? ($0["traceId"] as? String) ?? "").lowercased() == popup.id.lowercased()
+            }
             homeNotificationsCount = homeNotificationCards.count
-            emitUplink("input", ["event": ["containerName": "notification-dismiss", "traceId": popup.traceId]])
+            emitUplink("input", ["event": ["containerName": "notification-dismiss", "traceId": popup.id]])
         }
-        if restoreUnderlying && activeConfirm == nil {
-            presenter.popModal()
+        if restoreUnderlying && activeConfirm == nil && activePrompt == nil && !activeConversationOverlay {
+            restoreCurrentBaseSurface()
+        }
+    }
+
+    private func renderAssistantConversationOverlay() {
+        guard activeConversationOverlay else { return }
+        let (sl, sr) = makeSpine(label: currentUnderlayTitle())
+        // Normal JOAT replies carry NO gesture footer inside the box (`AssistantConversationSurface.ts:110-112`).
+        let footer: String? = {
+            if conversationContinuePrompt { return "Continue?" }
+            if let t = activeToolTitle {
+                return ">> \(t): \(activeToolStep ?? "Working…")"
+            }
+            return nil
+        }()
+        let turns = conversationTurns.isEmpty ? [("assistant", "Listening…")] : conversationTurns
+        presenter.present(GlassTemplates.joatAssistantConversation(
+            spineLeft: sl,
+            spineRight: sr,
+            turns: turns,
+            state: conversationState,
+            showListeningGlyph: false,
+            scrollFromTail: conversationScrollFromTail,
+            footerText: footer,
+            underlay: currentBasePageSpec,
+            underlayImagesForClipBottom: { [weak self] clipBottom in
+                self?.underlayClippedImages(clipTop: nil, clipBottom: clipBottom, dim: false) ?? []
+            },
+            menuItems: buildHomeMenu()
+        ))
+    }
+
+    /// Stage 1 Messages/Mail/capability reply draft in JOAT's floating box (`HudPresenter.ts:1522-1530`).
+    private func renderPromptReplyCard() {
+        guard let p = activePrompt else { return }
+        var turns: [(role: String, text: String)] = [("assistant", p.question)]
+        let spoken = activePromptPartial.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !spoken.isEmpty {
+            turns.append(("user", spoken))
+        }
+        let (sl, sr) = makeSpine(label: currentUnderlayTitle())
+        presenter.present(GlassTemplates.joatAssistantConversation(
+            spineLeft: sl,
+            spineRight: sr,
+            turns: turns,
+            state: "ready",
+            showListeningGlyph: spoken.isEmpty,
+            footerText: "tap: review · 2x tap: cancel",
+            underlay: currentBasePageSpec,
+            underlayImagesForClipBottom: { [weak self] clipBottom in
+                self?.underlayClippedImages(clipTop: nil, clipBottom: clipBottom, dim: false) ?? []
+            },
+            menuItems: buildHomeMenu()
+        ))
+    }
+
+    private func restoreCurrentBaseSurface() {
+        switch surfaceMode {
+        case .home:
+            renderHome(force: false)
+        case .liveVoiceAndNotes:
+            renderLiveVoiceAndNotes()
+        case .navigation:
+            renderNavigation()
+        case .agentTerminal:
+            renderAgentTerminal()
+        case .list(let title, let selectable, _, _):
+            let upper = title.uppercased()
+            let (sl, sr) = makeSpine(label: spineLabel(from: title))
+            if activeReminderCardDict != nil || (upper.hasPrefix("REMINDERS") && !upper.contains("SETUP")) {
+                let remBMP4 = G2HudRasterizer.shared.renderReminderCard(from: activeReminderCardDict)
+                presentBaseSurface(GlassTemplates.joatRemindersSplitPage(
+                    spineLeft: sl,
+                    spineRight: sr,
+                    reminderCardBMP4: remBMP4,
+                    items: activeListItems,
+                    hint: "tap: done · 2x tap: home",
+                    menuItems: buildHomeMenu()
+                ))
+            } else if upper.hasPrefix("POMODORO") {
+                let (tkDim, tkBright) = composeTimekeepingCard(from: homePanels["pomodoro"]?["pomodoro"] as? [String: Any])
+                presentBaseSurface(GlassTemplates.joatTimekeepingSplitPage(
+                    spineLeft: sl,
+                    spineRight: sr,
+                    dimText: tkDim,
+                    brightText: tkBright,
+                    items: activeListItems.isEmpty ? ["Start focus"] : activeListItems,
+                    hint: "tap: choose · 2x tap: back",
+                    menuItems: buildHomeMenu()
+                ))
+            } else {
+                presentBaseSurface(GlassTemplates.joatListPage(
+                    spineLeft: sl,
+                    spineRight: sr,
+                    items: activeListItems,
+                    hint: "2x tap: home",
+                    selectable: selectable,
+                    menuItems: buildHomeMenu()
+                ))
+            }
+        case .detailCard:
+            let label = spineLabel(from: activeReaderTitle.isEmpty ? "JOAT" : activeReaderTitle)
+            let (sl, sr) = makeSpine(label: label)
+            let upper = activeReaderTitle.uppercased()
+            let isSavedQN = upper == "QUICKNOTES · NOTE" || upper == "QUICKNOTES · DETAIL"
+            presentBaseSurface(GlassTemplates.joatReaderPage(
+                spineLeft: sl,
+                spineRight: sr,
+                body: activeListPreview ?? "",
+                hint: "2x tap: back",
+                menuItems: isSavedQN ? buildSavedQuickNoteMenu() : buildHomeMenu()
+            ))
+        case .prompt:
+            surfaceMode = .home
+            renderHome(force: false)
         }
     }
 
@@ -993,7 +1418,7 @@ final class EnterpriseGlassesLink: PluginLink {
         guard let pomo else {
             return (
                 "● Pomo ○ Timer ○ Watch\nREADY · 25M FOCUS\n\n\n○ ○ ○ ○\n",
-                "25:00\n──────────────"
+                "25:00\n────────────"
             )
         }
         let phase = (pomo["phase"] as? String) ?? "focus"
@@ -1005,8 +1430,8 @@ final class EnterpriseGlassesLink: PluginLink {
         let totalSec = max(0, Int((remainingMs + 500) / 1000.0))
         let clock = String(format: "%02d:%02d", totalSec / 60, totalSec % 60)
         let fraction = lengthMs > 0 ? max(0, min(1, 1.0 - remainingMs / lengthMs)) : 0
-        let filled = Int((fraction * 14).rounded())
-        let bar = String(repeating: "━", count: filled) + String(repeating: "─", count: max(0, 14 - filled))
+        let filled = Int((fraction * 12).rounded())
+        let bar = String(repeating: "━", count: filled) + String(repeating: "─", count: max(0, 12 - filled))
         let completed = (pomo["completed"] as? Int) ?? 0
         let blocksPerSet = (pomo["blocksPerSet"] as? Int) ?? 4
         let dots = (0..<blocksPerSet).map { $0 < completed ? "●" : "○" }.joined(separator: blocksPerSet > 6 ? "" : " ")
@@ -1040,19 +1465,16 @@ final class EnterpriseGlassesLink: PluginLink {
     private func renderHome(force: Bool) {
         if force { presenter.reset() }
         let activeKey = homeTabOrder[safe: activeHomeTabIndex] ?? "notifications"
-        let tabRows: [String] = homeTabOrder.map { key in
-            let title = homeTabDisplayName(key)
-            return (key == activeKey) ? "> \(title)" : "   \(title)"
-        }
         let dateStr = Self.homeDateFormatter.string(from: Date())
         let weatherStr = "\(ambientTemp) \(ambientCond)".trimmingCharacters(in: .whitespaces)
         let unreadCount = max(ambientUnread, homeNotificationsCount)
 
         let (spineL, spineR) = makeSpine(label: "JOAT")
-        let homeTop = G2HudRasterizer.shared.renderHomeTop(
+        let (homeTop, homeBot) = G2HudRasterizer.shared.renderHomeStaticTiles(
             date: dateStr,
             weather: weatherStr,
-            unread: unreadCount
+            unread: unreadCount,
+            tabs: homeTabSpecs()
         )
 
         var paneLabels: [String] = []
@@ -1118,11 +1540,12 @@ final class EnterpriseGlassesLink: PluginLink {
             return "tap: open · swipe: tabs · “JOAT …”"
         }()
 
-        presenter.present(GlassTemplates.joatHomeOverview(
+        presentBaseSurface(GlassTemplates.joatHomeOverview(
             spineLeft: spineL,
             spineRight: spineR,
             homeTop: homeTop,
-            tabRows: tabRows,
+            homeBot: homeBot,
+            activeTabIndex: activeHomeTabIndex,
             paneLabels: paneLabels,
             paneValues: paneValues,
             hint: homeHint,
@@ -1131,41 +1554,19 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func renderLiveVoiceAndNotes() {
-        let menu = lastQuickNotesMode ? buildQuickNotesMenu() : buildHomeMenu()
-        let label = lastQuickNotesMode ? "QUICKNOTES" : "JOAT"
-        let (sl, sr) = makeSpine(label: label)
         if lastQuickNotesMode {
-            var band = cueBannerText
-            if let t = activeToolTitle {
-                band = ">> \(t): \(activeToolStep ?? "Working…")"
-            }
-            presenter.present(GlassTemplates.joatReaderPage(
+            let (sl, sr) = makeSpine(label: "QUICKNOTES")
+            presentBaseSurface(GlassTemplates.joatReaderPage(
                 spineLeft: sl,
                 spineRight: sr,
                 body: lastVoiceText,
-                cueBand: band,
+                cueBand: nil,
                 hint: lastVoiceHint,
-                menuItems: menu
+                menuItems: buildQuickNotesMenu()
             ))
             return
         }
-        let footer: String = {
-            if let t = activeToolTitle {
-                return ">> \(t): \(activeToolStep ?? "Working…")"
-            }
-            if let cue = cueBannerText, !cue.isEmpty {
-                return cue
-            }
-            return lastVoiceHint
-        }()
-        let turns = conversationTurns.isEmpty ? [("assistant", lastVoiceText)] : conversationTurns
-        presenter.present(GlassTemplates.joatAssistantConversation(
-            spineLeft: sl,
-            spineRight: sr,
-            turns: turns,
-            footerText: footer,
-            menuItems: menu
-        ))
+        renderAssistantConversationOverlay()
     }
 
     private func renderNavigation() {
@@ -1185,7 +1586,7 @@ final class EnterpriseGlassesLink: PluginLink {
         ]
         let (sl, sr) = makeSpine(label: "NAVIGATION")
         if navGeometry.count < 2 {
-            presenter.present(GlassTemplates.joatReaderPage(
+            presentBaseSurface(GlassTemplates.joatReaderPage(
                 spineLeft: sl,
                 spineRight: sr,
                 body: "\(navViewTitle)\n\n\(navViewSecondary)",
@@ -1219,7 +1620,7 @@ final class EnterpriseGlassesLink: PluginLink {
         let filled = Int((progress * 8).rounded())
         let bar = String(repeating: "━", count: filled) + String(repeating: "─", count: max(0, 8 - filled))
 
-        presenter.present(GlassTemplates.joatNavigationActive(
+        presentBaseSurface(GlassTemplates.joatNavigationActive(
             spineLeft: sl,
             spineRight: sr,
             turnBadgeBMP4: turnBMP,
@@ -1251,7 +1652,7 @@ final class EnterpriseGlassesLink: PluginLink {
         ]
         let headWord = terminalLaneKey.isEmpty ? "AGENT TERMINAL" : terminalLaneKey.uppercased()
         let (sl, sr) = makeSpine(label: headWord)
-        presenter.present(GlassTemplates.joatAgentTerminalDeck(
+        presentBaseSurface(GlassTemplates.joatAgentTerminalDeck(
             spineLeft: sl,
             spineRight: sr,
             rosterBar: terminalRoster,
@@ -1268,12 +1669,12 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private func buildHomeMenu() -> [G2MenuItemSpec] {
         [
-            G2MenuItemSpec(itemId: MenuID.homeQuickNotes, itemName: "QuickNotes"),
             G2MenuItemSpec(itemId: MenuID.homeMessages, itemName: "Messages"),
             G2MenuItemSpec(itemId: MenuID.homeMail, itemName: "Mail"),
             G2MenuItemSpec(itemId: MenuID.homeTasks, itemName: "Reminders"),
             G2MenuItemSpec(itemId: MenuID.homeNavigation, itemName: "Navigation"),
             G2MenuItemSpec(itemId: MenuID.homeTerminal, itemName: "Agent Terminal"),
+            G2MenuItemSpec(itemId: MenuID.homeQuickNotes, itemName: "QuickNotes"),
             G2MenuItemSpec(itemId: MenuID.homePomodoro, itemName: "Pomodoro"),
         ]
     }
@@ -1281,29 +1682,41 @@ final class EnterpriseGlassesLink: PluginLink {
     private func buildQuickNotesMenu() -> [G2MenuItemSpec] {
         let cuesOn = JOATSettings.shared.notes.aiCuesEnabled
         let phoneMic = activeMicSource == "phone"
-        return [
-            G2MenuItemSpec(itemId: MenuID.qnSave, itemName: "Save QuickNote"),
-            G2MenuItemSpec(
-                itemId: MenuID.qnCuesGroup,
-                itemName: "AI Cues",
-                checkedIndex: cuesOn ? 1 : 2,
-                subItems: [
-                    G2MenuSubItemSpec(itemId: MenuID.qnCuesOn, itemName: "AI Cues: ON"),
-                    G2MenuSubItemSpec(itemId: MenuID.qnCuesOff, itemName: "AI Cues: OFF"),
-                ]
-            ),
-            G2MenuItemSpec(
-                itemId: MenuID.qnMicGroup,
-                itemName: "Mic Source",
-                checkedIndex: phoneMic ? 2 : 1,
-                subItems: [
-                    G2MenuSubItemSpec(itemId: MenuID.qnMicGlasses, itemName: "Glasses 4-Mic"),
-                    G2MenuSubItemSpec(itemId: MenuID.qnMicPhone, itemName: "Phone Room Mic"),
-                ]
-            ),
-            G2MenuItemSpec(itemId: MenuID.qnReminders, itemName: "Create Reminders"),
-            G2MenuItemSpec(itemId: MenuID.qnDiscard, itemName: "Discard"),
+        var items: [G2MenuItemSpec] = [
+            G2MenuItemSpec(itemId: MenuID.qnUndo, itemName: "Undo last input"),
         ]
+        if cuesOn {
+            items.append(G2MenuItemSpec(itemId: MenuID.qnCuesView, itemName: "AI cues"))
+        }
+        items.append(G2MenuItemSpec(itemId: MenuID.qnPrep, itemName: "Prep notes"))
+        items.append(G2MenuItemSpec(itemId: MenuID.qnSave, itemName: "Save QuickNote"))
+        items.append(G2MenuItemSpec(
+            itemId: MenuID.qnCuesGroup,
+            itemName: "AI Cues Toggle",
+            checkedIndex: cuesOn ? 1 : 2,
+            subItems: [
+                G2MenuSubItemSpec(itemId: MenuID.qnCuesOn, itemName: "AI Cues: ON"),
+                G2MenuSubItemSpec(itemId: MenuID.qnCuesOff, itemName: "AI Cues: OFF"),
+            ]
+        ))
+        items.append(G2MenuItemSpec(
+            itemId: MenuID.qnMicGroup,
+            itemName: "Mic Source",
+            checkedIndex: phoneMic ? 2 : 1,
+            subItems: [
+                G2MenuSubItemSpec(itemId: MenuID.qnMicGlasses, itemName: "Glasses 4-Mic"),
+                G2MenuSubItemSpec(itemId: MenuID.qnMicPhone, itemName: "Phone Room Mic"),
+            ]
+        ))
+        items.append(G2MenuItemSpec(itemId: MenuID.qnDiscard, itemName: "Discard"))
+        return items
+    }
+
+    private func buildSavedQuickNoteMenu() -> [G2MenuItemSpec] {
+        [
+            G2MenuItemSpec(itemId: MenuID.qnAdd, itemName: "Add to note"),
+            G2MenuItemSpec(itemId: MenuID.qnReminders, itemName: "Create reminders"),
+        ] + buildHomeMenu()
     }
 
     private func buildCustomActionsMenu(_ actions: [GlassContainerAction]) -> [G2MenuItemSpec] {
@@ -1603,7 +2016,7 @@ final class EnterpriseGlassesLink: PluginLink {
             let (tkDim, tkBright) = composeTimekeepingCard(from: panel?["pomodoro"] as? [String: Any])
             let listRows = rows.isEmpty ? [empty] : rows
             surfaceMode = .list(title: title, selectable: true, contextLabel: "panel:\(tab)", controlStartIndex: nil)
-            presenter.present(GlassTemplates.joatTimekeepingSplitPage(
+            presentBaseSurface(GlassTemplates.joatTimekeepingSplitPage(
                 spineLeft: sl,
                 spineRight: sr,
                 dimText: tkDim,
@@ -1617,7 +2030,7 @@ final class EnterpriseGlassesLink: PluginLink {
         if rows.isEmpty {
             activeReaderTitle = title
             surfaceMode = .detailCard
-            presenter.present(GlassTemplates.joatReaderPage(
+            presentBaseSurface(GlassTemplates.joatReaderPage(
                 spineLeft: sl,
                 spineRight: sr,
                 body: empty,
@@ -1626,7 +2039,7 @@ final class EnterpriseGlassesLink: PluginLink {
             ))
         } else {
             surfaceMode = .list(title: title, selectable: true, contextLabel: "panel:\(tab)", controlStartIndex: nil)
-            presenter.present(GlassTemplates.joatListPage(
+            presentBaseSurface(GlassTemplates.joatListPage(
                 spineLeft: sl,
                 spineRight: sr,
                 items: rows,
@@ -1635,41 +2048,6 @@ final class EnterpriseGlassesLink: PluginLink {
                 menuItems: buildHomeMenu()
             ))
         }
-    }
-
-    private func presentNotificationsList() {
-        let (sl, sr) = makeSpine(label: "NOTIFICATIONS")
-        if homeNotificationCards.isEmpty {
-            activeReaderTitle = "NOTIFICATIONS"
-            activeListItems = []
-            activeListRequestId = nil
-            surfaceMode = .detailCard
-            presenter.present(GlassTemplates.joatReaderPage(
-                spineLeft: sl,
-                spineRight: sr,
-                body: "No alerts",
-                hint: "2x tap: home",
-                menuItems: buildHomeMenu()
-            ))
-            return
-        }
-        let items = homeNotificationCards.map { card -> String in
-            let header = formattedNotificationHeader(card)
-            let body = (card["body"] as? String) ?? (card["summary"] as? String) ?? ""
-            return body.isEmpty ? header : "\(header): \(body)"
-        }
-        activeListItems = items
-        activeListRequestId = nil
-        activeListSelection = 0
-        surfaceMode = .list(title: "NOTIFICATIONS", selectable: true, contextLabel: "notifications", controlStartIndex: nil)
-        presenter.present(GlassTemplates.joatListPage(
-            spineLeft: sl,
-            spineRight: sr,
-            items: items,
-            hint: "tap: dismiss · 2x tap: home",
-            selectable: true,
-            menuItems: buildHomeMenu()
-        ))
     }
 
     private static func intValue(_ any: Any?) -> Int? {
@@ -1711,43 +2089,13 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private func recreateCurrentSurface() {
         presenter.reset()
-        switch surfaceMode {
-        case .home:
-            renderHome(force: true)
-        case .liveVoiceAndNotes:
-            renderLiveVoiceAndNotes()
-        case .navigation:
-            renderNavigation()
-        case .agentTerminal:
-            renderAgentTerminal()
-        case .list(let title, let selectable, _, _):
-            let (sl, sr) = makeSpine(label: spineLabel(from: title))
-            presenter.present(GlassTemplates.joatListPage(
-                spineLeft: sl,
-                spineRight: sr,
-                items: activeListItems,
-                hint: "2x tap: home",
-                selectable: selectable,
-                menuItems: buildHomeMenu()
-            ))
-        case .detailCard:
-            let label = spineLabel(from: activeReaderTitle.isEmpty ? "JOAT" : activeReaderTitle)
-            let (sl, sr) = makeSpine(label: label)
-            presenter.present(GlassTemplates.joatReaderPage(
-                spineLeft: sl,
-                spineRight: sr,
-                body: activeListPreview ?? "",
-                hint: "2x tap: back",
-                menuItems: buildHomeMenu()
-            ))
-        case .prompt(_, let question, let ownerKind, _):
-            let (sl, sr) = makeSpine(label: ownerKind.isEmpty ? "DICTATION" : ownerKind.uppercased())
-            presenter.present(GlassTemplates.joatReaderPage(
-                spineLeft: sl,
-                spineRight: sr,
-                body: "\(question)\n\n\(activePromptPartial.isEmpty ? "Listening…" : activePromptPartial)",
-                hint: "speak your answer · tap: review · 2x tap: cancel"
-            ))
+        restoreCurrentBaseSurface()
+        if activePrompt != nil {
+            renderPromptReplyCard()
+        } else if activeNotificationPopup != nil {
+            renderActiveNotificationCard()
+        } else if activeConversationOverlay {
+            renderAssistantConversationOverlay()
         }
         if JOATSettings.currentMicModeRaw() == "glasses" || activePrompt != nil || lastQuickNotesMode {
             setMicOpen(true, source: activeMicSource)
@@ -1757,6 +2105,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private func acceptActiveConfirm(_ c: (actionId: String, challengeId: String, sessionId: String, payloadDigest: String, previewDigest: String, diagnosticKind: String?, messageUIActionId: String?, canRetry: Bool)) {
         activeConfirm = nil
         presenter.popModal()
+        restoreCurrentBaseSurface()
         emitUplink("confirm", [
             "actionId": c.actionId,
             "challengeId": c.challengeId,
@@ -1770,6 +2119,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private func declineActiveConfirm(_ c: (actionId: String, challengeId: String, sessionId: String, payloadDigest: String, previewDigest: String, diagnosticKind: String?, messageUIActionId: String?, canRetry: Bool)) {
         activeConfirm = nil
         presenter.popModal()
+        restoreCurrentBaseSurface()
         if let msgId = c.messageUIActionId {
             emitUplink("input", ["event": ["containerName": "message-cancel", "selectedName": msgId]])
         }
@@ -1786,6 +2136,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private func retryActiveConfirm(_ c: (actionId: String, challengeId: String, sessionId: String, payloadDigest: String, previewDigest: String, diagnosticKind: String?, messageUIActionId: String?, canRetry: Bool)) {
         activeConfirm = nil
         presenter.popModal()
+        restoreCurrentBaseSurface()
         emitUplink("input", [
             "event": [
                 "containerName": "message-retry",
@@ -1860,18 +2211,32 @@ final class EnterpriseGlassesLink: PluginLink {
             }
         }
 
-        // Transient Notification Card popup (tap dismisses & marks read; swipe/2x tap closes)
-        if activeNotificationPopup != nil {
+        // Floating Notification Card (`NotificationCard.ts` + `HudPresenter.ts:2366-2411`)
+        if let popup = activeNotificationPopup {
             if ev == "click" {
-                dismissNotificationPopupIfActive(restoreUnderlying: true, acknowledge: true)
+                tapNotificationCard()
                 return
-            } else if ev == "scrollUp" || ev == "scrollDown" || ev == "doubleClick" {
-                dismissNotificationPopupIfActive(restoreUnderlying: true, acknowledge: false)
+            } else if ev == "doubleClick" {
+                dismissAllNotificationCards()
+                return
+            } else if ev == "scrollUp" || ev == "scrollDown" {
+                if popup.browsing, homeNotificationCards.count > 1 {
+                    let cur = homeNotificationCards.firstIndex {
+                        (($0["id"] as? String) ?? ($0["traceId"] as? String) ?? "").lowercased() == popup.id.lowercased()
+                    } ?? 0
+                    let nextIdx = ev == "scrollDown"
+                        ? (cur + 1) % homeNotificationCards.count
+                        : (cur - 1 + homeNotificationCards.count) % homeNotificationCards.count
+                    activeNotificationPopup = popupState(fromCard: homeNotificationCards[nextIdx], browsing: true)
+                    renderActiveNotificationCard()
+                } else {
+                    dismissNotificationPopupIfActive(restoreUnderlying: true, acknowledge: false)
+                }
                 return
             }
         }
 
-        // Stage 1 Prompt handling
+        // Stage 1 Prompt / Reply Draft handling (floating JOAT conversation box)
         if let prompt = activePrompt {
             if ev == "click" {
                 activePrompt = nil
@@ -1888,13 +2253,33 @@ final class EnterpriseGlassesLink: PluginLink {
                 return
             } else if ev == "doubleClick" {
                 activePrompt = nil
+                activePromptPartial = ""
                 setMicOpen(JOATSettings.currentMicModeRaw() == "glasses", source: "glasses")
                 emitUplink("prompt.cancel", [
                     "promptId": prompt.id,
                     "connectionGeneration": prompt.gen,
                 ])
-                surfaceMode = .home
-                renderHome(force: true)
+                restoreCurrentBaseSurface()
+                return
+            }
+        }
+
+        // Floating JOAT Assistant Conversation Card overlay (`AssistantConversationSurface.ts`)
+        if activeConversationOverlay {
+            if ev == "scrollUp" {
+                conversationScrollFromTail += 1
+                renderAssistantConversationOverlay()
+                return
+            } else if ev == "scrollDown" {
+                conversationScrollFromTail = max(0, conversationScrollFromTail - 1)
+                renderAssistantConversationOverlay()
+                return
+            } else if ev == "doubleClick" {
+                activeConversationOverlay = false
+                conversationTurns.removeAll()
+                conversationScrollFromTail = 0
+                conversationContinuePrompt = false
+                restoreCurrentBaseSurface()
                 return
             }
         }
@@ -1954,7 +2339,7 @@ final class EnterpriseGlassesLink: PluginLink {
             if case .home = surfaceMode {
                 let tab = homeTabOrder[safe: activeHomeTabIndex] ?? "notifications"
                 if tab == "notifications" {
-                    presentNotificationsList()
+                    browseNotifications()
                 } else if tab == "news" || tab == "pomodoro" {
                     presentHomePanelList(tab: tab)
                 } else {
@@ -1965,16 +2350,7 @@ final class EnterpriseGlassesLink: PluginLink {
                     ?? Self.intValue(event.details["selectedIndex"])
                     ?? activeListSelection
                 activeListSelection = idx
-                if contextLabel == "notifications" {
-                    if homeNotificationCards.indices.contains(idx) {
-                        let card = homeNotificationCards.remove(at: idx)
-                        homeNotificationsCount = homeNotificationCards.count
-                        if let traceId = (card["traceId"] as? String) ?? (card["id"] as? String) {
-                            emitUplink("input", ["event": ["containerName": "notification-dismiss", "traceId": traceId]])
-                        }
-                    }
-                    presentNotificationsList()
-                } else if contextLabel == "navigation", let choiceId = navChoiceIds[safe: idx] {
+                if contextLabel == "navigation", let choiceId = navChoiceIds[safe: idx] {
                     let actionName = (navViewKind == "mode") ? "select_mode" : "select_destination"
                     emitNavigationAction(actionName, choiceId: choiceId)
                 } else if !customDetailActions.isEmpty, let action = customDetailActions[safe: idx] {
@@ -2149,6 +2525,14 @@ final class EnterpriseGlassesLink: PluginLink {
             activeHomeTabIndex = homeTabOrder.firstIndex(of: "pomodoro") ?? 3
             surfaceMode = .home
             renderHome(force: false)
+        case MenuID.qnUndo:
+            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "quicknotes-undo", "requestId": activeListRequestId ?? ""]])
+        case MenuID.qnCuesView:
+            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "quicknotes-cues", "requestId": activeListRequestId ?? ""]])
+        case MenuID.qnPrep:
+            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "quicknotes-prep", "requestId": activeListRequestId ?? ""]])
+        case MenuID.qnAdd:
+            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "quicknotes-add", "requestId": activeListRequestId ?? ""]])
         case MenuID.qnSave:
             emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "quicknotes-finish", "requestId": activeListRequestId ?? ""]])
             emitUplink("input", ["event": ["containerName": "capdata", "selectedName": "QUICKNOTES", "selectedIndex": 0, "requestId": activeListRequestId ?? ""]])

@@ -779,10 +779,10 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     let imagesAfterSwipe = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
     expectEqual(imagesAfterSwipe, imagesBeforeSwipe, "5-tab swipe emits ZERO updateImage commands")
     let tabUpdates = mockSDK.sentHubCommands.filter {
-        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tabs"
+        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tab-cursor"
     }
-    let lastTabs = (tabUpdates.last?.parameters["content"] as? String) ?? ""
-    expect(lastTabs.contains("> News"), "5-tab swipe from Reminders updates 'tabs' firmware text rail to '> News' (got: \(lastTabs))")
+    let lastCursor = (tabUpdates.last?.parameters["content"] as? String) ?? ""
+    expectEqual(lastCursor, " \n \n>\n \n ", "5-tab swipe from Reminders moves 'tab-cursor' '>' to row 2 (News)")
 
     let origBrainUplink = multiplexer.onUplink
     multiplexer.onUplink = { kind, obj, raw in
@@ -1033,7 +1033,8 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     await waitAsync(0.02)
     expect(uplinks.contains { $0.0 == "reminder_due.complete" && ($0.1["reminderDueId"] as? String) == "rem-123" }, "Reminder due complete emits reminder_due.complete")
 
-    // 9. Real Cards transient notification popup + ZERO bleed into News + hud.ambient (home-top 150x92 BMP4)
+    // 9. Real Cards 1:1 floating NotificationCard + ZERO bleed into News + static home-bot (0 updateImage on swipe)
+    //    + 1:1 JOAT overlay (no gesture footer, cut Home underlay, working glyph on JOAT row) + reply draft
     enterpriseLink.send([
         "kind": "hud.panel",
         "tab": "news",
@@ -1045,13 +1046,19 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     let cards = Cards(link: multiplexer, defaults: .standard)
     cards.post(source: "Slack", channel: "dm", summary: "Alice", body: "Ping", originId: "card-\(UUID().uuidString)")
     await waitAsync(0.08)
-    let notifModalShown = mockSDK.sentHubCommands.contains { cmd in
+    let notifCmd = mockSDK.sentHubCommands.last { cmd in
         guard cmd.name == "rebuildPage" || cmd.name == "createPage",
               let texts = cmd.parameters["textObjects"] as? [[String: Any]] else { return false }
-        return texts.contains { ($0["containerName"] as? String) == "notif-card" }
+        return texts.contains { ($0["containerName"] as? String) == "note-frame" }
     }
-    expect(notifModalShown, "Cards.post pops transient notif-card modal")
-    // Close transient notification modal and swipe to News -> must show ONLY News, zero notification bleed!
+    expect(notifCmd != nil, "Cards.post pops 1:1 floating NotificationCard (note-frame)")
+    let notifTexts = (notifCmd?.parameters["textObjects"] as? [[String: Any]]) ?? []
+    expect(notifTexts.contains { ($0["containerName"] as? String) == "note-head" }, "NotificationCard includes note-head")
+    expect(notifTexts.contains { ($0["containerName"] as? String) == "note-meta" }, "NotificationCard includes right-aligned note-meta")
+    expect(notifTexts.contains { ($0["containerName"] as? String) == "note-body" && ($0["isEventCapture"] as? Bool) == true }, "NotificationCard note-body owns input capture")
+    let noteFrameH = (notifTexts.first { ($0["containerName"] as? String) == "note-frame" }?["height"] as? Int) ?? 999
+    expect(noteFrameH < 120, "1-line NotificationCard hugs content height (~70px), got \(noteFrameH)")
+    // Close notification popup and swipe to News -> must show ONLY News, zero notification bleed & zero image uploads!
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "doubleClick"))
     await waitAsync(0.08)
     let imgsBeforeNews = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
@@ -1069,6 +1076,34 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expect(lastPaneOnNews.contains("Reuters"), "News tab shows News headlines (got: \(lastPaneOnNews))")
     expect(!lastPaneOnNews.contains("Slack"), "Notification NEVER bleeds into News pane (got: \(lastPaneOnNews))")
     expect(!lastLabelsOnNews.contains("NOTICE"), "NOTICE NEVER bleeds into News pane labels (got: \(lastLabelsOnNews))")
+
+    // Verify 1:1 JOAT Assistant Conversation Overlay: floats over cut Home, ZERO gesture footer, working glyph on JOAT row
+    enterpriseLink.send([
+        "kind": "assistant.conversation",
+        "operation": "replace",
+        "state": "thinking",
+        "turns": [["role": "user", "text": "What is my next meeting?"]],
+    ])
+    await waitAsync(0.08)
+    let convCmd = mockSDK.sentHubCommands.last { cmd in
+        guard cmd.name == "rebuildPage" || cmd.name == "createPage",
+              let texts = cmd.parameters["textObjects"] as? [[String: Any]] else { return false }
+        return texts.contains { ($0["containerName"] as? String) == "conversation" }
+    }
+    expect(convCmd != nil, "assistant.conversation renders floating conversation card")
+    let convTexts = (convCmd?.parameters["textObjects"] as? [[String: Any]]) ?? []
+    let convJoat = (convTexts.first { ($0["containerName"] as? String) == "joat-turns" }?["content"] as? String) ?? ""
+    let convGen = (convTexts.first { ($0["containerName"] as? String) == "generation" }?["content"] as? String) ?? ""
+    expect(convJoat.contains("■ □"), "Working glyph ■ □ renders on JOAT turn row, not footer")
+    expectEqual(convGen.trimmingCharacters(in: .whitespaces), "", "Normal JOAT conversation card has ZERO gesture footer")
+    expect(convTexts.contains { ($0["containerName"] as? String) == "pane" }, "JOAT conversation preserves cut Home underlay above card")
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "doubleClick"))
+    await waitAsync(0.08)
+
+    // Verify parseMessageDraft matches Stage 2 Messages/Mail reply draft contract
+    let parsedDraft = EnterpriseGlassesLink.parseMessageDraft("Send to Alex Rivera? “On my way”")
+    expectEqual(parsedDraft?.question, "What do you want to say to Alex Rivera?", "parseMessageDraft extracts recipient question")
+    expectEqual(parsedDraft?.body, "On my way", "parseMessageDraft extracts reply body")
 
     let topUpdatesBeforeAmbient = mockSDK.sentHubCommands.filter {
         $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"

@@ -576,17 +576,17 @@ final class EnterpriseG2HMITests: XCTestCase {
             )
         }
 
-        // Verify 5-tab swipe cycle updates firmware text 'tabs' rail with ZERO image uploads!
+        // Verify 5-tab swipe cycle updates firmware text 'tab-cursor' next to static 'home-bot' with ZERO image uploads!
         let imagesBeforeSwipe = mockSDK.sentCommands.filter { $0.name == "updateImage" }.count
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "scrollDown"))
         try? await Task.sleep(nanoseconds: 100_000_000)
         let imagesAfterSwipe = mockSDK.sentCommands.filter { $0.name == "updateImage" }.count
-        XCTAssertEqual(imagesAfterSwipe, imagesBeforeSwipe, "Home tab swipe must emit ZERO updateImage commands (instant firmware text rail)")
+        XCTAssertEqual(imagesAfterSwipe, imagesBeforeSwipe, "Home tab swipe must emit ZERO updateImage commands (static home-bot + tab-cursor)")
         let tabUpdates = mockSDK.sentCommands.filter {
-            $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tabs"
+            $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tab-cursor"
         }
-        let lastTabs = (tabUpdates.last?.parameters["content"] as? String) ?? ""
-        XCTAssertTrue(lastTabs.contains("> Reminders"), "Swiping down from Notifications must highlight '> Reminders' in firmware text rail (got: \(lastTabs))")
+        let lastCursor = (tabUpdates.last?.parameters["content"] as? String) ?? ""
+        XCTAssertEqual(lastCursor, " \n>\n \n \n ", "Swiping down from Notifications must move '>' cursor to row 1 (Reminders), got: \(lastCursor.debugDescription)")
 
         // Menu item clicks emit Title-Case capmenu with requestId
         let menuChecks: [(Int, String)] = [
@@ -841,7 +841,8 @@ final class EnterpriseG2HMITests: XCTestCase {
         try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertTrue(uplinks.contains { $0.0 == "reminder_due.complete" && ($0.1["reminderDueId"] as? String) == "rem-xc-1" })
 
-        // 9. Real Cards notification popup + ZERO bleed into News tab + hud.ambient (home-top 150x92 BMP4)
+        // 9. Real Cards 1:1 floating NotificationCard (note-frame/note-head/note-meta/note-body, ZERO hint bar, dimmed underlay)
+        //    + ZERO bleed into News tab + static home-bot (0 updateImage on swipe) + 1:1 JOAT overlay & reply draft
         enterpriseLink.send([
             "kind": "hud.panel",
             "tab": "news",
@@ -853,13 +854,19 @@ final class EnterpriseG2HMITests: XCTestCase {
         let cards = Cards(link: mux, defaults: .standard)
         cards.post(source: "Slack", channel: "dm", summary: "Bob", body: "Ping", originId: "card-\(UUID().uuidString)")
         try? await Task.sleep(nanoseconds: 80_000_000)
-        let notifModalShown = mockSDK.sentCommands.contains { cmd in
+        let notifCmd = mockSDK.sentCommands.last { cmd in
             guard cmd.name == "rebuildPage" || cmd.name == "createPage",
                   let texts = cmd.parameters["textObjects"] as? [[String: Any]] else { return false }
-            return texts.contains { ($0["containerName"] as? String) == "notif-card" }
+            return texts.contains { ($0["containerName"] as? String) == "note-frame" }
         }
-        XCTAssertTrue(notifModalShown, "Incoming notification must pop transient notif-card modal")
-        // Dismiss transient popup with swipe, then swipe to News (Notifications -> Reminders -> News)
+        XCTAssertNotNil(notifCmd, "Incoming notification must pop 1:1 NotificationCard (note-frame)")
+        let notifTexts = (notifCmd?.parameters["textObjects"] as? [[String: Any]]) ?? []
+        XCTAssertTrue(notifTexts.contains { ($0["containerName"] as? String) == "note-head" }, "NotificationCard has left note-head")
+        XCTAssertTrue(notifTexts.contains { ($0["containerName"] as? String) == "note-meta" }, "NotificationCard has right-aligned note-meta")
+        XCTAssertTrue(notifTexts.contains { ($0["containerName"] as? String) == "note-body" && ($0["isEventCapture"] as? Bool) == true }, "NotificationCard note-body captures input")
+        let noteFrameH = (notifTexts.first { ($0["containerName"] as? String) == "note-frame" }?["height"] as? Int) ?? 999
+        XCTAssertLessThan(noteFrameH, 120, "1-line NotificationCard must hug content height (~70px), not fixed 178px")
+        // Dismiss popup with doubleClick, then swipe Notifications -> Reminders -> News (ZERO image uploads!)
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 9, event: "doubleClick"))
         try? await Task.sleep(nanoseconds: 80_000_000)
         let imagesBeforeNewsSwipe = mockSDK.sentCommands.filter { $0.name == "updateImage" }.count
@@ -867,7 +874,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 9, event: "scrollDown"))
         try? await Task.sleep(nanoseconds: 120_000_000)
         let imagesAfterNewsSwipe = mockSDK.sentCommands.filter { $0.name == "updateImage" }.count
-        XCTAssertEqual(imagesAfterNewsSwipe, imagesBeforeNewsSwipe, "Swiping to News must send ZERO image uploads")
+        XCTAssertEqual(imagesAfterNewsSwipe, imagesBeforeNewsSwipe, "Swiping to News with static home-bot must send ZERO image uploads")
         let lastPaneOnNews = (mockSDK.sentCommands.last {
             $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane"
         }?.parameters["content"] as? String) ?? ""
@@ -877,6 +884,35 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertTrue(lastPaneOnNews.contains("Reuters"), "News tab must show News rows (got: \(lastPaneOnNews))")
         XCTAssertFalse(lastPaneOnNews.contains("Slack"), "Notifications must NEVER bleed into News pane (got: \(lastPaneOnNews))")
         XCTAssertFalse(lastPaneLabelsOnNews.contains("NOTICE"), "NOTICE must NEVER bleed into News pane labels (got: \(lastPaneLabelsOnNews))")
+
+        // Verify 1:1 JOAT Assistant Conversation Overlay: floats over cut Home, ZERO gesture footer, working glyph on JOAT row
+        enterpriseLink.send([
+            "kind": "assistant.conversation",
+            "operation": "replace",
+            "state": "thinking",
+            "turns": [["role": "user", "text": "What is my next meeting?"]],
+        ])
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        let convCmd = mockSDK.sentCommands.last { cmd in
+            guard cmd.name == "rebuildPage" || cmd.name == "createPage",
+                  let texts = cmd.parameters["textObjects"] as? [[String: Any]] else { return false }
+            return texts.contains { ($0["containerName"] as? String) == "conversation" }
+        }
+        XCTAssertNotNil(convCmd, "assistant.conversation must render floating conversation box")
+        let convTexts = (convCmd?.parameters["textObjects"] as? [[String: Any]]) ?? []
+        let convJoat = (convTexts.first { ($0["containerName"] as? String) == "joat-turns" }?["content"] as? String) ?? ""
+        let convGen = (convTexts.first { ($0["containerName"] as? String) == "generation" }?["content"] as? String) ?? ""
+        XCTAssertTrue(convJoat.contains("■ □"), "Working glyph ■ □ must appear on JOAT turn row, not footer")
+        XCTAssertEqual(convGen.trimmingCharacters(in: .whitespaces), "", "Normal JOAT conversation must have ZERO gesture footer inside box")
+        XCTAssertTrue(convTexts.contains { ($0["containerName"] as? String) == "pane" }, "JOAT conversation must preserve cut Home underlay above box")
+        // Dismiss JOAT overlay -> restores Home cleanly
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 9, event: "doubleClick"))
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        // Verify parseMessageDraft matches Messages/Mail Stage 2 review draft contract
+        let parsedSms = EnterpriseGlassesLink.parseMessageDraft("Send to Alex Rivera? “On my way”")
+        XCTAssertEqual(parsedSms?.question, "What do you want to say to Alex Rivera?")
+        XCTAssertEqual(parsedSms?.body, "On my way")
 
         let topBefore = mockSDK.sentCommands.filter {
             $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"

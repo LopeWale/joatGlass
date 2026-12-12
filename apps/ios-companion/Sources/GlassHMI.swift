@@ -570,38 +570,287 @@ final class GlassWorkspacePresenter {
     }
 }
 
+// MARK: - Even G2 Firmware Text Measurement & Overlay Cutting (1:1 FirmwareText.ts / NotificationCard.ts / ConversationOverlay.ts)
+
+enum G2FirmwareText {
+    static let lineHeight = 27
+    static let listRowHeight = 40
+    static let overlayGap = 6
+    static let dimUnderCard = 1
+
+    /// Exact Even G2 LVGL glyph pixel advances for ASCII 32...126 exported from `@evenrealities/pretext`.
+    private static let asciiWidths: [Int] = [
+        5, 4, 6, 15, 13, 14, 16, 4, 7, 7, 8, 10, 5, 10, 5, 8,
+        12, 8, 12, 12, 13, 12, 12, 13, 12, 12, 4, 5, 10, 10, 10, 12,
+        17, 14, 12, 12, 12, 11, 11, 12, 12, 6, 9, 12, 10, 16, 12, 12,
+        12, 12, 12, 12, 12, 12, 14, 16, 14, 14, 13, 7, 8, 7, 10, 9,
+        4, 12, 11, 11, 11, 11, 10, 11, 11, 4, 7, 10, 4, 16, 11, 11,
+        11, 11, 8, 11, 8, 12, 12, 16, 12, 12, 10, 9, 4, 9, 16,
+    ]
+
+    static func scalarWidth(_ scalar: Unicode.Scalar) -> Int {
+        let v = scalar.value
+        if v >= 32 && v <= 126 {
+            return asciiWidths[Int(v - 32)]
+        }
+        switch v {
+        case 183: return 5       // ·
+        case 8230: return 10     // …
+        case 8212, 8211: return 15 // — –
+        case 8220, 8221: return 8  // “ ”
+        case 8216, 8217: return 5  // ‘ ’
+        case 9632, 9633, 9679, 9675, 9473, 9472, 9660: return 20 // ■ □ ● ○ ━ ─ ▼
+        case 8594: return 17     // →
+        default: return 12
+        }
+    }
+
+    static func width(_ text: String) -> Int {
+        var total = 0
+        for s in text.unicodeScalars {
+            total += scalarWidth(s)
+        }
+        return total
+    }
+
+    static func wrapWords(_ text: String, maxWidth: Int) -> [String] {
+        let limit = max(20, maxWidth)
+        let words = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !words.isEmpty else { return [" "] }
+        var lines: [String] = []
+        var current = ""
+        for word in words {
+            let candidate = current.isEmpty ? word : "\(current) \(word)"
+            if width(candidate) <= limit {
+                current = candidate
+                continue
+            }
+            if !current.isEmpty {
+                lines.append(current)
+                current = ""
+            }
+            if width(word) <= limit {
+                current = word
+                continue
+            }
+            // Split unbroken long token at glyph boundary
+            var piece = ""
+            for ch in word {
+                let next = piece + String(ch)
+                if !piece.isEmpty && width(next) > limit {
+                    lines.append(piece)
+                    piece = String(ch)
+                } else {
+                    piece = next
+                }
+            }
+            current = piece
+        }
+        if !current.isEmpty { lines.append(current) }
+        return lines.isEmpty ? [" "] : lines
+    }
+
+    static func wrapParagraphs(_ text: String, maxWidth: Int) -> [String] {
+        let rawParas = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        var out: [String] = []
+        for p in rawParas {
+            let trimmed = p.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                out.append(" ")
+            } else {
+                out.append(contentsOf: wrapWords(trimmed, maxWidth: maxWidth))
+            }
+        }
+        return out.isEmpty ? [" "] : out
+    }
+
+    static func fitOneLine(_ text: String, maxWidth: Int) -> String {
+        let compact = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        if compact.isEmpty || width(compact) <= maxWidth { return compact }
+        let ellW = width("…")
+        let budget = max(0, maxWidth - ellW)
+        var out = ""
+        for ch in compact {
+            let next = out + String(ch)
+            if width(next) > budget { break }
+            out = next
+        }
+        let clean = out.trimmingCharacters(in: .whitespaces)
+        return clean.isEmpty ? "…" : "\(clean)…"
+    }
+
+    static func fitLines(_ text: String, maxWidth: Int, maxLines: Int) -> String {
+        let cap = max(1, maxLines)
+        let lines = wrapParagraphs(text, maxWidth: maxWidth)
+        if lines.count <= cap { return lines.joined(separator: "\n") }
+        var kept = Array(lines.prefix(cap))
+        let tail = ([kept[cap - 1]] + lines.dropFirst(cap)).joined(separator: " ")
+        kept[cap - 1] = fitOneLine(tail, maxWidth: maxWidth)
+        return kept.joined(separator: "\n")
+    }
+
+    /// Spaces required to advance just past `label` so bright/wrapped text aligns cleanly.
+    static func labelPad(_ label: String) -> String {
+        let space = 5
+        let nameW = width(label)
+        var count = Int((Double(width("\(label) ")) / Double(space)).rounded())
+        while count * space < nameW + 2 { count += 1 }
+        return String(repeating: " ", count: max(1, count))
+    }
+
+    static func labelGapSpaces(_ label: String) -> Int {
+        let space = 5
+        let padW = width(labelPad(label))
+        return max(1, Int((Double(padW - width(label)) / Double(space)).rounded()))
+    }
+
+    /// Hanging indent for `"Sender: message"` paragraphs (`FirmwareText.ts:264-282`).
+    static func hangingLines(_ paragraph: String, maxWidth: Int) -> [String] {
+        let trimmed = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [" "] }
+        if let colon = trimmed.firstIndex(of: ":"),
+           colon > trimmed.startIndex,
+           trimmed.distance(from: trimmed.startIndex, to: colon) <= 32 {
+            let speaker = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
+            let rest = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            if !speaker.isEmpty && !rest.isEmpty {
+                let label = "\(speaker):"
+                let pad = labelPad(label)
+                let indent = width(pad)
+                if maxWidth - indent >= maxWidth / 2 {
+                    let rows = wrapWords(rest, maxWidth: maxWidth - indent)
+                    let gap = String(repeating: " ", count: labelGapSpaces(label))
+                    return rows.enumerated().map { idx, row in
+                        idx == 0 ? "\(label)\(gap)\(row)" : "\(pad)\(row)"
+                    }
+                }
+            }
+        }
+        return wrapWords(trimmed, maxWidth: maxWidth)
+    }
+
+    static func centered(_ text: String, width: Int) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return " " }
+        let room = max(0, width - self.width(trimmed))
+        let spaces = max(0, (room / 5) / 2)
+        return String(repeating: " ", count: spaces) + trimmed
+    }
+
+    static func containerLineCapacity(height: Int, padding: Int, border: Int = 0) -> Int {
+        max(0, (height - 2 * (padding + border)) / lineHeight)
+    }
+
+    /// Cuts a text container to end ABOVE `limit` (`ConversationOverlay.ts:40-59`).
+    static func cutTextAbove(_ spec: G2TextContainerSpec, limit: Int) -> G2TextContainerSpec? {
+        let room = min(spec.height, limit - spec.y)
+        guard room > 0 else { return nil }
+        let drawsText = !spec.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let lines = containerLineCapacity(height: room, padding: spec.paddingLength, border: spec.borderWidth)
+        if drawsText && lines < 1 { return nil }
+        if !drawsText && room < 2 * spec.borderWidth + 2 { return nil }
+        let innerW = max(16, spec.width - 2 * (spec.paddingLength + spec.borderWidth))
+        let fitted = drawsText ? fitLines(spec.content, maxWidth: innerW, maxLines: lines) : spec.content
+        var copy = spec
+        copy.height = room
+        copy.content = fitted
+        copy.isEventCapture = false
+        return copy
+    }
+
+    /// Cuts a list container to end ABOVE `limit` (`ConversationOverlay.ts:61-66`).
+    static func cutListAbove(_ spec: G2ListContainerSpec, limit: Int) -> G2ListContainerSpec? {
+        let room = min(spec.height, limit - spec.y)
+        guard room >= listRowHeight + 2 * spec.paddingLength else { return nil }
+        var copy = spec
+        copy.height = room
+        copy.isEventCapture = false
+        copy.isItemSelectBorderEnabled = false
+        return copy
+    }
+
+    /// Cuts a text container to start BELOW `limit` and dims it (`NotificationCard.ts:171-197`).
+    static func cutTextBelow(_ spec: G2TextContainerSpec, limit: Int) -> G2TextContainerSpec? {
+        if spec.y >= limit {
+            var copy = spec
+            copy.isEventCapture = false
+            copy.textColor = min(spec.textColor ?? dimUnderCard, dimUnderCard)
+            return copy
+        }
+        let drawsText = !spec.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard drawsText else { return nil }
+        let inset = spec.paddingLength + spec.borderWidth
+        let hidden = Int(ceil(Double(limit - (spec.y + inset)) / Double(lineHeight)))
+        let newY = spec.y + hidden * lineHeight
+        let newH = spec.height - hidden * lineHeight
+        guard hidden > 0, newH >= lineHeight + 2 * inset else { return nil }
+        let innerW = max(16, spec.width - 2 * inset)
+        let allLines = wrapParagraphs(spec.content, maxWidth: innerW)
+        guard hidden < allLines.count else { return nil }
+        let remaining = Array(allLines.dropFirst(hidden))
+        guard remaining.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else { return nil }
+        let visibleCap = max(1, (newH - 2 * inset) / lineHeight)
+        let kept = Array(remaining.prefix(visibleCap)).joined(separator: "\n")
+        var copy = spec
+        copy.y = newY
+        copy.height = newH
+        copy.content = kept
+        copy.isEventCapture = false
+        copy.textColor = min(spec.textColor ?? dimUnderCard, dimUnderCard)
+        return copy
+    }
+
+    /// Cuts a list container to start BELOW `limit` (`NotificationCard.ts:200-218`).
+    static func cutListBelow(_ spec: G2ListContainerSpec, limit: Int) -> G2ListContainerSpec? {
+        let hidden = spec.y >= limit ? 0 : Int(ceil(Double(limit - (spec.y + spec.paddingLength)) / Double(listRowHeight)))
+        let rest = Array(spec.sanitizedItems.dropFirst(max(0, hidden)))
+        let newH = spec.height - max(0, hidden) * listRowHeight
+        guard !rest.isEmpty, newH >= listRowHeight + 2 * spec.paddingLength else { return nil }
+        var copy = spec
+        copy.y = spec.y + max(0, hidden) * listRowHeight
+        copy.height = newH
+        copy.items = rest
+        copy.isEventCapture = false
+        copy.isItemSelectBorderEnabled = false
+        return copy
+    }
+}
+
 // MARK: - 6 Composable G2 Tool-Container Templates
 
 enum GlassTemplates {
-    private static func spineImages(left: Data, right: Data) -> [G2ImageContainerSpec] {
+    private static func spineImages(left: Data, right: Data, startZ: Int? = nil) -> [G2ImageContainerSpec] {
         [
-            G2ImageContainerSpec(id: 17, name: "hdr-left", x: 0, y: 0, width: 288, height: 24, bmp4Data: left),
-            G2ImageContainerSpec(id: 18, name: "hdr-right", x: 288, y: 0, width: 288, height: 24, bmp4Data: right),
+            G2ImageContainerSpec(id: 17, name: "hdr-left", x: 0, y: 0, width: 288, height: 24, bmp4Data: left, zOrderIndex: startZ),
+            G2ImageContainerSpec(id: 18, name: "hdr-right", x: 288, y: 0, width: 288, height: 24, bmp4Data: right, zOrderIndex: startZ.map { $0 + 1 }),
         ]
     }
 
-    /// 1. Optimized JOAT Home Overview:
-    /// - Static/slow chrome stays images (0 BLE image bytes sent on tab swipe):
-    ///   `hdr-left` (288x24), `hdr-right` (288x24), `home-top` (150x92 date/weather/unread).
-    /// - Interactive left tab rail (`tabs`, 150x139 = exact 5 firmware lines from OverviewText.ts)
-    ///   and right pane (`pane-l` + `pane`) are firmware text containers: every tab swipe is
-    ///   3 tiny `updateText` calls (~100-200 ms total, zero image uploads).
+    /// 1. Exact 1:1 JOAT Home Overview (`HomeImages.ts` + `OverviewText.ts`), optimized for Direct BLE:
+    /// - `hdr-left` (288x24), `hdr-right` (288x24), `home-top` (150x92), and static `home-bot` (132x138)
+    ///   keep the exact 66% Even-font + icon left column and transmit ZERO image bytes on tab swipe.
+    /// - `tab-cursor` (18x139 firmware text `>`), `pane-l`, and `pane` update in-place via 3 tiny
+    ///   `updateText` calls (~120-200 ms per swipe, faster than Even Hub).
     static func joatHomeOverview(
         spineLeft: Data,
         spineRight: Data,
         homeTop: Data,
-        tabRows: [String],
+        homeBot: Data,
+        activeTabIndex: Int,
         paneLabels: [String],
         paneValues: [String],
         hint: String,
         menuItems: [G2MenuItemSpec]
     ) -> G2PageSpec {
-        G2PageSpec(
+        let clampedIdx = max(0, min(4, activeTabIndex))
+        let cursorRows = (0..<5).map { $0 == clampedIdx ? ">" : " " }.joined(separator: "\n")
+        return G2PageSpec(
             textContainers: [
                 G2TextContainerSpec(
-                    id: 3, name: "tabs", x: 0, y: 116, width: 150, height: 139,
-                    content: tabRows.isEmpty ? " " : tabRows.prefix(5).joined(separator: "\n"),
-                    textColor: 3, paddingLength: 2
+                    id: 3, name: "tab-cursor", x: 0, y: 116, width: 18, height: 139,
+                    content: cursorRows, textColor: 4, paddingLength: 2
                 ),
                 G2TextContainerSpec(
                     id: 5, name: "rule", x: 153, y: 33, width: 2, height: 220,
@@ -623,60 +872,26 @@ enum GlassTemplates {
             ],
             imageContainers: spineImages(left: spineLeft, right: spineRight) + [
                 G2ImageContainerSpec(id: 19, name: "home-top", x: 0, y: 24, width: 150, height: 92, bmp4Data: homeTop),
+                G2ImageContainerSpec(id: 20, name: "home-bot", x: 18, y: 116, width: 132, height: 138, bmp4Data: homeBot),
             ],
             menuItems: menuItems
         )
     }
 
-    /// 1b. Transient Floating Notification Card (`NotificationCard.ts`):
-    /// Pops up cleanly near the top for incoming alerts without mixing into Home tabs.
-    static func joatNotificationCard(
-        spineLeft: Data,
-        spineRight: Data,
-        metaHeader: String,
-        body: String,
-        hint: String = "tap: dismiss · swipe/2x tap: close",
-        menuItems: [G2MenuItemSpec] = []
-    ) -> G2PageSpec {
-        let cardLeft = 40
-        let cardWidth = 496
-        let cardTop = 30
-        let bodyHeight = 135
-        let cardHeight = 8 + 27 + bodyHeight + 8
-        return G2PageSpec(
-            textContainers: [
-                G2TextContainerSpec(
-                    id: 21, name: "notif-card", x: cardLeft, y: cardTop, width: cardWidth, height: cardHeight,
-                    content: " ", textColor: 0, borderWidth: 1, borderColor: 12, borderRadius: 4,
-                    paddingLength: 0, isEventCapture: true, zOrderIndex: 1
-                ),
-                G2TextContainerSpec(
-                    id: 22, name: "notif-head", x: cardLeft + 16, y: cardTop + 8, width: cardWidth - 32, height: 27,
-                    content: metaHeader.isEmpty ? "Notification" : metaHeader, textColor: 2, paddingLength: 0, zOrderIndex: 2
-                ),
-                G2TextContainerSpec(
-                    id: 24, name: "notif-body", x: cardLeft + 16, y: cardTop + 35, width: cardWidth - 32, height: bodyHeight,
-                    content: body.isEmpty ? " " : body, textColor: 4, paddingLength: 0, zOrderIndex: 3
-                ),
-                G2TextContainerSpec(
-                    id: 4, name: "hint", x: 0, y: 257, width: 576, height: 31,
-                    content: hint, textColor: 2, paddingLength: 2, zOrderIndex: 4
-                ),
-            ],
-            imageContainers: [
-                G2ImageContainerSpec(id: 17, name: "hdr-left", x: 0, y: 0, width: 288, height: 24, bmp4Data: spineLeft, zOrderIndex: 5),
-                G2ImageContainerSpec(id: 18, name: "hdr-right", x: 288, y: 0, width: 288, height: 24, bmp4Data: spineRight, zOrderIndex: 6),
-            ],
-            menuItems: menuItems
-        )
-    }
-
-    /// 2. Exact JOAT Assistant Floating Conversation Card (`ASSISTANT_CONVERSATION_GEOMETRY`).
+    /// 2. Exact 1:1 JOAT Assistant Floating Conversation Card (`AssistantConversationSurface.ts` + `ConversationOverlay.ts`).
+    /// Floats at `cardBottom = 274` OVER the cut underlying page (Home or current feature page).
+    /// Normal replies carry NO gesture footer inside the box (wearer ruling 2026-10-06/07);
+    /// footer only renders for `Continue?`, Messages/Mail reply drafts, or active tool progress.
     static func joatAssistantConversation(
         spineLeft: Data,
         spineRight: Data,
         turns: [(role: String, text: String)],
-        footerText: String,
+        state: String = "ready",
+        showListeningGlyph: Bool = false,
+        scrollFromTail: Int = 0,
+        footerText: String? = nil,
+        underlay: G2PageSpec? = nil,
+        underlayImagesForClipBottom: ((Int) -> [G2ImageContainerSpec])? = nil,
         menuItems: [G2MenuItemSpec] = []
     ) -> G2PageSpec {
         let cardLeft = 36
@@ -684,54 +899,209 @@ enum GlassTemplates {
         let cardBottom = 274
         let transcriptLeft = 52
         let transcriptWidth = 458
-        let lineH = 27
-        let footerH = 27
+        let lineH = G2FirmwareText.lineHeight
+        let topPad = 8
+        let footerGap = 5
+        let footerBottomInset = 4
 
-        var dimLines: [String] = []
-        var brightLines: [String] = []
-        for turn in turns.suffix(4) {
-            let clean = turn.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-            if turn.role == "user" {
-                dimLines.append("You: \(clean)")
-                brightLines.append("")
-            } else {
-                dimLines.append("JOAT:")
-                brightLines.append("             \(clean)")
+        struct ConvLine {
+            let role: String // "user" | "assistant" | "separator"
+            let text: String
+            let label: String?
+            let pad: String?
+        }
+
+        func wrapTurn(role: String, rawText: String) -> [ConvLine] {
+            let label = role == "user" ? "You:" : "JOAT:"
+            let pad = G2FirmwareText.labelPad(label)
+            let padW = G2FirmwareText.width(pad)
+            let gap = String(repeating: " ", count: G2FirmwareText.labelGapSpaces(label))
+            let firstPrefix = role == "user" ? "\(label)\(gap)" : pad
+            let firstPrefixW = G2FirmwareText.width(firstPrefix)
+            let firstAvail = max(48, transcriptWidth - firstPrefixW)
+            let contAvail = max(48, transcriptWidth - padW)
+
+            let paragraphs = rawText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .components(separatedBy: "\n")
+            var rows: [String] = []
+            for p in paragraphs {
+                let words = p.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                if words.isEmpty {
+                    rows.append(" ")
+                    continue
+                }
+                var line = ""
+                for word in words {
+                    let isFirst = rows.isEmpty
+                    let avail = isFirst ? firstAvail : contAvail
+                    let candidate = line.isEmpty ? word : "\(line) \(word)"
+                    if G2FirmwareText.width(candidate) <= avail {
+                        line = candidate
+                        continue
+                    }
+                    if !line.isEmpty {
+                        rows.append(line)
+                        line = ""
+                    }
+                    let nextAvail = rows.isEmpty ? firstAvail : contAvail
+                    if G2FirmwareText.width(word) <= nextAvail {
+                        line = word
+                        continue
+                    }
+                    let pieces = G2FirmwareText.wrapWords(word, maxWidth: nextAvail)
+                    if pieces.count > 1 {
+                        rows.append(contentsOf: pieces.dropLast())
+                    }
+                    line = pieces.last ?? ""
+                }
+                if !line.isEmpty { rows.append(line) }
+            }
+            if rows.isEmpty { rows = [" "] }
+            return rows.enumerated().map { idx, row in
+                idx == 0
+                    ? ConvLine(role: role, text: row, label: label, pad: nil)
+                    : ConvLine(role: role, text: row, label: nil, pad: pad)
             }
         }
-        if dimLines.isEmpty {
-            dimLines = ["JOAT:"]
-            brightLines = ["             Ready."]
+
+        var allLines: [ConvLine] = []
+        let effectiveTurns = turns.isEmpty ? [("assistant", "Ready.")] : turns
+        for t in effectiveTurns {
+            allLines.append(contentsOf: wrapTurn(role: t.role, rawText: t.text))
         }
-        let lineCount = max(1, min(7, max(dimLines.count, brightLines.count)))
-        let stageLines: Int = [1, 2, 3, 5, 7].first { $0 >= lineCount } ?? 7
-        let transcriptH = stageLines * lineH
-        let cardH = 8 + transcriptH + 5 + footerH + 4
+        // Working indicator stands on JOAT's reply row (NOT in the footer).
+        if state != "ready", effectiveTurns.last?.role == "user" {
+            allLines.append(contentsOf: wrapTurn(role: "assistant", rawText: "■ □"))
+        }
+        // Listening indicator stands on the wearer's row until speech arrives (Messages reply draft).
+        if showListeningGlyph, effectiveTurns.last?.role == "assistant" {
+            allLines.append(contentsOf: wrapTurn(role: "user", rawText: "■ □"))
+        }
+        if allLines.isEmpty {
+            allLines = [ConvLine(role: "separator", text: " ", label: nil, pad: nil)]
+        }
+
+        let stages = [1, 2, 3, 5, 7]
+        let clampedNeeded = max(1, min(7, allLines.count))
+        let lineCapacity = stages.first { $0 >= clampedNeeded } ?? 7
+        let maxScroll = max(0, allLines.count - lineCapacity)
+        let scroll = max(0, min(maxScroll, scrollFromTail))
+        let start = max(0, allLines.count - lineCapacity - scroll)
+        var visible = Array(allLines[start..<min(allLines.count, start + lineCapacity)])
+        while visible.count < lineCapacity {
+            visible.append(ConvLine(role: "separator", text: " ", label: nil, pad: nil))
+        }
+
+        let dimText = visible.map { line -> String in
+            if line.role == "user" {
+                if let pad = line.pad { return "\(pad)\(line.text)" }
+                if let lbl = line.label {
+                    return "\(lbl)\(String(repeating: " ", count: G2FirmwareText.labelGapSpaces(lbl)))\(line.text)"
+                }
+                return line.text
+            }
+            if line.role == "assistant", let lbl = line.label {
+                return lbl
+            }
+            return " "
+        }.joined(separator: "\n")
+
+        let brightText = visible.map { line -> String in
+            guard line.role == "assistant" else { return " " }
+            if let lbl = line.label {
+                return "\(G2FirmwareText.labelPad(lbl))\(line.text)"
+            }
+            if let pad = line.pad {
+                return "\(pad)\(line.text)"
+            }
+            return line.text
+        }.joined(separator: "\n")
+
+        let trimmedFooter = footerText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasFooter = !trimmedFooter.isEmpty
+        let transcriptH = lineCapacity * lineH
+        let cardH = transcriptH + topPad + footerGap + (hasFooter ? (lineH + footerBottomInset) : 0)
         let cardTop = max(28, cardBottom - cardH)
-        let transcriptTop = cardTop + 8
-        let footerTop = transcriptTop + transcriptH + 5
+        let transcriptTop = cardTop + topPad
+        let footerTop = hasFooter
+            ? (cardBottom - footerBottomInset - lineH)
+            : (cardBottom - (lineH / 2))
+        let footerContent = hasFooter
+            ? G2FirmwareText.centered(G2FirmwareText.fitOneLine(trimmedFooter, maxWidth: transcriptWidth), width: transcriptWidth)
+            : " "
+
+        let cardReservedIds: Set<Int> = [11, 12, 13, 15, 17, 18]
+        let clipLimit = cardTop - G2FirmwareText.overlayGap
+
+        // Cut underlying page above cardTop - 6 (`ConversationOverlay.ts:75-137`).
+        var underImages: [G2ImageContainerSpec] = []
+        if let provider = underlayImagesForClipBottom {
+            underImages = Array(provider(clipLimit).filter { !cardReservedIds.contains($0.id) }.prefix(2))
+        }
+        var underTexts: [G2TextContainerSpec] = []
+        var underLists: [G2ListContainerSpec] = []
+        if let underlay {
+            let room = max(0, G2DisplayLimits.maxTextContainers - 4)
+            var candidates: [(y: Int, text: G2TextContainerSpec?, list: G2ListContainerSpec?)] = []
+            for t in underlay.textContainers where !cardReservedIds.contains(t.id) {
+                let draws = !t.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || t.borderWidth > 0
+                guard draws, let cut = G2FirmwareText.cutTextAbove(t, limit: clipLimit) else { continue }
+                candidates.append((cut.y, cut, nil))
+            }
+            for l in underlay.listContainers where !cardReservedIds.contains(l.id) {
+                guard let cut = G2FirmwareText.cutListAbove(l, limit: clipLimit) else { continue }
+                candidates.append((cut.y, nil, cut))
+            }
+            candidates.sort { $0.y < $1.y }
+            for item in candidates.prefix(room) {
+                if let t = item.text { underTexts.append(t) }
+                if let l = item.list { underLists.append(l) }
+            }
+        }
+
+        // Assign unique sequential zOrderIndex across every container on the page.
+        var z = 0
+        var finalImages: [G2ImageContainerSpec] = []
+        for var img in underImages {
+            z += 1; img.zOrderIndex = z; finalImages.append(img)
+        }
+        var finalTexts: [G2TextContainerSpec] = []
+        for var t in underTexts {
+            z += 1; t.zOrderIndex = z; finalTexts.append(t)
+        }
+        var finalLists: [G2ListContainerSpec] = []
+        for var l in underLists {
+            z += 1; l.zOrderIndex = z; finalLists.append(l)
+        }
+        let cardTexts: [G2TextContainerSpec] = [
+            G2TextContainerSpec(
+                id: 11, name: "conversation", x: cardLeft, y: cardTop, width: cardWidth, height: cardH,
+                content: " ", textColor: 0, borderWidth: 1, borderColor: 12, borderRadius: 4,
+                paddingLength: 0, isEventCapture: true, zOrderIndex: z + 1
+            ),
+            G2TextContainerSpec(
+                id: 12, name: "wearer-turns", x: transcriptLeft, y: transcriptTop, width: transcriptWidth, height: transcriptH,
+                content: dimText.isEmpty ? " " : dimText, textColor: 2, paddingLength: 0, zOrderIndex: z + 2
+            ),
+            G2TextContainerSpec(
+                id: 13, name: "joat-turns", x: transcriptLeft, y: transcriptTop, width: transcriptWidth, height: transcriptH,
+                content: brightText.isEmpty ? " " : brightText, textColor: 4, paddingLength: 0, zOrderIndex: z + 3
+            ),
+            G2TextContainerSpec(
+                id: 15, name: "generation", x: transcriptLeft, y: footerTop, width: transcriptWidth, height: lineH,
+                content: footerContent, textColor: 4, paddingLength: 0, zOrderIndex: z + 4
+            ),
+        ]
+        finalTexts.append(contentsOf: cardTexts)
+        z += 4
+        finalImages.append(contentsOf: spineImages(left: spineLeft, right: spineRight, startZ: z + 1))
 
         return G2PageSpec(
-            textContainers: [
-                G2TextContainerSpec(
-                    id: 11, name: "conversation", x: cardLeft, y: cardTop, width: cardWidth, height: cardH,
-                    content: " ", textColor: 0, borderWidth: 1, borderColor: 12, borderRadius: 4,
-                    paddingLength: 0, isEventCapture: true, zOrderIndex: 1
-                ),
-                G2TextContainerSpec(
-                    id: 12, name: "wearer-turns", x: transcriptLeft, y: transcriptTop, width: transcriptWidth, height: transcriptH,
-                    content: dimLines.joined(separator: "\n"), textColor: 2, paddingLength: 0, zOrderIndex: 2
-                ),
-                G2TextContainerSpec(
-                    id: 13, name: "joat-turns", x: transcriptLeft, y: transcriptTop, width: transcriptWidth, height: transcriptH,
-                    content: brightLines.joined(separator: "\n"), textColor: 4, paddingLength: 0, zOrderIndex: 3
-                ),
-                G2TextContainerSpec(
-                    id: 15, name: "generation", x: transcriptLeft, y: footerTop, width: transcriptWidth, height: footerH,
-                    content: footerText.isEmpty ? " " : footerText, textColor: 4, paddingLength: 0, zOrderIndex: 5
-                ),
-            ],
-            imageContainers: spineImages(left: spineLeft, right: spineRight),
+            textContainers: finalTexts,
+            listContainers: finalLists,
+            imageContainers: finalImages,
             menuItems: menuItems
         )
     }
@@ -830,7 +1200,7 @@ enum GlassTemplates {
                     paddingLength: 8, isEventCapture: true, zOrderIndex: 5
                 ),
             ],
-            imageContainers: spineImages(left: spineLeft, right: spineRight),
+            imageContainers: spineImages(left: spineLeft, right: spineRight, startZ: 6),
             menuItems: menuItems
         )
     }
@@ -872,36 +1242,124 @@ enum GlassTemplates {
         )
     }
 
-    /// 7. Even-style Floating Notification Card (`NotificationCard.ts`).
+    /// 7. Exact 1:1 Even-style Floating Notification Card (`NotificationCard.ts`):
+    /// Dynamic content-hugging height, left app label + right-aligned `age · idx/count`,
+    /// hanging-indent `Sender: message`, ZERO bottom hint bar, floating over the dimmed
+    /// underlying page cut below `cardBottom + 6`.
     static func joatNotificationCard(
         spineLeft: Data,
         spineRight: Data,
         app: String,
         meta: String,
         senderAndBody: String,
+        underlay: G2PageSpec? = nil,
+        underlayImagesForClipTop: ((Int) -> [G2ImageContainerSpec])? = nil,
         menuItems: [G2MenuItemSpec] = []
     ) -> G2PageSpec {
-        let frameH = 160
+        let cardLeft = 40
+        let cardWidth = 496
+        let cardTop = 30
+        let inset = 16
+        let topInset = 8
+        let maxBottom = 252
+        let gap = G2FirmwareText.overlayGap
+        let lineH = G2FirmwareText.lineHeight
+        let bodyWidth = cardWidth - 2 * inset // 464
+        let bodyTop = cardTop + topInset + lineH // 65
+        let roomLines = max(1, (maxBottom - topInset - bodyTop) / lineH) // 6
+
+        let wrapped = G2FirmwareText.hangingLines(senderAndBody, maxWidth: bodyWidth)
+        let bodyLines = max(1, min(roomLines, wrapped.count))
+        let bodyContent: String = {
+            if wrapped.count <= bodyLines {
+                return wrapped.joined(separator: "\n")
+            }
+            var kept = Array(wrapped.prefix(bodyLines))
+            let last = kept[bodyLines - 1]
+            let leadSpaces = last.prefix(while: { $0 == " " })
+            let leadW = G2FirmwareText.width(String(leadSpaces))
+            let rest = ([String(last.dropFirst(leadSpaces.count))]
+                + wrapped.dropFirst(bodyLines).map { $0.trimmingCharacters(in: .whitespaces) })
+                .joined(separator: " ")
+            kept[bodyLines - 1] = "\(leadSpaces)\(G2FirmwareText.fitOneLine(rest, maxWidth: max(40, bodyWidth - leadW)))"
+            return kept.joined(separator: "\n")
+        }()
+
+        let frameH = topInset + lineH + bodyLines * lineH + topInset
+        let cardBottom = cardTop + frameH
+        let cleanApp = app.trimmingCharacters(in: .whitespacesAndNewlines)
+        let appLabel = cleanApp.isEmpty ? "Notification" : cleanApp
+        let cleanMeta = meta.trimmingCharacters(in: .whitespacesAndNewlines)
+        let metaW = cleanMeta.isEmpty ? 0 : min(bodyWidth, G2FirmwareText.width(cleanMeta) + 6)
+        let headW = max(40, bodyWidth - (metaW > 0 ? metaW + 8 : 0))
+        let fittedApp = G2FirmwareText.fitOneLine(appLabel, maxWidth: headW)
+
+        let cardReservedIds: Set<Int> = [17, 18, 21, 22, 23, 24]
+        let clipLimit = cardBottom + gap
+
+        var underImages: [G2ImageContainerSpec] = []
+        if let provider = underlayImagesForClipTop {
+            underImages = Array(provider(clipLimit).filter { !cardReservedIds.contains($0.id) }.prefix(2))
+        }
+        var underTexts: [G2TextContainerSpec] = []
+        var underLists: [G2ListContainerSpec] = []
+        if let underlay {
+            let room = max(0, G2DisplayLimits.maxTextContainers - 4)
+            var candidates: [(y: Int, text: G2TextContainerSpec?, list: G2ListContainerSpec?)] = []
+            for t in underlay.textContainers where !cardReservedIds.contains(t.id) {
+                let draws = !t.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || t.borderWidth > 0
+                guard draws, let cut = G2FirmwareText.cutTextBelow(t, limit: clipLimit) else { continue }
+                candidates.append((cut.y, cut, nil))
+            }
+            for l in underlay.listContainers where !cardReservedIds.contains(l.id) {
+                guard let cut = G2FirmwareText.cutListBelow(l, limit: clipLimit) else { continue }
+                candidates.append((cut.y, nil, cut))
+            }
+            candidates.sort { $0.y < $1.y }
+            for item in candidates.prefix(room) {
+                if let t = item.text { underTexts.append(t) }
+                if let l = item.list { underLists.append(l) }
+            }
+        }
+
+        var z = 0
+        var finalImages: [G2ImageContainerSpec] = []
+        for var img in underImages {
+            z += 1; img.zOrderIndex = z; finalImages.append(img)
+        }
+        var finalTexts: [G2TextContainerSpec] = []
+        for var t in underTexts {
+            z += 1; t.zOrderIndex = z; finalTexts.append(t)
+        }
+        var finalLists: [G2ListContainerSpec] = []
+        for var l in underLists {
+            z += 1; l.zOrderIndex = z; finalLists.append(l)
+        }
+
+        finalTexts.append(G2TextContainerSpec(
+            id: 21, name: "note-frame", x: cardLeft, y: cardTop, width: cardWidth, height: frameH,
+            content: " ", textColor: 0, borderWidth: 1, borderColor: 12, borderRadius: 4, zOrderIndex: z + 1
+        ))
+        finalTexts.append(G2TextContainerSpec(
+            id: 22, name: "note-head", x: cardLeft + inset, y: cardTop + topInset, width: headW, height: lineH,
+            content: fittedApp.isEmpty ? "Notification" : fittedApp, textColor: 2, zOrderIndex: z + 2
+        ))
+        finalTexts.append(G2TextContainerSpec(
+            id: 23, name: "note-meta", x: cardLeft + inset + bodyWidth - max(16, metaW), y: cardTop + topInset,
+            width: max(16, metaW), height: lineH,
+            content: cleanMeta.isEmpty ? " " : cleanMeta, textColor: 2, zOrderIndex: z + 3
+        ))
+        finalTexts.append(G2TextContainerSpec(
+            id: 24, name: "note-body", x: cardLeft + inset, y: bodyTop, width: bodyWidth, height: bodyLines * lineH,
+            content: bodyContent.isEmpty ? " " : bodyContent, textColor: 4, isEventCapture: true, zOrderIndex: z + 4
+        ))
+        z += 4
+        finalImages.append(contentsOf: spineImages(left: spineLeft, right: spineRight, startZ: z + 1))
+
         return G2PageSpec(
-            textContainers: [
-                G2TextContainerSpec(
-                    id: 21, name: "notif-frame", x: 40, y: 30, width: 496, height: frameH,
-                    content: " ", textColor: 0, borderWidth: 1, borderColor: 12, borderRadius: 4, zOrderIndex: 1
-                ),
-                G2TextContainerSpec(
-                    id: 22, name: "notif-app", x: 56, y: 38, width: 310, height: 27,
-                    content: app, textColor: 2, zOrderIndex: 2
-                ),
-                G2TextContainerSpec(
-                    id: 23, name: "notif-meta", x: 376, y: 38, width: 144, height: 27,
-                    content: meta, textColor: 2, zOrderIndex: 3
-                ),
-                G2TextContainerSpec(
-                    id: 24, name: "notif-body", x: 56, y: 65, width: 464, height: frameH - 43,
-                    content: senderAndBody, textColor: 4, isEventCapture: true, zOrderIndex: 4
-                ),
-            ],
-            imageContainers: spineImages(left: spineLeft, right: spineRight),
+            textContainers: finalTexts,
+            listContainers: finalLists,
+            imageContainers: finalImages,
             menuItems: menuItems
         )
     }
@@ -959,15 +1417,15 @@ enum GlassTemplates {
                     content: maneuverText, textColor: 4, paddingLength: 4, isEventCapture: true, zOrderIndex: 1
                 ),
                 G2TextContainerSpec(
-                    id: 22, name: "nav-pod", x: 16, y: 132, width: 264, height: 116,
+                    id: 26, name: "nav-pod", x: 16, y: 132, width: 264, height: 116,
                     content: " ", textColor: 0, borderWidth: 1, borderColor: 6, borderRadius: 4, zOrderIndex: 2
                 ),
                 G2TextContainerSpec(
-                    id: 23, name: "nav-lbl", x: 26, y: 138, width: 56, height: 81,
+                    id: 27, name: "nav-lbl", x: 26, y: 138, width: 56, height: 81,
                     content: podLabels, textColor: 2, zOrderIndex: 3
                 ),
                 G2TextContainerSpec(
-                    id: 24, name: "nav-val", x: 84, y: 138, width: 188, height: 108,
+                    id: 28, name: "nav-val", x: 84, y: 138, width: 188, height: 108,
                     content: podValues, textColor: 4, zOrderIndex: 4
                 ),
                 G2TextContainerSpec(
@@ -975,9 +1433,9 @@ enum GlassTemplates {
                     content: hint, textColor: 1, paddingLength: 4, zOrderIndex: 5
                 ),
             ],
-            imageContainers: spineImages(left: spineLeft, right: spineRight) + [
-                G2ImageContainerSpec(id: 21, name: "nav-turn", x: 16, y: 38, width: 56, height: 56, bmp4Data: turnBadgeBMP4, zOrderIndex: 6),
-                G2ImageContainerSpec(id: 20, name: "nav-map", x: 296, y: 56, width: 264, height: 144, bmp4Data: schematicBMP4, zOrderIndex: 7),
+            imageContainers: spineImages(left: spineLeft, right: spineRight, startZ: 6) + [
+                G2ImageContainerSpec(id: 25, name: "nav-turn", x: 16, y: 38, width: 56, height: 56, bmp4Data: turnBadgeBMP4, zOrderIndex: 8),
+                G2ImageContainerSpec(id: 20, name: "nav-map", x: 296, y: 56, width: 264, height: 144, bmp4Data: schematicBMP4, zOrderIndex: 9),
             ],
             menuItems: menuItems
         )
@@ -1014,12 +1472,12 @@ enum GlassTemplates {
             textContainers: [
                 G2TextContainerSpec(
                     id: 8, name: "terminal-roster", x: 12, y: 30, width: 552, height: 29,
-                    content: rosterBar, textColor: 3, borderWidth: 1, borderColor: 6, borderRadius: 4, paddingLength: 2, zOrderIndex: 1
+                    content: rosterBar, textColor: 3, borderWidth: 1, borderColor: 6, borderRadius: 4, paddingLength: 0, zOrderIndex: 1
                 ),
                 G2TextContainerSpec(
                     id: 9, name: "terminal-pod-dm", x: 12, y: podY, width: 552, height: podH,
                     content: podDim.isEmpty ? " " : podDim, textColor: 2,
-                    borderWidth: podApproval ? 2 : 1, borderColor: podApproval ? 14 : 8, borderRadius: 5, paddingLength: 2, zOrderIndex: 2
+                    borderWidth: podApproval ? 2 : 1, borderColor: podApproval ? 14 : 8, borderRadius: 5, paddingLength: 1, zOrderIndex: 2
                 ),
                 G2TextContainerSpec(
                     id: 10, name: "terminal-pod-br", x: brX, y: brY, width: brW, height: brH,
@@ -1043,7 +1501,7 @@ enum GlassTemplates {
                     content: footer, textColor: 2, paddingLength: 1, zOrderIndex: 7
                 ),
             ],
-            imageContainers: spineImages(left: spineLeft, right: spineRight),
+            imageContainers: spineImages(left: spineLeft, right: spineRight, startZ: 8),
             menuItems: menuItems
         )
     }

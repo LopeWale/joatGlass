@@ -21,7 +21,11 @@ final class G2HudRasterizer {
     static let headerHeight: Int = 24
     static let homeColumnWidth: Int = 150
     static let homeTopHeight: Int = 92
+    static let homeBotX: Int = 18
+    static let homeBotWidth: Int = 132
+    static let homeBotHeight: Int = 138
     static let homeColumnTileHeight: Int = 116
+    static let underCardAlpha: Double = 0.45
 
     // MARK: - Even Font Atlas
 
@@ -488,35 +492,148 @@ final class G2HudRasterizer {
         return (lData, rData)
     }
 
-    // MARK: - 2. Home Left Column Top (150x92 Static Ambient Tile — 0 Bytes Sent on Tab Swipe)
+    // MARK: - 2. Home Left Column Static Tiles (0 Image Bytes Sent on Tab Swipe)
+
+    private static func applyVerticalClipAndDim(
+        _ buf: inout [UInt8],
+        width: Int,
+        height: Int,
+        pageY: Int,
+        clipTop: Int?,
+        clipBottom: Int?,
+        dim: Bool
+    ) {
+        if let ct = clipTop {
+            let cutRows = max(0, min(height, ct - pageY))
+            if cutRows > 0 {
+                for i in 0..<(cutRows * width) { buf[i] = 0 }
+            }
+        }
+        if let cb = clipBottom {
+            let keepRows = max(0, min(height, cb - pageY))
+            if keepRows < height {
+                for i in (keepRows * width)..<(height * width) { buf[i] = 0 }
+            }
+        }
+        if dim {
+            let factor = Self.underCardAlpha
+            for i in 0..<buf.count where buf[i] > 0 {
+                buf[i] = UInt8(max(0, min(255, Int((Double(buf[i]) * factor).rounded()))))
+            }
+        }
+    }
+
+    /// Renders Home's exact 66% Even-font + icon left column as TWO static tiles:
+    /// - `home-top` (`150x92` at `x: 0, y: 24`): date, weather icon+text, unread icon+text.
+    /// - `home-bot` (`132x138` at `x: 18, y: 116`): all 5 tabs with icons at 27 px pitch,
+    ///   aligned dead-center with the 18 px `tab-cursor` firmware text column at `x: 0`.
+    /// Because `home-bot` never embeds the active selection highlight, every tab swipe sends
+    /// ZERO image bytes over BLE while preserving the exact Even-font + icon aesthetic.
+    /// When `clipTop` / `clipBottom` / `dim` are set (beneath a NotificationCard or JOAT box),
+    /// intersecting rows are omitted whole (never sliced mid-glyph) and dimmed to 0.45x.
+    func renderHomeStaticTiles(
+        date: String,
+        weather: String,
+        unread: Int,
+        tabs: [(key: String, label: String)],
+        clipTop: Int? = nil,
+        clipBottom: Int? = nil,
+        dim: Bool = false
+    ) -> (top: Data, bottom: Data) {
+        let topData = renderHomeTop(
+            date: date,
+            weather: weather,
+            unread: unread,
+            clipTop: clipTop,
+            clipBottom: clipBottom,
+            dim: dim
+        )
+        let w = Self.homeBotWidth
+        let h = Self.homeBotHeight
+        let tabSig = tabs.map { "\($0.key):\($0.label)" }.joined(separator: ",")
+        let botKey = "hbotS|\(tabSig)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
+        let botData = cached(botKey) {
+            var buf = [UInt8](repeating: 0, count: w * h)
+            let pageY = Self.headerHeight + Self.homeTopHeight // 116
+            let lineH = evenLineHeight()
+            let pitch = 27.0
+            let railTop = 6.0
+            let level: UInt8 = dim
+                ? UInt8((Double(Self.bright) * Self.underCardAlpha).rounded())
+                : Self.bright
+            let rightMargin = Double(w - 4)
+            for (idx, tab) in tabs.prefix(5).enumerated() {
+                let rowY = railTop + Double(idx) * pitch
+                let rowPageTop = Double(pageY) + rowY
+                let rowPageBot = rowPageTop + lineH
+                if let ct = clipTop, rowPageTop < Double(ct) { continue }
+                if let cb = clipBottom, rowPageBot > Double(cb) { continue }
+                let icon: IconKind = {
+                    switch tab.key {
+                    case "notifications": return .notifications
+                    case "planner": return .planner
+                    case "news": return .news
+                    case "pomodoro": return .pomodoro
+                    default: return .quicknotes
+                    }
+                }()
+                drawIcon(icon, into: &buf, bufW: w, bufH: h, x: 2, y: rowY + 2, size: 13, brightness: level)
+                let label = fitOneLineEven(tab.label, maxWidth: rightMargin - 20)
+                drawEvenText(label, into: &buf, bufW: w, bufH: h, x: 20, y: rowY, brightness: level)
+            }
+            return G2BMP4Encoder.encodeGray8Pixels(buf, width: w, height: h)
+        }
+        return (topData, botData)
+    }
 
     func renderHomeTop(
         date: String,
         weather: String,
-        unread: Int
+        unread: Int,
+        clipTop: Int? = nil,
+        clipBottom: Int? = nil,
+        dim: Bool = false
     ) -> Data {
         let w = Self.homeColumnWidth
         let h = Self.homeTopHeight
-        let topKey = "htop92|\(date)|\(weather)|\(unread)"
+        let topKey = "htop92|\(date)|\(weather)|\(unread)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
         return cached(topKey) {
             var buf = [UInt8](repeating: 0, count: w * h)
+            let pageY = Self.headerHeight // 24
+            let lineH = evenLineHeight()
+            let level: UInt8 = dim
+                ? UInt8((Double(Self.bright) * Self.underCardAlpha).rounded())
+                : Self.bright
             let rightMargin = Double(w - 10)
             var y = 6.0
+            func rowVisible(_ localY: Double) -> Bool {
+                let top = Double(pageY) + localY
+                let bot = top + lineH
+                if let ct = clipTop, top < Double(ct) { return false }
+                if let cb = clipBottom, bot > Double(cb) { return false }
+                return true
+            }
             if !date.isEmpty {
-                let d = fitOneLineEven(date, maxWidth: rightMargin - 12)
-                drawEvenText(d, into: &buf, bufW: w, bufH: h, x: 12, y: y, brightness: Self.bright)
+                if rowVisible(y) {
+                    let d = fitOneLineEven(date, maxWidth: rightMargin - 12)
+                    drawEvenText(d, into: &buf, bufW: w, bufH: h, x: 12, y: y, brightness: level)
+                }
                 y += 26
             }
             if !weather.isEmpty {
-                drawIcon(.weather, into: &buf, bufW: w, bufH: h, x: 12, y: y + 2, size: 13, brightness: Self.bright)
-                let wx = fitOneLineEven(weather, maxWidth: rightMargin - 31)
-                drawEvenText(wx, into: &buf, bufW: w, bufH: h, x: 31, y: y, brightness: Self.bright)
+                if rowVisible(y) {
+                    drawIcon(.weather, into: &buf, bufW: w, bufH: h, x: 12, y: y + 2, size: 13, brightness: level)
+                    let wx = fitOneLineEven(weather, maxWidth: rightMargin - 31)
+                    drawEvenText(wx, into: &buf, bufW: w, bufH: h, x: 31, y: y, brightness: level)
+                }
                 y += 24
             }
             if unread > 0 {
-                drawIcon(.messages, into: &buf, bufW: w, bufH: h, x: 12, y: y + 2, size: 13, brightness: Self.bright)
-                let ux = fitOneLineEven("\(unread) unread", maxWidth: rightMargin - 31)
-                drawEvenText(ux, into: &buf, bufW: w, bufH: h, x: 31, y: y, brightness: Self.bright)
+                if rowVisible(y) {
+                    drawIcon(.messages, into: &buf, bufW: w, bufH: h, x: 12, y: y + 2, size: 13, brightness: level)
+                    let ux = fitOneLineEven("\(unread) unread", maxWidth: rightMargin - 31)
+                    drawEvenText(ux, into: &buf, bufW: w, bufH: h, x: 31, y: y, brightness: level)
+                }
             }
             return G2BMP4Encoder.encodeGray8Pixels(buf, width: w, height: h)
         }
@@ -598,7 +715,13 @@ final class G2HudRasterizer {
 
     // MARK: - 3. Reminders Left Image Card (288x144 BMP4)
 
-    func renderReminderCard(from raw: [String: Any]?, now: Date = Date()) -> Data {
+    func renderReminderCard(
+        from raw: [String: Any]?,
+        now: Date = Date(),
+        clipTop: Int? = nil,
+        clipBottom: Int? = nil,
+        dim: Bool = false
+    ) -> Data {
         let w = 288
         let h = 144
         let late = (raw?["late"] as? Int) ?? 0
@@ -610,7 +733,7 @@ final class G2HudRasterizer {
         let dueMs = (raw?["dueUnixMs"] as? NSNumber)?.doubleValue
         let allDay = (raw?["allDay"] as? Bool) ?? false
 
-        let key = "rem|\(late)|\(today)|\(tomorrow)|\(later)|\(undated)|\(title)|\(Int(dueMs ?? 0))|\(allDay)"
+        let key = "rem|\(late)|\(today)|\(tomorrow)|\(later)|\(undated)|\(title)|\(Int(dueMs ?? 0))|\(allDay)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
         return cached(key) {
             var buf = [UInt8](repeating: 0, count: w * h)
             withTopDownContext(width: w, height: h, into: &buf) { ctx in
@@ -682,6 +805,7 @@ final class G2HudRasterizer {
             }
             y += lineH
             drawEvenText(fitOneLineEven(counts, maxWidth: innerW), into: &buf, bufW: w, bufH: h, x: 16, y: y, brightness: 140)
+            Self.applyVerticalClipAndDim(&buf, width: w, height: h, pageY: 35, clipTop: clipTop, clipBottom: clipBottom, dim: dim)
             return G2BMP4Encoder.encodeGray8Pixels(buf, width: w, height: h)
         }
     }
@@ -697,9 +821,12 @@ final class G2HudRasterizer {
         speedMps: Double?,
         progressM: Double?,
         maneuverAlongM: Double?,
-        maneuverLabel: String?
+        maneuverLabel: String?,
+        clipTop: Int? = nil,
+        clipBottom: Int? = nil,
+        dim: Bool = false
     ) -> (turnBadge: Data, schematic: Data) {
-        let badgeKey = "navb|\(maneuver)"
+        let badgeKey = "navb|\(maneuver)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
         let turnBadge = cached(badgeKey) {
             let bw = 56
             let bh = 56
@@ -790,6 +917,7 @@ final class G2HudRasterizer {
                     ctx.fillPath()
                 }
             }
+            Self.applyVerticalClipAndDim(&buf, width: bw, height: bh, pageY: 38, clipTop: clipTop, clipBottom: clipBottom, dim: dim)
             return G2BMP4Encoder.encodeGray8Pixels(buf, width: bw, height: bh)
         }
 
@@ -805,6 +933,7 @@ final class G2HudRasterizer {
                 maneuverLabel: maneuverLabel
             )
         }
+        Self.applyVerticalClipAndDim(&mapBuf, width: sw, height: sh, pageY: 56, clipTop: clipTop, clipBottom: clipBottom, dim: dim)
         let schematic = G2BMP4Encoder.encodeGray8Pixels(mapBuf, width: sw, height: sh) ?? Data()
         return (turnBadge, schematic)
     }
