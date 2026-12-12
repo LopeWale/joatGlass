@@ -391,6 +391,26 @@ struct G2PageSpec: Equatable {
             validMenu.append(item)
         }
 
+        // Enforce firmware all-or-nothing zOrderIndex rule when any container sets zOrderIndex
+        let hasAnyZ = validTexts.contains { $0.zOrderIndex != nil }
+            || validLists.contains { $0.zOrderIndex != nil }
+            || validImages.contains { $0.zOrderIndex != nil }
+        if hasAnyZ {
+            var usedZ: Set<Int> = []
+            var nextZ = 1
+            func allocZ(_ existing: Int?) -> Int {
+                if let e = existing, e >= 0, usedZ.insert(e).inserted {
+                    return e
+                }
+                while usedZ.contains(nextZ) { nextZ += 1 }
+                usedZ.insert(nextZ)
+                return nextZ
+            }
+            for i in validTexts.indices { validTexts[i].zOrderIndex = allocZ(validTexts[i].zOrderIndex) }
+            for i in validLists.indices { validLists[i].zOrderIndex = allocZ(validLists[i].zOrderIndex) }
+            for i in validImages.indices { validImages[i].zOrderIndex = allocZ(validImages[i].zOrderIndex) }
+        }
+
         return G2PageSpec(
             widgetId: widgetId,
             textContainers: validTexts,
@@ -553,7 +573,430 @@ final class GlassWorkspacePresenter {
 // MARK: - 6 Composable G2 Tool-Container Templates
 
 enum GlassTemplates {
-    /// 1. Original JOAT Home Overview: header + 3-line info + 5-line tab rail + 2px rule + plabel/pane + hint + native G2 menu.
+    private static func spineImages(left: Data, right: Data) -> [G2ImageContainerSpec] {
+        [
+            G2ImageContainerSpec(id: 17, name: "hdr-left", x: 0, y: 0, width: 288, height: 24, bmp4Data: left),
+            G2ImageContainerSpec(id: 18, name: "hdr-right", x: 288, y: 0, width: 288, height: 24, bmp4Data: right),
+        ]
+    }
+
+    /// 1. Exact JOAT Home Overview: 288x24 spine halves + 150x116 home-top/home-bot + 2px rule + pane-l + pane + hint.
+    static func joatHomeOverview(
+        spineLeft: Data,
+        spineRight: Data,
+        homeTop: Data,
+        homeBottom: Data,
+        paneLabels: [String],
+        paneValues: [String],
+        hint: String,
+        menuItems: [G2MenuItemSpec]
+    ) -> G2PageSpec {
+        G2PageSpec(
+            textContainers: [
+                G2TextContainerSpec(
+                    id: 5, name: "rule", x: 153, y: 33, width: 2, height: 220,
+                    content: " ", textColor: 1, borderWidth: 1, borderColor: 6, paddingLength: 0
+                ),
+                G2TextContainerSpec(
+                    id: 16, name: "pane-l", x: 158, y: 31, width: 96, height: 226,
+                    content: paneLabels.isEmpty ? " " : paneLabels.joined(separator: "\n"), textColor: 2, paddingLength: 2
+                ),
+                G2TextContainerSpec(
+                    id: 1, name: "pane", x: 254, y: 31, width: 322, height: 226,
+                    content: paneValues.isEmpty ? " " : paneValues.joined(separator: "\n"), textColor: 4,
+                    paddingLength: 2, isEventCapture: true
+                ),
+                G2TextContainerSpec(
+                    id: 4, name: "hint", x: 0, y: 257, width: 576, height: 31,
+                    content: hint, textColor: 2, paddingLength: 2
+                ),
+            ],
+            imageContainers: spineImages(left: spineLeft, right: spineRight) + [
+                G2ImageContainerSpec(id: 19, name: "home-top", x: 0, y: 24, width: 150, height: 116, bmp4Data: homeTop),
+                G2ImageContainerSpec(id: 20, name: "home-bot", x: 0, y: 140, width: 150, height: 116, bmp4Data: homeBottom),
+            ],
+            menuItems: menuItems
+        )
+    }
+
+    /// 2. Exact JOAT Assistant Floating Conversation Card (`ASSISTANT_CONVERSATION_GEOMETRY`).
+    static func joatAssistantConversation(
+        spineLeft: Data,
+        spineRight: Data,
+        turns: [(role: String, text: String)],
+        footerText: String,
+        menuItems: [G2MenuItemSpec] = []
+    ) -> G2PageSpec {
+        let cardLeft = 36
+        let cardWidth = 504
+        let cardBottom = 274
+        let transcriptLeft = 52
+        let transcriptWidth = 458
+        let lineH = 27
+        let footerH = 27
+
+        var dimLines: [String] = []
+        var brightLines: [String] = []
+        for turn in turns.suffix(4) {
+            let clean = turn.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            if turn.role == "user" {
+                dimLines.append("You: \(clean)")
+                brightLines.append("")
+            } else {
+                dimLines.append("JOAT:")
+                brightLines.append("             \(clean)")
+            }
+        }
+        if dimLines.isEmpty {
+            dimLines = ["JOAT:"]
+            brightLines = ["             Ready."]
+        }
+        let lineCount = max(1, min(7, max(dimLines.count, brightLines.count)))
+        let stageLines: Int = [1, 2, 3, 5, 7].first { $0 >= lineCount } ?? 7
+        let transcriptH = stageLines * lineH
+        let cardH = 8 + transcriptH + 5 + footerH + 4
+        let cardTop = max(28, cardBottom - cardH)
+        let transcriptTop = cardTop + 8
+        let footerTop = transcriptTop + transcriptH + 5
+
+        return G2PageSpec(
+            textContainers: [
+                G2TextContainerSpec(
+                    id: 11, name: "conversation", x: cardLeft, y: cardTop, width: cardWidth, height: cardH,
+                    content: " ", textColor: 0, borderWidth: 1, borderColor: 12, borderRadius: 4,
+                    paddingLength: 0, isEventCapture: true, zOrderIndex: 1
+                ),
+                G2TextContainerSpec(
+                    id: 12, name: "wearer-turns", x: transcriptLeft, y: transcriptTop, width: transcriptWidth, height: transcriptH,
+                    content: dimLines.joined(separator: "\n"), textColor: 2, paddingLength: 0, zOrderIndex: 2
+                ),
+                G2TextContainerSpec(
+                    id: 13, name: "joat-turns", x: transcriptLeft, y: transcriptTop, width: transcriptWidth, height: transcriptH,
+                    content: brightLines.joined(separator: "\n"), textColor: 4, paddingLength: 0, zOrderIndex: 3
+                ),
+                G2TextContainerSpec(
+                    id: 15, name: "generation", x: transcriptLeft, y: footerTop, width: transcriptWidth, height: footerH,
+                    content: footerText.isEmpty ? " " : footerText, textColor: 4, paddingLength: 0, zOrderIndex: 5
+                ),
+            ],
+            imageContainers: spineImages(left: spineLeft, right: spineRight),
+            menuItems: menuItems
+        )
+    }
+
+    /// 3. Firmware List Page with 24px raster spine.
+    static func joatListPage(
+        spineLeft: Data,
+        spineRight: Data,
+        items: [String],
+        hint: String,
+        selectable: Bool = true,
+        menuItems: [G2MenuItemSpec] = []
+    ) -> G2PageSpec {
+        G2PageSpec(
+            textContainers: [
+                G2TextContainerSpec(
+                    id: 4, name: "hint", x: 0, y: 253, width: 576, height: 35,
+                    content: hint, textColor: 1, paddingLength: 4
+                ),
+            ],
+            listContainers: [
+                G2ListContainerSpec(
+                    id: 6, name: "list", x: 0, y: 35, width: 576, height: 216,
+                    items: items, itemWidth: 0, isItemSelectBorderEnabled: selectable,
+                    paddingLength: 8, isEventCapture: true
+                ),
+            ],
+            imageContainers: spineImages(left: spineLeft, right: spineRight),
+            menuItems: menuItems
+        )
+    }
+
+    /// 4. Split Reminders Page (288x144 next-up card on left + half-width list on right).
+    static func joatRemindersSplitPage(
+        spineLeft: Data,
+        spineRight: Data,
+        reminderCardBMP4: Data,
+        items: [String],
+        hint: String,
+        menuItems: [G2MenuItemSpec] = []
+    ) -> G2PageSpec {
+        G2PageSpec(
+            textContainers: [
+                G2TextContainerSpec(
+                    id: 4, name: "hint", x: 0, y: 253, width: 576, height: 35,
+                    content: hint, textColor: 1, paddingLength: 4
+                ),
+            ],
+            listContainers: [
+                G2ListContainerSpec(
+                    id: 6, name: "list", x: 288, y: 35, width: 288, height: 216,
+                    items: items, itemWidth: 272, isItemSelectBorderEnabled: true,
+                    paddingLength: 8, isEventCapture: true
+                ),
+            ],
+            imageContainers: spineImages(left: spineLeft, right: spineRight) + [
+                G2ImageContainerSpec(id: 19, name: "rem-card", x: 0, y: 35, width: 288, height: 144, bmp4Data: reminderCardBMP4),
+            ],
+            menuItems: menuItems
+        )
+    }
+
+    /// 5. Split Timekeeping Page (Pomodoro / Timer / Watch card on left + action list on right).
+    static func joatTimekeepingSplitPage(
+        spineLeft: Data,
+        spineRight: Data,
+        dimText: String,
+        brightText: String,
+        items: [String],
+        hint: String,
+        menuItems: [G2MenuItemSpec] = []
+    ) -> G2PageSpec {
+        G2PageSpec(
+            textContainers: [
+                G2TextContainerSpec(
+                    id: 25, name: "tk-frame", x: 16, y: 40, width: 264, height: 205,
+                    content: " ", textColor: 0, borderWidth: 1, borderColor: 6, borderRadius: 4, zOrderIndex: 1
+                ),
+                G2TextContainerSpec(
+                    id: 26, name: "tk-dim", x: 28, y: 48, width: 240, height: 162,
+                    content: dimText, textColor: 2, zOrderIndex: 2
+                ),
+                G2TextContainerSpec(
+                    id: 27, name: "tk-bright", x: 28, y: 102, width: 240, height: 54,
+                    content: brightText, textColor: 4, zOrderIndex: 3
+                ),
+                G2TextContainerSpec(
+                    id: 4, name: "hint", x: 0, y: 253, width: 576, height: 35,
+                    content: hint, textColor: 1, paddingLength: 4, zOrderIndex: 4
+                ),
+            ],
+            listContainers: [
+                G2ListContainerSpec(
+                    id: 6, name: "list", x: 288, y: 35, width: 288, height: 216,
+                    items: items, itemWidth: 272, isItemSelectBorderEnabled: true,
+                    paddingLength: 8, isEventCapture: true, zOrderIndex: 5
+                ),
+            ],
+            imageContainers: spineImages(left: spineLeft, right: spineRight),
+            menuItems: menuItems
+        )
+    }
+
+    /// 6. 16px-inset Reader / QuickNotes / Prompt Page with optional AI cue band.
+    static func joatReaderPage(
+        spineLeft: Data,
+        spineRight: Data,
+        body: String,
+        cueBand: String? = nil,
+        hint: String,
+        menuItems: [G2MenuItemSpec] = []
+    ) -> G2PageSpec {
+        var texts: [G2TextContainerSpec] = []
+        let hasCue = !(cueBand?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if let cue = cueBand, hasCue {
+            texts.append(G2TextContainerSpec(
+                id: 2, name: "cue", x: 12, y: 32, width: 552, height: 60,
+                content: cue, textColor: 3, borderWidth: 1, borderColor: 10, borderRadius: 6, paddingLength: 4
+            ))
+            texts.append(G2TextContainerSpec(
+                id: 1, name: "main", x: 12, y: 96, width: 552, height: 155,
+                content: body.isEmpty ? " " : body, textColor: 4, paddingLength: 4, isEventCapture: true
+            ))
+        } else {
+            texts.append(G2TextContainerSpec(
+                id: 1, name: "main", x: 12, y: 35, width: 552, height: 218,
+                content: body.isEmpty ? " " : body, textColor: 4, paddingLength: 4, isEventCapture: true
+            ))
+        }
+        texts.append(G2TextContainerSpec(
+            id: 4, name: "hint", x: 12, y: 253, width: 552, height: 35,
+            content: hint, textColor: 1, paddingLength: 4
+        ))
+        return G2PageSpec(
+            textContainers: texts,
+            imageContainers: spineImages(left: spineLeft, right: spineRight),
+            menuItems: menuItems
+        )
+    }
+
+    /// 7. Even-style Floating Notification Card (`NotificationCard.ts`).
+    static func joatNotificationCard(
+        spineLeft: Data,
+        spineRight: Data,
+        app: String,
+        meta: String,
+        senderAndBody: String,
+        menuItems: [G2MenuItemSpec] = []
+    ) -> G2PageSpec {
+        let frameH = 160
+        return G2PageSpec(
+            textContainers: [
+                G2TextContainerSpec(
+                    id: 21, name: "notif-frame", x: 40, y: 30, width: 496, height: frameH,
+                    content: " ", textColor: 0, borderWidth: 1, borderColor: 12, borderRadius: 4, zOrderIndex: 1
+                ),
+                G2TextContainerSpec(
+                    id: 22, name: "notif-app", x: 56, y: 38, width: 310, height: 27,
+                    content: app, textColor: 2, zOrderIndex: 2
+                ),
+                G2TextContainerSpec(
+                    id: 23, name: "notif-meta", x: 376, y: 38, width: 144, height: 27,
+                    content: meta, textColor: 2, zOrderIndex: 3
+                ),
+                G2TextContainerSpec(
+                    id: 24, name: "notif-body", x: 56, y: 65, width: 464, height: frameH - 43,
+                    content: senderAndBody, textColor: 4, isEventCapture: true, zOrderIndex: 4
+                ),
+            ],
+            imageContainers: spineImages(left: spineLeft, right: spineRight),
+            menuItems: menuItems
+        )
+    }
+
+    /// 8. Dedicated Confirmation Decision Surface (`HudPageBuilder.confirmationLayout`).
+    static func joatConfirmationPage(
+        spineLeft: Data,
+        spineRight: Data,
+        title: String,
+        question: String,
+        choices: String,
+        hint: String,
+        menuItems: [G2MenuItemSpec] = []
+    ) -> G2PageSpec {
+        G2PageSpec(
+            textContainers: [
+                G2TextContainerSpec(
+                    id: 1, name: "main", x: 0, y: 35, width: 576, height: 144,
+                    content: "\(title)\n\n\(question)", textColor: 4, paddingLength: 4, isEventCapture: true
+                ),
+                G2TextContainerSpec(
+                    id: 2, name: "context", x: 0, y: 183, width: 576, height: 35,
+                    content: choices, textColor: 3, paddingLength: 4
+                ),
+                G2TextContainerSpec(
+                    id: 3, name: "tray", x: 0, y: 218, width: 576, height: 35,
+                    content: " ", textColor: 2, paddingLength: 4
+                ),
+                G2TextContainerSpec(
+                    id: 4, name: "hint", x: 0, y: 253, width: 576, height: 35,
+                    content: hint, textColor: 1, paddingLength: 4
+                ),
+            ],
+            imageContainers: spineImages(left: spineLeft, right: spineRight),
+            menuItems: menuItems
+        )
+    }
+
+    /// 9. Hybrid Active Navigation HUD (`NavigationCard.ts`: 56x56 turn badge + maneuver + SPD/LEFT/ETA pod + 264x144 schematic).
+    static func joatNavigationActive(
+        spineLeft: Data,
+        spineRight: Data,
+        turnBadgeBMP4: Data,
+        schematicBMP4: Data,
+        maneuverText: String,
+        podLabels: String,
+        podValues: String,
+        hint: String,
+        menuItems: [G2MenuItemSpec] = []
+    ) -> G2PageSpec {
+        G2PageSpec(
+            textContainers: [
+                G2TextContainerSpec(
+                    id: 1, name: "main", x: 80, y: 35, width: 204, height: 89,
+                    content: maneuverText, textColor: 4, paddingLength: 4, isEventCapture: true, zOrderIndex: 1
+                ),
+                G2TextContainerSpec(
+                    id: 22, name: "nav-pod", x: 16, y: 132, width: 264, height: 116,
+                    content: " ", textColor: 0, borderWidth: 1, borderColor: 6, borderRadius: 4, zOrderIndex: 2
+                ),
+                G2TextContainerSpec(
+                    id: 23, name: "nav-lbl", x: 26, y: 138, width: 56, height: 81,
+                    content: podLabels, textColor: 2, zOrderIndex: 3
+                ),
+                G2TextContainerSpec(
+                    id: 24, name: "nav-val", x: 84, y: 138, width: 188, height: 108,
+                    content: podValues, textColor: 4, zOrderIndex: 4
+                ),
+                G2TextContainerSpec(
+                    id: 4, name: "hint", x: 0, y: 253, width: 576, height: 35,
+                    content: hint, textColor: 1, paddingLength: 4, zOrderIndex: 5
+                ),
+            ],
+            imageContainers: spineImages(left: spineLeft, right: spineRight) + [
+                G2ImageContainerSpec(id: 21, name: "nav-turn", x: 16, y: 38, width: 56, height: 56, bmp4Data: turnBadgeBMP4, zOrderIndex: 6),
+                G2ImageContainerSpec(id: 20, name: "nav-map", x: 296, y: 56, width: 264, height: 144, bmp4Data: schematicBMP4, zOrderIndex: 7),
+            ],
+            menuItems: menuItems
+        )
+    }
+
+    /// 10. Stacked Command Deck & Persistent Cockpit Telemetry Agent Terminal (`NativeTerminalSurface.ts`).
+    static func joatAgentTerminalDeck(
+        spineLeft: Data,
+        spineRight: Data,
+        rosterBar: String,
+        podDim: String,
+        podBright: String,
+        podTall: Bool,
+        podApproval: Bool,
+        streamDim: String,
+        streamBright: String,
+        footer: String,
+        menuItems: [G2MenuItemSpec]
+    ) -> G2PageSpec {
+        let podY = 61
+        let podH = podTall ? 84 : 58
+        let cardY = podY + podH + 2
+        let footY = 258
+        let cardH = max(60, footY - cardY - 2)
+        let bodyY = cardY + 4
+        let bodyH = max(50, cardH - 8)
+        let hasPulses = podDim.contains("■") || podDim.contains("□")
+        let brX = hasPulses ? 98 : 18
+        let brW = hasPulses ? 460 : 540
+        let brY = podApproval ? (podY + 32) : (podY + 4)
+        let brH = podApproval ? max(24, podH - 36) : (podH - 8)
+        let cleanPodBright = podBright.trimmingCharacters(in: .whitespaces)
+        return G2PageSpec(
+            textContainers: [
+                G2TextContainerSpec(
+                    id: 8, name: "terminal-roster", x: 12, y: 30, width: 552, height: 29,
+                    content: rosterBar, textColor: 3, borderWidth: 1, borderColor: 6, borderRadius: 4, paddingLength: 2, zOrderIndex: 1
+                ),
+                G2TextContainerSpec(
+                    id: 9, name: "terminal-pod-dm", x: 12, y: podY, width: 552, height: podH,
+                    content: podDim.isEmpty ? " " : podDim, textColor: 2,
+                    borderWidth: podApproval ? 2 : 1, borderColor: podApproval ? 14 : 8, borderRadius: 5, paddingLength: 2, zOrderIndex: 2
+                ),
+                G2TextContainerSpec(
+                    id: 10, name: "terminal-pod-br", x: brX, y: brY, width: brW, height: brH,
+                    content: cleanPodBright.isEmpty ? " " : cleanPodBright, textColor: 4, zOrderIndex: 3
+                ),
+                G2TextContainerSpec(
+                    id: 12, name: "terminal-card", x: 12, y: cardY, width: 552, height: cardH,
+                    content: " ", textColor: 0, borderWidth: 1, borderColor: 5, borderRadius: 5,
+                    isEventCapture: true, zOrderIndex: 4
+                ),
+                G2TextContainerSpec(
+                    id: 13, name: "terminal-dim", x: 22, y: bodyY, width: 532, height: bodyH,
+                    content: streamDim.isEmpty ? " " : streamDim, textColor: 2, zOrderIndex: 5
+                ),
+                G2TextContainerSpec(
+                    id: 14, name: "terminal-bright", x: 22, y: bodyY, width: 532, height: bodyH,
+                    content: streamBright.isEmpty ? " " : streamBright, textColor: 4, zOrderIndex: 6
+                ),
+                G2TextContainerSpec(
+                    id: 4, name: "terminal-foot", x: 12, y: footY, width: 552, height: 29,
+                    content: footer, textColor: 2, paddingLength: 1, zOrderIndex: 7
+                ),
+            ],
+            imageContainers: spineImages(left: spineLeft, right: spineRight),
+            menuItems: menuItems
+        )
+    }
+
+    /// Legacy shim: Original JOAT Home Overview.
     static func homeOverview(
         header: String,
         infoLines: [String],

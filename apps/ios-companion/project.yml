@@ -37,6 +37,10 @@ targets:
       # One catalog for the engine, the Mac app's News page and the phone.
       - path: ../mac/joat/services/news_sources.json
         buildPhase: resources
+      - path: ../hub-plugin/src/assets/even-font.png
+        buildPhase: resources
+      - path: ../hub-plugin/src/assets/even-font.json
+        buildPhase: resources
       # Build-time copies of the wearer's Mac settings (build_ios.sh), ignored by git.
       - path: Generated
         optional: true

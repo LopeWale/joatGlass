@@ -53,6 +53,7 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
     var syncTimeCalls = 0
     var sentCommands: [(name: String, parameters: [String: Any])] = []
     var busyTriggerOnceForCommand: String?
+    var failNextAudioWithNotReadyCount = 0
 
     func updateLicensesData(_ jsonData: Data) throws {}
     func scan() {}
@@ -71,6 +72,13 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
         completion: @escaping (Result<[String: Any], EnterpriseCommandError>) -> Void
     ) {
         sentCommands.append((name, parameters))
+        if name == "audioControl",
+           (parameters["enabled"] as? Bool) == true,
+           failNextAudioWithNotReadyCount > 0 {
+            failNextAudioWithNotReadyCount -= 1
+            completion(.failure(.notReady))
+            return
+        }
         if busyTriggerOnceForCommand == name {
             busyTriggerOnceForCommand = nil
             completion(.failure(.busy))
@@ -539,7 +547,7 @@ final class EnterpriseG2HMITests: XCTestCase {
             namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
             side: nil, endpointID: nil, sessionGeneration: 9, attemptGeneration: 1, phase: .ready, failure: nil
         ))
-        try? await Task.sleep(nanoseconds: 60_000_000)
+        try? await Task.sleep(nanoseconds: 500_000_000)
 
         let createCountAtBoot = mockSDK.sentCommands.filter { $0.name == "createPage" }.count
         XCTAssertEqual(createCountAtBoot, 1, "Startup burst should emit exactly 1 createPage")
@@ -568,15 +576,13 @@ final class EnterpriseG2HMITests: XCTestCase {
             )
         }
 
-        // Verify 5-tab swipe cycle uses ASCII "> " and includes Reminders
+        // Verify 5-tab swipe cycle updates home-bot BMP4 rail
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "scrollDown"))
-        try? await Task.sleep(nanoseconds: 25_000_000)
-        let tabUpdates = mockSDK.sentCommands.filter {
-            $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tabs"
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let botUpdates = mockSDK.sentCommands.filter {
+            $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-bot"
         }
-        let lastTabText = (tabUpdates.last?.parameters["content"] as? String) ?? ""
-        let sentSummary = mockSDK.sentCommands.map { "\($0.name):\($0.parameters["containerName"] ?? "")" }.joined(separator: ",")
-        XCTAssertTrue(lastTabText.contains("> Reminders"), "Swiping down from Notifications must highlight '> Reminders', got: '\(lastTabText)' sent=[\(sentSummary)]")
+        XCTAssertFalse(botUpdates.isEmpty, "Swiping down from Notifications must repaint 'home-bot' BMP4 rail")
 
         // Menu item clicks emit Title-Case capmenu with requestId
         let menuChecks: [(Int, String)] = [
@@ -623,7 +629,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 4, event: "menuItemClick", details: ["itemId": UInt64(303)]))
         try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertTrue(uplinks.contains { kind, obj in
-            kind == "navigation.action" && (obj["action"] as? String) == "end"
+            kind == "navigation.action" && (obj["action"] as? String) == "cancel"
         })
 
         // Sleep (closed / timeoutPageExit) -> Wake (menuStartup) re-issues createPage
@@ -635,6 +641,243 @@ final class EnterpriseG2HMITests: XCTestCase {
         try? await Task.sleep(nanoseconds: 30_000_000)
         let createsAfterWake = mockSDK.sentCommands.filter { $0.name == "createPage" }.count
         XCTAssertGreaterThan(createsAfterWake, createsBeforeSleep, "Waking from sleep must re-create JOAT Home page")
+    }
+
+    func testFullSDKAndBrainFeatureContractsEndToEnd() async {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("joat-xc-contracts-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sig64 = Data(repeating: 0xAB, count: 64).base64EncodedString()
+        let licenseJSON = """
+        {"format":"enterprise-sdk-license-v1","app_id":"com.joat.brain","licenses":[{"sn":"G2SN0012345678","signature":"\(sig64)"}]}
+        """.data(using: .utf8)!
+        let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
+        _ = try? store.saveImportedLicense(jsonData: licenseJSON)
+
+        let mockSDK = MockXCTestG2SDK()
+        let session = EnterpriseG2SessionManager(
+            licenseStore: store,
+            settings: .shared,
+            sdkFactory: { _, _, _, onEv, onBiz, onHub, onOta in
+                mockSDK.onEvent = onEv
+                mockSDK.onBusinessEvent = onBiz
+                mockSDK.onEvenHubEvent = onHub
+                mockSDK.onOtaEvent = onOta
+                return mockSDK
+            }
+        )
+        session.bootIfPossible()
+        let enterpriseLink = EnterpriseGlassesLink(session: session)
+        let loopback = LoopbackServer()
+        let mux = GlassesLinkMultiplexer(enterprise: enterpriseLink, loopback: loopback, settings: .shared)
+
+        let prevChoice = JOATSettings.shared.enterprise.transportChoice
+        defer { JOATSettings.shared.enterprise.transportChoice = prevChoice }
+        JOATSettings.shared.enterprise.transportChoice = .enterprise
+
+        var uplinks: [(String, [String: Any])] = []
+        mux.onUplink = { kind, obj, _ in
+            uplinks.append((kind, obj))
+        }
+
+        // 1. Whole-pair ready + audioControl(enabled: true) .notReady retry
+        mockSDK.failNextAudioWithNotReadyCount = 2
+        let leftID = UUID()
+        let rightID = UUID()
+        mockSDK.onEvent?(EnterpriseConnectionEvent(
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+            side: .left, endpointID: leftID, sessionGeneration: 12, attemptGeneration: 1, phase: .ready, failure: nil
+        ))
+        mockSDK.onEvent?(EnterpriseConnectionEvent(
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+            side: .right, endpointID: rightID, sessionGeneration: 12, attemptGeneration: 1, phase: .ready, failure: nil
+        ))
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertFalse(session.isReady, "Temple-only ready must wait for side == nil whole-pair ready")
+
+        mockSDK.onEvent?(EnterpriseConnectionEvent(
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+            side: nil, endpointID: nil, sessionGeneration: 12, attemptGeneration: 1, phase: .ready, failure: nil
+        ))
+        try? await Task.sleep(nanoseconds: 750_000_000)
+        XCTAssertTrue(session.isReady)
+        let audioOnCount = mockSDK.sentCommands.filter {
+            $0.name == "audioControl" && ($0.parameters["enabled"] as? Bool) == true
+        }.count
+        XCTAssertGreaterThanOrEqual(audioOnCount, 3, "audioControl(enabled: true) must retry .notReady")
+        XCTAssertTrue(uplinks.contains { $0.0 == "device" })
+
+        func makeHubEvent(phase: String, heartbeatCount: UInt32, event: String?, details: [String: Any] = [:]) -> EnterpriseHubEvent {
+            EnterpriseHubEvent(
+                namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: "G2SN0012345678",
+                endpointID: leftID,
+                side: "left",
+                sessionGeneration: 12,
+                attemptGeneration: 1,
+                operation: UInt64(heartbeatCount),
+                phase: phase,
+                event: event,
+                failure: nil,
+                heartbeatCount: heartbeatCount,
+                details: details
+            )
+        }
+
+        // 2. timeoutPageEnter preserves lease; timeoutPageExit retires lease; failed recovers
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "timeoutPageEnter", details: ["pageSessionId": "sess-12"]))
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(session.scheduler.hasPageLease)
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 3, event: "timeoutPageExit"))
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertFalse(session.scheduler.hasPageLease)
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 4, event: "menuStartup"))
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(session.scheduler.hasPageLease)
+
+        let createsBeforeFailed = mockSDK.sentCommands.filter { $0.name == "createPage" }.count
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "failed", heartbeatCount: 5, event: nil))
+        try? await Task.sleep(nanoseconds: 320_000_000)
+        let createsAfterFailed = mockSDK.sentCommands.filter { $0.name == "createPage" }.count
+        XCTAssertGreaterThan(createsAfterFailed, createsBeforeFailed)
+
+        // 3. menuSubitemResponse serialized with .busy retry
+        mockSDK.busyTriggerOnceForCommand = "menuSubitemResponse"
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 6, event: "menuSubitemSwitch", details: [
+            "parentItemId": UInt64(401),
+            "subItemId": UInt64(4012),
+        ]))
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        let subRespCount = mockSDK.sentCommands.filter { $0.name == "menuSubitemResponse" }.count
+        XCTAssertEqual(subRespCount, 2)
+
+        // 4. Native PCM "other" 0xFF skip + bitwise complement polarity
+        var capturedSamples: [[Int16]] = []
+        enterpriseLink.onAudio = { samples in capturedSamples.append(samples) }
+        session.onAudioPCM?(Data([0xFF, 0xFF, 0xFF, 0xFF]), "other", nil)
+        XCTAssertEqual(capturedSamples.count, 0)
+        session.onAudioPCM?(Data([0xFE, 0xFF]), "other", nil)
+        XCTAssertEqual(capturedSamples.count, 1)
+        XCTAssertEqual(capturedSamples[0], [Int16(1)])
+        XCTAssertEqual(enterpriseLink.lastGlassesSpeakerRole, "other")
+
+        // 5. Real Prompts Stage 1
+        let prompts = Prompts(link: mux)
+        mux.onUplink = { kind, obj, _ in
+            uplinks.append((kind, obj))
+            if kind == "input",
+               let ev = obj["event"] as? [String: Any],
+               (ev["containerName"] as? String) == "prompt-commit" {
+                prompts.handle(kind: kind, message: obj)
+            }
+        }
+        var promptAnswer: String?
+        prompts.ask("Send to whom?", ownerKind: "mail", ownerId: "draft-xc", field: "to") { ans in
+            promptAnswer = ans
+        }
+        prompts.heard("Bob")
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 7, event: "click"))
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(promptAnswer, "Bob")
+        XCTAssertTrue(uplinks.contains { $0.0 == "prompt.ack" && ($0.1["success"] as? Bool) == true })
+
+        // 6. Real ConfirmGate Stage 2 (accepted, declined, retry)
+        let confirm = ConfirmGate(link: mux)
+        mux.onUplink = { kind, obj, _ in
+            uplinks.append((kind, obj))
+            if kind == "confirm" {
+                confirm.handle(kind: kind, message: obj)
+            } else if kind == "input",
+                      let ev = obj["event"] as? [String: Any],
+                      (ev["containerName"] as? String) == "message-retry",
+                      let sel = ev["selectedName"] as? String {
+                _ = confirm.retryPending(actionId: sel)
+            }
+        }
+        var confirmOutcome: ConfirmGate.Outcome?
+        confirm.ask(prompt: "Send email?", payload: "To: Bob", messageUIActionId: "msg-xc-1") { out in
+            confirmOutcome = out
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 8, event: "click"))
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        if case .accepted? = confirmOutcome {} else { XCTFail("Expected .accepted") }
+
+        var retryCalled = false
+        var retryOutcome: ConfirmGate.Outcome?
+        confirm.ask(prompt: "Retry email?", payload: "Body", diagnosticKind: "messages", messageUIActionId: nil, onRetry: { retryCalled = true }) { out in
+            retryOutcome = out
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 8, event: "menuItemClick", details: ["itemId": UInt64(502)]))
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(retryCalled)
+        XCTAssertNil(retryOutcome)
+
+        // 7 & 8. Real Reminders due/ack/complete
+        enterpriseLink.send([
+            "kind": "productivity.view",
+            "productivity": [
+                "domain": "reminders",
+                "phase": "due",
+                "title": "Hydrate",
+                "primary": "Now",
+                "secondary": "Water",
+                "reminderDueId": "rem-xc-1",
+                "reminderDueAttemptId": "att-xc-1",
+                "reminderDueGeneration": 1,
+            ]
+        ])
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(uplinks.contains { $0.0 == "reminder_due.ack" && ($0.1["reminderDueId"] as? String) == "rem-xc-1" })
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 9, event: "click"))
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(uplinks.contains { $0.0 == "reminder_due.complete" && ($0.1["reminderDueId"] as? String) == "rem-xc-1" })
+
+        // 9 & 10. Real Cards hud.ambient (home-top BMP4) + Navigation route/reroute/cancel
+        enterpriseLink.send(["kind": "hud.rebuild"])
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        let cards = Cards(link: mux, defaults: .standard)
+        cards.post(source: "Slack", channel: "dm", summary: "Bob", body: "Ping", originId: "card-\(UUID().uuidString)")
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let paneUpdates = mockSDK.sentCommands.filter {
+            $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane"
+        }
+        XCTAssertTrue(((paneUpdates.last?.parameters["content"] as? String) ?? "").contains("Slack: Ping"))
+        let topBefore = mockSDK.sentCommands.filter {
+            $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
+        }.count
+        enterpriseLink.send(["kind": "hud.ambient", "temperature": "70°F", "condition": "Sunny"])
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let topAfter = mockSDK.sentCommands.filter {
+            $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
+        }.count
+        XCTAssertGreaterThan(topAfter, topBefore)
+
+        enterpriseLink.send([
+            "kind": "navigation.route",
+            "sessionId": "nav-xc-1",
+            "routeId": "route-xc-1",
+            "revision": 1,
+            "etaMinutes": 4.0,
+            "plan": [
+                "mode": "walking",
+                "totalDistanceM": 250.0,
+                "geometry": [["lat": 37.7749, "lon": -122.4194], ["lat": 37.7755, "lon": -122.4180]],
+                "steps": [["alongM": 0.0, "instruction": "Head north", "maneuver": "straight"]],
+            ]
+        ])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(uplinks.contains { $0.0 == "navigation.route.ack" && ($0.1["routeId"] as? String) == "route-xc-1" })
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 10, event: "menuItemClick", details: ["itemId": UInt64(302)]))
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(uplinks.contains { $0.0 == "navigation.reroute.request" })
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "menuItemClick", details: ["itemId": UInt64(303)]))
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(uplinks.contains { $0.0 == "navigation.action" && ($0.1["action"] as? String) == "cancel" })
     }
 }
 

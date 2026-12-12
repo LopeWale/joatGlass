@@ -606,6 +606,7 @@ final class G2CommandScheduler {
     static let imageGapSeconds: TimeInterval = 0.110
     static let busyRetryDelaySeconds: TimeInterval = 0.065
     static let maxBusyRetries = 4
+    static let maxAudioNotReadyRetries = 8
 
     typealias Executor = (
         _ name: String,
@@ -635,6 +636,13 @@ final class G2CommandScheduler {
         let onDone: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
     }
 
+    private struct PendingMenuSubitemOp {
+        let parentItemId: Int
+        let subItemId: Int
+        let status: Int
+        let epoch: UInt64
+    }
+
     var executor: Executor?
     private(set) var pageEpoch: UInt64 = 0
     private(set) var isPageActive = false
@@ -647,12 +655,14 @@ final class G2CommandScheduler {
     private var lastSentImageHashes: [Int: Int] = [:]
     private var inFlightImageHashes: [Int: Int] = [:]
     private var pendingLifecycle: [PendingLifecycleOp] = []
+    private var pendingMenuResponses: [PendingMenuSubitemOp] = []
     private var pendingAudioEnabled: Bool?
     private var pendingAudioForceSend = false
     private var pendingText: [Int: PendingTextPatch] = [:]
     private var pendingImages: [Int: PendingImagePatch] = [:]
     private var retryWork: DispatchWorkItem?
     private var currentBusyRetries = 0
+    private var currentAudioNotReadyRetries = 0
     private var closeWaiters: [() -> Void] = []
 
     static func backoffDelay(attempt: Int, jitterFactor: Double = Double.random(in: 0.80...1.25)) -> TimeInterval {
@@ -667,6 +677,7 @@ final class G2CommandScheduler {
             if isPageActive { violations.append("isPageActive while !ready") }
             if hasPageLease { violations.append("hasPageLease while !ready") }
             if !pendingLifecycle.isEmpty { violations.append("pendingLifecycle non-empty while !ready") }
+            if !pendingMenuResponses.isEmpty { violations.append("pendingMenuResponses non-empty while !ready") }
             if !closeWaiters.isEmpty { violations.append("closeWaiters non-empty while !ready") }
         }
         if pendingText.values.contains(where: { $0.epoch > pageEpoch }) {
@@ -677,6 +688,9 @@ final class G2CommandScheduler {
         }
         if currentBusyRetries > Self.maxBusyRetries {
             violations.append("currentBusyRetries > maxBusyRetries")
+        }
+        if currentAudioNotReadyRetries > Self.maxAudioNotReadyRetries {
+            violations.append("currentAudioNotReadyRetries > maxAudioNotReadyRetries")
         }
         return violations
     }
@@ -695,6 +709,7 @@ final class G2CommandScheduler {
             inFlight = false
             audioEnabled = false
             pendingLifecycle.removeAll()
+            pendingMenuResponses.removeAll()
             pendingAudioEnabled = nil
             pendingAudioForceSend = false
             pendingText.removeAll()
@@ -702,6 +717,7 @@ final class G2CommandScheduler {
             lastSentImageHashes.removeAll()
             inFlightImageHashes.removeAll()
             currentBusyRetries = 0
+            currentAudioNotReadyRetries = 0
             retryWork?.cancel()
             retryWork = nil
             drainCloseWaiters()
@@ -710,19 +726,12 @@ final class G2CommandScheduler {
         }
     }
 
-    func noteHubLifecycleEvent(phase: String, event: String? = nil) {
-        if event == "timeoutPageExit" {
-            isPageActive = false
-            hasPageLease = false
-            audioEnabled = false
-            lastSentImageHashes.removeAll()
-            inFlightImageHashes.removeAll()
-            drainCloseWaiters()
-            return
-        }
+    func noteHubLifecycleEvent(phase: String, event: String? = nil, hasPageSessionId: Bool = true) {
         switch phase {
-        case "active":
-            if event != "menuStartup" && event != "foregroundEnter" {
+        case "active", "heartbeat":
+            if event == "menuStartup" && !hasPageLease {
+                isPageActive = false
+            } else {
                 isPageActive = true
                 hasPageLease = true
             }
@@ -730,12 +739,29 @@ final class G2CommandScheduler {
             isPageActive = false
             hasPageLease = false
             audioEnabled = false
+            pendingMenuResponses.removeAll()
             lastSentImageHashes.removeAll()
             inFlightImageHashes.removeAll()
             drainCloseWaiters()
+        case "input":
+            if !hasPageSessionId {
+                isPageActive = false
+                hasPageLease = false
+            }
         default:
             break
         }
+    }
+
+    func enqueueMenuSubitemResponse(parentItemId: Int, subItemId: Int, status: Int = 0) {
+        pendingMenuResponses.removeAll { $0.parentItemId == parentItemId }
+        pendingMenuResponses.append(PendingMenuSubitemOp(
+            parentItemId: parentItemId,
+            subItemId: subItemId,
+            status: status,
+            epoch: pageEpoch
+        ))
+        pump()
     }
 
     func enqueuePage(
@@ -754,6 +780,7 @@ final class G2CommandScheduler {
             }
         }
         pageEpoch &+= 1
+        pendingMenuResponses.removeAll()
         pendingText.removeAll()
         pendingImages.removeAll()
         if effectiveName == "createPage" || effectiveName == "rebuildPage" {
@@ -773,6 +800,7 @@ final class G2CommandScheduler {
         if let completion {
             closeWaiters.append(completion)
         }
+        pendingMenuResponses.removeAll()
         pendingText.removeAll()
         pendingImages.removeAll()
         pendingAudioEnabled = nil
@@ -858,6 +886,21 @@ final class G2CommandScheduler {
 
         guard isPageActive else { return }
 
+        pendingMenuResponses = pendingMenuResponses.filter { $0.epoch == pageEpoch }
+        if !pendingMenuResponses.isEmpty {
+            let op = pendingMenuResponses.removeFirst()
+            sendCommand(
+                name: "menuSubitemResponse",
+                parameters: [
+                    "parentItemId": op.parentItemId,
+                    "subItemId": op.subItemId,
+                    "status": op.status,
+                ],
+                executor: executor
+            )
+            return
+        }
+
         if let targetAudio = pendingAudioEnabled {
             pendingAudioEnabled = nil
             let wasForce = pendingAudioForceSend
@@ -933,10 +976,13 @@ final class G2CommandScheduler {
             switch result {
             case .success:
                 self.currentBusyRetries = 0
+                if name == "audioControl" {
+                    self.currentAudioNotReadyRetries = 0
+                }
                 onComplete?(result)
                 self.pump()
             case .failure(let err):
-                let isRetryableOp = ["updateText", "updateImage", "audioControl", "createPage", "rebuildPage", "shutdownPage"].contains(name)
+                let isRetryableOp = ["updateText", "updateImage", "audioControl", "createPage", "rebuildPage", "shutdownPage", "menuSubitemResponse"].contains(name)
                 if err == .busy,
                    self.currentBusyRetries < Self.maxBusyRetries,
                    self.ready,
@@ -948,8 +994,21 @@ final class G2CommandScheduler {
                     self.currentBusyRetries += 1
                     self.requeueOnBusy(name: name, parameters: parameters, onDone: onDone)
                     self.schedulePump(after: Self.backoffDelay(attempt: self.currentBusyRetries))
+                } else if name == "audioControl",
+                          (parameters["enabled"] as? Bool) == true,
+                          err == .notReady,
+                          self.currentAudioNotReadyRetries < Self.maxAudioNotReadyRetries,
+                          self.ready,
+                          self.isPageActive,
+                          epochAtSend == self.pageEpoch {
+                    self.currentAudioNotReadyRetries += 1
+                    self.requeueOnBusy(name: name, parameters: parameters, onDone: onDone)
+                    self.schedulePump(after: min(0.25, 0.045 * Double(self.currentAudioNotReadyRetries)))
                 } else {
                     self.currentBusyRetries = 0
+                    if name == "audioControl" {
+                        self.currentAudioNotReadyRetries = 0
+                    }
                     onComplete?(result)
                     self.pump()
                 }
@@ -993,6 +1052,16 @@ final class G2CommandScheduler {
                   pendingAudioEnabled == nil {
             pendingAudioEnabled = enabled
             pendingAudioForceSend = true
+        } else if name == "menuSubitemResponse",
+                  let parent = parameters["parentItemId"] as? Int,
+                  let sub = parameters["subItemId"] as? Int,
+                  !pendingMenuResponses.contains(where: { $0.parentItemId == parent }) {
+            pendingMenuResponses.insert(PendingMenuSubitemOp(
+                parentItemId: parent,
+                subItemId: sub,
+                status: (parameters["status"] as? Int) ?? 0,
+                epoch: pageEpoch
+            ), at: 0)
         }
     }
 
@@ -1056,7 +1125,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
     var onBusinessEvent: ((EnterpriseBusinessFrameEvent) -> Void)?
     var onAudioPCM: ((_ pcmData: Data, _ speakerRole: String, _ direction: Int?) -> Void)?
 
-    var isReady: Bool { readySerialNumber != nil }
+    var isReady: Bool { readySerialNumber != nil && !readySyncInFlight }
 
     private let settings: JOATSettings
     private let sdkFactory: SDKFactory
@@ -1262,15 +1331,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     func respondToMenuSubitemSwitch(parentItemId: Int, subItemId: Int, status: Int = 0) {
-        guard let sdk, isReady else { return }
-        sdk.executeEvenHubCommand(
-            name: "menuSubitemResponse",
-            parameters: [
-                "parentItemId": parentItemId,
-                "subItemId": subItemId,
-                "status": status,
-            ]
-        ) { _ in }
+        guard isReady else { return }
+        scheduler.enqueueMenuSubitemResponse(parentItemId: parentItemId, subItemId: subItemId, status: status)
     }
 
     // MARK: - Private SDK Lifecycle
@@ -1318,13 +1380,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
             lastError = "G2 \(event.side?.rawValue ?? "pair"): \(failure)"
         }
 
-        let bothSidesReadySameGen =
-            leftPhase == .ready &&
-            rightPhase == .ready &&
-            sideGenerations[.left] == event.sessionGeneration &&
-            sideGenerations[.right] == event.sessionGeneration
-
-        if (event.phase == .ready && event.side == nil) || (event.phase == .ready && bothSidesReadySameGen) {
+        if event.phase == .ready && event.side == nil {
             if readySerialNumber == event.serialNumber,
                readySessionGeneration == event.sessionGeneration,
                (isReady || readySyncInFlight) {
@@ -1378,7 +1434,11 @@ final class EnterpriseG2SessionManager: ObservableObject {
 
     private func handleHubEvent(_ event: EnterpriseHubEvent) {
         heartbeatCount = max(heartbeatCount, event.heartbeatCount)
-        scheduler.noteHubLifecycleEvent(phase: event.phase, event: event.event)
+        scheduler.noteHubLifecycleEvent(
+            phase: event.phase,
+            event: event.event,
+            hasPageSessionId: event.details["pageSessionId"] != nil
+        )
 
         if event.event == "audioEvent",
            let pcm = event.details["audioPcm"] as? Data {

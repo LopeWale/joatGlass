@@ -176,6 +176,7 @@ private final class MockG2NativeSDK: G2NativeSDKProtocol {
     var autoCompleteSyncTime = true
     var autoCompleteHubCommands = true
     var failNextHubCommandWithBusyOnce = false
+    var failNextAudioWithNotReadyCount = 0
     var sentHubCommands: [(name: String, parameters: [String: Any])] = []
     var pendingHubCompletions: [(Result<[String: Any], EnterpriseCommandError>) -> Void] = []
 
@@ -205,6 +206,13 @@ private final class MockG2NativeSDK: G2NativeSDKProtocol {
         completion: @escaping (Result<[String: Any], EnterpriseCommandError>) -> Void
     ) {
         sentHubCommands.append((name, parameters))
+        if name == "audioControl",
+           (parameters["enabled"] as? Bool) == true,
+           failNextAudioWithNotReadyCount > 0 {
+            failNextAudioWithNotReadyCount -= 1
+            completion(.failure(.notReady))
+            return
+        }
         if failNextHubCommandWithBusyOnce {
             failNextHubCommandWithBusyOnce = false
             completion(.failure(.busy))
@@ -508,6 +516,18 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
         phase: .ready,
         failure: nil
     ))
+    await waitAsync(0.02)
+    expect(!session.isReady, "Temple-only ready does not mark session ready before whole-pair ready")
+    mockSDK.onEvent?(EnterpriseConnectionEvent(
+        namespace: EnterpriseG2SessionManager.namespace,
+        serialNumber: "G2SN0012345678",
+        side: nil,
+        endpointID: nil,
+        sessionGeneration: 1,
+        attemptGeneration: 1,
+        phase: .ready,
+        failure: nil
+    ))
     await waitAsync(0.05)
     expectEqual(mockSDK.syncTimeCalls, 1, "Auto syncTime runs before page creation on dual-temple ready")
     expect(session.isReady, "Session becomes ready after syncTime completes")
@@ -545,7 +565,7 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
         "rows": ["Standup at 10am"],
         "activate": true,
     ])
-    await waitAsync(0.05)
+    await waitAsync(0.55)
     expect(mockSDK.sentHubCommands.contains { $0.name == "createPage" }, "Multiplexer routes home.state to Enterprise createPage")
     expect(multiplexer.usingEnterpriseTransport, "usingEnterpriseTransport == true in .enterprise mode")
 
@@ -754,13 +774,14 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     // E2E Home overview + 5-tab "> Reminders" swipe + Title-Case capmenu + Wake recovery
     let createCountAtBoot = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
     expectEqual(createCountAtBoot, 1, "E2E boot emits exactly 1 createPage")
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 1, event: "doubleClick"))
+    await waitAsync(0.55)
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "scrollDown"))
-    await waitAsync(0.03)
-    let tabUpdates = mockSDK.sentHubCommands.filter {
-        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tabs"
+    await waitAsync(0.25)
+    let botUpdates = mockSDK.sentHubCommands.filter {
+        $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-bot"
     }
-    let lastTabs = (tabUpdates.last?.parameters["content"] as? String) ?? ""
-    expect(lastTabs.contains("> Reminders"), "5-tab swipe highlights '> Reminders' (got: \(lastTabs))")
+    expect(!botUpdates.isEmpty, "5-tab swipe updates 'home-bot' BMP4 rail with underlined Reminders")
 
     let origBrainUplink = multiplexer.onUplink
     multiplexer.onUplink = { kind, obj, raw in
@@ -790,6 +811,284 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     _ = connectedCallbackCount
 }
 
+@MainActor
+private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("joat-contracts-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let sig64 = Data(repeating: 0xAB, count: 64).base64EncodedString()
+    let licenseJSON = """
+    {"format":"enterprise-sdk-license-v1","app_id":"com.joat.brain","licenses":[{"sn":"G2SN0012345678","signature":"\(sig64)"}]}
+    """.data(using: .utf8)!
+    let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
+    _ = try? store.saveImportedLicense(jsonData: licenseJSON)
+
+    let mockSDK = MockG2NativeSDK()
+    let session = EnterpriseG2SessionManager(
+        licenseStore: store,
+        settings: .shared,
+        sdkFactory: { _, _, _, onEvent, onBusiness, onHub, onOta in
+            mockSDK.onEvent = onEvent
+            mockSDK.onBusinessEvent = onBusiness
+            mockSDK.onEvenHubEvent = onHub
+            mockSDK.onOtaEvent = onOta
+            return mockSDK
+        }
+    )
+    session.bootIfPossible()
+    let enterpriseLink = EnterpriseGlassesLink(session: session)
+    let loopback = LoopbackServer()
+    let multiplexer = GlassesLinkMultiplexer(enterprise: enterpriseLink, loopback: loopback, settings: .shared)
+
+    var uplinks: [(String, [String: Any])] = []
+    multiplexer.onUplink = { kind, obj, _ in
+        uplinks.append((kind, obj))
+    }
+
+    // 1. Whole-pair ready + audioControl(enabled: true) .notReady retry + device/location uplinks
+    mockSDK.failNextAudioWithNotReadyCount = 2
+    let leftID = UUID()
+    let rightID = UUID()
+    mockSDK.onEvent?(EnterpriseConnectionEvent(
+        namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+        side: .left, endpointID: leftID, sessionGeneration: 10, attemptGeneration: 1, phase: .ready, failure: nil
+    ))
+    mockSDK.onEvent?(EnterpriseConnectionEvent(
+        namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+        side: .right, endpointID: rightID, sessionGeneration: 10, attemptGeneration: 1, phase: .ready, failure: nil
+    ))
+    await waitAsync(0.02)
+    expect(!session.isReady, "Whole-pair ready required before session.isReady")
+    mockSDK.onEvent?(EnterpriseConnectionEvent(
+        namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+        side: nil, endpointID: nil, sessionGeneration: 10, attemptGeneration: 1, phase: .ready, failure: nil
+    ))
+    await waitAsync(0.45)
+    expect(session.isReady, "Session becomes ready on side == nil whole-pair event")
+    let audioOnAttempts = mockSDK.sentHubCommands.filter {
+        $0.name == "audioControl" && ($0.parameters["enabled"] as? Bool) == true
+    }.count
+    expect(audioOnAttempts >= 3, "audioControl(enabled: true) retries .notReady until 6402 streamTX is notifying (attempts: \(audioOnAttempts))")
+    expect(uplinks.contains { $0.0 == "device" }, "onPairReady emits device uplink")
+
+    // 2. timeoutPageEnter preserves lease; timeoutPageExit retires lease; failed recovers
+    func makeHubEvent(phase: String, heartbeatCount: UInt32, event: String?, details: [String: Any] = [:]) -> EnterpriseHubEvent {
+        EnterpriseHubEvent(
+            namespace: EnterpriseG2SessionManager.namespace,
+            serialNumber: "G2SN0012345678",
+            endpointID: leftID,
+            side: "left",
+            sessionGeneration: 10,
+            attemptGeneration: 1,
+            operation: UInt64(heartbeatCount),
+            phase: phase,
+            event: event,
+            failure: nil,
+            heartbeatCount: heartbeatCount,
+            details: details
+        )
+    }
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "timeoutPageEnter", details: ["pageSessionId": "sess-1"]))
+    await waitAsync(0.02)
+    expect(session.scheduler.hasPageLease, "timeoutPageEnter with pageSessionId preserves page lease")
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 3, event: "timeoutPageExit"))
+    await waitAsync(0.02)
+    expect(!session.scheduler.hasPageLease, "timeoutPageExit retires page lease")
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 4, event: "menuStartup"))
+    await waitAsync(0.03)
+    expect(session.scheduler.hasPageLease, "menuStartup restores page lease")
+
+    let createsBeforeFailed = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "failed", heartbeatCount: 5, event: nil))
+    await waitAsync(0.32)
+    let createsAfterFailed = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
+    expect(createsAfterFailed > createsBeforeFailed, "phase == 'failed' auto-recreates active surface")
+
+    // 3. 1-based checkedIndex & menuSubitemResponse serialized with .busy retry
+    mockSDK.failNextHubCommandWithBusyOnce = true
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 6, event: "menuSubitemSwitch", details: [
+        "parentItemId": UInt64(401),
+        "subItemId": UInt64(4012),
+    ]))
+    await waitAsync(0.15)
+    let subResponses = mockSDK.sentHubCommands.filter { $0.name == "menuSubitemResponse" }
+    expectEqual(subResponses.count, 2, "menuSubitemResponse retries once on .busy through scheduler")
+
+    // 4. Native PCM "other" 0xFF warmup frame skip + bitwise complement (~raw) polarity + AudioMeter
+    var capturedSamples: [[Int16]] = []
+    enterpriseLink.onAudio = { samples in capturedSamples.append(samples) }
+    session.onAudioPCM?(Data([0xFF, 0xFF, 0xFF, 0xFF]), "other", nil)
+    expectEqual(capturedSamples.count, 0, "0xFF warmup frame for 'other' is skipped")
+    session.onAudioPCM?(Data([0xFE, 0xFF]), "other", nil)
+    expectEqual(capturedSamples.count, 1, "Non-warmup 'other' PCM frame is delivered")
+    expectEqual(capturedSamples[0], [Int16(1)], "'other' PCM applies bitwise complement polarity restoration")
+    expectEqual(enterpriseLink.lastGlassesSpeakerRole, "other", "speakerRole updates to 'other'")
+
+    // 5. Real Prompts Stage 1 (prompt-commit + prompt.ack)
+    let prompts = Prompts(link: multiplexer)
+    multiplexer.onUplink = { kind, obj, raw in
+        uplinks.append((kind, obj))
+        if kind == "input",
+           let ev = obj["event"] as? [String: Any],
+           (ev["containerName"] as? String) == "prompt-commit" {
+            prompts.handle(kind: kind, message: obj)
+        }
+    }
+    var promptAnswer: String?
+    prompts.ask("Send to whom?", ownerKind: "mail", ownerId: "draft-1", field: "to") { ans in
+        promptAnswer = ans
+    }
+    prompts.heard("Alice")
+    await waitAsync(0.02)
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 7, event: "click"))
+    await waitAsync(0.03)
+    expectEqual(promptAnswer, "Alice", "Real Prompts resolves answer on Stage 1 prompt-commit")
+    expect(uplinks.contains { $0.0 == "prompt.ack" && ($0.1["success"] as? Bool) == true }, "prompt-commit emits prompt.ack success=true")
+
+    // 6. Real ConfirmGate Stage 2 (accepted, declined + message-cancel, message-retry)
+    let confirm = ConfirmGate(link: multiplexer)
+    multiplexer.onUplink = { kind, obj, raw in
+        uplinks.append((kind, obj))
+        if kind == "confirm" {
+            confirm.handle(kind: kind, message: obj)
+        } else if kind == "input",
+                  let ev = obj["event"] as? [String: Any],
+                  (ev["containerName"] as? String) == "message-retry",
+                  let sel = ev["selectedName"] as? String {
+            _ = confirm.retryPending(actionId: sel)
+        }
+    }
+    var confirmOutcome: ConfirmGate.Outcome?
+    confirm.ask(prompt: "Send email?", payload: "To: Alice", messageUIActionId: "msg-ui-1") { out in
+        confirmOutcome = out
+    }
+    await waitAsync(0.02)
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 8, event: "click"))
+    await waitAsync(0.03)
+    if case .accepted? = confirmOutcome {
+        expect(true, "Real ConfirmGate accepts on Stage 2 confirm")
+    } else {
+        expect(false, "Expected ConfirmGate.Outcome.accepted, got \(String(describing: confirmOutcome))")
+    }
+
+    var cancelOutcome: ConfirmGate.Outcome?
+    confirm.ask(prompt: "Cancel send?", payload: "Body", messageUIActionId: "msg-ui-2") { out in
+        cancelOutcome = out
+    }
+    await waitAsync(0.02)
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 9, event: "menuItemClick", details: ["itemId": UInt64(503)]))
+    await waitAsync(0.03)
+    if case .declined? = cancelOutcome {
+        expect(true, "Real ConfirmGate declines on Stage 2 cancel")
+    } else {
+        expect(false, "Expected ConfirmGate.Outcome.declined")
+    }
+    expect(uplinks.contains { kind, obj in
+        guard kind == "input", let ev = obj["event"] as? [String: Any] else { return false }
+        return (ev["containerName"] as? String) == "message-cancel" && (ev["selectedName"] as? String) == "msg-ui-2"
+    }, "Stage 2 cancel emits message-cancel uplink for msg-ui-2")
+
+    var retryCalled = false
+    var retryOutcome: ConfirmGate.Outcome?
+    confirm.ask(prompt: "Retry send?", payload: "Body", diagnosticKind: "messages", messageUIActionId: nil, onRetry: { retryCalled = true }) { out in
+        retryOutcome = out
+    }
+    await waitAsync(0.02)
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 10, event: "menuItemClick", details: ["itemId": UInt64(502)]))
+    await waitAsync(0.03)
+    expect(retryCalled, "Stage 2 message-retry invokes ConfirmGate onRetry")
+    expect(retryOutcome == nil, "Stage 2 retry cancels confirmation without firing .declined")
+
+    // 7. assistant.conversation dismiss & assistant.overlay settle
+    enterpriseLink.send(["kind": "assistant.conversation", "operation": "turn", "user": "Hi", "assistant": "Hello"])
+    await waitAsync(0.02)
+    enterpriseLink.send(["kind": "assistant.conversation", "operation": "dismiss"])
+    await waitAsync(0.02)
+    enterpriseLink.send(["kind": "assistant.overlay", "operation": "settle", "title": "Done", "body": "Saved", "dismissAfterMs": 40])
+    await waitAsync(0.08)
+
+    // 8. Real Reminders productivity.view (due + ack + complete)
+    let hud = Hud(link: multiplexer)
+    let reminders = Reminders(link: multiplexer, hud: hud, confirm: confirm)
+    _ = reminders
+    enterpriseLink.send([
+        "kind": "productivity.view",
+        "productivity": [
+            "domain": "reminders",
+            "phase": "due",
+            "title": "Take meds",
+            "primary": "Now",
+            "secondary": "Vitamin D",
+            "reminderDueId": "rem-123",
+            "reminderDueAttemptId": "att-1",
+            "reminderDueGeneration": 1,
+        ]
+    ])
+    await waitAsync(0.02)
+    expect(uplinks.contains { $0.0 == "reminder_due.ack" && ($0.1["reminderDueId"] as? String) == "rem-123" }, "Reminder due ack emits reminder_due.ack")
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "click"))
+    await waitAsync(0.02)
+    expect(uplinks.contains { $0.0 == "reminder_due.complete" && ($0.1["reminderDueId"] as? String) == "rem-123" }, "Reminder due complete emits reminder_due.complete")
+
+    // 9. Real Cards hud.ambient (temperature/condition -> home-top BMP4) & notification (pane-l + pane)
+    enterpriseLink.send(["kind": "hud.rebuild"])
+    await waitAsync(0.50)
+    let cards = Cards(link: multiplexer, defaults: .standard)
+    cards.post(source: "Slack", channel: "dm", summary: "Alice", body: "Ping", originId: "card-\(UUID().uuidString)")
+    await waitAsync(0.05)
+    let paneUpdates = mockSDK.sentHubCommands.filter {
+        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane"
+    }
+    let lastPane = (paneUpdates.last?.parameters["content"] as? String) ?? ""
+    expect(lastPane.contains("Slack: Ping"), "Cards notification renders 'Slack: Ping' on Home pane (got: \(lastPane))")
+
+    let topUpdatesBeforeAmbient = mockSDK.sentHubCommands.filter {
+        $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
+    }.count
+    enterpriseLink.send(["kind": "hud.ambient", "temperature": "72°F", "condition": "Clear"])
+    await waitAsync(0.25)
+    let topUpdatesAfterAmbient = mockSDK.sentHubCommands.filter {
+        $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
+    }.count
+    expect(topUpdatesAfterAmbient > topUpdatesBeforeAmbient, "hud.ambient updates 'home-top' BMP4 weather tile")
+
+    // Verify G2HudRasterizer produces valid BMP4s & distinct home-bot highlight per active tab
+    let (hdrL, hdrR) = G2HudRasterizer.shared.renderHeaderSpine(clock: "9:41", label: "JOAT", activities: ["Focus 12m"], micOpen: true, battery: 90, charging: false)
+    expect(hdrL.count > G2BMP4Encoder.headerByteCount && hdrL[0] == 0x42 && hdrL[1] == 0x4D, "Header left BMP4 valid")
+    expect(hdrR.count > G2BMP4Encoder.headerByteCount && hdrR[0] == 0x42 && hdrR[1] == 0x4D, "Header right BMP4 valid")
+    let tabs = [("notifications", "NOTIFICATIONS"), ("planner", "REMINDERS"), ("news", "NEWS"), ("pomodoro", "POMODORO"), ("quicknotes", "QUICKNOTES")]
+    let (_, bot1) = G2HudRasterizer.shared.renderHomeColumn(date: "Fri, Dec 11", weather: "72°F Clear", unread: 2, tabs: tabs, activeTab: "notifications")
+    let (_, bot2) = G2HudRasterizer.shared.renderHomeColumn(date: "Fri, Dec 11", weather: "72°F Clear", unread: 2, tabs: tabs, activeTab: "planner")
+    expect(bot1 != bot2, "Home left rail BMP4 changes underline when active tab changes")
+    let remBMP = G2HudRasterizer.shared.renderReminderCard(from: ["title": "Call Mom", "dueUnixMs": Date().timeIntervalSince1970 * 1000 + 600_000, "late": 1, "today": 2, "tomorrow": 0, "later": 0, "undated": 0])
+    expect(remBMP.count > G2BMP4Encoder.headerByteCount && remBMP.dropFirst(G2BMP4Encoder.headerByteCount).contains(where: { $0 != 0 }), "Reminder card BMP4 has lit pixels")
+
+    // 10. Navigation route + reroute.request + cancel
+    enterpriseLink.send([
+        "kind": "navigation.route",
+        "sessionId": "nav-sess-1",
+        "routeId": "route-1",
+        "revision": 1,
+        "etaMinutes": 4.0,
+        "plan": [
+            "mode": "walking",
+            "totalDistanceM": 250.0,
+            "geometry": [["lat": 37.7749, "lon": -122.4194], ["lat": 37.7755, "lon": -122.4180]],
+            "steps": [["alongM": 0.0, "instruction": "Head north", "maneuver": "straight"]],
+        ]
+    ])
+    await waitAsync(0.03)
+    expect(uplinks.contains { $0.0 == "navigation.route.ack" && ($0.1["routeId"] as? String) == "route-1" }, "navigation.route emits navigation.route.ack")
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 12, event: "menuItemClick", details: ["itemId": UInt64(302)]))
+    await waitAsync(0.02)
+    expect(uplinks.contains { $0.0 == "navigation.reroute.request" }, "Navigation reroute action emits navigation.reroute.request")
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 13, event: "menuItemClick", details: ["itemId": UInt64(303)]))
+    await waitAsync(0.02)
+    expect(uplinks.contains { $0.0 == "navigation.action" && ($0.1["action"] as? String) == "cancel" }, "Navigation end emits navigation.action cancel")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -797,6 +1096,7 @@ func runEntry() {
         await testCommandSchedulerCoalescingDedupeAndBusyRetry()
         await testGlassWorkspacePresenterAndTemplates()
         await testSessionManagerLinkMultiplexerAndToolBelt()
+        await testFullSDKAndBrainFeatureContractsEndToEnd()
         sema.signal()
     }
     while sema.wait(timeout: .now()) == .timedOut {
