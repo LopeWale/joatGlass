@@ -588,39 +588,151 @@ enum G2FirmwareText {
         11, 11, 8, 11, 8, 12, 12, 16, 12, 12, 10, 9, 4, 9, 16,
     ]
 
-    static func scalarWidth(_ scalar: Unicode.Scalar) -> Int {
+    /// Deduplicated LVGL ASCII kerning classes (50 left x 53 right, 0 mismatches across all 9,025 ASCII pairs vs `@evenrealities/pretext`).
+    private static let kernLeftClass: [Int] = [
+        0,1,2,3,4,5,6,2,7,8,5,5,1,5,1,9,8,10,11,8,12,13,8,14,8,8,15,1,5,5,5,16,
+        17,18,19,20,8,21,22,23,10,24,13,25,26,10,10,8,27,8,11,28,29,13,14,30,7,31,7,7,18,10,5,1,
+        32,33,34,35,10,36,37,38,39,40,40,41,10,42,39,34,34,43,44,45,46,47,48,48,49,48,3,7,10,5,5,
+    ]
+    private static let kernRightClass: [Int] = [
+        0,1,2,3,4,5,6,2,7,8,9,9,10,9,10,11,7,12,13,14,15,16,7,17,7,7,18,19,20,9,21,22,
+        23,24,25,7,25,25,25,7,25,26,27,25,25,25,25,7,25,7,25,28,29,16,30,31,32,33,32,25,34,8,35,36,
+        37,38,25,39,39,39,40,41,25,42,43,25,25,44,44,39,45,39,44,46,47,48,49,49,50,51,50,52,25,8,9,
+    ]
+    private static let kernRightCount = 53
+    private static let kernGridBytes: [UInt8] = Array((
+        "4444444544443454534444444543433543344444344345344344444444444444434444344443444444334433444443442444343434" +
+        "4443444434433344444444343442434433444444444144344333434334333334323333244333333323123322344333341333333333" +
+        "4443343434433343434444434444444444344444444444444444444434444344333444344443434424334333444444441443443334" +
+        "3433433333432333324433333332312332234433334133323333334334333334333323344232334323333333344332341332232323" +
+        "4443444434433343434344443433423433344434344144334333433424323333133313333333214313333333334222231332232223" +
+        "5443444444433443434444443443433443444434344144334333444334334334333434344333334323234333344333341443343333" +
+        "3433433333432333324433433333322232234433234133334333344434444344333434344444434434334333444343441443343334" +
+        "3342432333313331333333321331333333333422223133223222344444444444434444344444444444334433444443442444343434" +
+        "4333434433323342434343442442423433333434334244444334444434444344323434244443434333223312434343341443343334" +
+        "4433433333431332314433233333311231134433233133323232344434444344333434344444434333234333444343441443343334" +
+        "4433433333433333334433333333323333334433333133333333334334333334323323333333333323333333344232341333232323" +
+        "2332422332213331332222321331333333322412223023222222244434444344333434344443434334233333444343441443343334" +
+        "3443443334433333434444433433333433344433234144334333434334333334333323344232334323333323344332341332232323" +
+        "3413423231431322314413133332211231114423133133222131143324333333233314333333324313234333434233331333333333" +
+        "4443443434433343434444433433323333344433344244334333433314322333122213333332213302233333334122231221221113" +
+        "4443443434423342434444432442333433344433334143334333433304313333123313333233113313333333334112230221222223" +
+        "4444444444444444444444444444444444444444444444444444434334333334313233244332333322123312344332330333232323" +
+        "4443444434432343424444343433322331243433334144334333444434433344323334244443333333223312444332331333333334" +
+        "4443443434432343424444333433322331244433334144334333433324323332123313322332213303333333324121230221222223" +
+        "4443444434432343424444343433422433244434344344334333444434444344323434244443434433224322444333442443343334" +
+        "4444444444433444434444443443433443344434345244434343434334333334323333244333333323123322344333341333333323" +
+        "4443444434432343424444343443322431244433344244334333444434444444324434244443434334224432444343443443343334" +
+        "2333433323212231323233321321312321232422223033223232344334333334313333244333333333123312344332341333333333" +
+        "3433433333432333323433333333322332234423333133323333334334333334323333244333333323123312344332331333232323" +
+        "4332433323323332323333332331312322233423333033333333334334333334323333244333333333123322344333341333333333"
+    ).utf8)
+
+    static func scalarWidth(_ scalar: Unicode.Scalar, next: Unicode.Scalar? = nil) -> Int {
         let v = scalar.value
         if v >= 32 && v <= 126 {
-            return asciiWidths[Int(v - 32)]
+            let base = asciiWidths[Int(v - 32)]
+            if let nv = next?.value, nv >= 32 && nv <= 126 {
+                let lc = kernLeftClass[Int(v - 32)]
+                let rc = kernRightClass[Int(nv - 32)]
+                let delta = Int(kernGridBytes[lc * kernRightCount + rc]) - 48 - 4
+                return base + delta
+            }
+            return base
         }
         switch v {
-        case 183: return 5       // ·
-        case 8230: return 10     // …
-        case 8212, 8211: return 15 // — –
-        case 8220, 8221: return 8  // “ ”
-        case 8216, 8217: return 5  // ‘ ’
-        case 9632, 9633, 9679, 9675, 9473, 9472, 9660: return 20 // ■ □ ● ○ ━ ─ ▼
-        case 8594: return 17     // →
-        default: return 12
+        case 163: return 14          // £
+        case 169: return 18          // ©
+        case 174: return 13          // ®
+        case 176: return 8           // °
+        case 177, 215, 247: return 10 // ± × ÷
+        case 182: return 16          // ¶
+        case 183: return 5           // ·
+        case 192...198, 200...220: return 14 // Latin-1 accented uppercase
+        case 224...255: return 12    // Latin-1 accented lowercase
+        case 8211, 8212: return 15   // – —
+        case 8216, 8217: return 5    // ‘ ’
+        case 8220, 8221: return 8    // “ ”
+        case 8230: return 10         // …
+        case 8240: return 17         // ‰
+        case 8364: return 16         // €
+        case 8482: return 14         // ™
+        case 8592, 8594: return 17   // ← →
+        case 8593, 8595: return 14   // ↑ ↓
+        case 8734: return 18         // ∞
+        case 9208, 10003: return 4   // ⏸ ✓
+        case 9472...9599, 9632...9740: return 20 // box drawing & geometric symbols (■ □ ● ○ ━ ─ │ ▼ ▲ ◆ ★)
+        default:
+            if (v >= 0x2E80 && v <= 0x9FFF) || (v >= 0xF900 && v <= 0xFAFF) || (v >= 0xAC00 && v <= 0xD7AF) {
+                return 20 // CJK
+            }
+            return 14
         }
     }
 
     static func width(_ text: String) -> Int {
+        let scalars = Array(text.unicodeScalars)
+        guard !scalars.isEmpty else { return 0 }
         var total = 0
-        for s in text.unicodeScalars {
-            total += scalarWidth(s)
+        for i in 0..<scalars.count {
+            let next: Unicode.Scalar? = (i + 1 < scalars.count) ? scalars[i + 1] : nil
+            total += scalarWidth(scalars[i], next: next)
         }
         return total
     }
 
+    /// Exact port of `HudPageBuilder.fitListRow`: flattens whitespace/newlines to single spaces,
+    /// truncates to measured pixel width `maxWidth`, AND guarantees `utf8.count <= 63` even after `…`.
+    static func fitListRow(_ raw: String, maxWidth: Int) -> String {
+        let flat = raw.replacingOccurrences(of: "\0", with: "")
+            .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+            .joined(separator: " ")
+        guard !flat.isEmpty else { return "(Empty)" }
+        var budget = G2DisplayLimits.maxListItemBytes
+        var fitted = fitOneLine(G2UTF8.fit(flat, maxBytes: budget, ellipsis: ""), maxWidth: maxWidth)
+        while fitted.utf8.count > G2DisplayLimits.maxListItemBytes && budget > 4 {
+            budget -= 1
+            fitted = fitOneLine(G2UTF8.fit(flat, maxBytes: budget, ellipsis: ""), maxWidth: maxWidth)
+        }
+        if fitted.utf8.count > G2DisplayLimits.maxListItemBytes {
+            fitted = G2UTF8.fit(fitted, maxBytes: G2DisplayLimits.maxListItemBytes)
+        }
+        return fitted.isEmpty ? "(Empty)" : fitted
+    }
+
     static func wrapWords(_ text: String, maxWidth: Int) -> [String] {
         let limit = max(20, maxWidth)
-        let words = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        guard !words.isEmpty else { return [" "] }
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        guard !normalized.isEmpty else { return [" "] }
+        // Tokenize preserving exact interior space runs so multi-space separators
+        // (`[Claude]  Codex`, `TAP · confirm   2X TAP · cancel`) match LVGL / pretext wrapping 1:1.
+        var tokens: [(gap: String, word: String)] = []
+        var idx = normalized.startIndex
+        while idx < normalized.endIndex {
+            var gapStart = idx
+            while idx < normalized.endIndex && normalized[idx] == " " {
+                idx = normalized.index(after: idx)
+            }
+            let gap = String(normalized[gapStart..<idx])
+            gapStart = idx
+            while idx < normalized.endIndex && normalized[idx] != " " {
+                idx = normalized.index(after: idx)
+            }
+            let word = String(normalized[gapStart..<idx])
+            if !word.isEmpty {
+                tokens.append((gap: tokens.isEmpty ? "" : (gap.isEmpty ? " " : gap), word: word))
+            }
+        }
+        guard !tokens.isEmpty else { return [" "] }
         var lines: [String] = []
         var current = ""
-        for word in words {
-            let candidate = current.isEmpty ? word : "\(current) \(word)"
+        for token in tokens {
+            let candidate = current.isEmpty ? token.word : "\(current)\(token.gap)\(token.word)"
             if width(candidate) <= limit {
                 current = candidate
                 continue
@@ -629,13 +741,13 @@ enum G2FirmwareText {
                 lines.append(current)
                 current = ""
             }
-            if width(word) <= limit {
-                current = word
+            if width(token.word) <= limit {
+                current = token.word
                 continue
             }
             // Split unbroken long token at glyph boundary
             var piece = ""
-            for ch in word {
+            for ch in token.word {
                 let next = piece + String(ch)
                 if !piece.isEmpty && width(next) > limit {
                     lines.append(piece)
@@ -667,17 +779,26 @@ enum G2FirmwareText {
     }
 
     static func fitOneLine(_ text: String, maxWidth: Int) -> String {
-        let compact = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let compact = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespaces)
         if compact.isEmpty || width(compact) <= maxWidth { return compact }
-        let ellW = width("…")
-        let budget = max(0, maxWidth - ellW)
-        var out = ""
-        for ch in compact {
-            let next = out + String(ch)
-            if width(next) > budget { break }
-            out = next
+        let chars = Array(compact)
+        var lo = 0
+        var hi = chars.count
+        while lo < hi {
+            let mid = (lo + hi + 1) >> 1
+            let candidate = String(chars.prefix(mid)).trimmingCharacters(in: .whitespaces) + "…"
+            if width(candidate) <= maxWidth {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
         }
-        let clean = out.trimmingCharacters(in: .whitespaces)
+        let clean = String(chars.prefix(lo)).trimmingCharacters(in: .whitespaces)
         return clean.isEmpty ? "…" : "\(clean)…"
     }
 
@@ -744,6 +865,9 @@ enum G2FirmwareText {
     }
 
     /// Cuts a text container to end ABOVE `limit` (`ConversationOverlay.ts:40-59`).
+    /// Preserves row boundaries for columnar/multi-row containers (`tab-cursor`, `pane-l`, `pane`,
+    /// `nav-lbl`, `nav-val`, `tk-dim`, `tk-bright`) so rows never merge onto the last visible line
+    /// and `tab-cursor`'s `>` never teleports onto a higher tab.
     static func cutTextAbove(_ spec: G2TextContainerSpec, limit: Int) -> G2TextContainerSpec? {
         let room = min(spec.height, limit - spec.y)
         guard room > 0 else { return nil }
@@ -752,7 +876,38 @@ enum G2FirmwareText {
         if drawsText && lines < 1 { return nil }
         if !drawsText && room < 2 * spec.borderWidth + 2 { return nil }
         let innerW = max(16, spec.width - 2 * (spec.paddingLength + spec.borderWidth))
-        let fitted = drawsText ? fitLines(spec.content, maxWidth: innerW, maxLines: lines) : spec.content
+        let fitted: String
+        if !drawsText {
+            fitted = spec.content
+        } else {
+            let columnarNames: Set<String> = ["tab-cursor", "pane-l", "pane", "nav-lbl", "nav-val", "tk-dim", "tk-bright"]
+            if columnarNames.contains(spec.name) || spec.content.contains("\n") {
+                let rawLines = spec.content
+                    .replacingOccurrences(of: "\r\n", with: "\n")
+                    .replacingOccurrences(of: "\r", with: "\n")
+                    .components(separatedBy: "\n")
+                var keptLines: [String] = []
+                for row in rawLines {
+                    if keptLines.count >= lines { break }
+                    let trimmed = row.trimmingCharacters(in: .whitespaces)
+                    if trimmed.isEmpty {
+                        keptLines.append(" ")
+                    } else {
+                        let wrapped = wrapWords(trimmed, maxWidth: innerW)
+                        for wLine in wrapped {
+                            if keptLines.count >= lines { break }
+                            keptLines.append(wLine)
+                        }
+                    }
+                }
+                if !keptLines.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+                    return nil
+                }
+                fitted = keptLines.joined(separator: "\n")
+            } else {
+                fitted = fitLines(spec.content, maxWidth: innerW, maxLines: lines)
+            }
+        }
         var copy = spec
         copy.height = room
         copy.content = fitted
@@ -853,21 +1008,27 @@ enum GlassTemplates {
                     content: cursorRows, textColor: 4, paddingLength: 2
                 ),
                 G2TextContainerSpec(
-                    id: 5, name: "rule", x: 153, y: 33, width: 2, height: 220,
+                    id: 5, name: "rule", x: 153, y: 33, width: 2, height: 216,
                     content: " ", textColor: 1, borderWidth: 1, borderColor: 6, paddingLength: 0
                 ),
                 G2TextContainerSpec(
-                    id: 16, name: "pane-l", x: 158, y: 31, width: 96, height: 226,
-                    content: paneLabels.isEmpty ? " " : paneLabels.joined(separator: "\n"), textColor: 2, paddingLength: 2
+                    id: 16, name: "pane-l", x: 158, y: 31, width: 96, height: 220,
+                    content: paneLabels.isEmpty ? " " : paneLabels.prefix(8).map {
+                        let s = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return s.isEmpty ? "" : G2FirmwareText.fitOneLine(s, maxWidth: 92)
+                    }.joined(separator: "\n"), textColor: 2, paddingLength: 2
                 ),
                 G2TextContainerSpec(
-                    id: 1, name: "pane", x: 254, y: 31, width: 322, height: 226,
-                    content: paneValues.isEmpty ? " " : paneValues.joined(separator: "\n"), textColor: 4,
+                    id: 1, name: "pane", x: 254, y: 31, width: 322, height: 220,
+                    content: paneValues.isEmpty ? " " : paneValues.prefix(8).map {
+                        let s = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return s.isEmpty ? "" : G2FirmwareText.fitOneLine(s, maxWidth: 318)
+                    }.joined(separator: "\n"), textColor: 4,
                     paddingLength: 2, isEventCapture: true
                 ),
                 G2TextContainerSpec(
                     id: 4, name: "hint", x: 0, y: 257, width: 576, height: 31,
-                    content: hint, textColor: 2, paddingLength: 2
+                    content: G2FirmwareText.fitOneLine(hint, maxWidth: 572), textColor: 2, paddingLength: 2
                 ),
             ],
             imageContainers: spineImages(left: spineLeft, right: spineRight) + [
@@ -1106,6 +1267,63 @@ enum GlassTemplates {
         )
     }
 
+    /// Computes the exact maximum `scrollFromTail` offset for a JOAT conversation box so `scrollUp`
+    /// never accumulates unbounded dead swipes beyond the top of the transcript.
+    static func joatAssistantConversationMaxScroll(
+        turns: [(role: String, text: String)],
+        state: String = "ready",
+        showListeningGlyph: Bool = false
+    ) -> Int {
+        let transcriptWidth = 458
+        func countWrappedLines(role: String, rawText: String) -> Int {
+            let label = role == "user" ? "You:" : "JOAT:"
+            let pad = G2FirmwareText.labelPad(label)
+            let padW = G2FirmwareText.width(pad)
+            let gap = String(repeating: " ", count: G2FirmwareText.labelGapSpaces(label))
+            let firstPrefix = role == "user" ? "\(label)\(gap)" : pad
+            let firstAvail = max(48, transcriptWidth - G2FirmwareText.width(firstPrefix))
+            let contAvail = max(48, transcriptWidth - padW)
+            let paragraphs = rawText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .components(separatedBy: "\n")
+            var rows = 0
+            for p in paragraphs {
+                let words = p.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                if words.isEmpty { rows += 1; continue }
+                var line = ""
+                for word in words {
+                    let avail = rows == 0 ? firstAvail : contAvail
+                    let candidate = line.isEmpty ? word : "\(line) \(word)"
+                    if G2FirmwareText.width(candidate) <= avail {
+                        line = candidate
+                        continue
+                    }
+                    if !line.isEmpty { rows += 1; line = "" }
+                    let nextAvail = rows == 0 ? firstAvail : contAvail
+                    if G2FirmwareText.width(word) <= nextAvail {
+                        line = word
+                        continue
+                    }
+                    let pieces = G2FirmwareText.wrapWords(word, maxWidth: nextAvail)
+                    if pieces.count > 1 { rows += pieces.count - 1 }
+                    line = pieces.last ?? ""
+                }
+                if !line.isEmpty { rows += 1 }
+            }
+            return max(1, rows)
+        }
+        let effectiveTurns = turns.isEmpty ? [("assistant", "Ready.")] : turns
+        var totalLines = 0
+        for t in effectiveTurns { totalLines += countWrappedLines(role: t.role, rawText: t.text) }
+        if state != "ready", effectiveTurns.last?.role == "user" { totalLines += 1 }
+        if showListeningGlyph, effectiveTurns.last?.role == "assistant" { totalLines += 1 }
+        let stages = [1, 2, 3, 5, 7]
+        let clampedNeeded = max(1, min(7, totalLines))
+        let lineCapacity = stages.first { $0 >= clampedNeeded } ?? 7
+        return max(0, totalLines - lineCapacity)
+    }
+
     /// 3. Firmware List Page with 24px raster spine.
     static func joatListPage(
         spineLeft: Data,
@@ -1115,17 +1333,20 @@ enum GlassTemplates {
         selectable: Bool = true,
         menuItems: [G2MenuItemSpec] = []
     ) -> G2PageSpec {
-        G2PageSpec(
+        let fittedItems = items.prefix(G2DisplayLimits.maxListItems).map {
+            G2FirmwareText.fitListRow($0, maxWidth: 524)
+        }
+        return G2PageSpec(
             textContainers: [
                 G2TextContainerSpec(
                     id: 4, name: "hint", x: 0, y: 253, width: 576, height: 35,
-                    content: hint, textColor: 1, paddingLength: 4
+                    content: G2FirmwareText.fitOneLine(hint, maxWidth: 568), textColor: 1, paddingLength: 4
                 ),
             ],
             listContainers: [
                 G2ListContainerSpec(
                     id: 6, name: "list", x: 0, y: 35, width: 576, height: 216,
-                    items: items, itemWidth: 0, isItemSelectBorderEnabled: selectable,
+                    items: fittedItems, itemWidth: 0, isItemSelectBorderEnabled: selectable,
                     paddingLength: 8, isEventCapture: true
                 ),
             ],
@@ -1143,17 +1364,20 @@ enum GlassTemplates {
         hint: String,
         menuItems: [G2MenuItemSpec] = []
     ) -> G2PageSpec {
-        G2PageSpec(
+        let fittedItems = items.prefix(G2DisplayLimits.maxListItems).map {
+            G2FirmwareText.fitListRow($0, maxWidth: 236)
+        }
+        return G2PageSpec(
             textContainers: [
                 G2TextContainerSpec(
                     id: 4, name: "hint", x: 0, y: 253, width: 576, height: 35,
-                    content: hint, textColor: 1, paddingLength: 4
+                    content: G2FirmwareText.fitOneLine(hint, maxWidth: 568), textColor: 1, paddingLength: 4
                 ),
             ],
             listContainers: [
                 G2ListContainerSpec(
                     id: 6, name: "list", x: 288, y: 35, width: 288, height: 216,
-                    items: items, itemWidth: 272, isItemSelectBorderEnabled: true,
+                    items: fittedItems, itemWidth: 272, isItemSelectBorderEnabled: true,
                     paddingLength: 8, isEventCapture: true
                 ),
             ],
@@ -1174,7 +1398,20 @@ enum GlassTemplates {
         hint: String,
         menuItems: [G2MenuItemSpec] = []
     ) -> G2PageSpec {
-        G2PageSpec(
+        let fittedItems = items.prefix(G2DisplayLimits.maxListItems).map {
+            G2FirmwareText.fitListRow($0, maxWidth: 236)
+        }
+        let fittedDim = dimText
+            .components(separatedBy: "\n")
+            .prefix(6)
+            .map { $0.isEmpty ? "" : G2FirmwareText.fitOneLine($0, maxWidth: 240) }
+            .joined(separator: "\n")
+        let fittedBright = brightText
+            .components(separatedBy: "\n")
+            .prefix(2)
+            .map { $0.isEmpty ? "" : G2FirmwareText.fitOneLine($0, maxWidth: 240) }
+            .joined(separator: "\n")
+        return G2PageSpec(
             textContainers: [
                 G2TextContainerSpec(
                     id: 25, name: "tk-frame", x: 16, y: 40, width: 264, height: 205,
@@ -1182,21 +1419,21 @@ enum GlassTemplates {
                 ),
                 G2TextContainerSpec(
                     id: 26, name: "tk-dim", x: 28, y: 48, width: 240, height: 162,
-                    content: dimText, textColor: 2, zOrderIndex: 2
+                    content: fittedDim, textColor: 2, zOrderIndex: 2
                 ),
                 G2TextContainerSpec(
                     id: 27, name: "tk-bright", x: 28, y: 102, width: 240, height: 54,
-                    content: brightText, textColor: 4, zOrderIndex: 3
+                    content: fittedBright, textColor: 4, zOrderIndex: 3
                 ),
                 G2TextContainerSpec(
                     id: 4, name: "hint", x: 0, y: 253, width: 576, height: 35,
-                    content: hint, textColor: 1, paddingLength: 4, zOrderIndex: 4
+                    content: G2FirmwareText.fitOneLine(hint, maxWidth: 568), textColor: 1, paddingLength: 4, zOrderIndex: 4
                 ),
             ],
             listContainers: [
                 G2ListContainerSpec(
                     id: 6, name: "list", x: 288, y: 35, width: 288, height: 216,
-                    items: items, itemWidth: 272, isItemSelectBorderEnabled: true,
+                    items: fittedItems, itemWidth: 272, isItemSelectBorderEnabled: true,
                     paddingLength: 8, isEventCapture: true, zOrderIndex: 5
                 ),
             ],
@@ -1233,7 +1470,7 @@ enum GlassTemplates {
         }
         texts.append(G2TextContainerSpec(
             id: 4, name: "hint", x: 12, y: 253, width: 552, height: 35,
-            content: hint, textColor: 1, paddingLength: 4
+            content: G2FirmwareText.fitOneLine(hint, maxWidth: 544), textColor: 1, paddingLength: 4
         ))
         return G2PageSpec(
             textContainers: texts,
@@ -1374,15 +1611,21 @@ enum GlassTemplates {
         hint: String,
         menuItems: [G2MenuItemSpec] = []
     ) -> G2PageSpec {
-        G2PageSpec(
+        let fittedTitle = G2FirmwareText.fitOneLine(title, maxWidth: 568)
+        let fittedQuestion = G2FirmwareText.fitLines(
+            question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Confirm requested action." : question,
+            maxWidth: 568,
+            maxLines: 3
+        )
+        return G2PageSpec(
             textContainers: [
                 G2TextContainerSpec(
                     id: 1, name: "main", x: 0, y: 35, width: 576, height: 144,
-                    content: "\(title)\n\n\(question)", textColor: 4, paddingLength: 4, isEventCapture: true
+                    content: "\(fittedTitle)\n\n\(fittedQuestion)", textColor: 4, paddingLength: 4, isEventCapture: true
                 ),
                 G2TextContainerSpec(
                     id: 2, name: "context", x: 0, y: 183, width: 576, height: 35,
-                    content: choices, textColor: 3, paddingLength: 4
+                    content: G2FirmwareText.fitOneLine(choices, maxWidth: 568), textColor: 3, paddingLength: 4
                 ),
                 G2TextContainerSpec(
                     id: 3, name: "tray", x: 0, y: 218, width: 576, height: 35,
@@ -1390,7 +1633,7 @@ enum GlassTemplates {
                 ),
                 G2TextContainerSpec(
                     id: 4, name: "hint", x: 0, y: 253, width: 576, height: 35,
-                    content: hint, textColor: 1, paddingLength: 4
+                    content: G2FirmwareText.fitOneLine(hint, maxWidth: 568), textColor: 1, paddingLength: 4
                 ),
             ],
             imageContainers: spineImages(left: spineLeft, right: spineRight),
@@ -1410,11 +1653,36 @@ enum GlassTemplates {
         hint: String,
         menuItems: [G2MenuItemSpec] = []
     ) -> G2PageSpec {
-        G2PageSpec(
+        // Fit `main` strictly into 3 lines at innerWidth=196 (204 - 2*4) so LVGL never draws a scrollbar
+        // or pushes the secondary distance line off-screen.
+        let fittedManeuver: String = {
+            let parts = maneuverText
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            if parts.count >= 2 {
+                let primary = G2FirmwareText.fitLines(parts[0], maxWidth: 196, maxLines: 2)
+                let secondary = G2FirmwareText.fitOneLine(parts.dropFirst().joined(separator: " "), maxWidth: 196)
+                return "\(primary)\n\(secondary)"
+            }
+            return G2FirmwareText.fitLines(maneuverText, maxWidth: 196, maxLines: 3)
+        }()
+        let fittedPodLabels = podLabels
+            .components(separatedBy: "\n")
+            .prefix(3)
+            .map { $0.isEmpty ? "" : G2FirmwareText.fitOneLine($0, maxWidth: 56) }
+            .joined(separator: "\n")
+        let fittedPodValues = podValues
+            .components(separatedBy: "\n")
+            .prefix(4)
+            .map { $0.isEmpty ? "" : G2FirmwareText.fitOneLine($0, maxWidth: 188) }
+            .joined(separator: "\n")
+        return G2PageSpec(
             textContainers: [
                 G2TextContainerSpec(
                     id: 1, name: "main", x: 80, y: 35, width: 204, height: 89,
-                    content: maneuverText, textColor: 4, paddingLength: 4, isEventCapture: true, zOrderIndex: 1
+                    content: fittedManeuver, textColor: 4, paddingLength: 4, isEventCapture: true, zOrderIndex: 1
                 ),
                 G2TextContainerSpec(
                     id: 26, name: "nav-pod", x: 16, y: 132, width: 264, height: 116,
@@ -1422,15 +1690,15 @@ enum GlassTemplates {
                 ),
                 G2TextContainerSpec(
                     id: 27, name: "nav-lbl", x: 26, y: 138, width: 56, height: 81,
-                    content: podLabels, textColor: 2, zOrderIndex: 3
+                    content: fittedPodLabels, textColor: 2, zOrderIndex: 3
                 ),
                 G2TextContainerSpec(
                     id: 28, name: "nav-val", x: 84, y: 138, width: 188, height: 108,
-                    content: podValues, textColor: 4, zOrderIndex: 4
+                    content: fittedPodValues, textColor: 4, zOrderIndex: 4
                 ),
                 G2TextContainerSpec(
                     id: 4, name: "hint", x: 0, y: 253, width: 576, height: 35,
-                    content: hint, textColor: 1, paddingLength: 4, zOrderIndex: 5
+                    content: G2FirmwareText.fitOneLine(hint, maxWidth: 568), textColor: 1, paddingLength: 4, zOrderIndex: 5
                 ),
             ],
             imageContainers: spineImages(left: spineLeft, right: spineRight, startZ: 6) + [
@@ -1456,32 +1724,66 @@ enum GlassTemplates {
         menuItems: [G2MenuItemSpec]
     ) -> G2PageSpec {
         let podY = 61
-        let podH = podTall ? 84 : 58
+        // Approval banner needs 2 stacked lines (`[APPROVAL REQUIRED]` + bright prompt) -> always >= 84px tall.
+        let podH = (podTall || podApproval) ? 84 : 58
         let cardY = podY + podH + 2
         let footY = 258
         let cardH = max(60, footY - cardY - 2)
         let bodyY = cardY + 4
-        let bodyH = max(50, cardH - 8)
+        let bodyH = max(54, cardH - 8)
+        let bodyCap = max(1, G2FirmwareText.containerLineCapacity(height: bodyH, padding: 0, border: 0))
         let hasPulses = podDim.contains("■") || podDim.contains("□")
         let brX = hasPulses ? 98 : 18
         let brW = hasPulses ? 460 : 540
         let brY = podApproval ? (podY + 32) : (podY + 4)
-        let brH = podApproval ? max(24, podH - 36) : (podH - 8)
-        let cleanPodBright = podBright.trimmingCharacters(in: .whitespaces)
+        let brH = podApproval ? max(27, podH - 36) : max(27, podH - 8)
+        let brCap = max(1, G2FirmwareText.containerLineCapacity(height: brH, padding: 0, border: 0))
+        let podBw = podApproval ? 2 : 1
+        let podDimCap = max(1, G2FirmwareText.containerLineCapacity(height: podH, padding: 1, border: podBw))
+        let podDimInnerW = 552 - 2 * (1 + podBw)
+
+        let fittedRoster = G2FirmwareText.fitOneLine(rosterBar, maxWidth: 540)
+        let fittedPodDim = podDim.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? " "
+            : G2FirmwareText.fitLines(podDim, maxWidth: podDimInnerW, maxLines: podDimCap)
+        let cleanPodBright = podBright.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fittedPodBright = cleanPodBright.isEmpty
+            ? " "
+            : G2FirmwareText.fitLines(cleanPodBright, maxWidth: brW, maxLines: brCap)
+
+        // Cap each layer to `bodyCap` explicit single-width lines so `terminal-dim` and `terminal-bright`
+        // stay strictly row-aligned and never trigger LVGL wrap overflow or overlap each other.
+        func fitTerminalLayer(_ raw: String) -> String {
+            let rows = raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .components(separatedBy: "\n")
+                .prefix(bodyCap)
+                .map { row -> String in
+                    let trimmed = row.trimmingCharacters(in: .whitespaces)
+                    return trimmed.isEmpty ? "" : G2FirmwareText.fitOneLine(trimmed, maxWidth: 532)
+                }
+            let joined = rows.joined(separator: "\n")
+            return joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? " " : joined
+        }
+
+        let fittedStreamDim = fitTerminalLayer(streamDim)
+        let fittedStreamBright = fitTerminalLayer(streamBright)
+        let fittedFooter = G2FirmwareText.fitOneLine(footer, maxWidth: 548)
+
         return G2PageSpec(
             textContainers: [
                 G2TextContainerSpec(
                     id: 8, name: "terminal-roster", x: 12, y: 30, width: 552, height: 29,
-                    content: rosterBar, textColor: 3, borderWidth: 1, borderColor: 6, borderRadius: 4, paddingLength: 0, zOrderIndex: 1
+                    content: fittedRoster, textColor: 3, borderWidth: 1, borderColor: 6, borderRadius: 4, paddingLength: 0, zOrderIndex: 1
                 ),
                 G2TextContainerSpec(
                     id: 9, name: "terminal-pod-dm", x: 12, y: podY, width: 552, height: podH,
-                    content: podDim.isEmpty ? " " : podDim, textColor: 2,
-                    borderWidth: podApproval ? 2 : 1, borderColor: podApproval ? 14 : 8, borderRadius: 5, paddingLength: 1, zOrderIndex: 2
+                    content: fittedPodDim, textColor: 2,
+                    borderWidth: podBw, borderColor: podApproval ? 14 : 8, borderRadius: 5, paddingLength: 1, zOrderIndex: 2
                 ),
                 G2TextContainerSpec(
                     id: 10, name: "terminal-pod-br", x: brX, y: brY, width: brW, height: brH,
-                    content: cleanPodBright.isEmpty ? " " : cleanPodBright, textColor: 4, zOrderIndex: 3
+                    content: fittedPodBright, textColor: 4, zOrderIndex: 3
                 ),
                 G2TextContainerSpec(
                     id: 12, name: "terminal-card", x: 12, y: cardY, width: 552, height: cardH,
@@ -1490,15 +1792,15 @@ enum GlassTemplates {
                 ),
                 G2TextContainerSpec(
                     id: 13, name: "terminal-dim", x: 22, y: bodyY, width: 532, height: bodyH,
-                    content: streamDim.isEmpty ? " " : streamDim, textColor: 2, zOrderIndex: 5
+                    content: fittedStreamDim, textColor: 2, zOrderIndex: 5
                 ),
                 G2TextContainerSpec(
                     id: 14, name: "terminal-bright", x: 22, y: bodyY, width: 532, height: bodyH,
-                    content: streamBright.isEmpty ? " " : streamBright, textColor: 4, zOrderIndex: 6
+                    content: fittedStreamBright, textColor: 4, zOrderIndex: 6
                 ),
                 G2TextContainerSpec(
                     id: 4, name: "terminal-foot", x: 12, y: footY, width: 552, height: 29,
-                    content: footer, textColor: 2, paddingLength: 1, zOrderIndex: 7
+                    content: fittedFooter, textColor: 2, paddingLength: 1, zOrderIndex: 7
                 ),
             ],
             imageContainers: spineImages(left: spineLeft, right: spineRight, startZ: 8),

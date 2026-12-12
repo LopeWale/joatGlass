@@ -789,22 +789,38 @@ final class G2HudRasterizer {
                 countdownText = ""
             }
 
+            let pageY = 35.0
+            func rowVisible(_ localY: Double, rowH: Double) -> Bool {
+                let top = pageY + localY
+                let bot = top + rowH
+                if let ct = clipTop, top < Double(ct) { return false }
+                if let cb = clipBottom, bot > Double(cb) { return false }
+                return true
+            }
             var y = 8.0
-            drawEvenText("NEXT", into: &buf, bufW: w, bufH: h, x: 16, y: y, brightness: 153)
+            if rowVisible(y, rowH: lineH) {
+                drawEvenText("NEXT", into: &buf, bufW: w, bufH: h, x: 16, y: y, brightness: 153)
+            }
             y += lineH
-            drawEvenText(fitOneLineEven(when, maxWidth: innerW, scale: 1.0), into: &buf, bufW: w, bufH: h, x: 16, y: y, brightness: Self.bright, scale: 1.0)
+            if rowVisible(y, rowH: bigH) {
+                drawEvenText(fitOneLineEven(when, maxWidth: innerW, scale: 1.0), into: &buf, bufW: w, bufH: h, x: 16, y: y, brightness: Self.bright, scale: 1.0)
+            }
             y += bigH + 2
             let wrapped = wrapEven(displayTitle, maxWidth: innerW)
             for line in wrapped.prefix(2) {
-                drawEvenText(line, into: &buf, bufW: w, bufH: h, x: 16, y: y, brightness: 220)
+                if rowVisible(y, rowH: lineH) {
+                    drawEvenText(line, into: &buf, bufW: w, bufH: h, x: 16, y: y, brightness: 220)
+                }
                 y += lineH
             }
             if wrapped.count < 2 { y += lineH }
-            if !countdownText.isEmpty {
+            if !countdownText.isEmpty, rowVisible(y, rowH: lineH) {
                 drawEvenText(fitOneLineEven(countdownText, maxWidth: innerW), into: &buf, bufW: w, bufH: h, x: 16, y: y, brightness: 190)
             }
             y += lineH
-            drawEvenText(fitOneLineEven(counts, maxWidth: innerW), into: &buf, bufW: w, bufH: h, x: 16, y: y, brightness: 140)
+            if rowVisible(y, rowH: lineH) {
+                drawEvenText(fitOneLineEven(counts, maxWidth: innerW), into: &buf, bufW: w, bufH: h, x: 16, y: y, brightness: 140)
+            }
             Self.applyVerticalClipAndDim(&buf, width: w, height: h, pageY: 35, clipTop: clipTop, clipBottom: clipBottom, dim: dim)
             return G2BMP4Encoder.encodeGray8Pixels(buf, width: w, height: h)
         }
@@ -1116,7 +1132,10 @@ final class G2HudRasterizer {
         }
 
         if let mp = manPt, let lbl = maneuverLabel?.trimmingCharacters(in: .whitespaces), !lbl.isEmpty {
-            let fitted = fitOneLineEven(lbl, maxWidth: Double(width - 16))
+            let sideRoom = manExitRight
+                ? max(64.0, Double(mp.x) - 20.0)
+                : max(64.0, Double(width) - Double(mp.x) - 20.0)
+            let fitted = fitOneLineEven(lbl, maxWidth: min(Double(width - 16), sideRoom))
             let lw = evenTextWidth(fitted)
             var lx = manExitRight ? Double(mp.x) - 14 - lw : Double(mp.x) + 14
             lx = max(6, min(Double(width) - 6 - lw, lx))

@@ -1035,7 +1035,7 @@ final class G2CommandScheduler {
                           epochAtSend == self.pageEpoch {
                     self.currentAudioNotReadyRetries += 1
                     self.requeueOnBusy(name: name, parameters: parameters, onDone: onDone)
-                    self.schedulePump(after: min(0.25, 0.045 * Double(self.currentAudioNotReadyRetries)))
+                    self.schedulePump(after: min(0.25, Self.backoffDelay(attempt: self.currentAudioNotReadyRetries)))
                 } else {
                     self.currentBusyRetries = 0
                     if name == "audioControl" {

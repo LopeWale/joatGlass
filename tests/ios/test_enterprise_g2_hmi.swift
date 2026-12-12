@@ -1155,6 +1155,319 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expect(uplinks.contains { $0.0 == "navigation.action" && ($0.1["action"] as? String) == "cancel" }, "Navigation end emits navigation.action cancel")
 }
 
+private struct PropertyRNG {
+    private var state: UInt64
+    init(seed: UInt64) { self.state = seed == 0 ? 0x9E3779B97F4A7C15 : seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
+    }
+    mutating func int(_ range: ClosedRange<Int>) -> Int {
+        let span = UInt64(range.upperBound - range.lowerBound + 1)
+        return range.lowerBound + Int(next() % span)
+    }
+    mutating func pick<T>(_ items: [T]) -> T {
+        items[int(0...(items.count - 1))]
+    }
+    mutating func widePhrase(words minW: Int = 2, maxW: Int = 14) -> String {
+        let vocab = [
+            "WWWWWW", "MMMMMM", "Quarterly", "Architecture", "Boardroom", "4B",
+            "€1,250", "£980", "—", "·", "Gate", "C22", "(Urgent)", "08:30",
+            "QuickNotes", "Enterprise", "Boulevard", "Confirmation", "Approval",
+            "SuperLongUnbrokenIdentifierTokenWithoutSpaces987654321",
+        ]
+        let n = int(minW...maxW)
+        return (0..<n).map { _ in pick(vocab) }.joined(separator: " ")
+    }
+}
+
+private func checkWirePageInvariants(_ cmdName: String, _ params: [String: Any], context: String, invariantChecks: inout Int) {
+    let violations = G2WireContractValidator.verify(command: cmdName, parameters: params)
+    invariantChecks += 1
+    if !violations.isEmpty {
+        expect(false, "[\(context)] wire violations: \(violations)")
+    }
+    guard cmdName == "createPage" || cmdName == "rebuildPage" else { return }
+    let texts = params["textObjects"] as? [[String: Any]] ?? []
+    let lists = params["listObjects"] as? [[String: Any]] ?? []
+    let images = params["imageObjects"] as? [[String: Any]] ?? []
+    invariantChecks += 1
+    if texts.count + lists.count > 8 {
+        expect(false, "[\(context)] text+list count \(texts.count + lists.count) > 8")
+    }
+    // All-or-nothing unique zOrderIndex
+    let allObjs: [[String: Any]] = texts + lists + images
+    var zVals: [Int] = []
+    for o in allObjs {
+        if let z = o["zOrderIndex"] as? Int { zVals.append(z) }
+    }
+    invariantChecks += 1
+    if !(zVals.isEmpty || (zVals.count == allObjs.count && Set(zVals).count == zVals.count)) {
+        expect(false, "[\(context)] invalid zOrderIndex set \(zVals) across \(allObjs.count) containers")
+    }
+    // Check LVGL non-scrolling text container line capacity
+    let hasNavPod = texts.contains { ($0["containerName"] as? String) == "nav-pod" }
+    let hasConfirmCtx = texts.contains { ($0["containerName"] as? String) == "context" }
+    for t in texts {
+        let cname = (t["containerName"] as? String) ?? ""
+        let content = (t["content"] as? String) ?? ""
+        if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+        if cname == "main" && !hasNavPod && !hasConfirmCtx { continue }
+        let w = (t["width"] as? Int) ?? 0
+        let h = (t["height"] as? Int) ?? 0
+        let pad = (t["paddingLength"] as? Int) ?? 0
+        let bw = (t["borderWidth"] as? Int) ?? 0
+        let innerW = w - 2 * (pad + bw)
+        let cap = G2FirmwareText.containerLineCapacity(height: h, padding: pad, border: bw)
+        let lines = G2FirmwareText.wrapParagraphs(content, maxWidth: max(1, innerW))
+        invariantChecks += 1
+        if cap < 1 || lines.count > cap {
+            expect(false, "[\(context)] LVGL wrap overflow in '\(cname)' (\(w)x\(h) pad=\(pad) bw=\(bw) cap=\(cap)L): wrapped to \(lines.count)L content=\(content.prefix(60))")
+        }
+    }
+}
+
+@MainActor
+private func testSeededPropertyBasedAndStateMachineInvariants() async {
+    var rng = PropertyRNG(seed: 0x2026_1212_CAFE)
+    var invariantChecks = 0
+
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("joat-prop-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let sig64 = Data(repeating: 0x5A, count: 64).base64EncodedString()
+    let licenseJSON = """
+    {"format":"enterprise-sdk-license-v1","app_id":"com.joat.brain","licenses":[{"sn":"G2SN0012345678","signature":"\(sig64)"}]}
+    """.data(using: .utf8)!
+    let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
+    _ = try? store.saveImportedLicense(jsonData: licenseJSON)
+
+    let mockSDK = MockG2NativeSDK()
+    let session = EnterpriseG2SessionManager(
+        licenseStore: store,
+        settings: .shared,
+        sdkFactory: { _, _, _, onEv, onBiz, onHub, onOta in
+            mockSDK.onEvent = onEv
+            mockSDK.onBusinessEvent = onBiz
+            mockSDK.onEvenHubEvent = onHub
+            mockSDK.onOtaEvent = onOta
+            return mockSDK
+        }
+    )
+    session.bootIfPossible()
+    let link = EnterpriseGlassesLink(session: session)
+
+    let leftID = UUID()
+    let rightID = UUID()
+    for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, leftID), (.right, rightID), (nil, nil)] {
+        mockSDK.onEvent?(EnterpriseConnectionEvent(
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+            side: side, endpointID: ep, sessionGeneration: 1, attemptGeneration: 1, phase: .ready, failure: nil
+        ))
+    }
+    await waitAsync(0.06)
+
+    var hb: UInt32 = 100
+    func hubEv(_ ev: String) {
+        hb += 1
+        mockSDK.onEvenHubEvent?(EnterpriseHubEvent(
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+            endpointID: leftID, side: "left", sessionGeneration: 1, attemptGeneration: 1,
+            operation: UInt64(hb), phase: "active", event: ev, failure: nil, heartbeatCount: hb, details: [:]
+        ))
+    }
+
+    // Property 1: 150 seeded randomized production `joat*` template fuzz cases
+    let (hdrL, hdrR) = G2HudRasterizer.shared.renderHeaderSpine(clock: "9:41", label: "JOAT", micOpen: true)
+    let homeTabs: [(key: String, label: String)] = [
+        ("notifications", "Notifications"), ("planner", "Reminders"),
+        ("news", "News"), ("pomodoro", "Pomodoro"), ("quicknotes", "QuickNotes"),
+    ]
+    let (hTop, hBot) = G2HudRasterizer.shared.renderHomeStaticTiles(date: "Sat, Dec 12", weather: "72° Clear", unread: 2, tabs: homeTabs)
+    let baseHome = GlassTemplates.joatHomeOverview(
+        spineLeft: hdrL, spineRight: hdrR, homeTop: hTop, homeBot: hBot,
+        activeTabIndex: 2, paneLabels: ["5m", "12m", "20m", "1h", "2h", "3h", "4h"],
+        paneValues: (1...7).map { "Row \($0) headline summary" },
+        hint: "tap: open · swipe: tabs", menuItems: []
+    )
+
+    for iter in 0..<150 {
+        let spec: G2PageSpec
+        switch iter % 5 {
+        case 0:
+            spec = GlassTemplates.joatNotificationCard(
+                spineLeft: hdrL, spineRight: hdrR,
+                app: rng.widePhrase(words: 1, maxW: 4),
+                meta: "\(rng.int(1...59))m ago · \(rng.int(1...5))/\(rng.int(5...9))",
+                senderAndBody: "\(rng.widePhrase(words: 1, maxW: 2)): \(rng.widePhrase(words: 3, maxW: 28))",
+                underlay: baseHome
+            )
+        case 1:
+            let turnCount = rng.int(1...4)
+            let turns = (0..<turnCount).map { idx in
+                (idx.isMultiple(of: 2) ? "user" : "assistant", rng.widePhrase(words: 2, maxW: 24))
+            }
+            spec = GlassTemplates.joatAssistantConversation(
+                spineLeft: hdrL, spineRight: hdrR,
+                turns: turns,
+                state: rng.pick(["ready", "thinking"]),
+                scrollFromTail: rng.int(0...15),
+                footerText: rng.pick([nil, "Continue?", "tap: review · 2x tap: cancel", "tap: confirm · 2x tap: retry"]),
+                underlay: baseHome
+            )
+        case 2:
+            spec = GlassTemplates.joatConfirmationPage(
+                spineLeft: hdrL, spineRight: hdrR,
+                title: "CONFIRM ACTION",
+                question: rng.widePhrase(words: 4, maxW: 30),
+                choices: "TAP · confirm   2X TAP · cancel",
+                hint: "8 seconds · timeout cancels"
+            )
+        case 3:
+            spec = GlassTemplates.joatListPage(
+                spineLeft: hdrL, spineRight: hdrR,
+                items: (0..<rng.int(1...24)).map { _ in rng.widePhrase(words: 2, maxW: 12) },
+                hint: "tap: open · 2x tap: home"
+            )
+        default:
+            spec = GlassTemplates.joatAgentTerminalDeck(
+                spineLeft: hdrL, spineRight: hdrR,
+                rosterBar: "[Claude]  Codex  Antigravity",
+                podDim: rng.pick(["", "■ ■ □", "[APPROVAL REQUIRED]"]),
+                podBright: rng.widePhrase(words: 2, maxW: 16),
+                podTall: rng.int(0...1) == 1,
+                podApproval: rng.int(0...1) == 1,
+                streamDim: "> \(rng.widePhrase(words: 2, maxW: 10))",
+                streamBright: "\n\(rng.widePhrase(words: 2, maxW: 12))",
+                footer: "tap: action · menu: switch agent",
+                menuItems: []
+            )
+        }
+        let validated = spec.validated()
+        let cmd = iter.isMultiple(of: 2) ? "createPage" : "rebuildPage"
+        checkWirePageInvariants(cmd, validated.toWireParameters(includeWidgetId: cmd == "createPage"), context: "prop1-iter-\(iter)", invariantChecks: &invariantChecks)
+    }
+
+    // Property 2: 60-step randomized Home swipe walk — ZERO updateImage, ZERO rebuildPage, ZERO notification bleed!
+    let secretMarker = "UNIQUE_NOTIF_SECRET_XYZ"
+    link.send([
+        "kind": "hud.notifications",
+        "cards": [["id": "n-prop-1", "app": "Messages", "sender": "Boss", "body": secretMarker, "at": Date().timeIntervalSince1970 * 1000]],
+    ])
+    for tab in ["planner", "news", "quicknotes"] {
+        link.send([
+            "kind": "hud.panel",
+            "tab": tab,
+            "rows": (0..<7).map { "[\(rng.widePhrase(words: 1, maxW: 2))] \(rng.widePhrase(words: 3, maxW: 10)) #\($0)" },
+        ])
+    }
+    link.send(["kind": "hud.rebuild"])
+    await waitAsync(0.06)
+
+    var expectedTab = 0
+    for step in 0..<60 {
+        let dir = rng.pick(["scrollDown", "scrollUp"])
+        let imgsBefore = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
+        let rebuildsBefore = mockSDK.sentHubCommands.filter { $0.name == "rebuildPage" || $0.name == "createPage" }.count
+        hubEv(dir)
+        await waitAsync(0.015)
+        expectedTab = dir == "scrollDown" ? (expectedTab + 1) % 5 : (expectedTab + 4) % 5
+        let imgsAfter = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
+        let rebuildsAfter = mockSDK.sentHubCommands.filter { $0.name == "rebuildPage" || $0.name == "createPage" }.count
+        invariantChecks += 2
+        if imgsAfter != imgsBefore {
+            expect(false, "[prop2-step-\(step)] Home swipe emitted \(imgsAfter - imgsBefore) updateImage commands")
+        }
+        if rebuildsAfter != rebuildsBefore {
+            expect(false, "[prop2-step-\(step)] Home swipe emitted \(rebuildsAfter - rebuildsBefore) rebuildPage commands")
+        }
+        if expectedTab != 0 {
+            let lastPane = (mockSDK.sentHubCommands.last {
+                $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane"
+            }?.parameters["content"] as? String) ?? ""
+            invariantChecks += 1
+            if lastPane.contains(secretMarker) {
+                expect(false, "[prop2-step-\(step)] Notification leaked into Home tab \(expectedTab)")
+            }
+        }
+        // Check pane-l and pane never overflow their 92px / 318px widths!
+        for tName in [("pane-l", 92), ("pane", 318)] {
+            if let lastTxt = mockSDK.sentHubCommands.last(where: {
+                $0.name == "updateText" && ($0.parameters["containerName"] as? String) == tName.0
+            })?.parameters["content"] as? String {
+                let wrapped = G2FirmwareText.wrapParagraphs(lastTxt, maxWidth: tName.1)
+                invariantChecks += 1
+                if wrapped.count > 8 {
+                    expect(false, "[prop2-step-\(step)] '\(tName.0)' overflowed 8 lines -> \(wrapped.count)L: \(lastTxt.prefix(60))")
+                }
+            }
+        }
+    }
+
+    // Property 3: 80-step randomized overlay/modal/surface interleaving + clean teardown restoration!
+    var checkedCmdIdx = mockSDK.sentHubCommands.count
+    for step in 0..<80 {
+        switch rng.int(0...11) {
+        case 0:
+            link.send(["kind": "hud.text", "containerId": 2, "contentKind": "notification", "traceId": "t-\(step)", "text": "Alex · Messages\n\(rng.widePhrase(words: 3, maxW: 15))"])
+        case 1:
+            link.send(["kind": "assistant.conversation", "operation": "replace", "state": rng.pick(["thinking", "ready"]), "turns": [["role": "user", "text": rng.widePhrase(words: 3, maxW: 10)], ["role": "assistant", "text": rng.widePhrase(words: 4, maxW: 20)]]])
+        case 2:
+            link.send(["kind": "assistant.conversation", "operation": "dismiss"])
+        case 3:
+            link.send(["kind": "prompt.present", "promptId": "p-\(step)", "question": "Say reply to Alex?", "presentationBinding": "b", "connectionGeneration": 1, "ownerKind": "messages", "ownerId": "m1"])
+        case 4:
+            link.send(["kind": "prompt.partial", "text": rng.widePhrase(words: 2, maxW: 12)])
+        case 5:
+            link.send(["kind": "prompt.cancel"])
+        case 6:
+            link.send(["kind": "confirm.request", "actionId": "a-\(step)", "challengeId": "c", "sessionId": "s", "payloadDigest": "p", "previewDigest": "p", "prompt": "Send to Alex? “\(rng.widePhrase(words: 2, maxW: 10))”", "diagnosticKind": "messages", "allowRetry": true])
+        case 7:
+            link.send(["kind": "confirm.cancel"])
+        case 8:
+            link.send(["kind": "hud.list", "title": rng.pick(["MESSAGES", "REMINDERS", "POMODORO", "QUICKNOTES · NEW NOTE"]), "items": ["Row A", "Row B"], "body": "Body text", "hint": "2x tap: home"])
+        case 9:
+            link.send(["kind": "agent_terminal.view", "terminal": ["laneKey": "claude", "state": rng.pick(["Ready", "Running tests"]), "messages": ["> run tests", "ok"]]])
+        case 10:
+            hubEv(rng.pick(["click", "doubleClick", "scrollUp", "scrollDown"]))
+        default:
+            link.send(["kind": "hud.panel", "tab": "news", "rows": ["[5m] \(rng.widePhrase(words: 3, maxW: 10))"]])
+        }
+        await waitAsync(0.012)
+        while checkedCmdIdx < mockSDK.sentHubCommands.count {
+            let cmd = mockSDK.sentHubCommands[checkedCmdIdx]
+            checkedCmdIdx += 1
+            if cmd.name == "createPage" || cmd.name == "rebuildPage" {
+                checkWirePageInvariants(cmd.name, cmd.parameters, context: "prop3-step-\(step)-cmd-\(checkedCmdIdx)", invariantChecks: &invariantChecks)
+            }
+        }
+        invariantChecks += 1
+        let schedErrs = session.scheduler.checkInvariants()
+        if !schedErrs.isEmpty {
+            expect(false, "[prop3-step-\(step)] scheduler invariants violated: \(schedErrs)")
+        }
+    }
+    // Clean teardown must restore clean Home with zero leaked modal/overlay state
+    link.send(["kind": "confirm.cancel"])
+    link.send(["kind": "prompt.cancel"])
+    link.send(["kind": "assistant.conversation", "operation": "dismiss"])
+    hubEv("doubleClick")
+    link.send(["kind": "hud.rebuild"])
+    await waitAsync(0.05)
+    invariantChecks += 2
+    expect(!link.presenter.modalActive, "[prop3-teardown] modalActive must be false after cleanup")
+    let finalNames = Set((link.presenter.activeSpec?.textContainers ?? []).map(\.name))
+    expect(!finalNames.contains("note-frame") && !finalNames.contains("conversation") && finalNames.contains("tab-cursor"),
+           "[prop3-teardown] Home restored cleanly without leaked overlays (active=\(finalNames))")
+
+    print("Property-based & state-machine invariant checks executed: \(invariantChecks)")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -1163,6 +1476,7 @@ func runEntry() {
         await testGlassWorkspacePresenterAndTemplates()
         await testSessionManagerLinkMultiplexerAndToolBelt()
         await testFullSDKAndBrainFeatureContractsEndToEnd()
+        await testSeededPropertyBasedAndStateMachineInvariants()
         sema.signal()
     }
     while sema.wait(timeout: .now()) == .timedOut {

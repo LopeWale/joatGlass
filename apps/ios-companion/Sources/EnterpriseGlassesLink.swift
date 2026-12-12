@@ -969,12 +969,12 @@ final class EnterpriseGlassesLink: PluginLink {
         )
     }
 
-    /// Single-line truncation matching OverviewText.ts so firmware never wraps a right-pane
-    /// label or value onto a second row and desynchronizes `pane-l` from `pane`.
-    private static func fitPaneLine(_ raw: String, maxChars: Int) -> String {
+    /// Pixel-measured single-line truncation matching `OverviewText.ts` `fitBand` so firmware
+    /// never wraps a right-pane label (`92px`) or value (`318px`) onto a second row.
+    private static func fitPaneLine(_ raw: String, maxWidth: Int) -> String {
         let single = raw.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
-        guard single.count > maxChars, maxChars > 1 else { return single }
-        return String(single.prefix(maxChars - 1)).trimmingCharacters(in: .whitespaces) + "…"
+        guard !single.isEmpty else { return "" }
+        return G2FirmwareText.fitOneLine(single, maxWidth: maxWidth)
     }
 
     /// Exact port of `HudPresenter.parseMessageDraft` (`HudPresenter.ts:437-448`).
@@ -1414,29 +1414,159 @@ final class EnterpriseGlassesLink: PluginLink {
         return ("other", selfCount, otherCount)
     }
 
+    private static func formatClockDuration(_ ms: Double) -> String {
+        let totalSec = max(0, Int((ms + 500) / 1000.0))
+        let hours = totalSec / 3600
+        let mins = (totalSec % 3600) / 60
+        let secs = totalSec % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, mins, secs)
+        }
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    private static func formatEndClock(_ endsAtUnixMs: Double) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US")
+        df.dateFormat = "h:mm a"
+        return df.string(from: Date(timeIntervalSince1970: endsAtUnixMs / 1000.0))
+    }
+
+    private static func progressBar(fraction: Double, width: Int) -> String {
+        let unit = max(1, G2FirmwareText.width("━"))
+        let cells = max(1, width / unit)
+        let clamped = max(0.0, min(1.0, fraction))
+        let filled = Int((clamped * Double(cells)).rounded())
+        return String(repeating: "━", count: filled) + String(repeating: "─", count: max(0, cells - filled))
+    }
+
+    private static func secondaryClocksLine(pomo: [String: Any], activeMode: String, nowMs: Double) -> String {
+        var badges: [String] = []
+        let phase = (pomo["phase"] as? String) ?? "idle"
+        let running = (pomo["running"] as? Bool) ?? false
+        if activeMode != "pomodoro" && phase != "idle" && phase != "timer" {
+            let rem = (pomo["remainingMs"] as? NSNumber)?.doubleValue
+                ?? ((pomo["endsAtUnixMs"] as? NSNumber).map { max(0, $0.doubleValue - nowMs) })
+                ?? 0
+            let mins = max(1, Int(ceil(rem / 60_000.0)))
+            let word = phase == "focus" ? "Focus" : "Break"
+            badges.append(running ? "\(word) \(mins)m" : "\(word) \(mins)m ⏸")
+        }
+        if activeMode != "timer", let t = pomo["timer"] as? [String: Any], (t["active"] as? Bool) == true {
+            let rem = (t["remainingMs"] as? NSNumber)?.doubleValue ?? 0
+            badges.append("Timer \(formatClockDuration(rem))")
+        }
+        if activeMode != "stopwatch", let sw = pomo["stopwatch"] as? [String: Any], (sw["active"] as? Bool) == true {
+            let elapsed = (sw["elapsedMs"] as? NSNumber)?.doubleValue ?? 0
+            badges.append("SW \(formatClockDuration(elapsed))")
+        }
+        return badges.isEmpty ? "" : "Also: \(badges.joined(separator: " · "))"
+    }
+
+    /// Exact 1:1 port of `TimekeepingCard.ts` (`pomodoro`, `timer`, and `stopwatch` modes).
     private func composeTimekeepingCard(from pomo: [String: Any]?) -> (dim: String, bright: String) {
+        let w = 240
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
         guard let pomo else {
             return (
-                "● Pomo ○ Timer ○ Watch\nREADY · 25M FOCUS\n\n\n○ ○ ○ ○\n",
-                "25:00\n────────────"
+                [
+                    G2FirmwareText.fitOneLine("● Pomo ○ Timer ○ Watch", maxWidth: w),
+                    "READY · 25M FOCUS", "", "", "○ ○ ○ ○", "",
+                ].joined(separator: "\n"),
+                "25:00\n\(Self.progressBar(fraction: 0, width: w))"
             )
         }
-        let phase = (pomo["phase"] as? String) ?? "focus"
+        let phase = (pomo["phase"] as? String) ?? "idle"
         let mode = (pomo["mode"] as? String) ?? (phase == "timer" ? "timer" : "pomodoro")
-        let topMode = "\(mode == "pomodoro" ? "●" : "○") Pomo \(mode == "timer" ? "●" : "○") Timer \(mode == "stopwatch" ? "●" : "○") Watch"
+        let topMode = G2FirmwareText.fitOneLine(
+            "\(mode == "pomodoro" ? "●" : "○") Pomo \(mode == "timer" ? "●" : "○") Timer \(mode == "stopwatch" ? "●" : "○") Watch",
+            maxWidth: w
+        )
+        let also = Self.secondaryClocksLine(pomo: pomo, activeMode: mode, nowMs: nowMs)
+
+        if mode == "stopwatch" {
+            let sw = pomo["stopwatch"] as? [String: Any]
+            let swActive = (sw?["active"] as? Bool) ?? false
+            let swRunning = (sw?["running"] as? Bool) ?? false
+            let elapsed = (sw?["elapsedMs"] as? NSNumber)?.doubleValue ?? 0
+            let clock = G2FirmwareText.fitOneLine(Self.formatClockDuration(elapsed), maxWidth: w)
+            let secFrac = swRunning ? (Double(Int(elapsed / 1000.0) % 60) / 60.0) : (elapsed > 0 ? 1.0 : 0.0)
+            let bar = Self.progressBar(fraction: secFrac, width: w)
+            let status = swRunning ? "STOPWATCH · RUNNING" : ((swActive && elapsed > 0) ? "STOPWATCH · PAUSED" : "STOPWATCH · READY")
+            let laps = (sw?["lapsMs"] as? [NSNumber])?.map(\.doubleValue) ?? []
+            let lapCount = (sw?["lapCount"] as? Int) ?? laps.count
+            let lapLine1 = !laps.isEmpty
+                ? "Lap \(lapCount) · \(Self.formatClockDuration(laps[0]))"
+                : (swRunning ? "Tap Lap to split" : "Count-up & laps")
+            let lapLine2 = !also.isEmpty ? also : (laps.count > 1 ? "Lap \(max(1, lapCount - 1)) · \(Self.formatClockDuration(laps[1]))" : "")
+            return (
+                [
+                    topMode,
+                    G2FirmwareText.fitOneLine(status, maxWidth: w),
+                    "", "",
+                    G2FirmwareText.fitOneLine(lapLine1, maxWidth: w),
+                    lapLine2.isEmpty ? "" : G2FirmwareText.fitOneLine(lapLine2, maxWidth: w),
+                ].joined(separator: "\n"),
+                "\(clock)\n\(bar)"
+            )
+        }
+
+        if mode == "timer" {
+            let t = pomo["timer"] as? [String: Any]
+            let legacyTimer = (t == nil && phase == "timer")
+            let active = (t?["active"] as? Bool) ?? legacyTimer
+            let running = (t?["running"] as? Bool) ?? (legacyTimer && ((pomo["running"] as? Bool) ?? false))
+            let lengthMs = (t?["lengthMs"] as? NSNumber)?.doubleValue ?? (legacyTimer ? ((pomo["lengthMs"] as? NSNumber)?.doubleValue ?? 300_000) : 300_000)
+            let remMs = (t?["remainingMs"] as? NSNumber)?.doubleValue ?? (legacyTimer ? ((pomo["remainingMs"] as? NSNumber)?.doubleValue ?? lengthMs) : lengthMs)
+            let endsAt = (t?["endsAtUnixMs"] as? NSNumber)?.doubleValue ?? (legacyTimer ? (pomo["endsAtUnixMs"] as? NSNumber)?.doubleValue : nil)
+            let clock = G2FirmwareText.fitOneLine(Self.formatClockDuration(active ? remMs : lengthMs), maxWidth: w)
+            let fraction = (active && lengthMs > 0) ? max(0, min(1, 1.0 - remMs / lengthMs)) : 0
+            let bar = Self.progressBar(fraction: fraction, width: w)
+            let subhead = running ? "COUNTDOWN · RUNNING" : (active ? "COUNTDOWN · PAUSED" : "READY · \(Self.formatClockDuration(lengthMs))")
+            let metaLine = (running && endsAt != nil)
+                ? "Ends \(Self.formatEndClock(endsAt!))"
+                : (active ? "Paused" : "Pick preset or Start")
+            return (
+                [
+                    topMode,
+                    G2FirmwareText.fitOneLine(subhead, maxWidth: w),
+                    "", "",
+                    G2FirmwareText.fitOneLine(metaLine, maxWidth: w),
+                    also.isEmpty ? "" : G2FirmwareText.fitOneLine(also, maxWidth: w),
+                ].joined(separator: "\n"),
+                "\(clock)\n\(bar)"
+            )
+        }
+
+        // Pomodoro mode
         let running = (pomo["running"] as? Bool) ?? false
         let lengthMs = (pomo["lengthMs"] as? NSNumber)?.doubleValue ?? (25 * 60_000)
-        let remainingMs = (pomo["remainingMs"] as? NSNumber)?.doubleValue ?? lengthMs
-        let totalSec = max(0, Int((remainingMs + 500) / 1000.0))
-        let clock = String(format: "%02d:%02d", totalSec / 60, totalSec % 60)
-        let fraction = lengthMs > 0 ? max(0, min(1, 1.0 - remainingMs / lengthMs)) : 0
-        let filled = Int((fraction * 12).rounded())
-        let bar = String(repeating: "━", count: filled) + String(repeating: "─", count: max(0, 12 - filled))
+        let idle = (phase == "idle" || phase == "timer")
+        let remainingMs = idle ? lengthMs : ((pomo["remainingMs"] as? NSNumber)?.doubleValue ?? lengthMs)
+        let clock = G2FirmwareText.fitOneLine(Self.formatClockDuration(remainingMs), maxWidth: w)
+        let fraction = (!idle && lengthMs > 0) ? max(0, min(1, 1.0 - remainingMs / lengthMs)) : 0
+        let bar = Self.progressBar(fraction: fraction, width: w)
         let completed = (pomo["completed"] as? Int) ?? 0
         let blocksPerSet = (pomo["blocksPerSet"] as? Int) ?? 4
         let dots = (0..<blocksPerSet).map { $0 < completed ? "●" : "○" }.joined(separator: blocksPerSet > 6 ? "" : " ")
-        let status = phase == "idle" ? "READY · \(Int(lengthMs / 60_000))M FOCUS" : "\(phase.uppercased()) · \(running ? "RUNNING" : "PAUSED")"
-        return ("\(topMode)\n\(status)\n\n\n\(dots)\n", "\(clock)\n\(bar)")
+        let subhead: String = {
+            if idle { return "READY · \(max(1, Int((lengthMs / 60_000.0).rounded())))M FOCUS" }
+            if phase == "focus" { return "\(running ? "FOCUS" : "PAUSED") · \(min(blocksPerSet, completed + 1)) OF \(blocksPerSet)" }
+            if phase == "long_break" { return running ? "LONG BREAK" : "PAUSED · LONG BREAK" }
+            return running ? "SHORT BREAK" : "PAUSED · BREAK"
+        }()
+        let endsAt = (pomo["endsAtUnixMs"] as? NSNumber)?.doubleValue
+        let line6 = !also.isEmpty ? also : ((running && endsAt != nil) ? "Ends \(Self.formatEndClock(endsAt!))" : "")
+        return (
+            [
+                topMode,
+                G2FirmwareText.fitOneLine(subhead, maxWidth: w),
+                "", "",
+                G2FirmwareText.fitOneLine(dots, maxWidth: w),
+                line6.isEmpty ? "" : G2FirmwareText.fitOneLine(line6, maxWidth: w),
+            ].joined(separator: "\n"),
+            "\(clock)\n\(bar)"
+        )
     }
 
     private func formatNavigationDistance(_ meters: Double) -> String {
@@ -1484,49 +1614,72 @@ final class EnterpriseGlassesLink: PluginLink {
                 paneLabels = ["", ""]
                 paneValues = ["No new notifications", "tap: open notifications"]
             } else {
-                for card in homeNotificationCards.prefix(6) {
+                for card in homeNotificationCards.prefix(7) {
                     let app = ((card["app"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
                     let sender = ((card["sender"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
                     let body = (((card["body"] as? String) ?? (card["summary"] as? String) ?? ""))
                         .split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
-                    paneLabels.append(Self.fitPaneLine(app, maxChars: 11))
-                    paneValues.append(Self.fitPaneLine(sender.isEmpty ? body : "\(sender): \(body)", maxChars: 31))
+                    paneLabels.append(Self.fitPaneLine(app, maxWidth: 92))
+                    paneValues.append(Self.fitPaneLine(sender.isEmpty ? body : "\(sender): \(body)", maxWidth: 318))
                 }
                 paneLabels.append("")
                 paneValues.append("tap: read")
             }
         } else if activeKey == "pomodoro", let pomo = homePanels["pomodoro"]?["pomodoro"] as? [String: Any] {
-            let phase = (pomo["phase"] as? String) ?? "idle"
-            let running = (pomo["running"] as? Bool) ?? false
-            let lengthMs = (pomo["lengthMs"] as? NSNumber)?.doubleValue ?? (25 * 60_000)
-            let remMs = (pomo["remainingMs"] as? NSNumber)?.doubleValue ?? lengthMs
-            let completed = (pomo["completed"] as? Int) ?? 0
-            let sets = (pomo["blocksPerSet"] as? Int) ?? 4
-            let minsLeft = max(0, Int(ceil(remMs / 60_000.0)))
-            let fraction = lengthMs > 0 ? max(0, min(1, 1.0 - remMs / lengthMs)) : 0
-            let filled = Int((fraction * 14).rounded())
-            let bar = String(repeating: "━", count: filled) + String(repeating: "─", count: max(0, 14 - filled))
-            let dots = (0..<sets).map { $0 < completed ? "●" : "○" }.joined(separator: sets > 6 ? "" : " ")
-            let blockLabel = phase == "idle" ? "Ready · \(Int(lengthMs / 60_000)) min focus" : "\(phase.capitalized)\(running ? "" : " · paused")"
-            paneLabels = ["Timer", "Left", "", "Cycle"]
-            paneValues = [Self.fitPaneLine(blockLabel, maxChars: 31), "\(minsLeft) min left", bar, dots]
+            let mode = (pomo["mode"] as? String) ?? "pomodoro"
+            if mode == "stopwatch", let sw = pomo["stopwatch"] as? [String: Any], (sw["active"] as? Bool) == true {
+                let elapsed = (sw["elapsedMs"] as? NSNumber)?.doubleValue ?? 0
+                let running = (sw["running"] as? Bool) ?? false
+                let lapCount = (sw["lapCount"] as? Int) ?? ((sw["lapsMs"] as? [Any])?.count ?? 0)
+                paneLabels = ["Watch"]
+                paneValues = [Self.fitPaneLine("\(Self.formatClockDuration(elapsed))\(running ? "" : " · paused")", maxWidth: 318)]
+                if lapCount > 0 {
+                    paneLabels.append("Laps")
+                    paneValues.append("\(lapCount) recorded")
+                }
+            } else if mode == "timer", let t = pomo["timer"] as? [String: Any], (t["active"] as? Bool) == true {
+                let lengthMs = (t["lengthMs"] as? NSNumber)?.doubleValue ?? 300_000
+                let remMs = (t["remainingMs"] as? NSNumber)?.doubleValue ?? lengthMs
+                let running = (t["running"] as? Bool) ?? false
+                let fraction = lengthMs > 0 ? max(0, min(1, 1.0 - remMs / lengthMs)) : 0
+                paneLabels = ["Timer", "Left", ""]
+                paneValues = [
+                    "Countdown",
+                    Self.fitPaneLine("\(Self.formatClockDuration(remMs))\(running ? "" : " · paused")", maxWidth: 318),
+                    Self.progressBar(fraction: fraction, width: 318),
+                ]
+            } else {
+                let phase = (pomo["phase"] as? String) ?? "idle"
+                let running = (pomo["running"] as? Bool) ?? false
+                let lengthMs = (pomo["lengthMs"] as? NSNumber)?.doubleValue ?? (25 * 60_000)
+                let remMs = (pomo["remainingMs"] as? NSNumber)?.doubleValue ?? lengthMs
+                let completed = (pomo["completed"] as? Int) ?? 0
+                let sets = (pomo["blocksPerSet"] as? Int) ?? 4
+                let minsLeft = max(0, Int(ceil(remMs / 60_000.0)))
+                let fraction = lengthMs > 0 ? max(0, min(1, 1.0 - remMs / lengthMs)) : 0
+                let bar = Self.progressBar(fraction: fraction, width: 318)
+                let dots = (0..<sets).map { $0 < completed ? "●" : "○" }.joined(separator: sets > 6 ? "" : " ")
+                let blockLabel = phase == "idle" ? "Ready · \(Int(lengthMs / 60_000)) min focus" : "\(phase.capitalized)\(running ? "" : " · paused")"
+                paneLabels = ["Timer", "Left", "", "Cycle"]
+                paneValues = [Self.fitPaneLine(blockLabel, maxWidth: 318), "\(minsLeft) min left", bar, Self.fitPaneLine(dots, maxWidth: 318)]
+            }
         } else {
             let panel = homePanels[activeKey]
             let rows = panel?["rows"] as? [String] ?? []
             let empty = (panel?["empty"] as? String) ?? "No items"
             if rows.isEmpty {
                 paneLabels = ["", ""]
-                paneValues = [Self.fitPaneLine(empty, maxChars: 31), "tap: open"]
+                paneValues = [Self.fitPaneLine(empty, maxWidth: 318), "tap: open"]
             } else {
-                for row in rows.prefix(7) {
+                for row in rows.prefix(8) {
                     if row.hasPrefix("["), let close = row.firstIndex(of: "]") {
                         let tag = String(row[row.index(after: row.startIndex)..<close]).trimmingCharacters(in: .whitespaces)
                         let rest = String(row[row.index(after: close)...]).trimmingCharacters(in: .whitespaces)
-                        paneLabels.append(Self.fitPaneLine(tag, maxChars: 11))
-                        paneValues.append(Self.fitPaneLine(rest, maxChars: 31))
+                        paneLabels.append(Self.fitPaneLine(tag, maxWidth: 92))
+                        paneValues.append(Self.fitPaneLine(rest, maxWidth: 318))
                     } else {
                         paneLabels.append("")
-                        paneValues.append(Self.fitPaneLine(row, maxChars: 31))
+                        paneValues.append(Self.fitPaneLine(row, maxWidth: 318))
                     }
                 }
             }
@@ -1535,7 +1688,7 @@ final class EnterpriseGlassesLink: PluginLink {
         // Transient voice receipts live in the hint strip — NEVER mixed into right-pane tab rows.
         let homeHint: String = {
             if let cue = cueBannerText, !cue.isEmpty {
-                return Self.fitPaneLine(cue, maxChars: 52)
+                return Self.fitPaneLine(cue, maxWidth: 572)
             }
             return "tap: open · swipe: tabs · “JOAT …”"
         }()
@@ -1625,7 +1778,7 @@ final class EnterpriseGlassesLink: PluginLink {
             spineRight: sr,
             turnBadgeBMP4: turnBMP,
             schematicBMP4: mapBMP,
-            maneuverText: "\(navViewTitle)\n\n\(navViewSecondary)",
+            maneuverText: navViewSecondary.isEmpty ? navViewTitle : "\(navViewTitle)\n\(navViewSecondary)",
             podLabels: "SPD\nLEFT\nETA",
             podValues: "\(speedStr)\n\(distStr) · \(etaStr)\n\(af.string(from: arrivalDate))\n\(bar)",
             hint: navViewHint,
@@ -1975,19 +2128,24 @@ final class EnterpriseGlassesLink: PluginLink {
             return []
         }()
         let combined = rawMessages.isEmpty ? rawActivity : rawMessages
-        var dimRows: [String] = []
-        var brightRows: [String] = []
-        for line in combined.suffix(4) {
-            if line.hasPrefix(">") || line.hasPrefix("!") || line.hasPrefix("⏺") {
-                dimRows.append(line)
-                brightRows.append("")
-            } else {
-                dimRows.append("")
-                brightRows.append(line)
+        // Wrap every message into explicit 532px single lines BEFORE splitting dim/bright layers so both
+        // layers stay 1:1 row-aligned and never collide or trigger an LVGL scrollbar.
+        let bodyCap = terminalPodTall ? 3 : 4
+        var pairedRows: [(dim: String, bright: String)] = []
+        for line in combined.suffix(8) {
+            let isDim = line.hasPrefix(">") || line.hasPrefix("!") || line.hasPrefix("⏺")
+            let wrapped = G2FirmwareText.wrapWords(line, maxWidth: 532)
+            for row in wrapped {
+                if isDim {
+                    pairedRows.append((dim: row, bright: ""))
+                } else {
+                    pairedRows.append((dim: "", bright: row))
+                }
             }
         }
-        terminalStreamDim = dimRows.joined(separator: "\n")
-        terminalStreamBright = brightRows.joined(separator: "\n")
+        let visibleRows = Array(pairedRows.suffix(bodyCap))
+        terminalStreamDim = visibleRows.map(\.dim).joined(separator: "\n")
+        terminalStreamBright = visibleRows.map(\.bright).joined(separator: "\n")
         renderAgentTerminal()
     }
 
@@ -2267,7 +2425,13 @@ final class EnterpriseGlassesLink: PluginLink {
         // Floating JOAT Assistant Conversation Card overlay (`AssistantConversationSurface.ts`)
         if activeConversationOverlay {
             if ev == "scrollUp" {
-                conversationScrollFromTail += 1
+                let turns = conversationTurns.isEmpty ? [("assistant", "Listening…")] : conversationTurns
+                let maxScroll = GlassTemplates.joatAssistantConversationMaxScroll(
+                    turns: turns,
+                    state: conversationState,
+                    showListeningGlyph: false
+                )
+                conversationScrollFromTail = min(maxScroll, conversationScrollFromTail + 1)
                 renderAssistantConversationOverlay()
                 return
             } else if ev == "scrollDown" {

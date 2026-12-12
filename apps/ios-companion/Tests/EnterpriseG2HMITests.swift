@@ -955,6 +955,218 @@ final class EnterpriseG2HMITests: XCTestCase {
         try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertTrue(uplinks.contains { $0.0 == "navigation.action" && ($0.1["action"] as? String) == "cancel" })
     }
+
+    func testSeededPropertyBasedProductionJoatTemplatesAndStateMachine() async {
+        var rng = SeededRNG(seed: 0x2026_1212_BEEF)
+        let vocab = [
+            "WWWWWW", "MMMMMM", "Quarterly", "Architecture", "Boardroom", "4B",
+            "€1,250", "£980", "—", "·", "Gate", "C22", "(Urgent)", "08:30",
+            "QuickNotes", "Enterprise", "Boulevard", "Confirmation", "Approval",
+            "SuperLongUnbrokenIdentifierTokenWithoutSpaces987654321",
+        ]
+        func widePhrase(_ minW: Int, _ maxW: Int) -> String {
+            let n = rng.nextInt(minW...maxW)
+            return (0..<n).map { _ in vocab[rng.nextInt(0...(vocab.count - 1))] }.joined(separator: " ")
+        }
+
+        let (hdrL, hdrR) = G2HudRasterizer.shared.renderHeaderSpine(clock: "9:41", label: "JOAT", micOpen: true)
+        let homeTabs: [(key: String, label: String)] = [
+            ("notifications", "Notifications"), ("planner", "Reminders"),
+            ("news", "News"), ("pomodoro", "Pomodoro"), ("quicknotes", "QuickNotes"),
+        ]
+        let (hTop, hBot) = G2HudRasterizer.shared.renderHomeStaticTiles(date: "Sat, Dec 12", weather: "72° Clear", unread: 2, tabs: homeTabs)
+        let baseHome = GlassTemplates.joatHomeOverview(
+            spineLeft: hdrL, spineRight: hdrR, homeTop: hTop, homeBot: hBot,
+            activeTabIndex: 2, paneLabels: ["5m", "12m", "20m", "1h", "2h", "3h", "4h"],
+            paneValues: (1...7).map { "Row \($0) headline summary" },
+            hint: "tap: open · swipe: tabs", menuItems: []
+        )
+
+        func verifyNoOverflow(_ spec: G2PageSpec, label: String) {
+            let validated = spec.validated()
+            let params = validated.toWireParameters(includeWidgetId: false)
+            XCTAssertEqual(G2WireContractValidator.verify(command: "rebuildPage", parameters: params), [], label)
+            let texts = params["textObjects"] as? [[String: Any]] ?? []
+            let lists = params["listObjects"] as? [[String: Any]] ?? []
+            let images = params["imageObjects"] as? [[String: Any]] ?? []
+            XCTAssertLessThanOrEqual(texts.count + lists.count, 8, label)
+            let allObjs: [[String: Any]] = texts + lists + images
+            let zVals = allObjs.compactMap { $0["zOrderIndex"] as? Int }
+            XCTAssertTrue(zVals.isEmpty || (zVals.count == allObjs.count && Set(zVals).count == zVals.count), label)
+
+            let hasNavPod = texts.contains { ($0["containerName"] as? String) == "nav-pod" }
+            let hasConfirmCtx = texts.contains { ($0["containerName"] as? String) == "context" }
+            for t in texts {
+                let cname = (t["containerName"] as? String) ?? ""
+                let content = (t["content"] as? String) ?? ""
+                if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+                if cname == "main" && !hasNavPod && !hasConfirmCtx { continue }
+                let w = (t["width"] as? Int) ?? 0
+                let h = (t["height"] as? Int) ?? 0
+                let pad = (t["paddingLength"] as? Int) ?? 0
+                let bw = (t["borderWidth"] as? Int) ?? 0
+                let innerW = max(1, w - 2 * (pad + bw))
+                let cap = G2FirmwareText.containerLineCapacity(height: h, padding: pad, border: bw)
+                let lines = G2FirmwareText.wrapParagraphs(content, maxWidth: innerW)
+                XCTAssertGreaterThanOrEqual(cap, 1, "\(label):\(cname) cap < 1")
+                XCTAssertLessThanOrEqual(lines.count, cap, "\(label):\(cname) wrapped \(lines.count)L > \(cap)L")
+            }
+        }
+
+        // 150 seeded iterations across all production joat* templates
+        for iter in 0..<150 {
+            let spec: G2PageSpec
+            switch iter % 5 {
+            case 0:
+                spec = GlassTemplates.joatNotificationCard(
+                    spineLeft: hdrL, spineRight: hdrR,
+                    app: widePhrase(1, 4),
+                    meta: "\(rng.nextInt(1...59))m ago · 1/3",
+                    senderAndBody: "\(widePhrase(1, 2)): \(widePhrase(3, 28))",
+                    underlay: baseHome
+                )
+            case 1:
+                let turns = (0..<rng.nextInt(1...4)).map { idx in
+                    (idx.isMultiple(of: 2) ? "user" : "assistant", widePhrase(2, 24))
+                }
+                spec = GlassTemplates.joatAssistantConversation(
+                    spineLeft: hdrL, spineRight: hdrR,
+                    turns: turns,
+                    state: rng.nextBool() ? "ready" : "thinking",
+                    scrollFromTail: rng.nextInt(0...15),
+                    footerText: rng.nextBool() ? nil : "tap: confirm · 2x tap: retry",
+                    underlay: baseHome
+                )
+            case 2:
+                spec = GlassTemplates.joatConfirmationPage(
+                    spineLeft: hdrL, spineRight: hdrR,
+                    title: "CONFIRM ACTION",
+                    question: widePhrase(4, 30),
+                    choices: "TAP · confirm   2X TAP · cancel",
+                    hint: "8 seconds · timeout cancels"
+                )
+            case 3:
+                spec = GlassTemplates.joatListPage(
+                    spineLeft: hdrL, spineRight: hdrR,
+                    items: (0..<rng.nextInt(1...24)).map { _ in widePhrase(2, 12) },
+                    hint: "tap: open · 2x tap: home"
+                )
+            default:
+                spec = GlassTemplates.joatAgentTerminalDeck(
+                    spineLeft: hdrL, spineRight: hdrR,
+                    rosterBar: "[Claude]  Codex  Antigravity",
+                    podDim: rng.nextBool() ? "■ ■ □" : "[APPROVAL REQUIRED]",
+                    podBright: widePhrase(2, 16),
+                    podTall: rng.nextBool(),
+                    podApproval: rng.nextBool(),
+                    streamDim: "> \(widePhrase(2, 10))",
+                    streamBright: "\n\(widePhrase(2, 12))",
+                    footer: "tap: action · menu: switch agent",
+                    menuItems: []
+                )
+            }
+            verifyNoOverflow(spec, label: "joat-prop-\(iter)")
+        }
+
+        // Verify exact pretext parity on known kerning & glyph edge cases
+        XCTAssertEqual(G2FirmwareText.width("iiiiiiiiiiiiiiiiiiii"), 99)
+        XCTAssertEqual(G2FirmwareText.width("● Pomo ○ Timer ○ Watch"), 234)
+        XCTAssertEqual(G2FirmwareText.width("B 0 C 3 D 5 E 6 F 8 G 9 H (K) B 0 C 3 D 5"), 363)
+
+        // Verify live EnterpriseGlassesLink scroll-clamp + Timekeeping 3-mode + zero-bleed
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("joat_xc_prop_\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let sig64 = Data(repeating: 0x22, count: 64).base64EncodedString()
+        let lic = "{\"format\":\"enterprise-sdk-license-v1\",\"app_id\":\"com.joat.brain\",\"licenses\":[{\"sn\":\"G2SN0012345678\",\"signature\":\"\(sig64)\"}]}".data(using: .utf8)!
+        let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
+        _ = try? store.saveImportedLicense(jsonData: lic)
+        let mockSDK = MockXCTestG2SDK()
+        let session = EnterpriseG2SessionManager(
+            licenseStore: store, settings: .shared,
+            sdkFactory: { _, _, _, onEv, onBiz, onHub, onOta in
+                mockSDK.onEvent = onEv
+                mockSDK.onBusinessEvent = onBiz
+                mockSDK.onEvenHubEvent = onHub
+                mockSDK.onOtaEvent = onOta
+                return mockSDK
+            }
+        )
+        session.bootIfPossible()
+        let link = EnterpriseGlassesLink(session: session)
+        let leftID = UUID()
+        let rightID = UUID()
+        for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, leftID), (.right, rightID), (nil, nil)] {
+            mockSDK.onEvent?(EnterpriseConnectionEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+                side: side, endpointID: ep, sessionGeneration: 1, attemptGeneration: 1, phase: .ready, failure: nil
+            ))
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        var hb: UInt32 = 1
+        func hubEv(_ ev: String) {
+            hb += 1
+            mockSDK.onEvenHubEvent?(EnterpriseHubEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+                endpointID: leftID, side: "left", sessionGeneration: 1, attemptGeneration: 1,
+                operation: UInt64(hb), phase: "active", event: ev, failure: nil, heartbeatCount: hb, details: [:]
+            ))
+        }
+
+        // Scroll-clamp check on genuinely >7-line reply (assert maxScroll >= 3 first so test is never vacuous!)
+        let longScrollTurns: [(role: String, text: String)] = [
+            ("user", "Summarize my entire schedule today and give me exact times, room numbers, and reminders."),
+            ("assistant", "First, Quarterly Architecture Review at 10:00 AM in Boardroom 4B with the hardware and firmware teams to review BLE throughput numbers and packet framing. Second, lunch with Maya at 1:00 PM at West Loop Market, about a twelve-minute walk from the office. Third, dentist appointment at 4:00 PM on North Michigan Avenue followed by picking up your prescription at Walgreens on the way home. Fourth, dinner with family at 7:30 PM downtown."),
+        ]
+        XCTAssertGreaterThanOrEqual(
+            GlassTemplates.joatAssistantConversationMaxScroll(turns: longScrollTurns, state: "ready"),
+            3,
+            "Scroll-clamp fixture must exceed 7-line viewport so scrollUp/scrollDown is genuinely exercised"
+        )
+        link.send([
+            "kind": "assistant.conversation",
+            "operation": "replace",
+            "state": "ready",
+            "turns": longScrollTurns.map { ["role": $0.role, "text": $0.text] },
+        ])
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        for _ in 0..<12 { hubEv("scrollUp") }
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let joatAfterUp = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "joat-turns" })?.content ?? ""
+        hubEv("scrollDown")
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let joatAfterDown1 = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "joat-turns" })?.content ?? ""
+        XCTAssertNotEqual(joatAfterUp, joatAfterDown1, "1x scrollDown after over-scrolling up must move viewport immediately")
+        hubEv("doubleClick")
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        // Timekeeping timer & stopwatch mode verification
+        link.send([
+            "kind": "hud.panel", "tab": "pomodoro",
+            "pomodoro": ["mode": "timer", "phase": "idle", "running": false, "lengthMs": 1_500_000, "remainingMs": 1_500_000, "timer": ["active": true, "running": true, "lengthMs": 300_000, "remainingMs": 200_000]],
+            "rows": ["Pause timer"],
+        ])
+        link.send(["kind": "hud.list", "title": "POMODORO", "items": ["Pause timer"], "hint": "tap: choose"])
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let timerDim = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "tk-dim" })?.content ?? ""
+        let timerBright = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "tk-bright" })?.content ?? ""
+        XCTAssertTrue(timerDim.contains("COUNTDOWN"), "Timer mode must render COUNTDOWN status")
+        XCTAssertTrue(timerBright.hasPrefix("03:20"), "Timer mode must render 03:20 countdown")
+
+        link.send([
+            "kind": "hud.panel", "tab": "pomodoro",
+            "pomodoro": ["mode": "stopwatch", "phase": "idle", "running": false, "lengthMs": 1_500_000, "remainingMs": 1_500_000, "stopwatch": ["active": true, "running": true, "elapsedMs": 74_000, "lapsMs": [32_000], "lapCount": 1]],
+            "rows": ["Lap split"],
+        ])
+        link.send(["kind": "hud.list", "title": "POMODORO", "items": ["Lap split"], "hint": "tap: choose"])
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let swDim = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "tk-dim" })?.content ?? ""
+        let swBright = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "tk-bright" })?.content ?? ""
+        XCTAssertTrue(swDim.contains("STOPWATCH"), "Stopwatch mode must render STOPWATCH status")
+        XCTAssertTrue(swBright.hasPrefix("01:14"), "Stopwatch mode must render 01:14 elapsed")
+    }
 }
 
 private extension G2TextContainerSpec {
