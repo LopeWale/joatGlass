@@ -603,7 +603,7 @@ final class EnterpriseLicenseStore {
 /// collisions cleanly.
 @MainActor
 final class G2CommandScheduler {
-    static let imageGapSeconds: TimeInterval = 0.110
+    static let imageGapSeconds: TimeInterval = 0.0
     static let busyRetryDelaySeconds: TimeInterval = 0.065
     static let maxBusyRetries = 4
     static let maxAudioNotReadyRetries = 8
@@ -658,6 +658,8 @@ final class G2CommandScheduler {
     private var pendingMenuResponses: [PendingMenuSubitemOp] = []
     private var pendingAudioEnabled: Bool?
     private var pendingAudioForceSend = false
+    private var pendingImuControl: (enabled: Bool, reportFrequency: Int)?
+    private(set) var imuEnabled = false
     private var pendingText: [Int: PendingTextPatch] = [:]
     private var pendingImages: [Int: PendingImagePatch] = [:]
     private var retryWork: DispatchWorkItem?
@@ -712,6 +714,8 @@ final class G2CommandScheduler {
             pendingMenuResponses.removeAll()
             pendingAudioEnabled = nil
             pendingAudioForceSend = false
+            pendingImuControl = nil
+            imuEnabled = false
             pendingText.removeAll()
             pendingImages.removeAll()
             lastSentImageHashes.removeAll()
@@ -739,6 +743,8 @@ final class G2CommandScheduler {
             isPageActive = false
             hasPageLease = false
             audioEnabled = false
+            imuEnabled = false
+            pendingImuControl = nil
             pendingMenuResponses.removeAll()
             lastSentImageHashes.removeAll()
             inFlightImageHashes.removeAll()
@@ -805,6 +811,7 @@ final class G2CommandScheduler {
         pendingImages.removeAll()
         pendingAudioEnabled = nil
         pendingAudioForceSend = false
+        pendingImuControl = nil
         pendingLifecycle.removeAll { $0.name != "shutdownPage" }
         pendingLifecycle.append(PendingLifecycleOp(name: "shutdownPage", parameters: ["exitMode": exitMode], onDone: nil))
         pump()
@@ -847,6 +854,15 @@ final class G2CommandScheduler {
         }
         pendingAudioEnabled = enabled
         if force { pendingAudioForceSend = true }
+        pump()
+    }
+
+    func enqueueImuControl(enabled: Bool, reportFrequency: Int = 100) {
+        let clampedFreq = max(100, min(1000, reportFrequency))
+        if pendingImuControl == nil && imuEnabled == enabled {
+            return
+        }
+        pendingImuControl = (enabled: enabled, reportFrequency: clampedFreq)
         pump()
     }
 
@@ -909,6 +925,22 @@ final class G2CommandScheduler {
                 sendCommand(name: "audioControl", parameters: ["enabled": targetAudio], executor: executor) { [weak self] result in
                     if case .success = result {
                         self?.audioEnabled = targetAudio
+                    }
+                }
+                return
+            }
+        }
+
+        if let targetImu = pendingImuControl {
+            pendingImuControl = nil
+            if targetImu.enabled != imuEnabled {
+                let params: [String: Any] = [
+                    "enabled": targetImu.enabled,
+                    "reportFrequency": targetImu.reportFrequency,
+                ]
+                sendCommand(name: "imuControl", parameters: params, executor: executor) { [weak self] result in
+                    if case .success = result {
+                        self?.imuEnabled = targetImu.enabled
                     }
                 }
                 return
@@ -982,7 +1014,7 @@ final class G2CommandScheduler {
                 onComplete?(result)
                 self.pump()
             case .failure(let err):
-                let isRetryableOp = ["updateText", "updateImage", "audioControl", "createPage", "rebuildPage", "shutdownPage", "menuSubitemResponse"].contains(name)
+                let isRetryableOp = ["updateText", "updateImage", "audioControl", "imuControl", "createPage", "rebuildPage", "shutdownPage", "menuSubitemResponse"].contains(name)
                 if err == .busy,
                    self.currentBusyRetries < Self.maxBusyRetries,
                    self.ready,
@@ -1052,6 +1084,11 @@ final class G2CommandScheduler {
                   pendingAudioEnabled == nil {
             pendingAudioEnabled = enabled
             pendingAudioForceSend = true
+        } else if name == "imuControl",
+                  let enabled = parameters["enabled"] as? Bool,
+                  pendingImuControl == nil {
+            let freq = (parameters["reportFrequency"] as? Int) ?? 100
+            pendingImuControl = (enabled: enabled, reportFrequency: freq)
         } else if name == "menuSubitemResponse",
                   let parent = parameters["parentItemId"] as? Int,
                   let sub = parameters["subItemId"] as? Int,

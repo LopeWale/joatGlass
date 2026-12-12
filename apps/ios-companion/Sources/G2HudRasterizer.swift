@@ -20,6 +20,7 @@ final class G2HudRasterizer {
     static let evenWordSpace: Double = 1.5
     static let headerHeight: Int = 24
     static let homeColumnWidth: Int = 150
+    static let homeTopHeight: Int = 92
     static let homeColumnTileHeight: Int = 116
 
     // MARK: - Even Font Atlas
@@ -419,7 +420,7 @@ final class G2HudRasterizer {
         label: String,
         activities: [String] = [],
         micOpen: Bool,
-        battery: Int? = 100,
+        battery: Int? = nil,
         charging: Bool = false
     ) -> (left: Data, right: Data) {
         let actKey = activities.joined(separator: "·")
@@ -439,34 +440,38 @@ final class G2HudRasterizer {
         let cleanLabel = fitOneLineEven(label.uppercased(), maxWidth: 188)
         drawEvenText(cleanLabel, into: &full, bufW: w, bufH: h, x: 96, y: top, brightness: Self.support)
 
+        let hasBattery = (battery != nil)
+        let micX: Double = hasBattery ? 486 : 532
         let chips = activities.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         if !chips.isEmpty {
-            let text = fitOneLineEven(chips.joined(separator: " · "), maxWidth: 180)
+            let text = fitOneLineEven(chips.joined(separator: " · "), maxWidth: hasBattery ? 180 : 210)
             let tw = evenTextWidth(text)
-            drawEvenText(text, into: &full, bufW: w, bufH: h, x: 476 - tw, y: top, brightness: Self.support)
+            drawEvenText(text, into: &full, bufW: w, bufH: h, x: (micX - 10) - tw, y: top, brightness: Self.support)
         }
 
         drawIcon(
             micOpen ? .microphone : .microphoneSlash,
             into: &full, bufW: w, bufH: h,
-            x: 486, y: 5, size: 14,
+            x: micX, y: 5, size: 14,
             brightness: micOpen ? Self.support : Self.quiet
         )
 
-        let batLevel = max(0, min(100, battery ?? 100))
-        let batIcon: IconKind = {
-            if charging { return .batteryCharging }
-            if batLevel >= 90 { return .batteryFull }
-            if batLevel >= 60 { return .batteryHigh }
-            if batLevel >= 30 { return .batteryMedium }
-            if batLevel > 15 { return .batteryLow }
-            return .batteryEmpty
-        }()
-        drawIcon(batIcon, into: &full, bufW: w, bufH: h, x: 536, y: 3, size: 18, brightness: Self.support)
-        if !charging && batLevel <= 15 {
-            let pct = "\(batLevel)%"
-            let pw = evenTextWidth(pct)
-            drawEvenText(pct, into: &full, bufW: w, bufH: h, x: 530 - pw, y: top, brightness: Self.support)
+        if let rawBattery = battery {
+            let batLevel = max(0, min(100, rawBattery))
+            let batIcon: IconKind = {
+                if charging { return .batteryCharging }
+                if batLevel >= 90 { return .batteryFull }
+                if batLevel >= 60 { return .batteryHigh }
+                if batLevel >= 30 { return .batteryMedium }
+                if batLevel > 15 { return .batteryLow }
+                return .batteryEmpty
+            }()
+            drawIcon(batIcon, into: &full, bufW: w, bufH: h, x: 536, y: 3, size: 18, brightness: Self.support)
+            if !charging && batLevel <= 15 {
+                let pct = "\(batLevel)%"
+                let pw = evenTextWidth(pct)
+                drawEvenText(pct, into: &full, bufW: w, bufH: h, x: 530 - pw, y: top, brightness: Self.support)
+            }
         }
 
         let half = 288
@@ -483,8 +488,41 @@ final class G2HudRasterizer {
         return (lData, rData)
     }
 
-    // MARK: - 2. Home Left Column (Two 150x116 BMP4 Tiles)
+    // MARK: - 2. Home Left Column Top (150x92 Static Ambient Tile — 0 Bytes Sent on Tab Swipe)
 
+    func renderHomeTop(
+        date: String,
+        weather: String,
+        unread: Int
+    ) -> Data {
+        let w = Self.homeColumnWidth
+        let h = Self.homeTopHeight
+        let topKey = "htop92|\(date)|\(weather)|\(unread)"
+        return cached(topKey) {
+            var buf = [UInt8](repeating: 0, count: w * h)
+            let rightMargin = Double(w - 10)
+            var y = 6.0
+            if !date.isEmpty {
+                let d = fitOneLineEven(date, maxWidth: rightMargin - 12)
+                drawEvenText(d, into: &buf, bufW: w, bufH: h, x: 12, y: y, brightness: Self.bright)
+                y += 26
+            }
+            if !weather.isEmpty {
+                drawIcon(.weather, into: &buf, bufW: w, bufH: h, x: 12, y: y + 2, size: 13, brightness: Self.bright)
+                let wx = fitOneLineEven(weather, maxWidth: rightMargin - 31)
+                drawEvenText(wx, into: &buf, bufW: w, bufH: h, x: 31, y: y, brightness: Self.bright)
+                y += 24
+            }
+            if unread > 0 {
+                drawIcon(.messages, into: &buf, bufW: w, bufH: h, x: 12, y: y + 2, size: 13, brightness: Self.bright)
+                let ux = fitOneLineEven("\(unread) unread", maxWidth: rightMargin - 31)
+                drawEvenText(ux, into: &buf, bufW: w, bufH: h, x: 31, y: y, brightness: Self.bright)
+            }
+            return G2BMP4Encoder.encodeGray8Pixels(buf, width: w, height: h)
+        }
+    }
+
+    // Legacy 2-tile helper kept for compatibility with existing rasterizer tests.
     func renderHomeColumn(
         date: String,
         weather: String,

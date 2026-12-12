@@ -345,7 +345,7 @@ private func testCommandSchedulerCoalescingDedupeAndBusyRetry() async {
     let retryContents = executed.filter { $0.name == "updateText" }.compactMap { $0.params["content"] as? String }
     expect(retryContents.filter { $0 == "retry-ok" }.count == 2, "Retries .busy once and succeeds")
 
-    // Test image hash dedupe and >= 110ms pacing
+    // Test image hash dedupe and immediate ACK-serialized dispatch (0ms artificial gap, matching hub commit 7e17bfe)
     let bmpA = G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 3, count: 200 * 100), width: 200, height: 100)!
     let bmpB = G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 9, count: 200 * 100), width: 200, height: 100)!
     let countBeforeImg = executed.count
@@ -354,13 +354,10 @@ private func testCommandSchedulerCoalescingDedupeAndBusyRetry() async {
     await waitAsync(0.01)
     expectEqual(executed.count - countBeforeImg, 1, "Deduplicates identical BMP4 image hash")
 
-    let tStart = Date()
+    expectEqual(G2CommandScheduler.imageGapSeconds, 0.0, "Zero artificial image sleep gap after firmware ACK")
     scheduler.enqueueImageUpdate(containerId: 20, containerName: "navmap", bmp4Data: bmpB)
     await waitAsync(0.01)
-    expectEqual(executed.count - countBeforeImg, 1, "Holds second distinct image inside 110ms window")
-    await waitAsync(0.13)
-    expectEqual(executed.count - countBeforeImg, 2, "Sends distinct image after 110ms gap")
-    _ = tStart
+    expectEqual(executed.count - countBeforeImg, 2, "Sends distinct image immediately after previous ACK with zero artificial stall")
 
     scheduler.enqueueAudioControl(enabled: true)
     await waitAsync(0.03)
@@ -771,17 +768,21 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
         )
     }
 
-    // E2E Home overview + 5-tab "> Reminders" swipe + Title-Case capmenu + Wake recovery
+    // E2E Home overview + 5-tab "> Reminders" firmware text swipe (0 image uploads!) + Title-Case capmenu + Wake recovery
     let createCountAtBoot = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
     expectEqual(createCountAtBoot, 1, "E2E boot emits exactly 1 createPage")
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 1, event: "doubleClick"))
-    await waitAsync(0.55)
-    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "scrollDown"))
     await waitAsync(0.25)
-    let botUpdates = mockSDK.sentHubCommands.filter {
-        $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-bot"
+    let imagesBeforeSwipe = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "scrollDown"))
+    await waitAsync(0.15)
+    let imagesAfterSwipe = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
+    expectEqual(imagesAfterSwipe, imagesBeforeSwipe, "5-tab swipe emits ZERO updateImage commands")
+    let tabUpdates = mockSDK.sentHubCommands.filter {
+        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tabs"
     }
-    expect(!botUpdates.isEmpty, "5-tab swipe updates 'home-bot' BMP4 rail with underlined Reminders")
+    let lastTabs = (tabUpdates.last?.parameters["content"] as? String) ?? ""
+    expect(lastTabs.contains("> News"), "5-tab swipe from Reminders updates 'tabs' firmware text rail to '> News' (got: \(lastTabs))")
 
     let origBrainUplink = multiplexer.onUplink
     multiplexer.onUplink = { kind, obj, raw in
@@ -1032,36 +1033,66 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     await waitAsync(0.02)
     expect(uplinks.contains { $0.0 == "reminder_due.complete" && ($0.1["reminderDueId"] as? String) == "rem-123" }, "Reminder due complete emits reminder_due.complete")
 
-    // 9. Real Cards hud.ambient (temperature/condition -> home-top BMP4) & notification (pane-l + pane)
+    // 9. Real Cards transient notification popup + ZERO bleed into News + hud.ambient (home-top 150x92 BMP4)
+    enterpriseLink.send([
+        "kind": "hud.panel",
+        "tab": "news",
+        "revision": 1,
+        "rows": ["[5m] Reuters: Tech stocks rally", "[12m] BBC: Space launch set"],
+    ])
     enterpriseLink.send(["kind": "hud.rebuild"])
-    await waitAsync(0.50)
+    await waitAsync(0.20)
     let cards = Cards(link: multiplexer, defaults: .standard)
     cards.post(source: "Slack", channel: "dm", summary: "Alice", body: "Ping", originId: "card-\(UUID().uuidString)")
-    await waitAsync(0.05)
-    let paneUpdates = mockSDK.sentHubCommands.filter {
-        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane"
+    await waitAsync(0.08)
+    let notifModalShown = mockSDK.sentHubCommands.contains { cmd in
+        guard cmd.name == "rebuildPage" || cmd.name == "createPage",
+              let texts = cmd.parameters["textObjects"] as? [[String: Any]] else { return false }
+        return texts.contains { ($0["containerName"] as? String) == "notif-card" }
     }
-    let lastPane = (paneUpdates.last?.parameters["content"] as? String) ?? ""
-    expect(lastPane.contains("Slack: Ping"), "Cards notification renders 'Slack: Ping' on Home pane (got: \(lastPane))")
+    expect(notifModalShown, "Cards.post pops transient notif-card modal")
+    // Close transient notification modal and swipe to News -> must show ONLY News, zero notification bleed!
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "doubleClick"))
+    await waitAsync(0.08)
+    let imgsBeforeNews = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "scrollDown"))
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "scrollDown"))
+    await waitAsync(0.12)
+    let imgsAfterNews = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
+    expectEqual(imgsAfterNews, imgsBeforeNews, "Swiping Notifications -> Reminders -> News sends ZERO image uploads")
+    let lastPaneOnNews = (mockSDK.sentHubCommands.last {
+        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane"
+    }?.parameters["content"] as? String) ?? ""
+    let lastLabelsOnNews = (mockSDK.sentHubCommands.last {
+        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane-l"
+    }?.parameters["content"] as? String) ?? ""
+    expect(lastPaneOnNews.contains("Reuters"), "News tab shows News headlines (got: \(lastPaneOnNews))")
+    expect(!lastPaneOnNews.contains("Slack"), "Notification NEVER bleeds into News pane (got: \(lastPaneOnNews))")
+    expect(!lastLabelsOnNews.contains("NOTICE"), "NOTICE NEVER bleeds into News pane labels (got: \(lastLabelsOnNews))")
 
     let topUpdatesBeforeAmbient = mockSDK.sentHubCommands.filter {
         $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
     }.count
     enterpriseLink.send(["kind": "hud.ambient", "temperature": "72°F", "condition": "Clear"])
-    await waitAsync(0.25)
+    await waitAsync(0.12)
     let topUpdatesAfterAmbient = mockSDK.sentHubCommands.filter {
         $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
     }.count
-    expect(topUpdatesAfterAmbient > topUpdatesBeforeAmbient, "hud.ambient updates 'home-top' BMP4 weather tile")
+    expect(topUpdatesAfterAmbient > topUpdatesBeforeAmbient, "hud.ambient updates 'home-top' 150x92 BMP4 weather tile")
 
-    // Verify G2HudRasterizer produces valid BMP4s & distinct home-bot highlight per active tab
-    let (hdrL, hdrR) = G2HudRasterizer.shared.renderHeaderSpine(clock: "9:41", label: "JOAT", activities: ["Focus 12m"], micOpen: true, battery: 90, charging: false)
+    // Verify Enterprise IMU control scheduling & QuickNotes speakerRole tagging
+    enterpriseLink.send(["kind": "imu.control", "open": true, "paceMs": 100])
+    await waitAsync(0.05)
+    expect(mockSDK.sentHubCommands.contains {
+        $0.name == "imuControl" && ($0.parameters["enabled"] as? Bool) == true
+    }, "imu.control schedules native imuControl command")
+
+    // Verify G2HudRasterizer honest spine (battery: nil) & 150x92 home-top BMP4
+    let (hdrL, hdrR) = G2HudRasterizer.shared.renderHeaderSpine(clock: "9:41", label: "JOAT", activities: ["Focus 12m"], micOpen: true, battery: nil, charging: false)
     expect(hdrL.count > G2BMP4Encoder.headerByteCount && hdrL[0] == 0x42 && hdrL[1] == 0x4D, "Header left BMP4 valid")
     expect(hdrR.count > G2BMP4Encoder.headerByteCount && hdrR[0] == 0x42 && hdrR[1] == 0x4D, "Header right BMP4 valid")
-    let tabs = [("notifications", "NOTIFICATIONS"), ("planner", "REMINDERS"), ("news", "NEWS"), ("pomodoro", "POMODORO"), ("quicknotes", "QUICKNOTES")]
-    let (_, bot1) = G2HudRasterizer.shared.renderHomeColumn(date: "Fri, Dec 11", weather: "72°F Clear", unread: 2, tabs: tabs, activeTab: "notifications")
-    let (_, bot2) = G2HudRasterizer.shared.renderHomeColumn(date: "Fri, Dec 11", weather: "72°F Clear", unread: 2, tabs: tabs, activeTab: "planner")
-    expect(bot1 != bot2, "Home left rail BMP4 changes underline when active tab changes")
+    let top92 = G2HudRasterizer.shared.renderHomeTop(date: "Sat, Dec 12", weather: "72°F Clear", unread: 2)
+    expectEqual(top92.count, G2BMP4Encoder.headerByteCount + G2BMP4Encoder.rowStrideBytes(width: 150) * 92, "home-top 150x92 BMP4 exact byte size (7110 B)")
     let remBMP = G2HudRasterizer.shared.renderReminderCard(from: ["title": "Call Mom", "dueUnixMs": Date().timeIntervalSince1970 * 1000 + 600_000, "late": 1, "today": 2, "tomorrow": 0, "later": 0, "undated": 0])
     expect(remBMP.count > G2BMP4Encoder.headerByteCount && remBMP.dropFirst(G2BMP4Encoder.headerByteCount).contains(where: { $0 != 0 }), "Reminder card BMP4 has lit pixels")
 

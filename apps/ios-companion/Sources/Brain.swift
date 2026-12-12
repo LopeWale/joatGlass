@@ -7,6 +7,7 @@ import EventKit
 final class Brain {
     let server: LoopbackServer
     private let link: PluginLink
+    private weak var enterpriseLink: EnterpriseGlassesLink?
     private let stt: Transcriber
     /// Same audio, the other Apple engine: logged only, for the comparison.
     private let shadow: Transcriber?
@@ -312,6 +313,7 @@ final class Brain {
             }
         )
         if let enterprise = multiplexer?.enterprise {
+            self.enterpriseLink = enterprise
             toolBelt.onToolLifecycle = { [weak enterprise] event in
                 enterprise?.handleToolLifecycle(event)
             }
@@ -621,8 +623,16 @@ final class Brain {
                 Log.add("own voice kept out of the note: \(text.prefix(80))")
                 return
             }
-            Log.add("quicknote heard (\(text.count) chars)")
-            quickNotes.heard(text, audioEnd: spokeUntil)
+            let hwSpeaker: String? = {
+                guard let ent = enterpriseLink else { return nil }
+                return MainActor.assumeIsolated {
+                    guard ent.isConnected else { return nil }
+                    let summary = ent.dominantSpeakerRole(endingAt: spokeUntil)
+                    return summary.role == "unknown" ? nil : summary.role
+                }
+            }()
+            Log.add("quicknote heard (\(text.count) chars\(hwSpeaker.map { ", speaker=\($0)" } ?? ""))")
+            quickNotes.heard(text, audioEnd: spokeUntil, speakerRole: hwSpeaker)
             return
         }
 
@@ -692,6 +702,18 @@ final class Brain {
         }
 
         var query = noteActive ? preAddressed : WakeGate.strip(text)
+        if query != nil, !inNameOnly, !inFollowUp, !inAskedFollowUp,
+           WakeGate.stripExplicit(text) == nil,
+           let ent = enterpriseLink {
+            let hw: (role: String, selfFrames: Int, otherFrames: Int)? = MainActor.assumeIsolated {
+                guard ent.isConnected else { return nil }
+                return ent.dominantSpeakerRole(endingAt: spokeUntil)
+            }
+            if let hw, hw.role == "other" && hw.selfFrames == 0 && hw.otherFrames >= 4 {
+                Log.add("bystander weak phonetic wake ignored (hardware speakerRole=other, frames=\(hw.otherFrames)): \(text.prefix(60))")
+                return
+            }
+        }
         if query != nil, voice.wasSpeaking(at: spokeUntil) {
             Log.add("own voice ignored: \(text.prefix(80))")
             return

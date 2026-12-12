@@ -576,13 +576,17 @@ final class EnterpriseG2HMITests: XCTestCase {
             )
         }
 
-        // Verify 5-tab swipe cycle updates home-bot BMP4 rail
+        // Verify 5-tab swipe cycle updates firmware text 'tabs' rail with ZERO image uploads!
+        let imagesBeforeSwipe = mockSDK.sentCommands.filter { $0.name == "updateImage" }.count
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "scrollDown"))
-        try? await Task.sleep(nanoseconds: 250_000_000)
-        let botUpdates = mockSDK.sentCommands.filter {
-            $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-bot"
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let imagesAfterSwipe = mockSDK.sentCommands.filter { $0.name == "updateImage" }.count
+        XCTAssertEqual(imagesAfterSwipe, imagesBeforeSwipe, "Home tab swipe must emit ZERO updateImage commands (instant firmware text rail)")
+        let tabUpdates = mockSDK.sentCommands.filter {
+            $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tabs"
         }
-        XCTAssertFalse(botUpdates.isEmpty, "Swiping down from Notifications must repaint 'home-bot' BMP4 rail")
+        let lastTabs = (tabUpdates.last?.parameters["content"] as? String) ?? ""
+        XCTAssertTrue(lastTabs.contains("> Reminders"), "Swiping down from Notifications must highlight '> Reminders' in firmware text rail (got: \(lastTabs))")
 
         // Menu item clicks emit Title-Case capmenu with requestId
         let menuChecks: [(Int, String)] = [
@@ -837,25 +841,61 @@ final class EnterpriseG2HMITests: XCTestCase {
         try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertTrue(uplinks.contains { $0.0 == "reminder_due.complete" && ($0.1["reminderDueId"] as? String) == "rem-xc-1" })
 
-        // 9 & 10. Real Cards hud.ambient (home-top BMP4) + Navigation route/reroute/cancel
+        // 9. Real Cards notification popup + ZERO bleed into News tab + hud.ambient (home-top 150x92 BMP4)
+        enterpriseLink.send([
+            "kind": "hud.panel",
+            "tab": "news",
+            "revision": 1,
+            "rows": ["[5m] Reuters: Tech stocks rally", "[12m] BBC: Space launch set"],
+        ])
         enterpriseLink.send(["kind": "hud.rebuild"])
-        try? await Task.sleep(nanoseconds: 500_000_000)
+        try? await Task.sleep(nanoseconds: 200_000_000)
         let cards = Cards(link: mux, defaults: .standard)
         cards.post(source: "Slack", channel: "dm", summary: "Bob", body: "Ping", originId: "card-\(UUID().uuidString)")
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        let paneUpdates = mockSDK.sentCommands.filter {
-            $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane"
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        let notifModalShown = mockSDK.sentCommands.contains { cmd in
+            guard cmd.name == "rebuildPage" || cmd.name == "createPage",
+                  let texts = cmd.parameters["textObjects"] as? [[String: Any]] else { return false }
+            return texts.contains { ($0["containerName"] as? String) == "notif-card" }
         }
-        XCTAssertTrue(((paneUpdates.last?.parameters["content"] as? String) ?? "").contains("Slack: Ping"))
+        XCTAssertTrue(notifModalShown, "Incoming notification must pop transient notif-card modal")
+        // Dismiss transient popup with swipe, then swipe to News (Notifications -> Reminders -> News)
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 9, event: "doubleClick"))
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        let imagesBeforeNewsSwipe = mockSDK.sentCommands.filter { $0.name == "updateImage" }.count
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 9, event: "scrollDown"))
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 9, event: "scrollDown"))
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        let imagesAfterNewsSwipe = mockSDK.sentCommands.filter { $0.name == "updateImage" }.count
+        XCTAssertEqual(imagesAfterNewsSwipe, imagesBeforeNewsSwipe, "Swiping to News must send ZERO image uploads")
+        let lastPaneOnNews = (mockSDK.sentCommands.last {
+            $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane"
+        }?.parameters["content"] as? String) ?? ""
+        let lastPaneLabelsOnNews = (mockSDK.sentCommands.last {
+            $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane-l"
+        }?.parameters["content"] as? String) ?? ""
+        XCTAssertTrue(lastPaneOnNews.contains("Reuters"), "News tab must show News rows (got: \(lastPaneOnNews))")
+        XCTAssertFalse(lastPaneOnNews.contains("Slack"), "Notifications must NEVER bleed into News pane (got: \(lastPaneOnNews))")
+        XCTAssertFalse(lastPaneLabelsOnNews.contains("NOTICE"), "NOTICE must NEVER bleed into News pane labels (got: \(lastPaneLabelsOnNews))")
+
         let topBefore = mockSDK.sentCommands.filter {
             $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
         }.count
         enterpriseLink.send(["kind": "hud.ambient", "temperature": "70°F", "condition": "Sunny"])
-        try? await Task.sleep(nanoseconds: 250_000_000)
+        try? await Task.sleep(nanoseconds: 100_000_000)
         let topAfter = mockSDK.sentCommands.filter {
             $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
         }.count
         XCTAssertGreaterThan(topAfter, topBefore)
+
+        // IMU control command scheduling
+        enterpriseLink.send(["kind": "imu.control", "open": true, "paceMs": 100])
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(mockSDK.sentCommands.contains {
+            $0.name == "imuControl" && ($0.parameters["enabled"] as? Bool) == true
+        }, "imu.control must schedule native imuControl command")
+
+        // 10. Navigation route/reroute/cancel
 
         enterpriseLink.send([
             "kind": "navigation.route",

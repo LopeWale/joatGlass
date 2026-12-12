@@ -580,12 +580,17 @@ enum GlassTemplates {
         ]
     }
 
-    /// 1. Exact JOAT Home Overview: 288x24 spine halves + 150x116 home-top/home-bot + 2px rule + pane-l + pane + hint.
+    /// 1. Optimized JOAT Home Overview:
+    /// - Static/slow chrome stays images (0 BLE image bytes sent on tab swipe):
+    ///   `hdr-left` (288x24), `hdr-right` (288x24), `home-top` (150x92 date/weather/unread).
+    /// - Interactive left tab rail (`tabs`, 150x139 = exact 5 firmware lines from OverviewText.ts)
+    ///   and right pane (`pane-l` + `pane`) are firmware text containers: every tab swipe is
+    ///   3 tiny `updateText` calls (~100-200 ms total, zero image uploads).
     static func joatHomeOverview(
         spineLeft: Data,
         spineRight: Data,
         homeTop: Data,
-        homeBottom: Data,
+        tabRows: [String],
         paneLabels: [String],
         paneValues: [String],
         hint: String,
@@ -593,6 +598,11 @@ enum GlassTemplates {
     ) -> G2PageSpec {
         G2PageSpec(
             textContainers: [
+                G2TextContainerSpec(
+                    id: 3, name: "tabs", x: 0, y: 116, width: 150, height: 139,
+                    content: tabRows.isEmpty ? " " : tabRows.prefix(5).joined(separator: "\n"),
+                    textColor: 3, paddingLength: 2
+                ),
                 G2TextContainerSpec(
                     id: 5, name: "rule", x: 153, y: 33, width: 2, height: 220,
                     content: " ", textColor: 1, borderWidth: 1, borderColor: 6, paddingLength: 0
@@ -612,8 +622,50 @@ enum GlassTemplates {
                 ),
             ],
             imageContainers: spineImages(left: spineLeft, right: spineRight) + [
-                G2ImageContainerSpec(id: 19, name: "home-top", x: 0, y: 24, width: 150, height: 116, bmp4Data: homeTop),
-                G2ImageContainerSpec(id: 20, name: "home-bot", x: 0, y: 140, width: 150, height: 116, bmp4Data: homeBottom),
+                G2ImageContainerSpec(id: 19, name: "home-top", x: 0, y: 24, width: 150, height: 92, bmp4Data: homeTop),
+            ],
+            menuItems: menuItems
+        )
+    }
+
+    /// 1b. Transient Floating Notification Card (`NotificationCard.ts`):
+    /// Pops up cleanly near the top for incoming alerts without mixing into Home tabs.
+    static func joatNotificationCard(
+        spineLeft: Data,
+        spineRight: Data,
+        metaHeader: String,
+        body: String,
+        hint: String = "tap: dismiss · swipe/2x tap: close",
+        menuItems: [G2MenuItemSpec] = []
+    ) -> G2PageSpec {
+        let cardLeft = 40
+        let cardWidth = 496
+        let cardTop = 30
+        let bodyHeight = 135
+        let cardHeight = 8 + 27 + bodyHeight + 8
+        return G2PageSpec(
+            textContainers: [
+                G2TextContainerSpec(
+                    id: 21, name: "notif-card", x: cardLeft, y: cardTop, width: cardWidth, height: cardHeight,
+                    content: " ", textColor: 0, borderWidth: 1, borderColor: 12, borderRadius: 4,
+                    paddingLength: 0, isEventCapture: true, zOrderIndex: 1
+                ),
+                G2TextContainerSpec(
+                    id: 22, name: "notif-head", x: cardLeft + 16, y: cardTop + 8, width: cardWidth - 32, height: 27,
+                    content: metaHeader.isEmpty ? "Notification" : metaHeader, textColor: 2, paddingLength: 0, zOrderIndex: 2
+                ),
+                G2TextContainerSpec(
+                    id: 24, name: "notif-body", x: cardLeft + 16, y: cardTop + 35, width: cardWidth - 32, height: bodyHeight,
+                    content: body.isEmpty ? " " : body, textColor: 4, paddingLength: 0, zOrderIndex: 3
+                ),
+                G2TextContainerSpec(
+                    id: 4, name: "hint", x: 0, y: 257, width: 576, height: 31,
+                    content: hint, textColor: 2, paddingLength: 2, zOrderIndex: 4
+                ),
+            ],
+            imageContainers: [
+                G2ImageContainerSpec(id: 17, name: "hdr-left", x: 0, y: 0, width: 288, height: 24, bmp4Data: spineLeft, zOrderIndex: 5),
+                G2ImageContainerSpec(id: 18, name: "hdr-right", x: 288, y: 0, width: 288, height: 24, bmp4Data: spineRight, zOrderIndex: 6),
             ],
             menuItems: menuItems
         )

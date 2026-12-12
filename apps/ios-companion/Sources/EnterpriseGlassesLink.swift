@@ -52,7 +52,25 @@ final class EnterpriseGlassesLink: PluginLink {
     private var activeReminderCardDict: [String: Any]?
     private var spineClockTimer: DispatchWorkItem?
     private var notificationCardTimer: DispatchWorkItem?
+    private var activeNotificationPopup: (traceId: String, header: String, body: String)?
     private var micIsCurrentlyOpen = false
+    private var imuTraceEnabled = false
+
+    private static let homeDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US")
+        df.dateFormat = "EEE, MMM d"
+        return df
+    }()
+
+    /// Rolling window of G2 hardware 4-mic speakerRole + direction tags so Brain &
+    /// QuickNotes can distinguish wearer ("self") from nearby speakers ("other").
+    private struct SpeakerSample {
+        let at: Date
+        let role: String
+        let direction: Int?
+    }
+    private var recentSpeakerSamples: [SpeakerSample] = []
 
     // Prompt Stage 1 state
     private var activePrompt: (id: String, question: String, binding: String, gen: Int, ownerKind: String, ownerId: String)?
@@ -200,6 +218,10 @@ final class EnterpriseGlassesLink: PluginLink {
         self.session.onPairDisconnected = { [weak self] in
             self?.spineClockTimer?.cancel()
             self?.spineClockTimer = nil
+            self?.notificationCardTimer?.cancel()
+            self?.notificationCardTimer = nil
+            self?.activeNotificationPopup = nil
+            self?.recentSpeakerSamples.removeAll()
             self?.stopPhoneMic()
             self?.presenter.reset()
         }
@@ -296,6 +318,14 @@ final class EnterpriseGlassesLink: PluginLink {
             let src = (object["source"] as? String) ?? activeMicSource
             setMicOpen(open, source: src)
 
+        case "imu.control":
+            let open = (object["open"] as? Bool) ?? (object["enabled"] as? Bool) ?? false
+            let pace = Self.intValue(object["paceMs"]) ?? Self.intValue(object["reportFrequency"]) ?? 100
+            session.scheduler.enqueueImuControl(enabled: open, reportFrequency: pace)
+
+        case "imu.trace":
+            imuTraceEnabled = (object["enabled"] as? Bool) ?? false
+
         case "hud.panel":
             if let tab = object["tab"] as? String {
                 homePanels[tab] = object
@@ -361,6 +391,7 @@ final class EnterpriseGlassesLink: PluginLink {
             }
 
         case "hud.list":
+            dismissNotificationPopupIfActive(restoreUnderlying: false)
             let title = (object["title"] as? String) ?? "JOAT"
             let items = object["items"] as? [String] ?? []
             let body = (object["body"] as? String) ?? ""
@@ -445,6 +476,7 @@ final class EnterpriseGlassesLink: PluginLink {
             let containerId = Self.intValue(object["containerId"]) ?? 0
             let text = (object["text"] as? String) ?? ""
             let contentKind = (object["contentKind"] as? String) ?? ""
+            let traceId = (object["traceId"] as? String) ?? ""
             if containerId == 1, activeConfirm != nil {
                 return
             }
@@ -456,11 +488,23 @@ final class EnterpriseGlassesLink: PluginLink {
                 return
             }
             if containerId == 2 || contentKind == "notification" {
-                cueBannerText = text.isEmpty ? nil : text
-                if case .liveVoiceAndNotes = surfaceMode {
+                // QuickNotes live AI cues belong ONLY to the QuickNotes cue band.
+                if case .liveVoiceAndNotes = surfaceMode, lastQuickNotesMode {
+                    cueBannerText = text.isEmpty ? nil : text
                     renderLiveVoiceAndNotes()
-                } else if case .home = surfaceMode {
-                    renderHome(force: false)
+                    return
+                }
+                // Incoming notification cards NEVER mix into News / Reminders / Pomodoro / QuickNotes
+                // on Home's right pane: pop a transient 5-second Notification Card modal instead.
+                if text.isEmpty {
+                    if let popup = activeNotificationPopup,
+                       traceId.isEmpty || popup.traceId == traceId {
+                        dismissNotificationPopupIfActive(restoreUnderlying: true)
+                    }
+                    return
+                }
+                if activeConfirm == nil && activePrompt == nil {
+                    presentTransientNotificationPopup(traceId: traceId, rawText: text)
                 }
             } else if !text.isEmpty || !contentKind.isEmpty {
                 let isQN = text.contains("QUICKNOTES") || contentKind == "quicknotes"
@@ -473,6 +517,7 @@ final class EnterpriseGlassesLink: PluginLink {
             }
 
         case "assistant.conversation":
+            dismissNotificationPopupIfActive(restoreUnderlying: false)
             let op = (object["operation"] as? String) ?? "replace"
             if op == "dismiss" {
                 conversationTurns.removeAll()
@@ -550,6 +595,7 @@ final class EnterpriseGlassesLink: PluginLink {
             }
 
         case "prompt.present":
+            dismissNotificationPopupIfActive(restoreUnderlying: false)
             let pid = (object["promptId"] as? String) ?? (object["id"] as? String) ?? ""
             let question = (object["question"] as? String) ?? "Speak now"
             let binding = (object["presentationBinding"] as? String) ?? (object["binding"] as? String) ?? ""
@@ -600,6 +646,10 @@ final class EnterpriseGlassesLink: PluginLink {
             }
 
         case "confirm.request":
+            // Cancel any transient notification popup so its 5s timer cannot dismiss Confirm.
+            notificationCardTimer?.cancel()
+            notificationCardTimer = nil
+            activeNotificationPopup = nil
             let actionId = (object["actionId"] as? String) ?? ""
             let challengeId = (object["challengeId"] as? String) ?? ""
             let sessionId = (object["sessionId"] as? String) ?? ""
@@ -853,9 +903,90 @@ final class EnterpriseGlassesLink: PluginLink {
             label: label,
             activities: activeActivityChips(),
             micOpen: micIsCurrentlyOpen,
-            battery: 100,
+            battery: nil,
             charging: false
         )
+    }
+
+    /// Single-line truncation matching OverviewText.ts so firmware never wraps a right-pane
+    /// label or value onto a second row and desynchronizes `pane-l` from `pane`.
+    private static func fitPaneLine(_ raw: String, maxChars: Int) -> String {
+        let single = raw.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+        guard single.count > maxChars, maxChars > 1 else { return single }
+        return String(single.prefix(maxChars - 1)).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    private func presentTransientNotificationPopup(traceId: String, rawText: String) {
+        notificationCardTimer?.cancel()
+        notificationCardTimer = nil
+        let lines = rawText.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let headLine = lines.first ?? "Notification"
+        let bodyLine = lines.dropFirst().joined(separator: " ")
+        let meta: String
+        let body: String
+        if let card = homeNotificationCards.first(where: { (($0["id"] as? String) ?? "") == traceId }) {
+            let app = ((card["app"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+            let sender = ((card["sender"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+            let cardBody = (((card["body"] as? String) ?? (card["summary"] as? String) ?? ""))
+                .split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+            meta = app.isEmpty ? "Notification · Now" : "\(app) · Now"
+            body = sender.isEmpty ? cardBody : "\(sender): \(cardBody)"
+        } else {
+            meta = "\(headLine) · Now"
+            body = bodyLine.isEmpty ? headLine : bodyLine
+        }
+        activeNotificationPopup = (traceId: traceId, header: meta, body: body)
+        let (sl, sr) = makeSpine(label: "NOTIFICATION")
+        presenter.pushModal(GlassTemplates.joatNotificationCard(
+            spineLeft: sl,
+            spineRight: sr,
+            metaHeader: meta,
+            body: body,
+            menuItems: buildHomeMenu()
+        ))
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.notificationCardTimer = nil
+            if self.activeNotificationPopup != nil {
+                self.dismissNotificationPopupIfActive(restoreUnderlying: true)
+            }
+        }
+        notificationCardTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
+    }
+
+    private func dismissNotificationPopupIfActive(restoreUnderlying: Bool, acknowledge: Bool = false) {
+        notificationCardTimer?.cancel()
+        notificationCardTimer = nil
+        guard let popup = activeNotificationPopup else { return }
+        activeNotificationPopup = nil
+        if acknowledge && !popup.traceId.isEmpty {
+            homeNotificationCards.removeAll { (($0["id"] as? String) ?? "") == popup.traceId }
+            homeNotificationsCount = homeNotificationCards.count
+            emitUplink("input", ["event": ["containerName": "notification-dismiss", "traceId": popup.traceId]])
+        }
+        if restoreUnderlying && activeConfirm == nil {
+            presenter.popModal()
+        }
+    }
+
+    /// Dominant G2 4-mic hardware speaker role (`"self"` / `"other"` / `"unknown"`) over
+    /// the recent speech window ending at `endingAt`.
+    func dominantSpeakerRole(endingAt: Date = Date(), window: TimeInterval = 1.6) -> (role: String, selfFrames: Int, otherFrames: Int) {
+        let cutoff = endingAt.addingTimeInterval(-max(0.2, window))
+        var selfCount = 0
+        var otherCount = 0
+        for sample in recentSpeakerSamples where sample.at >= cutoff && sample.at <= endingAt.addingTimeInterval(0.25) {
+            if sample.role == "self" { selfCount += 1 }
+            else if sample.role == "other" { otherCount += 1 }
+        }
+        if selfCount == 0 && otherCount == 0 {
+            return ("unknown", 0, 0)
+        }
+        if selfCount >= otherCount {
+            return ("self", selfCount, otherCount)
+        }
+        return ("other", selfCount, otherCount)
     }
 
     private func composeTimekeepingCard(from pomo: [String: Any]?) -> (dim: String, bright: String) {
@@ -909,24 +1040,19 @@ final class EnterpriseGlassesLink: PluginLink {
     private func renderHome(force: Bool) {
         if force { presenter.reset() }
         let activeKey = homeTabOrder[safe: activeHomeTabIndex] ?? "notifications"
-        let tabPairs: [(key: String, label: String)] = homeTabOrder.map { key in
-            (key, homeTabDisplayName(key).uppercased())
+        let tabRows: [String] = homeTabOrder.map { key in
+            let title = homeTabDisplayName(key)
+            return (key == activeKey) ? "> \(title)" : "   \(title)"
         }
-        let now = Date()
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US")
-        df.dateFormat = "EEE, MMM d"
-        let dateStr = df.string(from: now)
+        let dateStr = Self.homeDateFormatter.string(from: Date())
         let weatherStr = "\(ambientTemp) \(ambientCond)".trimmingCharacters(in: .whitespaces)
         let unreadCount = max(ambientUnread, homeNotificationsCount)
 
         let (spineL, spineR) = makeSpine(label: "JOAT")
-        let (homeTop, homeBot) = G2HudRasterizer.shared.renderHomeColumn(
+        let homeTop = G2HudRasterizer.shared.renderHomeTop(
             date: dateStr,
             weather: weatherStr,
-            unread: unreadCount,
-            tabs: tabPairs,
-            activeTab: activeKey
+            unread: unreadCount
         )
 
         var paneLabels: [String] = []
@@ -940,9 +1066,9 @@ final class EnterpriseGlassesLink: PluginLink {
                     let app = ((card["app"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
                     let sender = ((card["sender"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
                     let body = (((card["body"] as? String) ?? (card["summary"] as? String) ?? ""))
-                        .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-                    paneLabels.append(app)
-                    paneValues.append(sender.isEmpty ? body : "\(sender): \(body)")
+                        .split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+                    paneLabels.append(Self.fitPaneLine(app, maxChars: 11))
+                    paneValues.append(Self.fitPaneLine(sender.isEmpty ? body : "\(sender): \(body)", maxChars: 31))
                 }
                 paneLabels.append("")
                 paneValues.append("tap: read")
@@ -961,41 +1087,45 @@ final class EnterpriseGlassesLink: PluginLink {
             let dots = (0..<sets).map { $0 < completed ? "●" : "○" }.joined(separator: sets > 6 ? "" : " ")
             let blockLabel = phase == "idle" ? "Ready · \(Int(lengthMs / 60_000)) min focus" : "\(phase.capitalized)\(running ? "" : " · paused")"
             paneLabels = ["Timer", "Left", "", "Cycle"]
-            paneValues = [blockLabel, "\(minsLeft) min left", bar, dots]
+            paneValues = [Self.fitPaneLine(blockLabel, maxChars: 31), "\(minsLeft) min left", bar, dots]
         } else {
             let panel = homePanels[activeKey]
             let rows = panel?["rows"] as? [String] ?? []
             let empty = (panel?["empty"] as? String) ?? "No items"
             if rows.isEmpty {
                 paneLabels = ["", ""]
-                paneValues = [empty, "tap: open"]
+                paneValues = [Self.fitPaneLine(empty, maxChars: 31), "tap: open"]
             } else {
                 for row in rows.prefix(7) {
                     if row.hasPrefix("["), let close = row.firstIndex(of: "]") {
                         let tag = String(row[row.index(after: row.startIndex)..<close]).trimmingCharacters(in: .whitespaces)
                         let rest = String(row[row.index(after: close)...]).trimmingCharacters(in: .whitespaces)
-                        paneLabels.append(tag)
-                        paneValues.append(rest)
+                        paneLabels.append(Self.fitPaneLine(tag, maxChars: 11))
+                        paneValues.append(Self.fitPaneLine(rest, maxChars: 31))
                     } else {
                         paneLabels.append("")
-                        paneValues.append(row)
+                        paneValues.append(Self.fitPaneLine(row, maxChars: 31))
                     }
                 }
             }
         }
-        if let cue = cueBannerText, !cue.isEmpty {
-            paneLabels.insert("NOTICE", at: 0)
-            paneValues.insert(cue, at: 0)
-        }
+
+        // Transient voice receipts live in the hint strip — NEVER mixed into right-pane tab rows.
+        let homeHint: String = {
+            if let cue = cueBannerText, !cue.isEmpty {
+                return Self.fitPaneLine(cue, maxChars: 52)
+            }
+            return "tap: open · swipe: tabs · “JOAT …”"
+        }()
 
         presenter.present(GlassTemplates.joatHomeOverview(
             spineLeft: spineL,
             spineRight: spineR,
             homeTop: homeTop,
-            homeBottom: homeBot,
+            tabRows: tabRows,
             paneLabels: paneLabels,
             paneValues: paneValues,
-            hint: "tap: open · swipe: tabs · “JOAT …”",
+            hint: homeHint,
             menuItems: buildHomeMenu()
         ))
     }
@@ -1705,6 +1835,16 @@ final class EnterpriseGlassesLink: PluginLink {
             return
         }
 
+        if ev == "imuData" {
+            if imuTraceEnabled {
+                let x = (event.details["x"] as? NSNumber)?.doubleValue ?? 0
+                let y = (event.details["y"] as? NSNumber)?.doubleValue ?? 0
+                let z = (event.details["z"] as? NSNumber)?.doubleValue ?? 0
+                emitUplink("imu", ["x": x, "y": y, "z": z, "at": Int(Date().timeIntervalSince1970 * 1000)])
+            }
+            return
+        }
+
         // Foreground modal confirmation / retry
         if let confirm = activeConfirm {
             if ev == "click" {
@@ -1716,6 +1856,17 @@ final class EnterpriseGlassesLink: PluginLink {
                 } else {
                     declineActiveConfirm(confirm)
                 }
+                return
+            }
+        }
+
+        // Transient Notification Card popup (tap dismisses & marks read; swipe/2x tap closes)
+        if activeNotificationPopup != nil {
+            if ev == "click" {
+                dismissNotificationPopupIfActive(restoreUnderlying: true, acknowledge: true)
+                return
+            } else if ev == "scrollUp" || ev == "scrollDown" || ev == "doubleClick" {
+                dismissNotificationPopupIfActive(restoreUnderlying: true, acknowledge: false)
                 return
             }
         }
@@ -2116,6 +2267,11 @@ final class EnterpriseGlassesLink: PluginLink {
         guard !pcm.isEmpty, pcm.count.isMultiple(of: 2) else { return }
         lastGlassesSpeakerRole = speakerRole
         lastGlassesDirection = direction
+        let now = Date()
+        recentSpeakerSamples.append(SpeakerSample(at: now, role: speakerRole, direction: direction))
+        if recentSpeakerSamples.count > 48 {
+            recentSpeakerSamples.removeFirst(recentSpeakerSamples.count - 48)
+        }
         if !warmZeroFrameSkipped {
             warmZeroFrameSkipped = true
             if pcm.allSatisfy({ $0 == 0 }) || pcm.allSatisfy({ $0 == 0xFF }) {
