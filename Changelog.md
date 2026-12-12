@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-12 — Build JOAT 0.1.175 (`JOAT Brain` `202612120924`): zero-image instant Home tab swipes, eliminate notification bleed into News/Reminders/Pomodoro/QuickNotes, remove dead 110 ms image stall, and wire Enterprise `speakerRole` + `imuControl` + honest spine
+
+- **Instant zero-image Home tab swipes & 0 ms ACK-serialized image dispatch** (`apps/ios-companion/Sources/GlassHMI.swift`, `G2HudRasterizer.swift`, `EnterpriseG2Hardware.swift`, `EnterpriseGlassesLink.swift`):
+  - Replaced `home-bot` (`150x116` uncompressed `8,934`-byte `BMP4` requiring ~45–50 sequential `.withResponse` BLE packets on every swipe) with `tabs` (`150x139` firmware text container matching `OverviewText.ts` 5-line geometry with `> ` cursor) while keeping static chrome (`hdr-left`/`hdr-right` `288x24`, `home-top` shrunk to `150x92` = `7,110` B) as crisp images — **0 `updateImage` BLE uploads on every Home swipe** (only 3 tiny `updateText` packets).
+  - Removed the artificial `110 ms` `G2CommandScheduler.imageGapSeconds` sleep (`0.0 s`, matching plugin commit `7e17bfe`) and cached `EnterpriseGlassesLink.homeDateFormatter`.
+- **Eliminate notification bleed into Home's right pane + restore transient `joatNotificationCard` popup** (`apps/ios-companion/Sources/EnterpriseGlassesLink.swift`, `GlassHMI.swift`):
+  - Removed the bug in `renderHome` that inserted `NOTICE` + `cueBannerText` at index `0` of `paneLabels`/`paneValues` on every tab (`News`, `Reminders`, `Pomodoro`, `QuickNotes`), and enforced single-line `fitPaneLine` truncation so firmware wrapping can never desync `pane-l` from `pane`.
+  - Incoming `hud.text` (`contentKind: "notification"`) now pops a transient 5-second `GlassTemplates.joatNotificationCard` modal (tap dismisses & marks read; swipe/2x tap closes immediately back to the exact underlying Home tab), while `assistant.overlay` receipts render in Home's bottom `hint` bar.
+- **Unlock Enterprise SDK capabilities & honest spine telemetry** (`apps/ios-companion/Sources/EnterpriseG2Hardware.swift`, `EnterpriseGlassesLink.swift`, `Brain.swift`, `QuickNotes.swift`, `G2HudRasterizer.swift`):
+  - Wired rolling G2 4-mic hardware `speakerRole` (`self`/`other`) from `EnterpriseGlassesLink` into `QuickNotes.heard(..., speakerRole:)` (`You:` / `Other:` speaker turn separation) and `Brain.handleTagged` (suppressing bystander weak phonetic wake tokens while keeping explicit `"JOAT"` unrestricted).
+  - Wired serialized `imuControl` (`imu.control` / `imu.trace` -> `imuData` uplink) in `G2CommandScheduler` and omitted the hardcoded fake `100%` battery glyph when `battery == nil` (`EvenDevicesSDK 0.1.0-beta.17` has no battery readback API yet).
+- **Verification & TestFlight** (`apps/ios-companion/Tests/EnterpriseG2HMITests.swift`, `tests/ios/test_enterprise_g2_hmi.swift`):
+  - Passed `9/9` `EnterpriseG2HMITests` on `iPhone Duo` Simulator, `99/99` CLI assertions (pinning 0 `updateImage` on Home swipes and zero notification bleed into News), `7/7` visually verified `evenhub-simulator` renders (`home`, `notification`, `voice_tool`, `reminders`, `modal`, `nav_bmp4`, `terminal`), and uploaded Release build `202612120924` to TestFlight.
+
 ## 2026-12-11 — Build JOAT 0.1.175 (`JOAT Brain` `202612112158`): restore 1:1 original JOAT glasses UI across Direct Enterprise BLE, fix all 10 `EvenDevicesSDK` + `BrainFeature` wire contracts, and verify in `evenhub-simulator`, `JOATBrainTests`, & CLI tests
 
 - **Restore 100% of original JOAT G2 HUD interfaces 1:1 on Direct Enterprise BLE** (`apps/ios-companion/Sources/G2HudRasterizer.swift`, `GlassHMI.swift`, `EnterpriseGlassesLink.swift`, `project.yml`):
