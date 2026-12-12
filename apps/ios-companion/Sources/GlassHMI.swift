@@ -530,12 +530,18 @@ final class GlassWorkspacePresenter {
                 }
             for img in orderedIncremental {
                 if lastImageById[img.id] != img.bmp4Data {
-                    lastImageById[img.id] = img.bmp4Data
+                    let expectedData = img.bmp4Data
+                    lastImageById[img.id] = expectedData
                     scheduler.enqueueImageUpdate(
                         containerId: img.id,
                         containerName: img.name,
-                        bmp4Data: img.bmp4Data
-                    )
+                        bmp4Data: expectedData
+                    ) { [weak self] result in
+                        guard let self, case .failure = result else { return }
+                        if self.lastImageById[img.id] == expectedData {
+                            self.lastImageById.removeValue(forKey: img.id)
+                        }
+                    }
                 }
             }
             activeSpec = spec
@@ -594,12 +600,18 @@ final class GlassWorkspacePresenter {
                 return pa != pb ? pa < pb : a.id < b.id
             }
         for img in orderedImages {
-            lastImageById[img.id] = img.bmp4Data
+            let expectedData = img.bmp4Data
+            lastImageById[img.id] = expectedData
             scheduler.enqueueImageUpdate(
                 containerId: img.id,
                 containerName: img.name,
-                bmp4Data: img.bmp4Data
-            )
+                bmp4Data: expectedData
+            ) { [weak self] result in
+                guard let self, case .failure = result else { return }
+                if self.lastImageById[img.id] == expectedData {
+                    self.lastImageById.removeValue(forKey: img.id)
+                }
+            }
         }
     }
 }
@@ -2662,9 +2674,18 @@ enum G2WireContractValidator {
                 errors.append("updateImage: missing Data")
                 return errors
             }
-            if data.count <= G2BMP4Encoder.headerByteCount ||
-                data[0] != 0x42 || data[1] != 0x4D || data[10] != 118 || data[28] != 4 {
-                errors.append("updateImage: invalid BMP4 header")
+            let mode = parameters["compressMode"].flatMap(isStrictInt) ?? 0
+            guard (0...2).contains(mode) else {
+                errors.append("updateImage: compressMode \(mode) out of range 0...2")
+                return errors
+            }
+            if mode == 0 {
+                if data.count <= G2BMP4Encoder.headerByteCount ||
+                    data[0] != 0x42 || data[1] != 0x4D || data[10] != 118 || data[28] != 4 {
+                    errors.append("updateImage: invalid BMP4 header")
+                }
+            } else if data.isEmpty || data.count > 1_048_576 {
+                errors.append("updateImage: compressed payload size \(data.count) invalid")
             }
 
         case "audioControl":

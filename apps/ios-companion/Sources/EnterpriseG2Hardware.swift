@@ -608,12 +608,13 @@ final class G2CommandScheduler {
     static let maxBusyRetries = 6
     static let maxAudioNotReadyRetries = 8
 
-    /// Uploads primary content / left-panel tiles (`home-top`, `home-bot`, `rem-card`, `nav-*`)
-    /// ahead of the top header spine (`hdr-left`=17, `hdr-right`=18) so the Overview left column
-    /// renders on the G2 lens first instead of waiting behind 7.1 KB of header tiles.
+    /// Uploads primary content / left-panel tiles (`home-top`, `home-bot`, `rem-card`, `nav-turn`, `nav-map`)
+    /// ahead of the top header spine (`hdr-left`=17, `hdr-right`=18) so the primary HUD renders
+    /// on the G2 lens first instead of waiting behind 7.1 KB of header tiles.
     static func imageUploadPriority(containerId: Int) -> Int {
         switch containerId {
-        case 19: return 0 // home-top / rem-card / nav-turn
+        case 19: return 0 // home-top / rem-card
+        case 25: return 0 // nav-turn (56x56, 1.6 KB = 1 chunk!)
         case 20: return 1 // home-bot / nav-map
         case 17: return 3 // hdr-left
         case 18: return 4 // hdr-right
@@ -641,6 +642,8 @@ final class G2CommandScheduler {
         let data: Data
         let hash: Int
         let epoch: UInt64
+        let forceUncompressed: Bool
+        let onResult: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
     }
 
     private struct PendingLifecycleOp {
@@ -657,17 +660,24 @@ final class G2CommandScheduler {
     }
 
     var executor: Executor?
+    var imageCompressionModeProvider: () -> EnterpriseImageCompressionMode = { .uncompressed }
+    var onImageTransferMetric: ((G2ImageTransferMetric) -> Void)?
+    var onImageCompressionFallback: ((EnterpriseImageCompressionMode) -> Void)?
+
     private(set) var pageEpoch: UInt64 = 0
     private(set) var isPageActive = false
     private(set) var hasPageLease = false
     private(set) var inFlight = false
     private(set) var audioEnabled = false
+    private(set) var lz4AutoFallbackActive = false
 
     private var ready = false
     private var failedPageEpoch: UInt64?
     private var lastImageSentAt: Date = .distantPast
     private var lastSentImageHashes: [Int: Int] = [:]
     private var inFlightImageHashes: [Int: Int] = [:]
+    private var mountedImageIdsForEpoch: Set<Int> = []
+    private var consecutiveTextDispatches = 0
     private var pendingLifecycle: [PendingLifecycleOp] = []
     private var pendingMenuResponses: [PendingMenuSubitemOp] = []
     private var pendingAudioEnabled: Bool?
@@ -734,6 +744,8 @@ final class G2CommandScheduler {
             pendingImages.removeAll()
             lastSentImageHashes.removeAll()
             inFlightImageHashes.removeAll()
+            mountedImageIdsForEpoch.removeAll()
+            consecutiveTextDispatches = 0
             currentBusyRetries = 0
             currentAudioNotReadyRetries = 0
             retryWork?.cancel()
@@ -762,6 +774,8 @@ final class G2CommandScheduler {
             pendingMenuResponses.removeAll()
             lastSentImageHashes.removeAll()
             inFlightImageHashes.removeAll()
+            mountedImageIdsForEpoch.removeAll()
+            consecutiveTextDispatches = 0
             drainCloseWaiters()
         case "input":
             if !hasPageSessionId {
@@ -809,6 +823,8 @@ final class G2CommandScheduler {
             hasPageLease = true
             lastSentImageHashes.removeAll()
             inFlightImageHashes.removeAll()
+            mountedImageIdsForEpoch.removeAll()
+            consecutiveTextDispatches = 0
             pendingLifecycle.removeAll { $0.name == "createPage" || $0.name == "rebuildPage" }
         }
         pendingLifecycle.append(PendingLifecycleOp(name: effectiveName, parameters: effectiveParams, onDone: completion))
@@ -846,10 +862,20 @@ final class G2CommandScheduler {
         pump()
     }
 
-    func enqueueImageUpdate(containerId: Int, containerName: String, bmp4Data: Data) {
-        guard failedPageEpoch != pageEpoch else { return }
+    func enqueueImageUpdate(
+        containerId: Int,
+        containerName: String,
+        bmp4Data: Data,
+        forceUncompressed: Bool = false,
+        onResult: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil
+    ) {
+        guard failedPageEpoch != pageEpoch else {
+            onResult?(.failure(.cancelled))
+            return
+        }
         let hash = bmp4Data.hashValue
-        if (lastSentImageHashes[containerId] == hash || inFlightImageHashes[containerId] == hash),
+        if !forceUncompressed,
+           (lastSentImageHashes[containerId] == hash || inFlightImageHashes[containerId] == hash),
            pendingImages[containerId] == nil {
             return
         }
@@ -858,13 +884,20 @@ final class G2CommandScheduler {
             containerName: containerName,
             data: bmp4Data,
             hash: hash,
-            epoch: pageEpoch
+            epoch: pageEpoch,
+            forceUncompressed: forceUncompressed,
+            onResult: onResult
         )
         pump()
     }
 
+    func resetCompressionFallback() {
+        lz4AutoFallbackActive = false
+    }
+
     func invalidateImageCache() {
         lastSentImageHashes.removeAll()
+        mountedImageIdsForEpoch.removeAll()
     }
 
     func enqueueAudioControl(enabled: Bool, force: Bool = false) {
@@ -948,14 +981,19 @@ final class G2CommandScheduler {
             return
         }
 
-        if let targetAudio = pendingAudioEnabled {
+        // Drop stale text/image patches from older page epochs BEFORE deciding audio/image order.
+        pendingText = pendingText.filter { $0.value.epoch == pageEpoch }
+        pendingImages = pendingImages.filter { $0.value.epoch == pageEpoch }
+
+        // Disabling audio is ALWAYS immediate (never hold mic open while stopping).
+        if let targetAudio = pendingAudioEnabled, targetAudio == false {
             pendingAudioEnabled = nil
             let wasForce = pendingAudioForceSend
             pendingAudioForceSend = false
-            if wasForce || targetAudio != audioEnabled {
-                sendCommand(name: "audioControl", parameters: ["enabled": targetAudio], executor: executor) { [weak self] result in
+            if wasForce || audioEnabled != false {
+                sendCommand(name: "audioControl", parameters: ["enabled": false], executor: executor) { [weak self] result in
                     if case .success = result {
-                        self?.audioEnabled = targetAudio
+                        self?.audioEnabled = false
                     }
                 }
                 return
@@ -978,12 +1016,44 @@ final class G2CommandScheduler {
             }
         }
 
-        // Drop stale text/image patches from older page epochs.
-        pendingText = pendingText.filter { $0.value.epoch == pageEpoch }
-        pendingImages = pendingImages.filter { $0.value.epoch == pageEpoch }
+        let prioritizedImageIds = pendingImages.keys.sorted { a, b in
+            let pa = Self.imageUploadPriority(containerId: a)
+            let pb = Self.imageUploadPriority(containerId: b)
+            return pa != pb ? pa < pb : a < b
+        }
+        let hasUnmountedInitialImage = prioritizedImageIds.contains { !mountedImageIdsForEpoch.contains($0) }
+        let hasUnmountedPrimaryImage = prioritizedImageIds.contains {
+            !mountedImageIdsForEpoch.contains($0) && Self.imageUploadPriority(containerId: $0) <= 1
+        }
 
-        if let nextTextId = pendingText.keys.sorted().first,
+        // Enabling 4-mic LC3 audio (50 pkt/s BLE traffic) runs immediately UNLESS unmounted
+        // initial page images for this freshly created page are still draining. Letting initial
+        // boot images finish on a quiet BLE radio eliminates audio-vs-image packet contention!
+        if let targetAudio = pendingAudioEnabled, targetAudio == true, !hasUnmountedInitialImage {
+            pendingAudioEnabled = nil
+            let wasForce = pendingAudioForceSend
+            pendingAudioForceSend = false
+            if wasForce || targetAudio != audioEnabled {
+                sendCommand(name: "audioControl", parameters: ["enabled": true], executor: executor) { [weak self] result in
+                    if case .success = result {
+                        self?.audioEnabled = true
+                    }
+                }
+                return
+            }
+        }
+
+        // Anti-starvation: NEVER let continuous 1 Hz `updateText` streams (Navigation GPS,
+        // Pomodoro, Terminal) starve unmounted primary images (`nav-turn`, `nav-map`,
+        // `home-top`, `home-bot`, `rem-card`) or any pending image waiting past 2 text sends.
+        let imageShouldPreemptText = !prioritizedImageIds.isEmpty && (
+            hasUnmountedPrimaryImage || consecutiveTextDispatches >= 2
+        )
+
+        if !imageShouldPreemptText,
+           let nextTextId = pendingText.keys.sorted().first,
            let patch = pendingText.removeValue(forKey: nextTextId) {
+            consecutiveTextDispatches += 1
             let byteLength = patch.content.utf8.count
             var params: [String: Any] = [
                 "containerId": patch.containerId,
@@ -999,11 +1069,6 @@ final class G2CommandScheduler {
             return
         }
 
-        let prioritizedImageIds = pendingImages.keys.sorted { a, b in
-            let pa = Self.imageUploadPriority(containerId: a)
-            let pb = Self.imageUploadPriority(containerId: b)
-            return pa != pb ? pa < pb : a < b
-        }
         if let nextImageId = prioritizedImageIds.first,
            let patch = pendingImages.first(where: { $0.key == nextImageId })?.value {
             let elapsed = Date().timeIntervalSince(lastImageSentAt)
@@ -1012,21 +1077,92 @@ final class G2CommandScheduler {
                 return
             }
             pendingImages.removeValue(forKey: nextImageId)
+            consecutiveTextDispatches = 0
             inFlightImageHashes[patch.containerId] = patch.hash
             let imageEpoch = patch.epoch
+            let requestedMode: EnterpriseImageCompressionMode = (patch.forceUncompressed || lz4AutoFallbackActive)
+                ? .uncompressed
+                : imageCompressionModeProvider()
+            let encoded = G2ImageCodec.encode(patch.data, mode: requestedMode)
+            let startedAt = Date()
             let params: [String: Any] = [
                 "containerId": patch.containerId,
                 "containerName": patch.containerName,
-                "data": patch.data,
-                "compressMode": 0,
+                "data": encoded.data,
+                "compressMode": encoded.compressMode,
             ]
-            sendCommand(name: "updateImage", parameters: params, executor: executor) { [weak self] result in
+            sendCommand(name: "updateImage", parameters: params, pendingImagePatch: patch, executor: executor) { [weak self] result in
                 guard let self else { return }
-                self.lastImageSentAt = Date()
-                guard imageEpoch == self.pageEpoch else { return }
+                let now = Date()
+                self.lastImageSentAt = now
+                let durationMs = max(0, Int((now.timeIntervalSince(startedAt) * 1000.0).rounded()))
+                let errText: String? = {
+                    if case .failure(let e) = result { return e.rawValue }
+                    return nil
+                }()
+                let ok: Bool = {
+                    if case .success = result { return true }
+                    return false
+                }()
+                self.onImageTransferMetric?(G2ImageTransferMetric(
+                    containerName: patch.containerName,
+                    mode: encoded.mode,
+                    compressMode: encoded.compressMode,
+                    rawBytes: encoded.rawByteCount,
+                    wireBytes: encoded.wireByteCount,
+                    chunks: encoded.chunkCount,
+                    durationMs: durationMs,
+                    succeeded: ok,
+                    errorSummary: errText,
+                    at: now
+                ))
+                guard imageEpoch == self.pageEpoch else {
+                    patch.onResult?(.failure(.cancelled))
+                    return
+                }
                 self.inFlightImageHashes.removeValue(forKey: patch.containerId)
-                if case .success = result {
+                switch result {
+                case .success:
                     self.lastSentImageHashes[patch.containerId] = patch.hash
+                    self.mountedImageIdsForEpoch.insert(patch.containerId)
+                    patch.onResult?(result)
+                case .failure(let err):
+                    if err == .deviceRejected && encoded.compressMode == 2 && !patch.forceUncompressed {
+                        // Firmware rejected this LZ4 framing -> auto-fallback to compressMode: 0
+                        // and re-queue the exact raw BMP4 tile immediately!
+                        self.lz4AutoFallbackActive = true
+                        self.onImageCompressionFallback?(encoded.mode)
+                        if self.pendingImages[patch.containerId] == nil {
+                            self.pendingImages[patch.containerId] = PendingImagePatch(
+                                containerId: patch.containerId,
+                                containerName: patch.containerName,
+                                data: patch.data,
+                                hash: patch.hash,
+                                epoch: imageEpoch,
+                                forceUncompressed: true,
+                                onResult: patch.onResult
+                            )
+                        } else {
+                            patch.onResult?(result)
+                        }
+                    } else {
+                        patch.onResult?(result)
+                    }
+                }
+            }
+            return
+        }
+
+        // If audio enable was deferred only behind unmounted images and none remain, fire it now.
+        if let targetAudio = pendingAudioEnabled {
+            pendingAudioEnabled = nil
+            let wasForce = pendingAudioForceSend
+            pendingAudioForceSend = false
+            if wasForce || targetAudio != audioEnabled {
+                sendCommand(name: "audioControl", parameters: ["enabled": targetAudio], executor: executor) { [weak self] result in
+                    if case .success = result {
+                        self?.audioEnabled = targetAudio
+                    }
                 }
             }
         }
@@ -1036,6 +1172,7 @@ final class G2CommandScheduler {
         name: String,
         parameters: [String: Any],
         onDone: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil,
+        pendingImagePatch: PendingImagePatch? = nil,
         executor: Executor,
         onComplete: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil
     ) {
@@ -1063,7 +1200,7 @@ final class G2CommandScheduler {
                         self.inFlightImageHashes.removeValue(forKey: cid)
                     }
                     self.currentBusyRetries += 1
-                    self.requeueOnBusy(name: name, parameters: parameters, onDone: onDone)
+                    self.requeueOnBusy(name: name, parameters: parameters, onDone: onDone, pendingImagePatch: pendingImagePatch)
                     self.schedulePump(after: Self.backoffDelay(attempt: self.currentBusyRetries))
                 } else if name == "audioControl",
                           (parameters["enabled"] as? Bool) == true,
@@ -1073,7 +1210,7 @@ final class G2CommandScheduler {
                           self.isPageActive,
                           epochAtSend == self.pageEpoch {
                     self.currentAudioNotReadyRetries += 1
-                    self.requeueOnBusy(name: name, parameters: parameters, onDone: onDone)
+                    self.requeueOnBusy(name: name, parameters: parameters, onDone: onDone, pendingImagePatch: pendingImagePatch)
                     self.schedulePump(after: min(0.25, Self.backoffDelay(attempt: self.currentAudioNotReadyRetries)))
                 } else {
                     self.currentBusyRetries = 0
@@ -1090,7 +1227,8 @@ final class G2CommandScheduler {
     private func requeueOnBusy(
         name: String,
         parameters: [String: Any],
-        onDone: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil
+        onDone: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil,
+        pendingImagePatch: PendingImagePatch? = nil
     ) {
         if name == "createPage" || name == "rebuildPage" || name == "shutdownPage" {
             pendingLifecycle.insert(PendingLifecycleOp(name: name, parameters: parameters, onDone: onDone), at: 0)
@@ -1108,16 +1246,22 @@ final class G2CommandScheduler {
             )
         } else if name == "updateImage",
                   let id = parameters["containerId"] as? Int,
-                  let cname = parameters["containerName"] as? String,
-                  let data = parameters["data"] as? Data,
                   pendingImages[id] == nil {
-            pendingImages[id] = PendingImagePatch(
-                containerId: id,
-                containerName: cname,
-                data: data,
-                hash: data.hashValue,
-                epoch: pageEpoch
-            )
+            if let orig = pendingImagePatch {
+                pendingImages[id] = orig
+            } else if let cname = parameters["containerName"] as? String,
+                      let data = parameters["data"] as? Data {
+                let isUncompressed = (parameters["compressMode"] as? Int ?? 0) == 0
+                pendingImages[id] = PendingImagePatch(
+                    containerId: id,
+                    containerName: cname,
+                    data: data,
+                    hash: data.hashValue,
+                    epoch: pageEpoch,
+                    forceUncompressed: isUncompressed,
+                    onResult: onDone
+                )
+            }
         } else if name == "audioControl",
                   let enabled = parameters["enabled"] as? Bool,
                   pendingAudioEnabled == nil {
@@ -1191,12 +1335,19 @@ final class EnterpriseG2SessionManager: ObservableObject {
     @Published private(set) var lastSpeakerRole = "-"
     @Published private(set) var lastAudioDirection: Int?
     @Published private(set) var otaEvent: EnterpriseOtaProgressEvent?
+    @Published private(set) var lastImageMetric: G2ImageTransferMetric?
+    @Published private(set) var imageUploadCount = 0
+    @Published private(set) var imageFailureCount = 0
+    @Published private(set) var lz4FallbackNotice: String?
+    @Published private(set) var imageProbeStatus: String?
+    @Published private(set) var imageProbeRunning = false
 
     let licenseStore: EnterpriseLicenseStore
     let scheduler = G2CommandScheduler()
 
     var onPairReady: ((_ serialNumber: String) -> Void)?
     var onPairDisconnected: (() -> Void)?
+    var onRestoreWorkspace: (() -> Void)?
     var onHubEvent: ((EnterpriseHubEvent) -> Void)?
     var onBusinessEvent: ((EnterpriseBusinessFrameEvent) -> Void)?
     var onAudioPCM: ((_ pcmData: Data, _ speakerRole: String, _ direction: Int?) -> Void)?
@@ -1241,6 +1392,24 @@ final class EnterpriseG2SessionManager: ObservableObject {
             }
         }
         self.licenseSummary = licenseStore.currentSummary()
+        self.scheduler.imageCompressionModeProvider = { [weak settings] in
+            settings?.enterprise.imageCompressionMode ?? .uncompressed
+        }
+        self.scheduler.onImageTransferMetric = { [weak self] metric in
+            guard let self else { return }
+            self.lastImageMetric = metric
+            if metric.succeeded {
+                self.imageUploadCount += 1
+            } else {
+                self.imageFailureCount += 1
+            }
+            Log.add("g2 img \(metric.containerName) mode=\(metric.mode.shortLabel) raw=\(metric.rawBytes)B wire=\(metric.wireBytes)B chunks=\(metric.chunks) ms=\(metric.durationMs) ok=\(metric.succeeded)\(metric.errorSummary.map { " err=\($0)" } ?? "")")
+        }
+        self.scheduler.onImageCompressionFallback = { [weak self] failedMode in
+            guard let self else { return }
+            self.lz4FallbackNotice = "\(failedMode.shortLabel) rejected by G2 firmware — fell back to safe BMP4 (mode 0)."
+            Log.add("g2 img auto-fallback: \(failedMode.rawValue) rejected -> compressMode=0")
+        }
         self.scheduler.executor = { [weak self] name, params, completion in
             guard let self, let sdk = self.sdk, self.isReady else {
                 completion(.failure(.notReady))
@@ -1409,6 +1578,121 @@ final class EnterpriseG2SessionManager: ObservableObject {
     func respondToMenuSubitemSwitch(parentItemId: Int, subItemId: Int, status: Int = 0) {
         guard isReady else { return }
         scheduler.enqueueMenuSubitemResponse(parentItemId: parentItemId, subItemId: subItemId, status: status)
+    }
+
+    func restoreWorkspaceOnGlasses() {
+        guard isReady else { return }
+        onRestoreWorkspace?()
+    }
+
+    /// Re-enables LZ4 attempts after the user changes `imageCompressionMode` in settings.
+    func applyImageCompressionMode(_ mode: EnterpriseImageCompressionMode) {
+        settings.enterprise.imageCompressionMode = mode
+        scheduler.resetCompressionFallback()
+        lz4FallbackNotice = nil
+        scheduler.invalidateImageCache()
+    }
+
+    /// Live hardware benchmark/probe: temporarily opens a dedicated visual test card on the G2
+    /// glasses, uploads a 240x80 BMP4 encoded with `mode`, logs exact firmware ACK + byte count
+    /// + transfer ms, and restores the active workspace on completion (or tap).
+    func testImageCompressionOnHardware(
+        mode: EnterpriseImageCompressionMode,
+        completion: ((G2ImageTransferMetric?) -> Void)? = nil
+    ) {
+        guard isReady, sdk != nil else {
+            imageProbeStatus = "Connect your G2 glasses first."
+            completion?(nil)
+            return
+        }
+        imageProbeRunning = true
+        imageProbeStatus = "Testing \(mode.shortLabel) on glasses…"
+        scheduler.resetCompressionFallback()
+        lz4FallbackNotice = nil
+
+        let w = 240, h = 80
+        var levels = [UInt8](repeating: 0, count: w * h)
+        // High-contrast border + diagonal stripes + center bars so the wearer can instantly see
+        // whether G2 firmware actually decoded pixels (not just ACKed an unreadable payload!).
+        for y in 0..<h {
+            for x in 0..<w {
+                let border = (x < 3 || x >= w - 3 || y < 3 || y >= h - 3)
+                let stripes = ((x + y) / 10) % 2 == 0 && x >= 16 && x < 96 && y >= 16 && y < h - 16
+                let bars = x >= 116 && x < w - 16 && y >= 16 && y < h - 16 && ((y / 8) % 2 == 0)
+                if border || stripes || bars { levels[y * w + x] = 14 }
+            }
+        }
+        guard let rawBMP = G2BMP4Encoder.encode4BitLevels(levels, width: w, height: h) else {
+            imageProbeRunning = false
+            imageProbeStatus = "Failed to build test BMP4."
+            completion?(nil)
+            return
+        }
+        let encoded = G2ImageCodec.encode(rawBMP, mode: mode)
+        let pageParams: [String: Any] = [
+            "textObjects": [[
+                "containerId": 1,
+                "containerName": "probe-txt",
+                "xPosition": 16,
+                "yPosition": 16,
+                "width": 544,
+                "height": 72,
+                "content": "LZ4 TEST: \(mode.shortLabel)\n\(encoded.rawByteCount)B -> \(encoded.wireByteCount)B (\(encoded.chunkCount) chunk)\nCheck box below — double-tap to exit",
+                "textColor": 4,
+                "borderWidth": 0,
+                "borderColor": 0,
+                "borderRadius": 0,
+                "paddingLength": 4,
+                "isEventCapture": true,
+            ]],
+            "imageObjects": [[
+                "containerId": 29,
+                "containerName": "probe-img",
+                "xPosition": 168,
+                "yPosition": 120,
+                "width": w,
+                "height": h,
+            ]],
+        ]
+        let pageCmd = scheduler.hasPageLease ? "rebuildPage" : "createPage"
+        var fullPageParams = pageParams
+        if pageCmd == "createPage" { fullPageParams["widgetId"] = G2DisplayLimits.widgetId }
+
+        let prevMode = settings.enterprise.imageCompressionMode
+        settings.enterprise.imageCompressionMode = mode
+        scheduler.enqueuePage(name: pageCmd, parameters: fullPageParams)
+        let startedAt = Date()
+        scheduler.enqueueImageUpdate(
+            containerId: 29,
+            containerName: "probe-img",
+            bmp4Data: rawBMP,
+            forceUncompressed: (mode == .uncompressed)
+        ) { [weak self] result in
+            guard let self else { return }
+            let ms = max(0, Int((Date().timeIntervalSince(startedAt) * 1000.0).rounded()))
+            self.imageProbeRunning = false
+            switch result {
+            case .success:
+                let metric = G2ImageTransferMetric(
+                    containerName: "probe-img",
+                    mode: mode,
+                    compressMode: encoded.compressMode,
+                    rawBytes: encoded.rawByteCount,
+                    wireBytes: encoded.wireByteCount,
+                    chunks: encoded.chunkCount,
+                    durationMs: ms,
+                    succeeded: true,
+                    errorSummary: nil,
+                    at: Date()
+                )
+                self.imageProbeStatus = "ACK OK · \(mode.shortLabel): \(encoded.rawByteCount)B -> \(encoded.wireByteCount)B (\(encoded.chunkCount)ch) in \(ms) ms. Verify striped box is visible on glass!"
+                completion?(metric)
+            case .failure(let err):
+                self.settings.enterprise.imageCompressionMode = prevMode
+                self.imageProbeStatus = "FAILED (\(err.rawValue)) for \(mode.shortLabel) after \(ms) ms — restored \(prevMode.shortLabel)."
+                completion?(nil)
+            }
+        }
     }
 
     // MARK: - Private SDK Lifecycle

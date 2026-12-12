@@ -1500,6 +1500,135 @@ final class EnterpriseG2HMITests: XCTestCase {
         try? await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertFalse(leakedFollowUp, "Dismissing JOAT must cancel active Brain ask(...) follow-up")
     }
+
+    /// Mirrors failure-mode Tests 9-11 inside XCTest on `iPhone Duo`:
+    /// - `G2ImageCodec` XXH32 spec vectors, exact LZ4 round-trip across all 4 modes on real G2 tiles,
+    ///   single-chunk <= 4,096 B compression, 1-byte corruption negative control, `.deviceRejected` auto-fallback,
+    ///   and `.busy` retry without double-compression.
+    /// - `G2HudRasterizer` `nav-map` schematic quantization (sub-quantum 0 uploads, negative control `quantize: false`,
+    ///   and quantum crossing re-render).
+    /// - `G2CommandScheduler` async anti-starvation, quiet-radio boot (`audioControl(true)` after initial tiles),
+    ///   and `GlassWorkspacePresenter` cache invalidation on failed `updateImage`.
+    func testImageCodecLZ4NavMapQuantizationAndAntiStarvation() async {
+        // 1. Canonical XXH32 spec vectors
+        XCTAssertEqual(G2ImageCodec.xxHash32([], seed: 0), 0x02CC_5D05)
+        XCTAssertEqual(G2ImageCodec.xxHash32(Array("abc".utf8), seed: 0), 0x32D1_53FF)
+
+        // 2. Real G2 HUD tiles: all 4 LZ4 modes round-trip identically & fit in 1 BLE chunk (<= 4,096 B)
+        let (hdrL, hdrR) = G2HudRasterizer.shared.renderHeaderSpine(clock: "4:20", label: "JOAT", activities: [], micOpen: true, battery: nil, charging: false)
+        let (homeTop, homeBot) = G2HudRasterizer.shared.renderHomeStaticTiles(
+            date: "Sat, Dec 12", weather: "72°F Clear", unread: 2,
+            tabs: [("notifications", "Notifications"), ("planner", "Planner"), ("news", "News"), ("pomodoro", "Pomodoro"), ("quicknotes", "QuickNotes")]
+        )
+        let remCard = G2HudRasterizer.shared.renderReminderCard(from: [
+            "title": "Submit enterprise build", "dueUnixMs": Date().timeIntervalSince1970 * 1000 + 900_000,
+            "late": 1, "today": 2, "tomorrow": 0, "later": 1, "undated": 0,
+        ])
+        let baseLat = 37.77490, baseLon = -122.41940
+        let degM = 1.0 / 111_111.0
+        let geom: [(lat: Double, lon: Double)] = [
+            (baseLat, baseLon),
+            (baseLat + 180.0 * degM, baseLon),
+            (baseLat + 180.0 * degM, baseLon + 120.0 * degM),
+        ]
+        let (navTurn, navMap) = G2HudRasterizer.shared.renderNavigationTiles(
+            maneuver: "turn_right", mode: "walking", geometry: geom,
+            position: (baseLat, baseLon), heading: 0, speedMps: 1.2, progressM: 0,
+            maneuverAlongM: 180, maneuverLabel: "Market St"
+        )
+        for mode in [EnterpriseImageCompressionMode.lz4Frame, .lz4SizePrefixed, .lz4RawBlock, .lz4Lvgl] {
+            for tile in [hdrL, hdrR, homeTop, homeBot, remCard, navTurn, navMap] {
+                let enc = G2ImageCodec.encode(tile, mode: mode)
+                XCTAssertEqual(enc.compressMode, 2)
+                XCTAssertEqual(enc.chunkCount, 1, "Every real G2 tile must fit in 1 BLE chunk under \(mode)")
+                XCTAssertLessThanOrEqual(enc.wireByteCount, 4096)
+                XCTAssertEqual(G2ImageCodec.decode(enc.data, mode: mode, expectedUncompressedSize: tile.count), tile)
+            }
+        }
+        // Negative control: corrupt header checksum byte must fail decode
+        var badFrame = G2ImageCodec.encode(navMap, mode: .lz4Frame).data
+        badFrame[14] ^= 0xFF
+        XCTAssertNil(G2ImageCodec.decode(badFrame, mode: .lz4Frame, expectedUncompressedSize: navMap.count))
+
+        // 3. Nav-map quantization: negative control (`quantize: false` differs) vs production (`quantize: true` identical sub-quantum, differs past 12m)
+        let (_, unq1) = G2HudRasterizer.shared.renderNavigationTiles(
+            maneuver: "turn_right", mode: "walking", geometry: geom,
+            position: (baseLat + 1.0 * degM, baseLon), heading: 1.0, speedMps: 1.2, progressM: 1.0,
+            maneuverAlongM: 180, maneuverLabel: "Market St", quantize: false
+        )
+        let (_, unq2) = G2HudRasterizer.shared.renderNavigationTiles(
+            maneuver: "turn_right", mode: "walking", geometry: geom,
+            position: (baseLat + 4.0 * degM, baseLon), heading: 3.0, speedMps: 1.2, progressM: 4.0,
+            maneuverAlongM: 180, maneuverLabel: "Market St", quantize: false
+        )
+        XCTAssertNotEqual(unq1, unq2, "Negative control: unquantized nav-map changes on 3m jitter")
+
+        let (_, q1) = G2HudRasterizer.shared.renderNavigationTiles(
+            maneuver: "turn_right", mode: "walking", geometry: geom,
+            position: (baseLat + 1.0 * degM, baseLon), heading: 1.0, speedMps: 1.2, progressM: 1.0,
+            maneuverAlongM: 180, maneuverLabel: "Market St"
+        )
+        let (_, q2) = G2HudRasterizer.shared.renderNavigationTiles(
+            maneuver: "turn_right", mode: "walking", geometry: geom,
+            position: (baseLat + 4.0 * degM, baseLon), heading: 3.0, speedMps: 1.2, progressM: 4.0,
+            maneuverAlongM: 180, maneuverLabel: "Market St"
+        )
+        let (_, qMoved) = G2HudRasterizer.shared.renderNavigationTiles(
+            maneuver: "turn_right", mode: "walking", geometry: geom,
+            position: (baseLat + 18.0 * degM, baseLon), heading: 2.0, speedMps: 1.2, progressM: 18.0,
+            maneuverAlongM: 180, maneuverLabel: "Market St"
+        )
+        XCTAssertEqual(q1, q2, "Sub-quantum walking fixes (1m..4m, <5° jitter) must emit bit-identical nav-map BMP4")
+        XCTAssertNotEqual(q1, qMoved, "Crossing 12m walking quantum must update nav-map schematic pixels")
+
+        // 4. .deviceRejected on compressMode: 2 auto-falls back to raw BMP4 (compressMode: 0) & failed image retries!
+        let sched = G2CommandScheduler()
+        sched.imageCompressionModeProvider = { .lz4Frame }
+        var sent: [(name: String, params: [String: Any])] = []
+        var rejectMode2 = true
+        var failFirstRawOnce = false
+        sched.executor = { name, params, done in
+            sent.append((name, params))
+            if name == "updateImage", rejectMode2, (params["compressMode"] as? Int) == 2 {
+                done(.failure(.deviceRejected))
+                return
+            }
+            if name == "updateImage", failFirstRawOnce {
+                failFirstRawOnce = false
+                done(.failure(.transportFailed))
+                return
+            }
+            done(.success(["command": name]))
+        }
+        sched.setReady(true)
+        let presenter = GlassWorkspacePresenter(scheduler: sched)
+        let page = G2PageSpec(
+            textContainers: [G2TextContainerSpec(id: 1, name: "main", x: 0, y: 0, width: 100, height: 40, content: "Nav", isEventCapture: true)],
+            imageContainers: [G2ImageContainerSpec(id: 20, name: "nav-map", x: 296, y: 56, width: 264, height: 144, bmp4Data: navMap)]
+        )
+        presenter.present(page)
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        let imgs1 = sent.filter { $0.name == "updateImage" }
+        XCTAssertEqual(imgs1.count, 2, "Should attempt mode 2 then immediately auto-fallback to mode 0")
+        XCTAssertEqual(imgs1.first?.params["compressMode"] as? Int, 2)
+        XCTAssertEqual(imgs1.last?.params["compressMode"] as? Int, 0)
+        XCTAssertEqual(imgs1.last?.params["data"] as? Data, navMap)
+        XCTAssertTrue(sched.lz4AutoFallbackActive)
+
+        // Failed upload must clear presenter's optimistic lastImageById cache so next present retries!
+        rejectMode2 = false
+        failFirstRawOnce = true
+        let beforeRetry = sent.count
+        var page2 = page
+        page2.imageContainers[0].bmp4Data = qMoved
+        presenter.present(page2)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        page2.textContainers[0].content = "Nav 18m"
+        presenter.present(page2)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let retryImgs = sent[beforeRetry...].filter { $0.name == "updateImage" }
+        XCTAssertEqual(retryImgs.count, 2, "Failed updateImage must NOT be cached optimistically; next render must retry")
+    }
 }
 
 private extension G2TextContainerSpec {

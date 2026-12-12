@@ -340,6 +340,9 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.stopPhoneMic()
             self?.presenter.reset()
         }
+        self.session.onRestoreWorkspace = { [weak self] in
+            self?.recreateCurrentSurface()
+        }
         self.session.onAudioPCM = { [weak self] pcm, role, direction in
             self?.ingestGlassesAudio(pcm, speakerRole: role, direction: direction)
         }
@@ -3386,6 +3389,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 "latitude": latest.point.latitude,
                 "longitude": latest.point.longitude,
                 "accuracy": latest.accuracy ?? 25.0,
+                "phoneFixes": true,
             ])
         } else if PhoneLocation.shared.isAuthorized {
             Task { @MainActor [weak self] in
@@ -3397,6 +3401,7 @@ final class EnterpriseGlassesLink: PluginLink {
                         "latitude": pt.latitude,
                         "longitude": pt.longitude,
                         "accuracy": PhoneLocation.shared.latest?.accuracy ?? 25.0,
+                        "phoneFixes": true,
                     ])
                 } else {
                     self?.emitUplink("navigation.origin.failed", [
@@ -4126,6 +4131,10 @@ final class EnterpriseGlassesLink: PluginLink {
             if !session.scheduler.hasPageLease || event.details["pageSessionId"] == nil || presenter.activeSpec == nil {
                 recreateCurrentSurface()
             }
+            return
+        }
+        if (event.details["containerName"] as? String) == "probe-txt" && (ev == "doubleClick" || ev == "click") {
+            recreateCurrentSurface()
             return
         }
 

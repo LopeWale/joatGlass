@@ -108,6 +108,7 @@ func runEntry() {
     compile.arguments = [
         "--sdk", "iphonesimulator",
         "swiftc",
+        "-j", "8",
         "-target", "arm64-apple-ios26.0-simulator",
         "-swift-version", "5",
         "-suppress-warnings",

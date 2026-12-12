@@ -58,6 +58,7 @@ let compile = Process()
 compile.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
 compile.arguments = [
     "swiftc",
+    "-j", "8",
     "-sdk", iosSimSDK,
     "-target", "arm64-apple-ios26.0-simulator",
     "-swift-version", "5",
@@ -135,6 +136,9 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
         let parameters: [String: Any]
         let at: Date
         let result: Result<[String: Any], EnterpriseCommandError>
+        let simulatedMs: Double
+        let simulatedAttPackets: Int
+        let simulatedChunks: Int
     }
 
     var onEvent: ((EnterpriseConnectionEvent) -> Void)?
@@ -146,12 +150,59 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
     var protocolViolations: [String] = []
     var activeContainers: [Int: (name: String, kind: String)] = [:]
     var hasActivePage = false
+    var simulatedAudioStreaming = false
+
+    // BLE-physics model matching `EvenDevicesG2SDK.swift:246-272, 401-402` & `g2-kit-unofficial`
+    // real hardware measurements (~236 B payload/ATT `.withResponse`, 4,096 B chunks, 3,000 ms/chunk cap).
+    var attPayloadBytes = 236
+    var idleAttMs: Double = 30.0
+    var audioContendedAttMs: Double = 55.0
+    var firmwareChunkAckMs: Double = 420.0
+    var chunkTimeoutMs: Double = 3000.0
+    var enforceChunkTimeout = false
+    var asyncCommandDelayMs: Double = 0
+    var onBeforeCommandComplete: ((_ name: String, _ params: [String: Any]) -> Void)?
+    var simulatedClockMs: Double = 0
 
     // Fault injection knobs
     var failNextCommandName: String?
+    var failNextImageContainerId: Int?
     var failNextError: EnterpriseCommandError = .deviceRejected
+    var rejectCompressMode2 = false
     var holdNextImageContainerId: Int?
     var heldImageCompletion: (() -> Void)?
+    var holdNextTextContainerId: Int?
+    var heldTextCompletion: (() -> Void)?
+    var failNextImageTimes = 0
+
+    func estimateBleTransfer(name: String, parameters: [String: Any]) -> (ms: Double, attPackets: Int, chunks: Int, maxChunkMs: Double) {
+        let attMs = simulatedAudioStreaming ? audioContendedAttMs : idleAttMs
+        if name == "updateImage", let data = parameters["data"] as? Data {
+            let chunks = max(1, (data.count + 4095) / 4096)
+            var totalMs = 0.0
+            var totalAtt = 0
+            var maxChunkMs = 0.0
+            var remaining = data.count
+            for _ in 0..<chunks {
+                let chunkBytes = min(4096, remaining)
+                remaining -= chunkBytes
+                let pbBytes = chunkBytes + 48
+                let att = max(1, (pbBytes + attPayloadBytes - 1) / attPayloadBytes)
+                let cMs = Double(att) * attMs + firmwareChunkAckMs
+                totalMs += cMs
+                totalAtt += att
+                maxChunkMs = max(maxChunkMs, cMs)
+            }
+            return (totalMs, totalAtt, chunks, maxChunkMs)
+        }
+        let approxBytes: Int = {
+            if let s = parameters["content"] as? String { return s.utf8.count + 32 }
+            return 180
+        }()
+        let att = max(1, (approxBytes + attPayloadBytes - 1) / attPayloadBytes)
+        let ms = Double(att) * attMs + 35.0
+        return (ms, att, 1, ms)
+    }
 
     func updateLicensesData(_ jsonData: Data) throws {}
     func scan() {}
@@ -171,13 +222,52 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
         completion: @escaping (Result<[String: Any], EnterpriseCommandError>) -> Void
     ) {
         let now = Date()
+        let ble = estimateBleTransfer(name: name, parameters: parameters)
+        simulatedClockMs += ble.ms
+
+        func deliver(_ result: Result<[String: Any], EnterpriseCommandError>) {
+            if asyncCommandDelayMs > 0 {
+                let delay = asyncCommandDelayMs / 1000.0
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.onBeforeCommandComplete?(name, parameters)
+                    completion(result)
+                }
+            } else {
+                onBeforeCommandComplete?(name, parameters)
+                completion(result)
+            }
+        }
 
         // Scripted fault injection
         if let target = failNextCommandName, target == name {
             failNextCommandName = nil
             let err = failNextError
-            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(err)))
-            completion(.failure(err))
+            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(err), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+            deliver(.failure(err))
+            return
+        }
+        if name == "updateImage",
+           let targetCid = failNextImageContainerId,
+           (parameters["containerId"] as? Int) == targetCid {
+            if failNextImageTimes <= 1 {
+                failNextImageContainerId = nil
+                failNextImageTimes = 0
+            } else {
+                failNextImageTimes -= 1
+            }
+            let err = failNextError
+            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(err), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+            deliver(.failure(err))
+            return
+        }
+        if name == "updateImage", rejectCompressMode2, (parameters["compressMode"] as? Int) == 2 {
+            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(.deviceRejected), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+            deliver(.failure(.deviceRejected))
+            return
+        }
+        if name == "updateImage", enforceChunkTimeout, ble.maxChunkMs > chunkTimeoutMs {
+            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(.transportFailed), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+            deliver(.failure(.transportFailed))
             return
         }
 
@@ -187,26 +277,26 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
             if hasActivePage {
                 let msg = "createPage called while page already active (real SDK throws .busy!)"
                 protocolViolations.append(msg)
-                commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(.busy)))
-                completion(.failure(.busy))
+                commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(.busy), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+                deliver(.failure(.busy))
                 return
             }
             hasActivePage = true
             activeContainers = Self.extractContainers(from: parameters)
-            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name])))
-            completion(.success(["command": name]))
+            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name]), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+            deliver(.success(["command": name]))
 
         case "rebuildPage":
             guard hasActivePage else {
                 let msg = "rebuildPage called without active page"
                 protocolViolations.append(msg)
-                commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(.notReady)))
-                completion(.failure(.notReady))
+                commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(.notReady), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+                deliver(.failure(.notReady))
                 return
             }
             activeContainers = Self.extractContainers(from: parameters)
-            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name])))
-            completion(.success(["command": name]))
+            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name]), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+            deliver(.success(["command": name]))
 
         case "updateImage", "updateText":
             let cid = (parameters["containerId"] as? Int) ?? -1
@@ -218,28 +308,42 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
                   existing.kind == expectedKind else {
                 let msg = "ORPHANED \(name) for containerId=\(cid) name='\(cname)' not in active page \(activeContainers)"
                 protocolViolations.append(msg)
-                commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(.invalidArguments)))
-                completion(.failure(.invalidArguments))
+                commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(.invalidArguments), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+                deliver(.failure(.invalidArguments))
                 return
             }
             if name == "updateImage", let holdId = holdNextImageContainerId, holdId == cid {
                 holdNextImageContainerId = nil
-                commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name, "held": true])))
+                commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name, "held": true]), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
                 heldImageCompletion = { completion(.success(["command": name])) }
                 return
             }
-            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name])))
-            completion(.success(["command": name]))
+            if name == "updateText", let holdId = holdNextTextContainerId, holdId == cid {
+                holdNextTextContainerId = nil
+                commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name, "held": true]), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+                heldTextCompletion = { completion(.success(["command": name])) }
+                return
+            }
+            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name]), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+            deliver(.success(["command": name]))
+
+        case "audioControl":
+            if let enabled = parameters["enabled"] as? Bool {
+                simulatedAudioStreaming = enabled
+            }
+            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name]), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+            deliver(.success(["command": name]))
 
         case "shutdownPage":
             hasActivePage = false
+            simulatedAudioStreaming = false
             activeContainers.removeAll()
-            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name])))
-            completion(.success(["command": name]))
+            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name]), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+            deliver(.success(["command": name]))
 
         default:
-            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name])))
-            completion(.success(["command": name]))
+            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name]), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+            deliver(.success(["command": name]))
         }
     }
 
@@ -266,7 +370,7 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
 }
 
 @MainActor
-private func makeHarness(micMode: String = "glasses") async -> (
+private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0) async -> (
     sdk: HostileEvenHubMockSDK,
     session: EnterpriseG2SessionManager,
     link: EnterpriseGlassesLink,
@@ -289,6 +393,7 @@ private func makeHarness(micMode: String = "glasses") async -> (
     JOATSettings.shared.mic.mode = (micMode == "on_demand") ? .onDemand : .glasses
 
     let sdk = HostileEvenHubMockSDK()
+    sdk.asyncCommandDelayMs = asyncDelayMs
     let session = EnterpriseG2SessionManager(
         licenseStore: store,
         settings: .shared,
@@ -611,6 +716,358 @@ private func runAllFailureModeTests(repoRoot: String) async {
               "JOATBrainApp.swift askPermissions() must request Calendars Full Access (matching Even Settings)")
         check(appSwift.contains("requestAuthorization(options:"),
               "JOATBrainApp.swift askPermissions() must request UserNotifications Immediate authorization (matching Even Settings)")
+    }
+
+    print("\n=== TEST 9: Navigation nav-map live GPS quantization, non-flooding, & origin phoneFixes ===")
+    do {
+        let h = await makeHarness()
+        defer { h.cleanup() }
+
+        // 9a: Negative control on BLE physics model — verify our hostile mock ACTUALLY flags a 19 KB
+        // uncompressed tile under heavy audio contention as exceeding the 3,000ms chunk budget!
+        let probeSdk = HostileEvenHubMockSDK()
+        probeSdk.simulatedAudioStreaming = true
+        probeSdk.audioContendedAttMs = 155.0 // heavy 50pkt/s LC3 + poor RSSI contention
+        probeSdk.enforceChunkTimeout = true
+        probeSdk.hasActivePage = true
+        probeSdk.activeContainers = [20: ("nav-map", "image")]
+        var negativeTimedOut = false
+        probeSdk.executeEvenHubCommand(
+            name: "updateImage",
+            parameters: ["containerId": 20, "containerName": "nav-map", "data": Data(repeating: 0xAA, count: 19_126), "compressMode": 0]
+        ) { res in
+            if case .failure(.transportFailed) = res { negativeTimedOut = true }
+        }
+        check(negativeTimedOut,
+              "Negative control: BLEPhysicsHostileMockSDK MUST time out a 19 KB uncompressed nav-map under heavy BLE contention (proving mock catches slowness)")
+
+        // 9b: Enterprise `navigation.origin.request` MUST advertise `phoneFixes: true` so
+        // `Navigation.handleOrigin` keeps `usingPhoneFixes = true` and starts live GPS streaming!
+        let navSource = (try? String(contentsOfFile: "\(repoRoot)/apps/ios-companion/Sources/Navigation.swift", encoding: .utf8)) ?? ""
+        let linkSource = (try? String(contentsOfFile: "\(repoRoot)/apps/ios-companion/Sources/EnterpriseGlassesLink.swift", encoding: .utf8)) ?? ""
+        check(linkSource.contains("\"phoneFixes\": true"),
+              "EnterpriseGlassesLink navigation.origin uplink MUST include phoneFixes: true so Navigation starts GPS updates")
+        check(navSource.contains("phoneFixes") && navSource.contains("usingPhoneFixes = phoneFixes"),
+              "Navigation.handleOrigin MUST honor phoneFixes flag instead of hardcoding usingPhoneFixes = false (which froze nav-map!)")
+
+        // 9c: Install a real 300m L-shaped walking route and stream 1 Hz GPS fixes!
+        // Route goes north 180m from (37.77490, -122.41940) then east 120m.
+        let baseLat = 37.77490
+        let baseLon = -122.41940
+        let degPerMeterLat = 1.0 / 111_111.0
+        let degPerMeterLon = 1.0 / (111_111.0 * cos(baseLat * .pi / 180.0))
+        let routeGeom: [[String: Any]] = [
+            ["latitude": baseLat, "longitude": baseLon],
+            ["latitude": baseLat + 180.0 * degPerMeterLat, "longitude": baseLon],
+            ["latitude": baseLat + 180.0 * degPerMeterLat, "longitude": baseLon + 120.0 * degPerMeterLon],
+        ]
+        let routeSteps: [[String: Any]] = [
+            ["id": "s1", "distanceAlongRouteM": 180.0, "instruction": "Turn right onto Market St", "maneuver": "turn_right"],
+            ["id": "s2", "distanceAlongRouteM": 300.0, "instruction": "Arrive at Cafe", "maneuver": "arrive"],
+        ]
+        let startIdx = h.sdk.commands.count
+        h.link.send([
+            "kind": "navigation.route",
+            "sessionId": "nav-s1",
+            "requestId": "nav-req1",
+            "generation": 1,
+            "routeId": "r-1",
+            "revision": 1,
+            "destinationLabel": "Cafe",
+            "etaMinutes": 4.0,
+            "plan": [
+                "mode": "walking",
+                "totalDistanceM": 300.0,
+                "geometry": routeGeom,
+                "steps": routeSteps,
+            ],
+        ])
+        await waitAsync(0.15)
+        let initialNavImages = h.sdk.commands[startIdx...].filter {
+            $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "nav-map"
+        }
+        let initialNavTurnIdx = h.sdk.commands[startIdx...].firstIndex {
+            $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "nav-turn"
+        } ?? 9999
+        let initialHdrLeftIdx = h.sdk.commands[startIdx...].firstIndex {
+            $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "hdr-left"
+        } ?? -1
+        check(initialNavImages.count == 1,
+              "Installing navigation route MUST render initial nav-map exactly once (got \(initialNavImages.count))")
+        check(initialNavTurnIdx < initialHdrLeftIdx,
+              "56x56 nav-turn arrow (id 25) MUST upload BEFORE hdr-left/hdr-right spine (turnIdx=\(initialNavTurnIdx), hdrIdx=\(initialHdrLeftIdx))")
+
+        // 9d-neg: Negative control proving WITHOUT quantization (`quantize: false`), 2 m GPS jitter DOES
+        // mutate raw nav-map pixels (confirming our sub-quantum 0-upload check is genuinely non-vacuous!).
+        let geomPairs = [
+            (lat: baseLat, lon: baseLon),
+            (lat: baseLat + 180.0 * degPerMeterLat, lon: baseLon),
+            (lat: baseLat + 180.0 * degPerMeterLat, lon: baseLon + 120.0 * degPerMeterLon),
+        ]
+        let (_, unqA) = G2HudRasterizer.shared.renderNavigationTiles(
+            maneuver: "turn_right", mode: "walking", geometry: geomPairs,
+            position: (lat: baseLat + 1.0 * degPerMeterLat, lon: baseLon),
+            heading: 1.0, speedMps: 1.2, progressM: 1.0, maneuverAlongM: 180.0, maneuverLabel: "Market St", quantize: false
+        )
+        let (_, unqB) = G2HudRasterizer.shared.renderNavigationTiles(
+            maneuver: "turn_right", mode: "walking", geometry: geomPairs,
+            position: (lat: baseLat + 4.0 * degPerMeterLat, lon: baseLon),
+            heading: 3.0, speedMps: 1.2, progressM: 4.0, maneuverAlongM: 180.0, maneuverLabel: "Market St", quantize: false
+        )
+        check(unqA != unqB,
+              "Negative control: Unquantized renderNavigationTiles(quantize: false) MUST change pixels on 3m/2° GPS jitter")
+
+        // 9d: Stream 5 consecutive 1 Hz GPS fixes moving 1.0 m/s north (1m..5m < 6m half-quantum of 12m walking step)
+        // with heading jitter 1°..4° (< 5° half-quantum of 10°).
+        // MUST emit ZERO nav-map BLE image uploads while firmware text (nav-val / main) updates!
+        let beforeSubQuantumIdx = h.sdk.commands.count
+        for step in 1...5 {
+            h.link.send([
+                "kind": "navigation.fix",
+                "sessionId": "nav-s1",
+                "latitude": baseLat + Double(step) * 1.0 * degPerMeterLat,
+                "longitude": baseLon,
+                "accuracy": 6.0,
+                "heading": Double(step % 4), // 1°, 2°, 3°, 0°, 1° — all quantize to 0°!
+                "speed": 1.2,
+                "timestamp": 1_700_000_000_000 + step * 1000,
+            ])
+            await waitAsync(0.03)
+        }
+        let subQuantumSlice = Array(h.sdk.commands[beforeSubQuantumIdx...])
+        let subQuantumMapUploads = subQuantumSlice.filter {
+            $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "nav-map"
+        }
+        let subQuantumTextUpdates = subQuantumSlice.filter { $0.name == "updateText" }
+        check(subQuantumMapUploads.isEmpty,
+              "Sub-quantum 1 Hz GPS fixes (1..5m, <5° jitter) MUST emit 0 nav-map BLE uploads (got \(subQuantumMapUploads.count) — unquantized flood!)")
+        check(!subQuantumTextUpdates.isEmpty,
+              "Sub-quantum 1 Hz GPS fixes MUST still update live firmware text containers (got \(subQuantumTextUpdates.count))")
+
+        // 9e: Cross the 12m walking quantum (18m along route) -> MUST re-render nav-map ONCE with different pixels!
+        let beforeQuantumCrossIdx = h.sdk.commands.count
+        h.link.send([
+            "kind": "navigation.fix",
+            "sessionId": "nav-s1",
+            "latitude": baseLat + 18.0 * degPerMeterLat,
+            "longitude": baseLon,
+            "accuracy": 6.0,
+            "heading": 2.0,
+            "speed": 1.3,
+            "timestamp": 1_700_000_018_000,
+        ])
+        await waitAsync(0.08)
+        let crossMapUploads = h.sdk.commands[beforeQuantumCrossIdx...].filter {
+            $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "nav-map"
+        }
+        let initialBytes = initialNavImages.first?.parameters["data"] as? Data
+        let movedBytes = crossMapUploads.first?.parameters["data"] as? Data
+        check(crossMapUploads.count == 1,
+              "Crossing 12m walking quantum MUST re-render nav-map exactly once (got \(crossMapUploads.count))")
+        check(initialBytes != nil && movedBytes != nil && initialBytes != movedBytes,
+              "Re-rendered nav-map after 18m movement MUST contain updated route schematic pixels")
+    }
+
+    print("\n=== TEST 10: Anti-starvation (text cannot starve nav-map), quiet-radio boot, & failed updateImage MUST retry ===")
+    do {
+        // 10a: Real ASYNC BLE timing: while each updateText is in flight, fresh 1 Hz GPS text ticks keep arriving.
+        // Without anti-starvation, pendingText ALWAYS beats pendingImages so nav-map starves behind ALL 6 text bursts!
+        let sdk = HostileEvenHubMockSDK()
+        sdk.asyncCommandDelayMs = 10
+        let scheduler = G2CommandScheduler()
+        scheduler.executor = { name, params, done in
+            sdk.executeEvenHubCommand(name: name, parameters: params, completion: done)
+        }
+        scheduler.setReady(true)
+        let navPage: [String: Any] = [
+            "widgetId": 1,
+            "textObjects": [
+                ["containerId": 1, "containerName": "main", "x": 80, "y": 35, "width": 204, "height": 89, "content": "180m · Turn right"],
+                ["containerId": 28, "containerName": "nav-val", "x": 84, "y": 138, "width": 188, "height": 108, "content": "3 mph"],
+            ],
+            "imageObjects": [
+                ["containerId": 25, "containerName": "nav-turn", "x": 16, "y": 38, "width": 56, "height": 56],
+                ["containerId": 20, "containerName": "nav-map", "x": 296, "y": 56, "width": 264, "height": 144],
+            ],
+        ]
+        var injectedTicks = 0
+        sdk.onBeforeCommandComplete = { name, _ in
+            // Every time createPage or updateText is about to finish over async BLE, a new 1 Hz GPS text tick arrives!
+            if (name == "createPage" || name == "updateText"), injectedTicks < 6 {
+                injectedTicks += 1
+                scheduler.enqueueTextUpdate(containerId: 1, containerName: "main", content: "\(180 - injectedTicks)m · Turn right")
+                scheduler.enqueueTextUpdate(containerId: 28, containerName: "nav-val", content: "3 mph · \(180 - injectedTicks)m")
+            }
+        }
+        scheduler.enqueuePage(name: "createPage", parameters: navPage)
+        scheduler.enqueueImageUpdate(containerId: 25, containerName: "nav-turn", bmp4Data: Data(repeating: 0x11, count: 512))
+        scheduler.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: Data(repeating: 0x22, count: 1024))
+        await waitAsync(0.35)
+        let navMapIdx = sdk.commands.firstIndex { $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "nav-map" }
+        let navTurnIdx = sdk.commands.firstIndex { $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "nav-turn" }
+        let textBeforeMap = navMapIdx.map { idx in sdk.commands[..<idx].filter { $0.name == "updateText" }.count } ?? 999
+        check(navTurnIdx != nil && navMapIdx != nil && navTurnIdx! < navMapIdx! && textBeforeMap <= 2,
+              "Async BLE: Unmounted nav-turn (id 25) & nav-map (id 20) MUST NOT be starved behind continuous 1 Hz updateText bursts (turnIdx=\(String(describing: navTurnIdx)), mapIdx=\(String(describing: navMapIdx)), textsBeforeMap=\(textBeforeMap))")
+
+        // 10b: Real ASYNC BLE boot (`asyncDelayMs: 15`) — createPage is async just like real CoreBluetooth!
+        // audioControl(enabled: true) MUST wait until initial Overview tiles upload so 98 BLE packets don't fight 50 pkt/s LC3 audio!
+        let h = await makeHarness(micMode: "glasses", asyncDelayMs: 15)
+        defer { h.cleanup() }
+        await waitAsync(0.25)
+        let audioOnIdx = h.sdk.commands.firstIndex {
+            $0.name == "audioControl" && ($0.parameters["enabled"] as? Bool) == true
+        } ?? -1
+        let lastBootImgIdx = h.sdk.commands.lastIndex { $0.name == "updateImage" } ?? 9999
+        check(audioOnIdx > lastBootImgIdx,
+              "Async BLE: Initial Overview image tiles MUST upload on quiet BLE radio BEFORE audioControl(enabled: true) starts 50 pkt/s LC3 stream (audioOnIdx=\(audioOnIdx), lastBootImgIdx=\(lastBootImgIdx))")
+
+        // 10c: Failed updateImage MUST invalidate GlassWorkspacePresenter's lastImageById cache so next render RETRIES!
+        let sdk2 = HostileEvenHubMockSDK()
+        let sched2 = G2CommandScheduler()
+        sched2.executor = { name, params, done in
+            sdk2.executeEvenHubCommand(name: name, parameters: params, completion: done)
+        }
+        sched2.setReady(true)
+        let presenter = GlassWorkspacePresenter(scheduler: sched2)
+        let dummyBMP = G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 3, count: 20 * 20), width: 20, height: 20)!
+        let spec = G2PageSpec(
+            textContainers: [G2TextContainerSpec(id: 1, name: "main", x: 0, y: 0, width: 100, height: 40, content: "Nav", isEventCapture: true)],
+            imageContainers: [G2ImageContainerSpec(id: 20, name: "nav-map", x: 200, y: 40, width: 20, height: 20, bmp4Data: dummyBMP)]
+        )
+        // First upload of nav-map FAILS with .transportFailed (e.g. 3s BLE timeout)!
+        sdk2.failNextImageContainerId = 20
+        sdk2.failNextError = .transportFailed
+        presenter.present(spec)
+        await waitAsync(0.08)
+        let firstAttempts = sdk2.commands.filter { $0.name == "updateImage" && ($0.parameters["containerId"] as? Int) == 20 }
+        // Next tick presents identical nav-map bytes (e.g. quantized schematic stayed the same while text updated)
+        var spec2 = spec
+        spec2.textContainers[0].content = "Nav 175m"
+        presenter.present(spec2)
+        await waitAsync(0.08)
+        let allAttempts = sdk2.commands.filter { $0.name == "updateImage" && ($0.parameters["containerId"] as? Int) == 20 }
+        let succeeded = allAttempts.filter { if case .success = $0.result { return true }; return false }
+        check(firstAttempts.count == 1 && allAttempts.count == 2 && succeeded.count == 1,
+              "After failed updateImage (.transportFailed), GlassWorkspacePresenter MUST NOT keep optimistic lastImageById — next render MUST retry nav-map (attempts=\(allAttempts.count), succeeded=\(succeeded.count))")
+    }
+
+    print("\n=== TEST 11: G2ImageCodec LZ4 ratios, exact round-trip, corruption negative-control, BLE speedup, & .deviceRejected auto-fallback ===")
+    do {
+        // 11a: Canonical XXH32 spec vectors (`XXH32("", 0) == 0x02CC5D05`, `XXH32("abc", 0) == 0x32D153FF`)
+        check(G2ImageCodec.xxHash32([], seed: 0) == 0x02CC_5D05,
+              "XXH32 empty vector matches canonical spec 0x02CC5D05")
+        check(G2ImageCodec.xxHash32(Array("abc".utf8), seed: 0) == 0x32D1_53FF,
+              "XXH32('abc', 0) matches canonical spec 0x32D153FF")
+
+        // 11b: Build REAL rasterized G2 HUD tiles (Overview 4 tiles, Reminders 288x144, Navigation 264x144)
+        let (hdrL, hdrR) = G2HudRasterizer.shared.renderHeaderSpine(clock: "4:20", label: "JOAT", activities: [], micOpen: true, battery: nil, charging: false)
+        let (homeTop, homeBot) = G2HudRasterizer.shared.renderHomeStaticTiles(
+            date: "Sat, Dec 12", weather: "72°F Clear", unread: 2,
+            tabs: [("notifications", "Notifications"), ("planner", "Planner"), ("news", "News"), ("pomodoro", "Pomodoro"), ("quicknotes", "QuickNotes")]
+        )
+        let remCard = G2HudRasterizer.shared.renderReminderCard(from: [
+            "title": "Submit enterprise build", "dueUnixMs": Date().timeIntervalSince1970 * 1000 + 900_000,
+            "late": 1, "today": 2, "tomorrow": 0, "later": 1, "undated": 0,
+        ])
+        let (navTurn, navMap) = G2HudRasterizer.shared.renderNavigationTiles(
+            maneuver: "turn_right", mode: "walking",
+            geometry: [(37.7749, -122.4194), (37.7765, -122.4194), (37.7765, -122.4180)],
+            position: (37.7749, -122.4194), heading: 0, speedMps: 1.2, progressM: 0,
+            maneuverAlongM: 180, maneuverLabel: "Market St"
+        )
+        let realTiles: [(String, Data)] = [
+            ("hdr-left", hdrL), ("hdr-right", hdrR), ("home-top", homeTop), ("home-bot", homeBot),
+            ("rem-card", remCard), ("nav-turn", navTurn), ("nav-map", navMap),
+        ]
+
+        // Every LZ4 mode MUST round-trip byte-for-byte identically AND shrink every single G2 tile to 1 BLE chunk (<= 4,096 B)!
+        var allModesExact = true
+        var allModesSingleChunk = true
+        var frameSummary: [String] = []
+        for mode in [EnterpriseImageCompressionMode.lz4Frame, .lz4SizePrefixed, .lz4RawBlock, .lz4Lvgl] {
+            for (name, raw) in realTiles {
+                let enc = G2ImageCodec.encode(raw, mode: mode)
+                let dec = G2ImageCodec.decode(enc.data, mode: mode, expectedUncompressedSize: raw.count)
+                if dec != raw || enc.compressMode != 2 {
+                    allModesExact = false
+                }
+                if enc.chunkCount != 1 || enc.wireByteCount > 4096 {
+                    allModesSingleChunk = false
+                }
+                if mode == .lz4Frame {
+                    frameSummary.append("\(name):\(raw.count)->\(enc.wireByteCount)B")
+                }
+            }
+        }
+        check(allModesExact, "All 4 LZ4 modes MUST round-trip all 7 real G2 BMP4 tiles byte-for-byte identically")
+        check(allModesSingleChunk, "Every real G2 tile (including 20.8KB rem-card & 19.1KB nav-map) MUST compress to <= 4,096 B (1 single BLE chunk!)")
+        print("  [INFO] LZ4 Frame sizes: \(frameSummary.joined(separator: ", "))")
+
+        // 11c: Negative control — flipping 1 bit in LZ4 Frame header/payload MUST fail decode (no silent pass!)
+        let navEncoded = G2ImageCodec.encode(navMap, mode: .lz4Frame)
+        var corruptedHeader = navEncoded.data
+        corruptedHeader[14] ^= 0xFF // corrupt xxHash32 header checksum byte
+        var corruptedPayload = navEncoded.data
+        corruptedPayload[corruptedPayload.count - 6] ^= 0xFF
+        check(G2ImageCodec.decode(corruptedHeader, mode: .lz4Frame, expectedUncompressedSize: navMap.count) == nil,
+              "Negative control: Corrupting LZ4 Frame header checksum byte MUST fail decode")
+        check(G2ImageCodec.decode(corruptedPayload, mode: .lz4Frame, expectedUncompressedSize: navMap.count) != navMap,
+              "Negative control: Corrupting LZ4 Frame payload byte MUST NOT decode identically to original BMP4")
+
+        // 11d: BLE physics comparison — measure Overview 4 tiles + nav-map uncompressed (mode 0) vs LZ4 Frame (mode 2)!
+        let phys = HostileEvenHubMockSDK()
+        let overviewRawMs: Double = [hdrL, hdrR, homeTop, homeBot].map {
+            phys.estimateBleTransfer(name: "updateImage", parameters: ["data": $0, "compressMode": 0]).ms
+        }.reduce(0.0, +)
+        let overviewLz4Ms: Double = [hdrL, hdrR, homeTop, homeBot].map {
+            let enc = G2ImageCodec.encode($0, mode: .lz4Frame)
+            return phys.estimateBleTransfer(name: "updateImage", parameters: ["data": enc.data, "compressMode": 2]).ms
+        }.reduce(0.0, +)
+        let navRawMs = phys.estimateBleTransfer(name: "updateImage", parameters: ["data": navMap, "compressMode": 0]).ms
+        let navLz4Ms = phys.estimateBleTransfer(name: "updateImage", parameters: ["data": navEncoded.data, "compressMode": 2]).ms
+        check(overviewLz4Ms < overviewRawMs * 0.45 && navLz4Ms < navRawMs * 0.25,
+              "BLE physics: LZ4 Frame MUST slash Overview (>2.2x faster) & nav-map (>4x faster) BLE time (overview: \(Int(overviewRawMs))ms->\(Int(overviewLz4Ms))ms, nav-map: \(Int(navRawMs))ms->\(Int(navLz4Ms))ms)")
+
+        // 11e: .deviceRejected on compressMode: 2 MUST auto-fallback to compressMode: 0 with ZERO crash loop & valid BMP4!
+        // Also test .busy retry on compressMode: 2 MUST NOT double-compress!
+        let fbSdk = HostileEvenHubMockSDK()
+        let fbSched = G2CommandScheduler()
+        fbSched.imageCompressionModeProvider = { .lz4Frame }
+        var fallbackModes: [EnterpriseImageCompressionMode] = []
+        fbSched.onImageCompressionFallback = { fallbackModes.append($0) }
+        fbSched.executor = { name, params, done in
+            fbSdk.executeEvenHubCommand(name: name, parameters: params, completion: done)
+        }
+        fbSched.setReady(true)
+        fbSched.enqueuePage(name: "createPage", parameters: [
+            "widgetId": 1,
+            "textObjects": [["containerId": 1, "containerName": "main", "x": 0, "y": 0, "width": 100, "height": 40, "content": "OK"]],
+            "imageObjects": [["containerId": 20, "containerName": "nav-map", "x": 296, "y": 56, "width": 264, "height": 144]],
+        ])
+        // First trigger a .busy on compressMode: 2, then succeed -> verify retried payload is NOT double-compressed!
+        fbSdk.failNextImageContainerId = 20
+        fbSdk.failNextError = .busy
+        fbSched.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: navMap)
+        await waitAsync(0.20)
+        let busyRetries = fbSdk.commands.filter { $0.name == "updateImage" && ($0.parameters["containerId"] as? Int) == 20 }
+        let busyRetryWire = busyRetries.last?.parameters["data"] as? Data
+        let busyRetryDecoded = busyRetryWire.flatMap { G2ImageCodec.decode($0, mode: .lz4Frame, expectedUncompressedSize: navMap.count) }
+        check(busyRetries.count == 2 && busyRetryDecoded == navMap,
+              ".busy retry on compressMode: 2 MUST NOT double-compress the LZ4 payload (attempts=\(busyRetries.count), exactRoundTrip=\(busyRetryDecoded == navMap))")
+
+        // Now reject compressMode: 2 with .deviceRejected -> MUST auto-fallback to raw BMP4 (compressMode: 0)!
+        fbSdk.rejectCompressMode2 = true
+        let beforeFb = fbSdk.commands.count
+        var fbResult: Result<[String: Any], EnterpriseCommandError>?
+        fbSched.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: remCard) { fbResult = $0 }
+        await waitAsync(0.15)
+        let fbUploads = fbSdk.commands[beforeFb...].filter { $0.name == "updateImage" }
+        let fbFirstMode = fbUploads.first?.parameters["compressMode"] as? Int
+        let fbLastMode = fbUploads.last?.parameters["compressMode"] as? Int
+        let fbLastData = fbUploads.last?.parameters["data"] as? Data
+        let fbSucceeded: Bool = { if case .success = fbResult { return true }; return false }()
+        check(fbUploads.count == 2 && fbFirstMode == 2 && fbLastMode == 0 && fbLastData == remCard && fbSucceeded && fbSched.lz4AutoFallbackActive && fallbackModes == [.lz4Frame],
+              "Firmware .deviceRejected on compressMode: 2 MUST automatically fall back to compressMode: 0 raw BMP4 without breaking delivery (uploads=\(fbUploads.count), modes=\(String(describing: fbFirstMode))->\(String(describing: fbLastMode)), fallback=\(fbSched.lz4AutoFallbackActive))")
     }
 
     print("\n============================================================")

@@ -660,6 +660,7 @@ final class JOATSettings: ObservableObject {
         static let transportKey = "joat.enterprise.transport"
         static let autoConnectKey = "joat.enterprise.autoConnect"
         static let autoSyncTimeKey = "joat.enterprise.autoSyncTime"
+        static let imageCompressionKey = "joat.enterprise.imageCompression"
         static let preferredSNKey = "joat.enterprise.preferredSN"
         static let savedPairsKey = "joat.enterprise.savedPairs.v1"
 
@@ -686,6 +687,13 @@ final class JOATSettings: ObservableObject {
             }
         }
 
+        @Published var imageCompressionMode: EnterpriseImageCompressionMode {
+            didSet {
+                guard !coord.isSyncing, imageCompressionMode != oldValue else { return }
+                coord.write { $0.set(imageCompressionMode.rawValue, forKey: Self.imageCompressionKey) }
+            }
+        }
+
         @Published var preferredSerialNumber: String {
             didSet {
                 guard !coord.isSyncing, preferredSerialNumber != oldValue else { return }
@@ -708,6 +716,8 @@ final class JOATSettings: ObservableObject {
             self.transportChoice = GlassesTransportChoice(rawValue: rawTransport) ?? .evenHub
             self.autoConnectSavedPair = d.object(forKey: Self.autoConnectKey) == nil ? true : d.bool(forKey: Self.autoConnectKey)
             self.autoSyncTimeOnConnect = d.object(forKey: Self.autoSyncTimeKey) == nil ? true : d.bool(forKey: Self.autoSyncTimeKey)
+            let rawComp = d.string(forKey: Self.imageCompressionKey) ?? EnterpriseImageCompressionMode.uncompressed.rawValue
+            self.imageCompressionMode = EnterpriseImageCompressionMode(rawValue: rawComp) ?? .uncompressed
             self.preferredSerialNumber = d.string(forKey: Self.preferredSNKey) ?? ""
             self.allSavedPairs = Self.decodeSavedPairs(from: d)
         }
@@ -754,6 +764,10 @@ final class JOATSettings: ObservableObject {
 
             let nextAutoSync = d.object(forKey: Self.autoSyncTimeKey) == nil ? true : d.bool(forKey: Self.autoSyncTimeKey)
             if autoSyncTimeOnConnect != nextAutoSync { autoSyncTimeOnConnect = nextAutoSync }
+
+            let rawComp = d.string(forKey: Self.imageCompressionKey) ?? EnterpriseImageCompressionMode.uncompressed.rawValue
+            let nextComp = EnterpriseImageCompressionMode(rawValue: rawComp) ?? .uncompressed
+            if imageCompressionMode != nextComp { imageCompressionMode = nextComp }
 
             let nextSN = d.string(forKey: Self.preferredSNKey) ?? ""
             if preferredSerialNumber != nextSN { preferredSerialNumber = nextSN }

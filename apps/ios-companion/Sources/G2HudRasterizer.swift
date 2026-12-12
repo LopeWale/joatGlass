@@ -833,6 +833,127 @@ final class G2HudRasterizer {
 
     // MARK: - 4. Navigation Turn Badge (56x56) + Heading-Up Schematic (264x144)
 
+    /// Exact 1:1 port of `NavigationCard.ts` `quantizeNavigationSchematicView` (`STEP_QUANTUM_M`
+    /// = walking 12 m / cycling 25 m / driving 50 m; `HEADING_QUANTUM_DEG` = 10°; `SCHEMATIC_SNAP_M` = 30 m)
+    /// so ordinary 1 Hz GPS fixes reuse bit-identical schematic pixels while firmware text updates live.
+    static func quantizeNavigationSchematic(
+        mode: String,
+        geometry: [(lat: Double, lon: Double)],
+        position: (lat: Double, lon: Double)?,
+        heading: Double?,
+        speedMps: Double?,
+        progressM: Double?,
+        maneuverAlongM: Double?
+    ) -> (
+        position: (lat: Double, lon: Double)?,
+        heading: Double?,
+        speedMps: Double?,
+        progressM: Double?,
+        maneuverAlongM: Double?,
+        cacheKey: String
+    ) {
+        let quantumM: Double = (mode == "driving") ? 50.0 : (mode == "cycling" ? 25.0 : 12.0)
+        let headingQuantumDeg = 10.0
+        let snapThresholdM = 30.0
+        let earthR = 6_371_000.0
+
+        var qPos = position
+        var qProgress = progressM
+        var posKey = "none"
+
+        if geometry.count >= 2, let pos = position {
+            let origin = geometry[0]
+            let lat0 = origin.lat * .pi / 180.0
+            let cosLat = cos(lat0) == 0 ? 1.0 : cos(lat0)
+            func toLocal(_ p: (lat: Double, lon: Double)) -> (x: Double, y: Double) {
+                (
+                    x: (p.lon - origin.lon) * .pi / 180.0 * earthR * cosLat,
+                    y: (p.lat - origin.lat) * .pi / 180.0 * earthR
+                )
+            }
+            func fromLocal(_ xy: (x: Double, y: Double)) -> (lat: Double, lon: Double) {
+                (
+                    lat: origin.lat + (xy.y / earthR) * 180.0 / .pi,
+                    lon: origin.lon + (xy.x / (earthR * cosLat)) * 180.0 / .pi
+                )
+            }
+
+            let pts = geometry.map(toLocal)
+            var along: [Double] = [0]
+            for i in 1..<pts.count {
+                along.append(along[i - 1] + hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y))
+            }
+            let totalM = along.last ?? 0
+            if totalM > 0.5 {
+                let fixXY = toLocal(pos)
+                var bestCross = Double.infinity
+                var bestAlong = 0.0
+                for i in 0..<(pts.count - 1) {
+                    let a = pts[i], b = pts[i + 1]
+                    let dx = b.x - a.x, dy = b.y - a.y
+                    let lenSq = dx * dx + dy * dy
+                    let t = lenSq > 0 ? max(0.0, min(1.0, ((fixXY.x - a.x) * dx + (fixXY.y - a.y) * dy) / lenSq)) : 0.0
+                    let px = a.x + dx * t, py = a.y + dy * t
+                    let cross = hypot(fixXY.x - px, fixXY.y - py)
+                    if cross < bestCross {
+                        bestCross = cross
+                        bestAlong = along[i] + (along[i + 1] - along[i]) * t
+                    }
+                }
+                if bestCross <= snapThresholdM {
+                    let sourceAlong: Double = {
+                        if let pm = progressM, pm.isFinite {
+                            return max(0.0, min(totalM, pm))
+                        }
+                        return bestAlong
+                    }()
+                    let snappedAlong = min(totalM, (sourceAlong / quantumM).rounded() * quantumM)
+                    qProgress = snappedAlong
+                    var stationXY = pts.last!
+                    if snappedAlong <= 0 {
+                        stationXY = pts[0]
+                    } else {
+                        for i in 1..<pts.count where along[i] >= snappedAlong {
+                            let segLen = along[i] - along[i - 1]
+                            let ratio = segLen > 0 ? (snappedAlong - along[i - 1]) / segLen : 0
+                            stationXY = (
+                                x: pts[i - 1].x + (pts[i].x - pts[i - 1].x) * ratio,
+                                y: pts[i - 1].y + (pts[i].y - pts[i - 1].y) * ratio
+                            )
+                            break
+                        }
+                    }
+                    qPos = fromLocal(stationXY)
+                    posKey = "on:\(Int(snappedAlong.rounded()))"
+                } else {
+                    let gx = (fixXY.x / quantumM).rounded() * quantumM
+                    let gy = (fixXY.y / quantumM).rounded() * quantumM
+                    qPos = fromLocal((gx, gy))
+                    posKey = "off:\(Int(gx.rounded())),\(Int(gy.rounded()))"
+                }
+            }
+        }
+
+        let qHeading: Double? = {
+            guard let h = heading, h.isFinite, h >= 0 else { return nil }
+            let snapped = ((h / headingQuantumDeg).rounded() * headingQuantumDeg).truncatingRemainder(dividingBy: 360.0)
+            return snapped < 0 ? snapped + 360.0 : snapped
+        }()
+        let qSpeed: Double? = speedMps.map { $0 >= 0.5 ? 1.5 : 0.0 }
+        let qManAlong: Double? = maneuverAlongM.map { $0.rounded() }
+
+        let geomSig: String = {
+            guard let first = geometry.first, let last = geometry.last else { return "empty" }
+            let mid = geometry[geometry.count / 2]
+            return "\(geometry.count):\(Int((first.lat * 1e5).rounded())),\(Int((first.lon * 1e5).rounded()))|\(Int((mid.lat * 1e5).rounded())),\(Int((mid.lon * 1e5).rounded()))|\(Int((last.lat * 1e5).rounded())),\(Int((last.lon * 1e5).rounded()))"
+        }()
+        let hKey = qHeading.map { "\(Int($0.rounded()))" } ?? "nil"
+        let sKey = qSpeed.map { $0 >= 0.5 ? "m" : "s" } ?? "n"
+        let mKey = qManAlong.map { "\(Int($0.rounded()))" } ?? "nil"
+        let key = "\(mode)|\(geomSig)|\(posKey)|h=\(hKey)|s=\(sKey)|m=\(mKey)"
+        return (qPos, qHeading, qSpeed, qProgress, qManAlong, key)
+    }
+
     func renderNavigationTiles(
         maneuver: String,
         mode: String,
@@ -845,7 +966,8 @@ final class G2HudRasterizer {
         maneuverLabel: String?,
         clipTop: Int? = nil,
         clipBottom: Int? = nil,
-        dim: Bool = false
+        dim: Bool = false,
+        quantize: Bool = true
     ) -> (turnBadge: Data, schematic: Data) {
         let badgeKey = "navb|\(maneuver)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
         let turnBadge = cached(badgeKey) {
@@ -971,18 +1093,46 @@ final class G2HudRasterizer {
 
         let sw = 264
         let sh = 144
-        var mapBuf = [UInt8](repeating: 0, count: sw * sh)
-        if geometry.count >= 2 {
-            drawRouteSchematic(
-                into: &mapBuf, width: sw, height: sh,
-                mode: mode, geometry: geometry,
-                position: position, heading: heading, speedMps: speedMps,
-                progressM: progressM, maneuverAlongM: maneuverAlongM,
-                maneuverLabel: maneuverLabel
+        let schematic: Data
+        if quantize {
+            let q = Self.quantizeNavigationSchematic(
+                mode: mode,
+                geometry: geometry,
+                position: position,
+                heading: heading,
+                speedMps: speedMps,
+                progressM: progressM,
+                maneuverAlongM: maneuverAlongM
             )
+            let mapKey = "navm|\(q.cacheKey)|\(maneuverLabel ?? "")|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
+            schematic = cached(mapKey) {
+                var mapBuf = [UInt8](repeating: 0, count: sw * sh)
+                if geometry.count >= 2 {
+                    drawRouteSchematic(
+                        into: &mapBuf, width: sw, height: sh,
+                        mode: mode, geometry: geometry,
+                        position: q.position, heading: q.heading, speedMps: q.speedMps,
+                        progressM: q.progressM, maneuverAlongM: q.maneuverAlongM,
+                        maneuverLabel: maneuverLabel
+                    )
+                }
+                Self.applyVerticalClipAndDim(&mapBuf, width: sw, height: sh, pageY: 56, clipTop: clipTop, clipBottom: clipBottom, dim: dim)
+                return G2BMP4Encoder.encodeGray8Pixels(mapBuf, width: sw, height: sh)
+            }
+        } else {
+            var mapBuf = [UInt8](repeating: 0, count: sw * sh)
+            if geometry.count >= 2 {
+                drawRouteSchematic(
+                    into: &mapBuf, width: sw, height: sh,
+                    mode: mode, geometry: geometry,
+                    position: position, heading: heading, speedMps: speedMps,
+                    progressM: progressM, maneuverAlongM: maneuverAlongM,
+                    maneuverLabel: maneuverLabel
+                )
+            }
+            Self.applyVerticalClipAndDim(&mapBuf, width: sw, height: sh, pageY: 56, clipTop: clipTop, clipBottom: clipBottom, dim: dim)
+            schematic = G2BMP4Encoder.encodeGray8Pixels(mapBuf, width: sw, height: sh) ?? Data()
         }
-        Self.applyVerticalClipAndDim(&mapBuf, width: sw, height: sh, pageY: 56, clipTop: clipTop, clipBottom: clipBottom, dim: dim)
-        let schematic = G2BMP4Encoder.encodeGray8Pixels(mapBuf, width: sw, height: sh) ?? Data()
         return (turnBadge, schematic)
     }
 

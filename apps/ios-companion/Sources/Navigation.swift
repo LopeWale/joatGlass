@@ -1242,7 +1242,8 @@ final class NavigationSession {
             guard let requestId = m.string("requestId"), let generation = m.int("generation"),
                   let lat = (m["latitude"] as? NSNumber)?.doubleValue,
                   let lon = (m["longitude"] as? NSNumber)?.doubleValue else { return }
-            handleOrigin(requestId: requestId, generation: generation, point: NavPoint(lat, lon))
+            let phoneFixes = (m["phoneFixes"] as? Bool) ?? false
+            handleOrigin(requestId: requestId, generation: generation, point: NavPoint(lat, lon), phoneFixes: phoneFixes)
         case "navigation.origin.failed":
             guard let requestId = m.string("requestId"), let generation = m.int("generation"),
                   m.string("reason") == "unavailable" else { return }
@@ -1663,13 +1664,13 @@ final class NavigationSession {
         Log.add("tx navigation.origin.request gen=\(generation)")
     }
 
-    private func handleOrigin(requestId: String, generation: Int, point: NavPoint) {
+    private func handleOrigin(requestId: String, generation: Int, point: NavPoint, phoneFixes: Bool = false) {
         guard let request = originRequest, request.requestId == requestId, request.generation == generation,
               destination != nil, let mode, point.isValid else { return }
         originRequest = nil
         locatingSince = nil
-        usingPhoneFixes = false
-        Log.add("navigation origin received from plugin")
+        usingPhoneFixes = phoneFixes
+        Log.add("navigation origin received from \(phoneFixes ? "enterprise phone link" : "plugin") (phoneFixes=\(phoneFixes))")
         origin = point
         showRouting()
         startRoute(from: point, generation: self.generation, revision: routeRevision + 1, installNow: autoInstall)

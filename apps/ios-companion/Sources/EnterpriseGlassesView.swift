@@ -91,6 +91,7 @@ struct EnterpriseGlassesSheet: View {
                 licenseSection
                 scannerSection
                 savedPairsSection
+                imageCompressionSection
                 actionsAndTelemetrySection
                 otaSection
             }
@@ -313,6 +314,72 @@ struct EnterpriseGlassesSheet: View {
                     }
                 }
             }
+        }
+    }
+
+    private var imageCompressionSection: some View {
+        Section {
+            Picker("Image Compression", selection: Binding(
+                get: { enterpriseSettings.imageCompressionMode },
+                set: { session.applyImageCompressionMode($0) }
+            )) {
+                ForEach(EnterpriseImageCompressionMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+
+            Button {
+                session.testImageCompressionOnHardware(mode: enterpriseSettings.imageCompressionMode)
+            } label: {
+                Label(
+                    session.imageProbeRunning ? "Testing on Glasses…" : "Test Selected Mode on Glasses",
+                    systemImage: "photo.badge.checkmark"
+                )
+            }
+            .disabled(!session.isReady || session.imageProbeRunning)
+
+            if session.imageProbeStatus != nil {
+                Button {
+                    session.restoreWorkspaceOnGlasses()
+                } label: {
+                    Label("Restore Normal Glasses HUD", systemImage: "arrow.uturn.backward")
+                }
+                .disabled(!session.isReady)
+            }
+
+            if let metric = session.lastImageMetric {
+                LabeledContent("Last Tile") {
+                    Text("\(metric.containerName) · \(metric.mode.shortLabel)")
+                        .font(.caption.monospaced())
+                }
+                LabeledContent("Payload / Chunks") {
+                    Text("\(metric.rawBytes) B → \(metric.wireBytes) B (\(metric.chunks) ch)")
+                        .font(.caption.monospaced())
+                }
+                LabeledContent("BLE Transfer Time") {
+                    Text("\(metric.durationMs) ms\(metric.succeeded ? "" : " (\(metric.errorSummary ?? "err"))")")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(metric.succeeded ? JoatTheme.accent : .red)
+                }
+            }
+            LabeledContent("Uploads / Failures") {
+                Text("\(session.imageUploadCount) ok · \(session.imageFailureCount) failed")
+                    .font(.caption.monospaced())
+            }
+            if let notice = session.lz4FallbackNotice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            if let probe = session.imageProbeStatus {
+                Text(probe)
+                    .font(.caption)
+                    .foregroundStyle(probe.hasPrefix("ACK OK") ? JoatTheme.accent : .secondary)
+            }
+        } header: {
+            Text("Image Transfer & LZ4")
+        } footer: {
+            Text("EvenDevicesSDK sends images serially over BLE without built-in LZ4. Use 'Test Selected Mode on Glasses' to verify which LZ4 mode your G2 firmware renders (5-15x faster than raw BMP4); firmware rejections automatically fall back to safe BMP4.")
         }
     }
 
