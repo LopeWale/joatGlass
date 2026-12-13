@@ -91,6 +91,8 @@ MAIN_TS = """import {
   ListItemContainerProperty,
   ImageContainerProperty,
   ImageRawDataUpdate,
+  MenuContainerProperty,
+  MenuItemProperty,
 } from '@evenrealities/even_hub_sdk';
 
 function toTextContainers(arr: any[]) {
@@ -175,16 +177,27 @@ async function boot() {
       const textObject = toTextContainers(p.textObjects);
       const listObject = toListContainers(p.listObjects);
       const imageObject = toImageContainers(p.imageObjects);
+      const rawMenuItems = p.menu?.items ?? [];
+      const menuObject = rawMenuItems.length > 0
+        ? new MenuContainerProperty({
+            menuItems: rawMenuItems.map((m: any) => new MenuItemProperty({
+              itemID: m.itemId,
+              itemName: m.itemName,
+            })),
+          })
+        : undefined;
       const total = textObject.length + listObject.length + imageObject.length;
       let ok: any;
       if (!created) {
         ok = await bridge.createStartUpPageContainer(new CreateStartUpPageContainer({
           containerTotalNum: total, textObject, listObject, imageObject,
+          ...(menuObject ? { menuObject } : {}),
         }));
         created = true;
       } else {
         ok = await bridge.rebuildPageContainer(new RebuildPageContainer({
           containerTotalNum: total, textObject, listObject, imageObject,
+          ...(menuObject ? { menuObject } : {}),
         }));
       }
       for (const img of p.imageObjects || []) {

@@ -1020,6 +1020,53 @@ function verifyTrace(trace, golden, hub) {
     assert(!st.activeConversationOverlay, `[${cleanCp}] leaked activeConversationOverlay == true`);
   }
 
+  // 3l. Contextual Menu Wire & Surface Parity Checks (guards against item-0 drop & missing Messages/QuickNotes actions)
+  for (const cp of cpMap.values()) {
+    const items = cp.page?.menu?.items ?? [];
+    if (items.length === 0) continue;
+    assert(items.length <= 10, `[${cp.name}] menu has ${items.length} items (>10 firmware cap)`);
+    const ids = new Set(items.map((it) => it.itemId));
+    assert(ids.size === items.length, `[${cp.name}] duplicate menu itemId values`);
+    const anyPos = items.some((it) => it.position !== undefined);
+    assert(!anyPos, `[${cp.name}] menu items MUST omit 'position' so G2 firmware never drops item 0 ("Messages"/"Add to note"/"Undo last input")`);
+  }
+  const menuNamesAt = (name) => (pageAt(name)?.menu?.items ?? []).map((it) => it.itemName);
+  for (const generalCp of ['01_home_notifications', '18a_messages_list', '21c_quicknotes_list', '21d_quicknotes_prep_picker', '22c_quicknotes_finish']) {
+    const names = menuNamesAt(generalCp);
+    assert(names[0] === 'Messages', `[${generalCp}] menu MUST put 'Messages' at index 0 (got ${JSON.stringify(names)})`);
+  }
+  {
+    const savedNames = menuNamesAt('21e_quicknotes_saved_note');
+    assert(
+      savedNames[0] === 'Add to note' && savedNames[1] === 'Create reminders'
+      && savedNames.includes('Messages') && !savedNames.includes('QuickNotes'),
+      `[21e_quicknotes_saved_note] menu mismatch: ${JSON.stringify(savedNames)}`,
+    );
+    const liveNames = menuNamesAt('22a_quicknotes_live');
+    assert(
+      liveNames[0] === 'Undo last input' && liveNames[1] === 'AI cues' && liveNames[2] === 'Prep notes'
+      && liveNames.includes('Messages') && !liveNames.includes('QuickNotes'),
+      `[22a_quicknotes_live] menu mismatch: ${JSON.stringify(liveNames)}`,
+    );
+    const tkNames = menuNamesAt('23_timekeeping_pomodoro');
+    assert(
+      tkNames[0] === 'Pomodoro' && tkNames[1] === 'Timer' && tkNames[2] === 'Stopwatch'
+      && tkNames.filter((n) => n === 'Pomodoro').length === 1 && tkNames.includes('Messages'),
+      `[23_timekeeping_pomodoro] menu mismatch: ${JSON.stringify(tkNames)}`,
+    );
+    const navNames = menuNamesAt('11_navigation_active');
+    assert(
+      navNames[0] === 'Stop navigation' && navNames.includes('Messages') && !navNames.includes('Navigation'),
+      `[11_navigation_active] menu mismatch: ${JSON.stringify(navNames)}`,
+    );
+    const termNames = menuNamesAt('27_terminal_working');
+    assert(
+      termNames[0] === 'Switch: Codex' && termNames[1] === 'Switch: Antigravity' && termNames[2] === '+ New session'
+      && termNames.includes('Messages') && !termNames.includes('Agent Terminal'),
+      `[27_terminal_working] menu mismatch: ${JSON.stringify(termNames)}`,
+    );
+  }
+
   return { failures, warnings, counts, golden };
 }
 

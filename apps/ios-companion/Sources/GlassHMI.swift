@@ -266,13 +266,22 @@ struct G2MenuItemSpec: Equatable {
 
     func toWireParameters() -> [String: Any] {
         let clippedSubs = Array(subItems.prefix(G2DisplayLimits.maxMenuSubItems))
-        return [
+        var dict: [String: Any] = [
             "itemId": max(1, itemId),
             "itemName": G2UTF8.sanitizeMenuLabel(itemName),
-            "position": max(0, min(10, position)),
-            "checkedIndex": max(0, min(clippedSubs.count, checkedIndex)),
-            "subItems": clippedSubs.map { $0.toWireParameters() },
         ]
+        // Omitting `position` (default 0 for ALL items) matches `EvenDevicesSDK`'s
+        // `G2EvenHubCommandTests` and `@evenrealities/even_hub_sdk` `MenuItemProperty`.
+        // Mixing `position: 0` on item 0 with `position: 1..N` on items 1..N causes
+        // G2 firmware to drop item 0 ("Messages", "Add to note", "Undo last input", ...).
+        if position > 0 {
+            dict["position"] = min(10, position)
+        }
+        if !clippedSubs.isEmpty {
+            dict["checkedIndex"] = max(0, min(clippedSubs.count, checkedIndex))
+            dict["subItems"] = clippedSubs.map { $0.toWireParameters() }
+        }
+        return dict
     }
 }
 
@@ -369,13 +378,15 @@ struct G2PageSpec: Equatable {
 
         var usedMenuIds: Set<Int> = []
         var validMenu: [G2MenuItemSpec] = []
-        for (idx, var item) in menuItems.prefix(G2DisplayLimits.maxMenuItems).enumerated() {
+        for var item in menuItems.prefix(G2DisplayLimits.maxMenuItems) {
             var mid = max(1, item.itemId)
             while usedMenuIds.contains(mid) { mid += 1 }
             usedMenuIds.insert(mid)
             item.itemId = mid
             item.itemName = G2UTF8.sanitizeMenuLabel(item.itemName)
-            item.position = idx
+            // Keep `position = 0` (omitted on wire) for every menu item so G2 firmware
+            // displays the full array in order without ever dropping slot 0.
+            item.position = 0
             var usedSubIds: Set<Int> = []
             var validSubs: [G2MenuSubItemSpec] = []
             for var sub in item.subItems.prefix(G2DisplayLimits.maxMenuSubItems) {
@@ -2627,6 +2638,10 @@ enum G2WireContractValidator {
                 }
                 let mKeys: Set<String> = ["itemId", "itemName", "position", "checkedIndex", "subItems"]
                 let sKeys: Set<String> = ["itemId", "itemName"]
+                let positions = items.map { $0["position"].flatMap(isStrictInt) ?? 0 }
+                if positions.contains(0) && positions.contains(where: { $0 > 0 }) {
+                    errors.append("\(command).menu.items: mixed position 0 and >0 drops item 0 on G2 firmware")
+                }
                 for (mi, m) in items.enumerated() {
                     for key in m.keys where !mKeys.contains(key) {
                         errors.append("\(command).menu.items[\(mi)]: unknown key '\(key)'")

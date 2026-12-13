@@ -1757,6 +1757,124 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertEqual(meta.targetVersion, "2.5.1")
         XCTAssertThrowsError(try G2OtaPackageInspector.inspect(Data("random".utf8)))
     }
+
+    func testContextualMenuPositionOmissionAndQuickNotesCreateAndSavedActionsEndToEnd() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("joat_qn_menu_xt_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let suiteName = "joat.test.qn.menu.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = JOATSettings(defaults: defaults)
+        let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
+        let sig64 = Data(repeating: 0xAB, count: 64).base64EncodedString()
+        let lic = """
+        {"format":"enterprise-sdk-license-v1","app_id":"com.joat.brain","licenses":[{"sn":"G2SN0012345678","signature":"\(sig64)"}]}
+        """.data(using: .utf8)!
+        _ = try store.saveImportedLicense(jsonData: lic)
+
+        let mock = MockXCTestG2SDK()
+        let session = EnterpriseG2SessionManager(
+            licenseStore: store,
+            settings: settings,
+            sdkFactory: { _, _, _, onEv, onBiz, onHub, onOta in
+                mock.onEvent = onEv
+                mock.onBusinessEvent = onBiz
+                mock.onEvenHubEvent = onHub
+                mock.onOtaEvent = onOta
+                return mock
+            },
+            initialBluetoothState: .poweredOn,
+            foregroundActiveProvider: { true }
+        )
+        session.bootIfPossible()
+        let link = EnterpriseGlassesLink(session: session)
+        let hud = Hud(link: link)
+        let panels = PanelPublisher(link: link)
+        let confirm = ConfirmGate(link: link)
+        let reminders = Reminders(link: link, hud: hud, confirm: confirm)
+        let cards = Cards(link: link, defaults: defaults)
+        let qn = QuickNotes(link: link, hud: hud, directory: tmpDir)
+        let prep = Prep(directory: tmpDir, aiEnabled: false)
+        _ = prep.create(title: "Design Review Prep")
+        qn.prep = prep
+        let capMenu = CapabilityMenu(link: link, panels: panels, reminders: reminders, cards: cards, quickNotes: qn)
+        qn.menu = capMenu
+        link.onUplink = { kind, obj, _ in
+            capMenu.handle(kind: kind, message: obj)
+        }
+        _ = qn.savePage(id: nil, typed: "Existing board note transcript.", inkChanged: false, quiet: true)
+
+        for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, UUID()), (.right, UUID()), (nil, nil)] {
+            mock.onEvent?(EnterpriseConnectionEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+                side: side, endpointID: ep, sessionGeneration: 1, attemptGeneration: 1, phase: .ready, failure: nil
+            ))
+        }
+        try await Task.sleep(nanoseconds: 120_000_000)
+
+        func latestPage() -> [String: Any]? {
+            mock.sentCommands.reversed().first { $0.name == "createPage" || $0.name == "rebuildPage" }?.parameters
+        }
+        func latestMenuItems() -> [[String: Any]] {
+            (latestPage()?["menu"] as? [String: Any])?["items"] as? [[String: Any]] ?? []
+        }
+        func latestListItems() -> [String] {
+            let lists = latestPage()?["listObjects"] as? [[String: Any]] ?? []
+            return (lists.first?["itemContainer"] as? [String: Any])?["itemNames"] as? [String] ?? []
+        }
+        func send(_ ev: String, _ details: [String: Any] = [:]) {
+            mock.onEvenHubEvent?(EnterpriseHubEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+                endpointID: UUID(), side: "left", sessionGeneration: 1, attemptGeneration: 1,
+                operation: 1, phase: "active", event: ev, failure: nil, heartbeatCount: 1, details: details
+            ))
+        }
+
+        // 1. Home contextual menu MUST lead with "Messages" and omit `position` on ALL items.
+        let homeMenu = latestMenuItems()
+        XCTAssertEqual(homeMenu.first?["itemName"] as? String, "Messages")
+        XCTAssertFalse(homeMenu.contains { $0["position"] != nil }, "Menu items must omit position so G2 firmware never drops item 0")
+
+        // 2. Open QuickNotes -> tap "+ Create new note" -> tap "Skip & start" -> starts NEW QuickNote!
+        let qnMenuId = homeMenu.first { ($0["itemName"] as? String) == "QuickNotes" }?["itemId"] as? Int ?? 106
+        send("menuItemClick", ["itemId": qnMenuId])
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(latestListItems().first, "+ Create new note")
+
+        send("click", ["selectedItemIndex": 0, "containerName": "list"])
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(latestListItems().last, "Skip & start")
+
+        send("click", ["selectedItemIndex": 1, "containerName": "list"])
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(qn.active, "Tapping Skip & start on QUICKNOTES · PREP NOTE must start a new QuickNote")
+        let liveMenu = latestMenuItems()
+        XCTAssertEqual(liveMenu.first?["itemName"] as? String, "Undo last input")
+        XCTAssertFalse(liveMenu.contains { $0["position"] != nil })
+
+        // Discard live note back to list
+        send("doubleClick", ["containerName": "main"])
+        try await Task.sleep(nanoseconds: 80_000_000)
+        if let discardIdx = latestListItems().firstIndex(of: "Discard") {
+            send("click", ["selectedItemIndex": discardIdx, "containerName": "list"])
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+        XCTAssertFalse(qn.active)
+
+        // 3. Open existing saved Voice Note -> menu leads with "Add to note" + includes "Messages", and 2x tap Back returns to list!
+        send("click", ["selectedItemIndex": 1, "containerName": "list"])
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let savedMenu = latestMenuItems()
+        XCTAssertEqual(savedMenu.first?["itemName"] as? String, "Add to note")
+        XCTAssertTrue(savedMenu.contains { ($0["itemName"] as? String) == "Messages" })
+        XCTAssertFalse(savedMenu.contains { $0["position"] != nil })
+
+        send("doubleClick", ["containerName": "main"])
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(latestListItems().first, "+ Create new note", "2x tap Back from saved voice note must return to QuickNotes list")
+    }
 }
 
 private extension G2TextContainerSpec {

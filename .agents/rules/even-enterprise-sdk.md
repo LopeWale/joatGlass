@@ -33,4 +33,5 @@ Always consult this rule and the bundled skill `.agents/skills/even-enterprise-i
 
 ## 5. Display Contract & Security Hygiene
 - Canvas is `576×288` 4-bit greyscale green (`0` = transparent/off, `15` = bright). Max **12** containers (`<= 8` text, `<= 4` list, `<= 4` image), `<= 1` `isEventCapture: true`, image dimensions `20...288 × 20...144`, `containerName` `1...15` UTF-8 bytes, `createPage`/`rebuildPage` text `<= 999` B, `updateText` `<= 1,999` B, `textColor` `0...4` (brightness).
+- **Contextual menu wire rule (CRITICAL):** Always **omit `"position"`** (keep `position = 0` for ALL items) and omit empty `"subItems"`/`"checkedIndex"` on `menu.items`, matching `EvenDevicesSDK`'s `G2EvenHubCommandTests.swift` and `@evenrealities/even_hub_sdk` `MenuItemProperty`. Mixing `position: 0` on item 0 with `position: 1..N` on items `1..N` causes real G2 firmware to drop item 0 (`"Messages"`, `"Add to note"`, `"Undo last input"`, `"Stop navigation"`, etc.). Keep `menu.items` `<= 10`, unique nonzero `itemId`, and zero duplicate self-entries.
 - **Never log licenses, signature bytes, or PCM content** in production diagnostics.

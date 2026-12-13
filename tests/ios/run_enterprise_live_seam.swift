@@ -1014,6 +1014,43 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("21b_news_article")
 
     // QuickNotes live + AI cue popup (floating NotificationCard over dimmed QuickNotes!)
+    // QuickNotes: List (`+ Create new note` + saved notes), Prep Picker, Saved Voice Note, Live Note + AI Cue Popup + Finish Controls!
+    sdk.currentCheckpoint = "21c_quicknotes_list"
+    sendDownlink("hud.list", [
+        "title": "QUICKNOTES",
+        "requestId": "qn-list-1",
+        "selectable": true,
+        "items": [
+            "+ Create new note",
+            "[10m] ● Architecture sync",
+            "[2h] Exact reminder checklist",
+        ],
+        "hint": "tap: open · left x2: back",
+        "quickNotesPage": ["index": 0, "count": 1],
+    ])
+    await captureCheckpoint("21c_quicknotes_list")
+
+    sdk.currentCheckpoint = "21d_quicknotes_prep_picker"
+    sendDownlink("hud.list", [
+        "title": "QUICKNOTES · PREP NOTE",
+        "requestId": "qn-list-1",
+        "selectable": true,
+        "items": ["● Q4 Board Prep", "Skip & start"],
+        "hint": "tap: start with it · left x2: back",
+    ])
+    await captureCheckpoint("21d_quicknotes_prep_picker")
+
+    sdk.currentCheckpoint = "21e_quicknotes_saved_note"
+    sendDownlink("hud.list", [
+        "title": "QUICKNOTES · NOTE",
+        "requestId": "qn-list-1",
+        "selectable": false,
+        "noteCanCreateReminders": true,
+        "body": "Architecture sync\nRecording · 2 transcript sections\n\nOVERVIEW\nAligned on Direct Enterprise BLE and zero-position menu wire parity.\n\nTRANSCRIPT\nWe moved BLE audio off main and verified every QuickNote screen.",
+        "hint": "left x2: back",
+    ])
+    await captureCheckpoint("21e_quicknotes_saved_note")
+
     sdk.currentCheckpoint = "22a_quicknotes_live"
     sendDownlink("hud.list", [
         "title": "QUICKNOTES · NEW NOTE",
@@ -1036,6 +1073,16 @@ private func runLiveSeamJourney(outPath: String) async {
     sdk.currentCheckpoint = "22b_quicknotes_restored"
     sendHubGesture("doubleClick")
     await captureCheckpoint("22b_quicknotes_restored")
+
+    sdk.currentCheckpoint = "22c_quicknotes_finish"
+    sendDownlink("hud.list", [
+        "title": "QUICKNOTES · FINISH",
+        "requestId": "qn-live-1",
+        "selectable": true,
+        "items": ["Save", "AI cues: ON", "Mic: Glasses 4-Mic", "See AI cues & prep", "Discard", "Cancel"],
+        "hint": "Note 18:00 · tap: choose · left x2: cancel",
+    ])
+    await captureCheckpoint("22c_quicknotes_finish")
 
     // Timekeeping Split Card: ALL THREE MODES (Pomodoro, Timer, Stopwatch!)
     let tkNowMs = Date().timeIntervalSince1970 * 1000.0

@@ -1266,6 +1266,316 @@ private func runAllFailureModeTests(repoRoot: String) async {
               "Simultaneous 6-downlink Home burst MUST coalesce into a single Home refresh (textUpdates=\(textUpdatesInBurst))")
     }
 
+    print("\n=== TEST 15: Contextual Menu Wire Contract (Messages + QuickNotes lead actions NEVER dropped by position=0) ===")
+    do {
+        let h = await makeHarness(micMode: "on_demand")
+        defer { h.cleanup() }
+        var hb: UInt32 = 500
+
+        func latestMenuItems() -> [[String: Any]] {
+            for cmd in h.sdk.commands.reversed() where cmd.name == "createPage" || cmd.name == "rebuildPage" {
+                if let menu = cmd.parameters["menu"] as? [String: Any],
+                   let items = menu["items"] as? [[String: Any]] {
+                    return items
+                }
+            }
+            return []
+        }
+
+        // 15a: Home contextual menu MUST lead with "Messages", have <=10 items, and OMIT `position` on ALL items
+        // (mixing position:0 on item 0 with position:1..N drops item 0 = "Messages" on real G2 firmware!).
+        let homeMenu = latestMenuItems()
+        let homeNames = homeMenu.compactMap { $0["itemName"] as? String }
+        let homeHasAnyPosition = homeMenu.contains { $0["position"] != nil }
+        check(homeNames.first == "Messages" && !homeHasAnyPosition && homeMenu.count <= 10,
+              "Home menu MUST put Messages at index 0 with ZERO `position` fields so firmware never drops Messages (names=\(homeNames), hasPos=\(homeHasAnyPosition))")
+
+        // Clicking Messages from Home contextual menu MUST emit capmenu -> Messages
+        if let msgId = homeMenu.first?["itemId"] as? Int {
+            let beforeCmds = h.sdk.commands.count
+            sendHub(h.sdk, leftID: h.leftID, event: "menuItemClick", details: ["itemId": msgId], hb: &hb)
+            await waitAsync(0.10)
+            let openedMessages = h.sdk.commands[beforeCmds...].contains { cmd in
+                guard cmd.name == "rebuildPage" || cmd.name == "createPage" else { return false }
+                let lists = cmd.parameters["listObjects"] as? [[String: Any]] ?? []
+                let texts = cmd.parameters["textObjects"] as? [[String: Any]] ?? []
+                return !lists.isEmpty || texts.contains { ($0["content"] as? String ?? "").contains("Messages") || ($0["content"] as? String ?? "").contains("New message") }
+            }
+            check(openedMessages, "Clicking Messages in Home contextual menu MUST open Messages surface")
+        } else {
+            check(false, "Home menu missing Messages itemId")
+        }
+
+        // 15b: Saved QuickNote reader (`QUICKNOTES · NOTE`) MUST lead with "Add to note", include "Messages",
+        // omit `position` on all items, and NOT duplicate "QuickNotes".
+        h.link.send([
+            "kind": "hud.list",
+            "title": "QUICKNOTES · NOTE",
+            "requestId": "qn-menu-test-1",
+            "items": [String](),
+            "body": "Architecture Review\n\nTRANSCRIPT\nWe aligned on Enterprise SDK direct BLE.",
+            "hint": "left x2: back",
+            "selectable": false,
+            "noteCanCreateReminders": true,
+        ])
+        await waitAsync(0.08)
+        let savedMenu = latestMenuItems()
+        let savedNames = savedMenu.compactMap { $0["itemName"] as? String }
+        let savedHasPos = savedMenu.contains { $0["position"] != nil }
+        check(savedNames.prefix(2) == ["Add to note", "Create reminders"]
+              && savedNames.contains("Messages")
+              && !savedNames.contains("QuickNotes")
+              && !savedHasPos
+              && savedMenu.count <= 10,
+              "Saved QuickNote menu MUST lead with Add to note + Create reminders, include Messages, omit QuickNotes self-entry, and omit position (names=\(savedNames), hasPos=\(savedHasPos))")
+
+        // 15c: Live QuickNote (`QUICKNOTES · NEW NOTE`) MUST lead with Undo last input, AI cues (when cuesEnabled=true),
+        // Prep notes, include Messages, omit QuickNotes self-entry, and omit position.
+        h.link.send([
+            "kind": "hud.list",
+            "title": "QUICKNOTES · NEW NOTE",
+            "requestId": "qn-menu-test-2",
+            "items": [String](),
+            "body": "Tap to record, or hold to talk.",
+            "hint": "00:00 · tap: record · hold: talk",
+            "selectable": true,
+            "cuesEnabled": true,
+        ])
+        await waitAsync(0.08)
+        let liveMenu = latestMenuItems()
+        let liveNames = liveMenu.compactMap { $0["itemName"] as? String }
+        let liveHasPos = liveMenu.contains { $0["position"] != nil }
+        check(liveNames.prefix(3) == ["Undo last input", "AI cues", "Prep notes"]
+              && liveNames.contains("Messages")
+              && !liveNames.contains("QuickNotes")
+              && !liveHasPos
+              && liveMenu.count <= 10,
+              "Live QuickNote menu MUST lead with Undo last input + AI cues + Prep notes, include Messages, omit QuickNotes self-entry, and omit position (names=\(liveNames), hasPos=\(liveHasPos))")
+
+        // 15d: Timekeeping menu MUST NOT duplicate "Pomodoro" and MUST omit position.
+        h.link.send([
+            "kind": "hud.panel",
+            "tab": "pomodoro",
+            "pomodoro": ["mode": "pomodoro", "phase": "focus", "running": true, "lengthMs": 1_500_000, "remainingMs": 900_000, "completed": 0, "blocksPerSet": 4],
+            "rows": ["Pause focus", "Reset block"],
+        ])
+        h.link.send([
+            "kind": "hud.list",
+            "title": "POMODORO",
+            "requestId": "tk-menu-1",
+            "items": ["Pause focus", "Reset block"],
+            "hint": "tap: choose · 2x tap: home",
+            "selectable": true,
+        ])
+        await waitAsync(0.08)
+        let tkMenu = latestMenuItems()
+        let tkNames = tkMenu.compactMap { $0["itemName"] as? String }
+        let pomoCount = tkNames.filter { $0 == "Pomodoro" }.count
+        check(tkNames.prefix(3) == ["Pomodoro", "Timer", "Stopwatch"]
+              && pomoCount == 1
+              && tkNames.contains("Messages")
+              && !tkMenu.contains { $0["position"] != nil },
+              "Timekeeping menu MUST lead with Pomodoro/Timer/Stopwatch once (no duplicate Pomodoro), include Messages, and omit position (names=\(tkNames))")
+    }
+
+    print("\n=== TEST 16: Real QuickNotes + Prep + CapabilityMenu E2E (Start New Note, Prep Picker, Saved Note Menu, Back, Archive Paging) ===")
+    do {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("joat-qn-e2e-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let sig64 = Data(repeating: 0xAB, count: 64).base64EncodedString()
+        let lic = "{\"format\":\"enterprise-sdk-license-v1\",\"app_id\":\"com.joat.brain\",\"licenses\":[{\"sn\":\"G2SN0012345678\",\"signature\":\"\(sig64)\"}]}".data(using: .utf8)!
+        let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
+        _ = try? store.saveImportedLicense(jsonData: lic)
+
+        let prevChoice = JOATSettings.shared.enterprise.transportChoice
+        let prevMic = JOATSettings.shared.mic.mode
+        JOATSettings.shared.enterprise.transportChoice = .enterprise
+        JOATSettings.shared.mic.mode = .onDemand
+        defer {
+            JOATSettings.shared.enterprise.transportChoice = prevChoice
+            JOATSettings.shared.mic.mode = prevMic
+        }
+
+        let sdk = HostileEvenHubMockSDK()
+        let session = EnterpriseG2SessionManager(
+            licenseStore: store,
+            settings: .shared,
+            sdkFactory: { _, _, _, onEv, onBiz, onHub, onOta in
+                sdk.onEvent = onEv
+                sdk.onBusinessEvent = onBiz
+                sdk.onEvenHubEvent = onHub
+                sdk.onOtaEvent = onOta
+                return sdk
+            },
+            initialBluetoothState: .poweredOn
+        )
+        session.bootIfPossible()
+        let link = EnterpriseGlassesLink(session: session)
+        let hud = Hud(link: link)
+        let panels = PanelPublisher(link: link)
+        let confirm = ConfirmGate(link: link)
+        let reminders = Reminders(link: link, hud: hud, confirm: confirm)
+        let cards = Cards(link: link, defaults: UserDefaults(suiteName: "qn.e2e.\(UUID().uuidString)")!)
+        let qn = QuickNotes(link: link, hud: hud, directory: tmpDir)
+        let prep = Prep(directory: tmpDir, aiEnabled: false)
+        _ = prep.create(title: "Q4 Board Prep")
+        qn.prep = prep
+        let capMenu = CapabilityMenu(link: link, panels: panels, reminders: reminders, cards: cards, quickNotes: qn)
+        qn.menu = capMenu
+        link.onUplink = { kind, obj, _ in
+            capMenu.handle(kind: kind, message: obj)
+        }
+
+        // Seed 1 saved Voice Note + 1 saved Text Note in temp directory
+        _ = qn.savePage(id: nil, typed: "Existing board notes from yesterday.", inkChanged: false, quiet: true)
+        _ = qn.saveTextFromTool("Exact reminder checklist for Friday.")
+
+        let leftID = UUID(), rightID = UUID()
+        for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, leftID), (.right, rightID), (nil, nil)] {
+            sdk.onEvent?(EnterpriseConnectionEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+                side: side, endpointID: ep, sessionGeneration: 1, attemptGeneration: 1, phase: .ready, failure: nil
+            ))
+        }
+        await waitAsync(0.20)
+        var hb: UInt32 = 700
+
+        func latestPage() -> [String: Any]? {
+            sdk.commands.reversed().first { $0.name == "createPage" || $0.name == "rebuildPage" }?.parameters
+        }
+        func latestListItems() -> [String] {
+            guard let lists = latestPage()?["listObjects"] as? [[String: Any]],
+                  let itemContainer = lists.first?["itemContainer"] as? [String: Any],
+                  let names = itemContainer["itemNames"] as? [String] else { return [] }
+            return names
+        }
+        func latestMenu() -> [[String: Any]] {
+            (latestPage()?["menu"] as? [String: Any])?["items"] as? [[String: Any]] ?? []
+        }
+
+        // 16a: Open QuickNotes from Home via contextual menu -> list shows "+ Create new note" + 2 existing notes
+        let homeMenu = latestMenu()
+        let qnMenuId = homeMenu.first { ($0["itemName"] as? String) == "QuickNotes" }?["itemId"] as? Int ?? 106
+        sendHub(sdk, leftID: leftID, event: "menuItemClick", details: ["itemId": qnMenuId], hb: &hb)
+        await waitAsync(0.10)
+        let qnRows = latestListItems()
+        check(qnRows.first == "+ Create new note" && qnRows.count == 3,
+              "Opening QuickNotes MUST show [+ Create new note, ...2 saved notes] (got \(qnRows))")
+
+        // 16b: Tap "+ Create new note" (row 0) -> opens QUICKNOTES · PREP NOTE with ["● Q4 Board Prep", "Skip & start"]
+        sendHub(sdk, leftID: leftID, event: "click", details: ["selectedItemIndex": 0, "containerName": "list"], hb: &hb)
+        await waitAsync(0.10)
+        let prepRows = latestListItems()
+        check(prepRows.count == 2 && prepRows[0].contains("Q4 Board Prep") && prepRows[1] == "Skip & start",
+              "Tapping + Create new note with Prep Notes saved MUST open QUICKNOTES · PREP NOTE (got \(prepRows))")
+
+        // 16c: Tap "Skip & start" (row 1) -> MUST start a NEW QuickNote (qn.active == true, QUICKNOTES · NEW NOTE)!
+        // Previously BROKEN because EnterpriseGlassesLink hardcoded quickNotesPageIndex=0, triggering QuickNotes.swift:1616!
+        sendHub(sdk, leftID: leftID, event: "click", details: ["selectedItemIndex": 1, "containerName": "list"], hb: &hb)
+        await waitAsync(0.10)
+        let liveTextsAfterSkip = (latestPage()?["textObjects"] as? [[String: Any]] ?? []).compactMap { $0["content"] as? String }.joined(separator: "\n")
+        check(qn.active && liveTextsAfterSkip.contains("Tap to record"),
+              "Tapping 'Skip & start' on QUICKNOTES · PREP NOTE MUST start a new QuickNote (active=\(qn.active), text=\(liveTextsAfterSkip.prefix(60)))")
+
+        // 16d: Tap live note to start recording, then simulate contextual menu gesture (click + longPress + foregroundEnter + longPressRelease):
+        // opening the menu MUST send quicknotes-hold-cancel so recording state does NOT accidentally flip!
+        sendHub(sdk, leftID: leftID, event: "click", details: ["containerName": "main"], hb: &hb)
+        await waitAsync(0.06)
+        let wasRecording = qn.isCapturingNoteAudio
+        sendHub(sdk, leftID: leftID, event: "click", details: ["containerName": "main"], hb: &hb)
+        sendHub(sdk, leftID: leftID, event: "longPress", details: ["containerName": "main"], hb: &hb)
+        sendHub(sdk, leftID: leftID, event: "foregroundEnter", details: ["kind": "system"], hb: &hb)
+        sendHub(sdk, leftID: leftID, event: "longPressRelease", details: ["containerName": "main"], hb: &hb)
+        sendHub(sdk, leftID: leftID, event: "foregroundExit", details: ["kind": "system"], hb: &hb)
+        await waitAsync(0.08)
+        check(wasRecording && qn.isCapturingNoteAudio,
+              "Opening G2 contextual menu (tap + longPress -> foregroundEnter) on live QuickNote MUST undo menu tap and preserve recording state (before=\(wasRecording), after=\(qn.isCapturingNoteAudio))")
+
+        // 16e: Double-tap on live note -> QUICKNOTES · FINISH -> tap Discard -> returns to QUICKNOTES list!
+        sendHub(sdk, leftID: leftID, event: "doubleClick", details: ["containerName": "main"], hb: &hb)
+        await waitAsync(0.08)
+        let finishRows = latestListItems()
+        let discardIdx = finishRows.firstIndex(of: "Discard") ?? -1
+        check(discardIdx >= 0, "Double-tap on live QuickNote MUST open QUICKNOTES · FINISH with Discard (got \(finishRows))")
+        if discardIdx >= 0 {
+            sendHub(sdk, leftID: leftID, event: "click", details: ["selectedItemIndex": discardIdx, "containerName": "list"], hb: &hb)
+            await waitAsync(0.08)
+        }
+        check(!qn.active && latestListItems().first == "+ Create new note",
+              "Discarding live QuickNote from QUICKNOTES · FINISH MUST return cleanly to QUICKNOTES list (active=\(qn.active), rows=\(latestListItems()))")
+
+        // 16f: Start a NEW QuickNote by picking row 0 ("● Q4 Board Prep") on QUICKNOTES · PREP NOTE!
+        sendHub(sdk, leftID: leftID, event: "click", details: ["selectedItemIndex": 0, "containerName": "list"], hb: &hb)
+        await waitAsync(0.08)
+        sendHub(sdk, leftID: leftID, event: "click", details: ["selectedItemIndex": 0, "containerName": "list"], hb: &hb)
+        await waitAsync(0.08)
+        check(qn.active, "Tapping a Prep Note (row 0) on QUICKNOTES · PREP NOTE MUST start a new QuickNote instead of looping back to Prep Picker (active=\(qn.active))")
+        // Cleanly discard it before testing saved notes
+        sendHub(sdk, leftID: leftID, event: "doubleClick", details: ["containerName": "main"], hb: &hb)
+        await waitAsync(0.06)
+        if let dIdx = latestListItems().firstIndex(of: "Discard") {
+            sendHub(sdk, leftID: leftID, event: "click", details: ["selectedItemIndex": dIdx, "containerName": "list"], hb: &hb)
+            await waitAsync(0.08)
+        }
+
+        // 16g: Tap existing saved Voice Note -> opens QUICKNOTES · NOTE with "Add to note" in menu -> click "Add to note" resumes note!
+        let listBeforeVoice = latestListItems()
+        let voiceIdx = listBeforeVoice.firstIndex { $0.contains("●") } ?? 1
+        sendHub(sdk, leftID: leftID, event: "click", details: ["selectedItemIndex": voiceIdx, "containerName": "list"], hb: &hb)
+        await waitAsync(0.10)
+        let savedVoiceMenu = latestMenu()
+        let savedVoiceNames = savedVoiceMenu.compactMap { $0["itemName"] as? String }
+        check(savedVoiceNames.first == "Add to note" && savedVoiceNames.contains("Messages") && !savedVoiceMenu.contains { $0["position"] != nil },
+              "Existing saved Voice Note menu MUST lead with 'Add to note', contain 'Messages', and omit position (names=\(savedVoiceNames))")
+
+        // Test 2x tap Back from QUICKNOTES · NOTE -> MUST return to QUICKNOTES list (NOT stay trapped!)
+        sendHub(sdk, leftID: leftID, event: "doubleClick", details: ["containerName": "main"], hb: &hb)
+        await waitAsync(0.10)
+        check(latestListItems().first == "+ Create new note",
+              "Double-tap Back from saved Voice Note (QUICKNOTES · NOTE) MUST return to QUICKNOTES list (got \(latestListItems()))")
+
+        // Reopen saved Voice Note and trigger "Add to note" from menu -> MUST resume existing note into live editor!
+        sendHub(sdk, leftID: leftID, event: "click", details: ["selectedItemIndex": voiceIdx, "containerName": "list"], hb: &hb)
+        await waitAsync(0.08)
+        let addMenuId = latestMenu().first { ($0["itemName"] as? String) == "Add to note" }?["itemId"] as? Int ?? 208
+        sendHub(sdk, leftID: leftID, event: "menuItemClick", details: ["itemId": addMenuId], hb: &hb)
+        await waitAsync(0.10)
+        check(qn.active, "Clicking 'Add to note' from saved Voice Note menu MUST resume existing note into live editor (active=\(qn.active))")
+        // Discard resumed edit back to list
+        sendHub(sdk, leftID: leftID, event: "doubleClick", details: ["containerName": "main"], hb: &hb)
+        await waitAsync(0.06)
+        if let dIdx = latestListItems().firstIndex(of: "Discard") {
+            sendHub(sdk, leftID: leftID, event: "click", details: ["selectedItemIndex": dIdx, "containerName": "list"], hb: &hb)
+            await waitAsync(0.08)
+        }
+
+        // 16h: Seed 16 more notes so page 2 exists -> tap "▼ Older notes" -> tap a note on page 2 -> MUST open that note!
+        for n in 1...16 {
+            _ = qn.saveTextFromTool("Archive note number \(n) for page two test.")
+        }
+        sendHub(sdk, leftID: leftID, event: "menuItemClick", details: ["itemId": qnMenuId], hb: &hb)
+        await waitAsync(0.08)
+        let p1Items = latestListItems()
+        let olderIdx = p1Items.firstIndex { $0.contains("Older notes") } ?? -1
+        check(olderIdx > 0, "With >15 notes, QUICKNOTES list page 1 MUST include '▼ Older notes' (items=\(p1Items.count))")
+        if olderIdx > 0 {
+            sendHub(sdk, leftID: leftID, event: "click", details: ["selectedItemIndex": olderIdx, "containerName": "list"], hb: &hb)
+            await waitAsync(0.10)
+            let p2Items = latestListItems()
+            check(p2Items.contains { $0.contains("Newer notes") },
+                  "Tapping '▼ Older notes' MUST advance to QUICKNOTES page 2 with '▲ Newer notes' (got \(p2Items))")
+            // Tap row 1 on page 2 -> MUST open that saved note (NOT dropped by hardcoded quickNotesPageIndex=0!)
+            sendHub(sdk, leftID: leftID, event: "click", details: ["selectedItemIndex": 1, "containerName": "list"], hb: &hb)
+            await waitAsync(0.10)
+            let p2ReaderTexts = (latestPage()?["textObjects"] as? [[String: Any]] ?? []).compactMap { $0["content"] as? String }.joined(separator: "\n")
+            check(p2ReaderTexts.contains("Exact text") || p2ReaderTexts.contains("TRANSCRIPT"),
+                  "Tapping a note on QUICKNOTES page 2 MUST open that note instead of dropping tap (text=\(p2ReaderTexts.prefix(60)))")
+        }
+    }
+
     print("\n============================================================")
     print("FAILURE-MODE SUITE RESULT: \(passed) passed, \(failed) failed")
     if failed > 0 {

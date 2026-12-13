@@ -27,7 +27,7 @@ All dictionary keys are **case-sensitive**; unknown keys fail `.invalidArguments
 
 | Command | Parameters | Wire / Ack Semantics |
 |---|---|---|
-| `createPage` | `widgetId` (nonzero UInt32, default `11417`), `listObjects` (`<=4`), `textObjects` (`<=8`), `imageObjects` (`<=4`), optional `menu` | Total containers `1...12`, `<=1` `isEventCapture: true`. Starts native **5.0 s** heartbeat after ACK (`result 0`). |
+| `createPage` | `widgetId` (nonzero UInt32, default `11417`), `listObjects` (`<=4`), `textObjects` (`<=8`), `imageObjects` (`<=4`), optional `menu` | Total containers `1...12`, `<=1` `isEventCapture: true`. Starts native **5.0 s** heartbeat after ACK (`result 0`). **Menu rule:** omit `"position"` (`0` for all items) — mixing `position: 0` on item `0` with `position: 1..N` drops item `0` on real G2 firmware. |
 | `rebuildPage` | Same inline page fields **without** `widgetId` | Replaces containers/menu after ACK (`result 6`), keeps `pageSessionId`. |
 | `updateText` | `containerId`, `containerName`, `content` (`0...1999` UTF-8 B), `contentOffset`, `contentLength`, optional `textColor` (`0...4`) | ACK `result 8`. Offsets/lengths are UTF-8 byte counts. |
 | `updateImage` | `containerId`, `containerName`, `data: Data` (`1...1,048,576` B), `compressMode` (`0...2`, default `0`) | Native splits into **4,096 B** chunks, each split into ~236 B `.withResponse` ATT writes (**3.0 s per-chunk timeout**). At most 1 native whole-image retry. SDK does **not** compress LZ4 or convert PNG/JPEG. |

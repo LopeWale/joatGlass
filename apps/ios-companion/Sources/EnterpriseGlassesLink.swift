@@ -81,9 +81,16 @@ final class EnterpriseGlassesLink: PluginLink {
     private var activeReaderPageIndex = 0
     private var activeReaderRawHint = "2x tap: back"
     private var activeReaderInset = true
+    private var activeReaderSelectable = false
     private var activeReaderCuesEnabled = true
     private var activeReaderCanCreateReminders = true
     private var activeListHint = "2x tap: back"
+    private var activeQuickNotesPage: (index: Int, count: Int)?
+    private var activePageControls: (newerIndex: Int?, olderIndex: Int?)?
+    private var pendingLongPressStartedAt: Date?
+    private var pendingQuickNotesHold = false
+    private var contextualMenuOverlayOpen = false
+    private var contextualMenuOpenedAt: Date?
 
     private struct NotificationPopupState {
         let id: String
@@ -137,6 +144,8 @@ final class EnterpriseGlassesLink: PluginLink {
         let controlStartIndex: Int?
         let reminderCard: [String: Any]?
         let terminalCard: (mode: String, dim: String, bright: String)?
+        let quickNotesPage: (index: Int, count: Int)?
+        let pageControls: (newerIndex: Int?, olderIndex: Int?)?
     }
     private var activeListItems: [String] = []
     private var activeListRequestId: String?
@@ -571,6 +580,20 @@ final class EnterpriseGlassesLink: PluginLink {
             let cuesEnabled = object["cuesEnabled"] as? Bool
             let canCreateReminders = object["noteCanCreateReminders"] as? Bool
             let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let parsedQuickNotesPage: (index: Int, count: Int)? = {
+                guard let qnp = object["quickNotesPage"] as? [String: Any],
+                      let idx = Self.intValue(qnp["index"]),
+                      let cnt = Self.intValue(qnp["count"]),
+                      idx >= 0, cnt > idx else { return nil }
+                return (index: idx, count: cnt)
+            }()
+            let parsedPageControls: (newerIndex: Int?, olderIndex: Int?)? = {
+                guard let pc = object["pageControls"] as? [String: Any] else { return nil }
+                let newer = Self.intValue(pc["newerIndex"])
+                let older = Self.intValue(pc["olderIndex"])
+                guard newer != nil || older != nil else { return nil }
+                return (newerIndex: newer, olderIndex: older)
+            }()
 
             // `main.ts:1232`: `typeof msg.body === 'string' ? readerRows(msg.items, msg.body) : msg.items`
             let readerSourceRows: [String] = !bodyStr.isEmpty
@@ -582,8 +605,11 @@ final class EnterpriseGlassesLink: PluginLink {
                 lastVoiceStatus = "QuickNotes · New Note"
                 activeListRequestId = reqId
                 activeReaderTitle = title
+                activeReaderSelectable = selectable
                 activeReaderCuesEnabled = cuesEnabled ?? JOATSettings.shared.notes.aiCuesEnabled
                 activeReaderRawHint = hint
+                activeQuickNotesPage = nil
+                activePageControls = nil
                 let text = G2FirmwareText.readerParagraphs(readerSourceRows).joined(separator: "\n")
                 let newPages = G2FirmwareText.paginateFromEnd(text, maxWidth: 544, lineCapacity: 7)
                 let wasHoldingEarlier = (caseMatchesLiveNotes() && activeReaderPages.count > 1 && activeReaderPageIndex < activeReaderPages.count - 1)
@@ -609,7 +635,10 @@ final class EnterpriseGlassesLink: PluginLink {
                 activeListSelection = 0
                 activeReaderRawHint = hint
                 activeReaderInset = true
+                activeReaderSelectable = selectable
                 activeReaderCanCreateReminders = canCreateReminders ?? true
+                activeQuickNotesPage = nil
+                activePageControls = nil
                 activeReminderCardDict = nil
                 activeTerminalCard = nil
 
@@ -651,9 +680,13 @@ final class EnterpriseGlassesLink: PluginLink {
             activeListSelection = 0
             activeListHint = hint
             activeListPreview = activeTerminalCard?.bright
+            activeQuickNotesPage = (normalizedTitle == "QUICKNOTES" || normalizedTitle == "QUICKNOTES · EMPTY")
+                ? parsedQuickNotesPage
+                : nil
+            activePageControls = parsedPageControls
             surfaceMode = .list(title: title, selectable: selectable, contextLabel: contextLabel, controlStartIndex: controlStart)
 
-            // Cache parent picker/inbox snapshots so `2x tap` Back from conversations / sessions
+            // Cache parent picker/inbox snapshots so `2x tap` Back from conversations / sessions / saved notes
             // matches `CapabilityMenu.ts` instantaneously without waiting on Brain.
             let snap = SavedListSnapshot(
                 title: title,
@@ -663,12 +696,16 @@ final class EnterpriseGlassesLink: PluginLink {
                 contextLabel: contextLabel,
                 controlStartIndex: controlStart,
                 reminderCard: activeReminderCardDict,
-                terminalCard: activeTerminalCard
+                terminalCard: activeTerminalCard,
+                quickNotesPage: activeQuickNotesPage,
+                pageControls: activePageControls
             )
             if normalizedTitle == "MESSAGES" {
                 cachedParentLists["MESSAGES"] = snap
             } else if normalizedTitle == "MAIL" {
                 cachedParentLists["MAIL"] = snap
+            } else if normalizedTitle == "QUICKNOTES" || normalizedTitle == "QUICKNOTES · EMPTY" {
+                cachedParentLists["QUICKNOTES"] = snap
             } else if normalizedTitle == "AGENT TERMINAL" {
                 cachedParentLists["AGENT TERMINAL"] = snap
             } else if normalizedTitle.hasPrefix("AGENT TERMINAL · "),
@@ -1989,7 +2026,7 @@ final class EnterpriseGlassesLink: PluginLink {
         let title = activeReaderTitle.isEmpty ? "JOAT" : activeReaderTitle
         let upper = title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let (sl, sr) = makeSpine(label: spineLabel(from: title))
-        let isSavedQN = (upper == "QUICKNOTES · NOTE" || upper == "QUICKNOTES · DETAIL")
+        let isSavedQN = (upper == "QUICKNOTES · NOTE") || (upper == "QUICKNOTES · DETAIL" && !activeReaderSelectable)
         let menu = isSavedQN ? buildSavedQuickNoteMenu() : buildHomeMenu()
         if activeReaderIsScrollBox {
             let stretch = G2FirmwareText.scrollBoxStretch(
@@ -2652,8 +2689,8 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func buildNavigationMenu() -> [G2MenuItemSpec] {
-        // Exact `HudPresenter.ts:3171`: "Stop navigation" leads, followed by Home capabilities.
-        [G2MenuItemSpec(itemId: MenuID.navEnd, itemName: "Stop navigation")] + buildHomeMenu()
+        // Exact `HudPresenter.ts:3171`: "Stop navigation" leads, followed by Home capabilities (no self-duplicate).
+        [G2MenuItemSpec(itemId: MenuID.navEnd, itemName: "Stop navigation")] + buildHomeMenu(excluding: [MenuID.homeNavigation])
     }
 
     private func renderNavigation() {
@@ -3103,18 +3140,18 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func buildTerminalMenu() -> [G2MenuItemSpec] {
-        // Exact `NativeTerminalSurface.computeMenuLead` (`NativeTerminalSurface.ts:506-522`) + Home capabilities.
+        // Exact `NativeTerminalSurface.computeMenuLead` (`NativeTerminalSurface.ts:506-522`) + Home capabilities (no self-duplicate).
         var lead: [G2MenuItemSpec] = []
         if terminalSupportsSessionMenu {
             let focused = Self.terminalAgentTitle(terminalFocus).lowercased()
             var switches: [G2MenuItemSpec] = []
-            if focused != "claude" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentClaude, itemName: "Switch to Claude")) }
-            if focused != "codex" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentCodex, itemName: "Switch to Codex")) }
-            if focused != "antigravity" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentAntigravity, itemName: "Switch to Antigravity")) }
+            if focused != "claude" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentClaude, itemName: "Switch: Claude")) }
+            if focused != "codex" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentCodex, itemName: "Switch: Codex")) }
+            if focused != "antigravity" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentAntigravity, itemName: "Switch: Antigravity")) }
             lead.append(contentsOf: switches.prefix(2))
             lead.append(G2MenuItemSpec(itemId: MenuID.termNewSession, itemName: "+ New session"))
         }
-        return lead + buildHomeMenu()
+        return lead + buildHomeMenu(excluding: [MenuID.homeTerminal])
     }
 
     private func renderAgentTerminal() {
@@ -3321,8 +3358,8 @@ final class EnterpriseGlassesLink: PluginLink {
         armTerminalTicker()
     }
 
-    private func buildHomeMenu() -> [G2MenuItemSpec] {
-        [
+    private func buildHomeMenu(excluding: Set<Int> = []) -> [G2MenuItemSpec] {
+        let base: [G2MenuItemSpec] = [
             G2MenuItemSpec(itemId: MenuID.homeMessages, itemName: "Messages"),
             G2MenuItemSpec(itemId: MenuID.homeMail, itemName: "Mail"),
             G2MenuItemSpec(itemId: MenuID.homeTasks, itemName: "Reminders"),
@@ -3331,6 +3368,7 @@ final class EnterpriseGlassesLink: PluginLink {
             G2MenuItemSpec(itemId: MenuID.homeQuickNotes, itemName: "QuickNotes"),
             G2MenuItemSpec(itemId: MenuID.homePomodoro, itemName: "Pomodoro"),
         ]
+        return excluding.isEmpty ? base : base.filter { !excluding.contains($0.itemId) }
     }
 
     private func buildTimekeepingMenu() -> [G2MenuItemSpec] {
@@ -3338,19 +3376,19 @@ final class EnterpriseGlassesLink: PluginLink {
             G2MenuItemSpec(itemId: MenuID.tkPomodoro, itemName: "Pomodoro"),
             G2MenuItemSpec(itemId: MenuID.tkTimer, itemName: "Timer"),
             G2MenuItemSpec(itemId: MenuID.tkStopwatch, itemName: "Stopwatch"),
-        ] + buildHomeMenu()
+        ] + buildHomeMenu(excluding: [MenuID.homePomodoro])
     }
 
     private func buildQuickNotesMenu() -> [G2MenuItemSpec] {
-        // Exact `HudPresenter.quickNotesMenuLead`: `Undo last input`, optional `AI cues`, `Prep notes`, + Home capabilities
+        // Exact `HudPresenter.quickNotesMenuLead`: `Undo last input`, optional `AI cues`, `Prep notes`, + Home capabilities (no self-duplicate).
         var lead: [G2MenuItemSpec] = [
             G2MenuItemSpec(itemId: MenuID.qnUndo, itemName: "Undo last input"),
         ]
-        if activeReaderCuesEnabled && JOATSettings.shared.notes.aiCuesEnabled {
+        if activeReaderCuesEnabled {
             lead.append(G2MenuItemSpec(itemId: MenuID.qnCuesView, itemName: "AI cues"))
         }
         lead.append(G2MenuItemSpec(itemId: MenuID.qnPrep, itemName: "Prep notes"))
-        return lead + buildHomeMenu()
+        return lead + buildHomeMenu(excluding: [MenuID.homeQuickNotes])
     }
 
     private func buildSavedQuickNoteMenu() -> [G2MenuItemSpec] {
@@ -3358,7 +3396,7 @@ final class EnterpriseGlassesLink: PluginLink {
         if activeReaderCanCreateReminders {
             lead.append(G2MenuItemSpec(itemId: MenuID.qnReminders, itemName: "Create reminders"))
         }
-        return lead + buildHomeMenu()
+        return lead + buildHomeMenu(excluding: [MenuID.homeQuickNotes])
     }
 
     private func buildCustomActionsMenu(_ actions: [GlassContainerAction]) -> [G2MenuItemSpec] {
@@ -3982,6 +4020,8 @@ final class EnterpriseGlassesLink: PluginLink {
         activeReminderCardDict = snap.reminderCard
         activeTerminalCard = snap.terminalCard
         activeListPreview = snap.terminalCard?.bright
+        activeQuickNotesPage = snap.quickNotesPage
+        activePageControls = snap.pageControls
         surfaceMode = .list(
             title: snap.title,
             selectable: snap.selectable,
@@ -4157,7 +4197,38 @@ final class EnterpriseGlassesLink: PluginLink {
         if ev == "timeoutPageEnter" {
             return
         }
-        if ev == "menuStartup" || ev == "timeoutPageExit" || ev == "foregroundEnter" {
+        if ev == "foregroundEnter" {
+            // Exact `EventRouter.ts:706-722`: `tap, then long-press` opens the OS contextual menu
+            // overlay and emits `foregroundEnter` shortly after `longPress`. Cancel any live
+            // QuickNotes hold + leading tap so opening the menu does not toggle recording.
+            if let started = pendingLongPressStartedAt, Date().timeIntervalSince(started) <= 2.5 {
+                pendingLongPressStartedAt = nil
+                if pendingQuickNotesHold {
+                    pendingQuickNotesHold = false
+                    emitUplink("input", ["event": [
+                        "containerName": "capability-lifecycle",
+                        "selectedName": "quicknotes-hold-cancel",
+                        "requestId": activeListRequestId ?? "",
+                    ]])
+                }
+                contextualMenuOverlayOpen = true
+                contextualMenuOpenedAt = Date()
+                return
+            }
+            pendingLongPressStartedAt = nil
+            if !session.scheduler.hasPageLease || event.details["pageSessionId"] == nil || presenter.activeSpec == nil {
+                recreateCurrentSurface()
+            }
+            return
+        }
+        if ev == "foregroundExit" {
+            if contextualMenuOverlayOpen {
+                contextualMenuOverlayOpen = false
+                contextualMenuOpenedAt = nil
+            }
+            return
+        }
+        if ev == "menuStartup" || ev == "timeoutPageExit" {
             if !session.scheduler.hasPageLease || event.details["pageSessionId"] == nil || presenter.activeSpec == nil {
                 recreateCurrentSurface()
             }
@@ -4169,12 +4240,20 @@ final class EnterpriseGlassesLink: PluginLink {
         }
 
         if ev == "menuItemClick", let itemId = Self.intValue(event.details["itemId"]) {
+            contextualMenuOverlayOpen = false
+            contextualMenuOpenedAt = nil
+            pendingLongPressStartedAt = nil
+            pendingQuickNotesHold = false
             handleMenuItemClick(itemId)
             return
         }
         if ev == "menuSubitemSwitch",
            let parent = Self.intValue(event.details["parentItemId"]),
            let sub = Self.intValue(event.details["subItemId"]) {
+            contextualMenuOverlayOpen = false
+            contextualMenuOpenedAt = nil
+            pendingLongPressStartedAt = nil
+            pendingQuickNotesHold = false
             session.respondToMenuSubitemSwitch(parentItemId: parent, subItemId: sub, status: 0)
             handleMenuSubitemSwitch(parentId: parent, subId: sub)
             return
@@ -4339,7 +4418,9 @@ final class EnterpriseGlassesLink: PluginLink {
 
         switch ev {
         case "longPress":
+            pendingLongPressStartedAt = Date()
             if lastQuickNotesMode {
+                pendingQuickNotesHold = true
                 emitUplink("input", ["event": [
                     "containerName": "capability-lifecycle",
                     "selectedName": "quicknotes-hold-start",
@@ -4351,7 +4432,18 @@ final class EnterpriseGlassesLink: PluginLink {
                 emitUplink("input", ["event": ["containerName": "assistant-conversation", "selectedName": "ptt_start", "eventType": "longPress"]])
             }
         case "longPressRelease":
-            if lastQuickNotesMode {
+            pendingLongPressStartedAt = nil
+            if contextualMenuOverlayOpen,
+               let openedAt = contextualMenuOpenedAt,
+               Date().timeIntervalSince(openedAt) <= 10.0 {
+                // Release belonged to the OS contextual menu gesture, not a note hold or PTT.
+                pendingQuickNotesHold = false
+                return
+            }
+            contextualMenuOverlayOpen = false
+            contextualMenuOpenedAt = nil
+            if lastQuickNotesMode || pendingQuickNotesHold {
+                pendingQuickNotesHold = false
                 emitUplink("input", ["event": [
                     "containerName": "capability-lifecycle",
                     "selectedName": "quicknotes-hold-end",
@@ -4367,7 +4459,11 @@ final class EnterpriseGlassesLink: PluginLink {
                 activeHomeTabIndex = (activeHomeTabIndex - 1 + homeTabOrder.count) % homeTabOrder.count
                 renderHome(force: false)
             } else if case .list = surfaceMode, !activeListItems.isEmpty {
-                activeListSelection = max(0, activeListSelection - 1)
+                if let explicit = Self.intValue(event.details["selectedItemIndex"]) {
+                    activeListSelection = max(0, min(activeListItems.count - 1, explicit))
+                } else {
+                    activeListSelection = max(0, activeListSelection - 1)
+                }
             } else if case .detailCard = surfaceMode {
                 if activeReaderIsScrollBox {
                     if activeReaderScrollLine > 0 {
@@ -4413,7 +4509,11 @@ final class EnterpriseGlassesLink: PluginLink {
                 activeHomeTabIndex = (activeHomeTabIndex + 1) % homeTabOrder.count
                 renderHome(force: false)
             } else if case .list = surfaceMode, !activeListItems.isEmpty {
-                activeListSelection = min(activeListItems.count - 1, activeListSelection + 1)
+                if let explicit = Self.intValue(event.details["selectedItemIndex"]) {
+                    activeListSelection = max(0, min(activeListItems.count - 1, explicit))
+                } else {
+                    activeListSelection = min(activeListItems.count - 1, activeListSelection + 1)
+                }
             } else if case .detailCard = surfaceMode {
                 if activeReaderIsScrollBox {
                     let nextLine = activeReaderScrollLine + 7
@@ -4474,14 +4574,32 @@ final class EnterpriseGlassesLink: PluginLink {
                     onExecuteContainerAction?(action)
                 } else {
                     let selected = capdataSelectedName(for: title)
+                    if selected.uppercased() == "QUICKNOTES",
+                       let pc = activePageControls,
+                       (pc.newerIndex == idx || pc.olderIndex == idx) {
+                        let evType = (pc.newerIndex == idx) ? 1 : 2
+                        emitUplink("input", [
+                            "event": [
+                                "containerName": "cappage",
+                                "selectedName": "QUICKNOTES · LIST",
+                                "eventType": evType,
+                                "selectedIndex": activeQuickNotesPage?.index ?? 0,
+                                "requestId": activeListRequestId ?? "",
+                            ]
+                        ])
+                        return
+                    }
                     var evPayload: [String: Any] = [
                         "containerName": "capdata",
                         "selectedName": selected,
                         "selectedIndex": idx,
                         "requestId": activeListRequestId ?? "",
                     ]
-                    if selected.uppercased() == "QUICKNOTES" {
-                        evPayload["quickNotesPageIndex"] = 0
+                    // Exact `CapabilityMenu.ts:1482-1483`: ONLY attach `quickNotesPageIndex` on
+                    // the paginated QuickNotes archive list (`quickNotesPage != nil`), NEVER on
+                    // `QUICKNOTES · PREP NOTE`, `FINISH`, `DISCARD?`, `AI CUES`, or `REMINDERS`.
+                    if selected.uppercased() == "QUICKNOTES", let qnPage = activeQuickNotesPage {
+                        evPayload["quickNotesPageIndex"] = qnPage.index
                     }
                     emitUplink("input", ["event": evPayload])
                 }
@@ -4606,7 +4724,18 @@ final class EnterpriseGlassesLink: PluginLink {
                 }
             case .detailCard:
                 let upper = activeReaderTitle.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                if upper == "QUICKNOTES · DETAIL" {
+                if upper == "QUICKNOTES · NOTE" || (upper == "QUICKNOTES · DETAIL" && !activeReaderSelectable) {
+                    emitUplink("input", [
+                        "event": [
+                            "containerName": "capability-lifecycle",
+                            "selectedName": "quicknotes-list",
+                            "requestId": activeListRequestId ?? "",
+                        ]
+                    ])
+                    if !restoreCachedParentList(key: "QUICKNOTES") {
+                        openCapabilityFromGlass("QuickNotes", requestId: activeListRequestId)
+                    }
+                } else if upper == "QUICKNOTES · DETAIL" {
                     openCapabilityFromGlass("QuickNotes", requestId: activeListRequestId)
                 } else if upper.hasPrefix("QUICKNOTES · ") {
                     emitUplink("input", [
