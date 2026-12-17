@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Combine
 
 // MARK: - Enterprise Direct BLE -> Brain Adapter
 
@@ -11,6 +12,7 @@ final class EnterpriseGlassesLink: PluginLink {
     var onUplink: ((String, [String: Any], String) -> Void)?
     var onAudio: (([Int16]) -> Void)?
     var onPluginConnected: (() -> Void)?
+    var onPhoneMicStateChanged: ((Bool) -> Void)?
 
     var isConnected: Bool { session.isReady }
 
@@ -63,6 +65,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var retiredConversationIds: [String] = []
     private var conversationState = "ready"
     private var conversationScrollFromTail = 0
+    private var conversationOverlayLineCapacity = 5
     private var conversationContinuePrompt = false
     private var consecutiveFailedRecoveries = 0
     private var activeReminderCardDict: [String: Any]?
@@ -72,6 +75,8 @@ final class EnterpriseGlassesLink: PluginLink {
     private var timekeepingTicker: DispatchWorkItem?
     private var terminalTicker: DispatchWorkItem?
     private var homeCoalesceWork: DispatchWorkItem?
+    private var navCoalesceWork: DispatchWorkItem?
+    private var offMainRasterGeneration: UInt64 = 0
 
     // Reader / ScrollBox / Live QuickNote paging state (`HudPresenter.ts:413-432`)
     private var activeReaderLines: [String] = []
@@ -89,6 +94,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var activePageControls: (newerIndex: Int?, olderIndex: Int?)?
     private var pendingLongPressStartedAt: Date?
     private var pendingQuickNotesHold = false
+    private var pendingPttHold = false
     private var contextualMenuOverlayOpen = false
     private var contextualMenuOpenedAt: Date?
 
@@ -102,8 +108,12 @@ final class EnterpriseGlassesLink: PluginLink {
     }
     private var activeNotificationPopup: NotificationPopupState?
     private var currentBasePageSpec: G2PageSpec?
-    private var micIsCurrentlyOpen = false
+    private(set) var micIsCurrentlyOpen = false
     private var imuTraceEnabled = false
+    private(set) var isDisplayInTimeoutSleep = false
+    private var wasBackgroundedByEvenOS = false
+    private var lastRenderedSpineClock = ""
+    var clockNowProviderForTesting: (() -> Date)?
 
     private static let homeDateFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -119,14 +129,58 @@ final class EnterpriseGlassesLink: PluginLink {
         let role: String
         let direction: Int?
     }
-    private var recentSpeakerSamples: [SpeakerSample] = []
+    private let speakerLock = NSLock()
+    private nonisolated(unsafe) var recentSpeakerSamples: [SpeakerSample] = []
+    private nonisolated(unsafe) var pendingAudioIngestFrames = 0
+    private nonisolated(unsafe) var connectedSnapshotLocked = false
 
-    // Prompt Stage 1 state
-    private var activePrompt: (id: String, question: String, binding: String, gen: Int, ownerKind: String, ownerId: String)?
+    /// Lock-protected, off-main-safe connection snapshot so background STT / speech pipelines
+    /// never need `MainActor.assumeIsolated` to query G2 4-mic speaker attribution.
+    nonisolated var hasConnectedGlassesSnapshot: Bool {
+        speakerLock.lock()
+        defer { speakerLock.unlock() }
+        return connectedSnapshotLocked
+    }
+
+    private func updateConnectedSnapshot(_ connected: Bool) {
+        speakerLock.lock()
+        connectedSnapshotLocked = connected
+        speakerLock.unlock()
+    }
+
+    // Prompt Stage 1 state (`PromptedInputController.ts:263-316`)
+    private struct ActivePromptState {
+        let id: String
+        let question: String
+        let binding: String
+        let gen: String
+        let ownerKind: String
+        let ownerId: String
+        let field: String
+        let expiresAt: Date
+        var commitClickedAt: Date?
+    }
+    private var activePrompt: ActivePromptState?
     private var activePromptPartial = ""
+    private var promptOverlayLineCapacity = 3
+    private var pendingPromptDismissRestoreWork: DispatchWorkItem?
+    private var pendingRetryRestoreWork: DispatchWorkItem?
+    private var activeCommsBinding: (capability: String, requestId: String, selectionId: String)?
 
     // Confirm Stage 2 modal state
-    private var activeConfirm: (actionId: String, challengeId: String, sessionId: String, payloadDigest: String, previewDigest: String, diagnosticKind: String?, messageUIActionId: String?, canRetry: Bool)?
+    private struct ActiveConfirmState {
+        let actionId: String
+        let challengeId: String
+        let sessionId: String
+        let payloadDigest: String
+        let previewDigest: String
+        let prompt: String
+        let diagnosticKind: String?
+        let messageUIActionId: String?
+        let isTerminalInput: Bool
+        let canRetry: Bool
+    }
+    private var activeConfirm: ActiveConfirmState?
 
     // Timers & due-reminder state
     private var overlaySettleWork: DispatchWorkItem?
@@ -195,6 +249,11 @@ final class EnterpriseGlassesLink: PluginLink {
     private var navLastMapCenter: NavPoint?
     private var navLastFixPoint: NavPoint?
     private var navLatestBMP4: Data?
+    private var navLastTurnBadgeBMP4: Data?
+    private var navLastSchematicBMP4: Data?
+    private var navLastSchematicPoint: NavPoint?
+    private var navLastSchematicUpdatedAt: Date = .distantPast
+    private var navLastSchematicManeuver: String = ""
     private var navMapTask: Task<Void, Never>?
 
     // Agent Terminal state (`NativeTerminalSurface.ts` 1:1)
@@ -215,7 +274,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var terminalThinkingSince: Date?
     private var terminalLastDoneSeconds: Int?
     private var terminalSpinnerIndex = 1
-    private var terminalInlinePrompt: (id: String, question: String, partial: String, transcribing: Bool, binding: String, gen: Int)?
+    private var terminalInlinePrompt: (id: String, question: String, partial: String, transcribing: Bool, binding: String, gen: String)?
     private var terminalRoster = "● CLAUDE · ready"
     private var terminalPod = "Ready"
     private var terminalPodDim = "● READY"
@@ -232,9 +291,17 @@ final class EnterpriseGlassesLink: PluginLink {
     var onExecuteContainerAction: ((GlassContainerAction) -> Void)?
 
     // Audio input source state
+    var phoneMicStarterOverrideForTesting: (() -> Bool)?
     private var warmZeroFrameSkipped = false
     private var activeMicSource = "glasses"
-    private var phoneMicEngine: AVAudioEngine?
+    private var phoneMicWanted = false
+    private var phoneMicGeneration: UInt64 = 0
+    private let phoneMicBox = PhoneMicEngineBox()
+    /// Dedicated serial queue for `AVAudioSession(.playAndRecord)` + `AVAudioEngine.inputNode`
+    /// bring-up/teardown so Bluetooth HFP route negotiation (AirPods / Car Bluetooth) can never
+    /// stall `@MainActor` (where `EvenDevicesG2SDK`'s 5.0 s EvenHub heartbeat runs) or deadlock
+    /// against CoreAudio main-queue callbacks.
+    private let phoneMicQueue = DispatchQueue(label: "com.joatlabs.joatbrain.phonemic", qos: .userInitiated)
     /// Dedicated high-priority serial queue so 10-50 Hz PCM unpacking, inversion,
     /// metering, and STT handoff run OFF the main queue (`enterprise-ios-sdk.md:420-421`).
     private let audioIngestQueue = DispatchQueue(label: "com.joatlabs.joatbrain.g2audio", qos: .userInteractive)
@@ -295,28 +362,56 @@ final class EnterpriseGlassesLink: PluginLink {
     init(session: EnterpriseG2SessionManager) {
         self.session = session
         self.presenter = GlassWorkspacePresenter(scheduler: session.scheduler)
+        G2HudRasterizer.shared.prewarmInBackground()
+        prewarmCommonHudTilesOffMain()
+
+        self.session.scheduler.onAudioStateChanged = { [weak self] enabled in
+            guard let self else { return }
+            guard self.activeMicSource == "glasses" else { return }
+            let changed = (self.micIsCurrentlyOpen != enabled)
+            self.micIsCurrentlyOpen = enabled
+            self.emitUplink("device", [
+                "deviceRole": "glasses",
+                "connect": self.isConnected ? "connected" : "disconnected",
+                "micSource": self.activeMicSource,
+                "micOpen": enabled,
+            ])
+            if changed && self.session.isReady && !self.isDisplayInTimeoutSleep && !self.session.imageProbeRunning {
+                self.refreshVisibleSurfaceForSpineTick()
+            }
+        }
 
         self.session.onPairReady = { [weak self] _ in
             guard let self else { return }
+            self.updateConnectedSnapshot(true)
             self.presenter.reset()
             self.consecutiveFailedRecoveries = 0
             self.warmZeroFrameSkipped = false
+            self.isDisplayInTimeoutSleep = false
+            self.wasBackgroundedByEvenOS = false
+            self.lastRenderedSpineClock = ""
             self.surfaceMode = .home
             let micMode = JOATSettings.currentMicModeRaw()
-            if micMode == "glasses" {
-                // Pre-sync header mic indicator before the initial Home createPage
-                // so `hdr-right` is uploaded ONCE instead of twice on connect.
+            if micMode == "phone" {
                 self.micIsCurrentlyOpen = true
+                self.activeMicSource = "phone"
+            } else {
+                // Per official `https://hub.evenrealities.com/docs/enterprise/native`:
+                // never report glasses mic open before firmware acknowledges `audioControl(enabled: true)`.
+                self.micIsCurrentlyOpen = false
                 self.activeMicSource = "glasses"
             }
             self.scheduleSpineClockTick()
-            self.renderHome(force: false)
+            // Notify Brain BEFORE the first Home `createPage` so all synchronous
+            // `pluginConnected()` + `hello` downlinks (`hud.notifications`, `hud.ambient`,
+            // `hud.panel`) populate state before `renderHome` mounts `createPage` on frame 0.
             self.onPluginConnected?()
             self.emitUplink("hello", ["handoff": false])
             self.emitUplink("device", [
                 "deviceRole": "glasses",
                 "connect": "connected",
                 "micSource": self.activeMicSource,
+                "micOpen": self.micIsCurrentlyOpen,
             ])
             if let latest = PhoneLocation.shared.latest {
                 self.emitUplink("location", [
@@ -325,11 +420,16 @@ final class EnterpriseGlassesLink: PluginLink {
                     "accuracy": latest.accuracy ?? 25.0,
                 ])
             }
-            if micMode == "glasses" {
-                self.setMicOpen(true, source: "glasses")
+            self.homeCoalesceWork?.cancel()
+            self.homeCoalesceWork = nil
+            if micMode == "glasses" || micMode == "phone" {
+                self.setMicOpen(true, source: micMode, refreshSpine: false)
             }
+            self.renderHome(force: false)
+            self.prewarmCommonHudTilesOffMain()
         }
         self.session.onPairDisconnected = { [weak self] in
+            self?.updateConnectedSnapshot(false)
             self?.spineClockTimer?.cancel()
             self?.spineClockTimer = nil
             self?.notificationCardTimer?.cancel()
@@ -340,6 +440,9 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.terminalTicker = nil
             self?.homeCoalesceWork?.cancel()
             self?.homeCoalesceWork = nil
+            self?.navCoalesceWork?.cancel()
+            self?.navCoalesceWork = nil
+            self?.offMainRasterGeneration &+= 1
             self?.failedPageRecoveryWork?.cancel()
             self?.failedPageRecoveryWork = nil
             self?.consecutiveFailedRecoveries = 0
@@ -349,9 +452,30 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.activeConversationId = nil
             self?.activeConversationRevision = 0
             self?.conversationScrollFromTail = 0
+            self?.conversationOverlayLineCapacity = 5
+            self?.navLastTurnBadgeBMP4 = nil
+            self?.navLastSchematicBMP4 = nil
+            self?.navLastSchematicPoint = nil
+            self?.navLastSchematicUpdatedAt = .distantPast
+            self?.navLastSchematicManeuver = ""
             self?.terminalInlinePrompt = nil
+            self?.activePrompt = nil
+            self?.activePromptPartial = ""
+            self?.promptOverlayLineCapacity = 3
+            self?.pendingPromptDismissRestoreWork?.cancel()
+            self?.pendingPromptDismissRestoreWork = nil
+            self?.pendingRetryRestoreWork?.cancel()
+            self?.pendingRetryRestoreWork = nil
+            self?.activeCommsBinding = nil
             self?.currentBasePageSpec = nil
-            self?.recentSpeakerSamples.removeAll()
+            self?.pendingPttHold = false
+            self?.pendingQuickNotesHold = false
+            self?.pendingLongPressStartedAt = nil
+            self?.micIsCurrentlyOpen = false
+            self?.isDisplayInTimeoutSleep = false
+            self?.wasBackgroundedByEvenOS = false
+            self?.lastRenderedSpineClock = ""
+            self?.clearSpeakerSamples()
             self?.stopPhoneMic()
             self?.presenter.reset()
         }
@@ -404,7 +528,12 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func presentBaseSurface(_ spec: G2PageSpec) {
+        pendingRetryRestoreWork?.cancel()
+        pendingRetryRestoreWork = nil
         currentBasePageSpec = spec
+        if failedPageRecoveryWork != nil {
+            return
+        }
         if activeConfirm == nil && activePrompt == nil && !activeConversationOverlay && activeNotificationPopup == nil && activeAssistantOverlay == nil {
             presenter.present(spec)
         }
@@ -464,8 +593,12 @@ final class EnterpriseGlassesLink: PluginLink {
             if let micMode = object["micMode"] as? String {
                 if micMode == "glasses" && isConnected {
                     setMicOpen(true, source: "glasses")
+                } else if micMode == "phone" && isConnected {
+                    setMicOpen(true, source: "phone")
                 } else if micMode == "on_demand" {
-                    setMicOpen(false, source: activeMicSource)
+                    if !lastQuickNotesMode && activePrompt == nil && !pendingPttHold {
+                        setMicOpen(false, source: activeMicSource)
+                    }
                 }
             }
 
@@ -485,6 +618,9 @@ final class EnterpriseGlassesLink: PluginLink {
         case "hud.panel":
             if let tab = object["tab"] as? String {
                 homePanels[tab] = object
+                if tab == "pomodoro", !isDisplayInTimeoutSleep {
+                    prewarmCommonHudTilesOffMain(extraLabels: ["POMODORO"])
+                }
                 let activate = (object["activate"] as? Bool) ?? false
                 if activate, let idx = homeTabOrder.firstIndex(of: tab) {
                     activeHomeTabIndex = idx
@@ -513,6 +649,7 @@ final class EnterpriseGlassesLink: PluginLink {
 
         case "hud.rebuild":
             stopSurfaceTickers()
+            retireActivePromptForSurfaceTransition()
             activeAssistantOverlay = nil
             surfaceMode = .home
             renderHome(force: true)
@@ -562,12 +699,14 @@ final class EnterpriseGlassesLink: PluginLink {
             }
 
         case "hud.list":
+            pendingPromptDismissRestoreWork?.cancel()
+            pendingPromptDismissRestoreWork = nil
+            pendingRetryRestoreWork?.cancel()
+            pendingRetryRestoreWork = nil
+            customDetailActions = []
             stopSurfaceTickers()
             dismissNotificationPopupIfActive(restoreUnderlying: false)
             activeConversationOverlay = false
-            activeAssistantOverlay = nil
-            overlaySettleWork?.cancel()
-            overlaySettleWork = nil
 
             let title = (object["title"] as? String) ?? "JOAT"
             let rawListItems = object["items"] as? [String] ?? []
@@ -580,6 +719,26 @@ final class EnterpriseGlassesLink: PluginLink {
             let cuesEnabled = object["cuesEnabled"] as? Bool
             let canCreateReminders = object["noteCanCreateReminders"] as? Bool
             let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            // Preserve a visible send/action receipt overlay ONLY when a background list refresh
+            // for the SAME list surface and SAME visit (`requestId`) arrives right after `hud.receipt(...)`
+            // (e.g., `Messages.finishSent` calling `hud.receipt("Sent to ...")` then `onChange?()`).
+            // An explicit new navigation (different title OR fresh `requestId`) MUST clear the receipt.
+            let isSameListRefresh: Bool = {
+                guard case .list(let existingTitle, _, _, _) = surfaceMode else { return false }
+                guard existingTitle.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == normalizedTitle else { return false }
+                if let reqId, let activeReq = activeListRequestId, reqId != activeReq {
+                    return false
+                }
+                return true
+            }()
+            if !isSameListRefresh {
+                retireActivePromptForSurfaceTransition()
+            }
+            if !(activeAssistantOverlay?.presentation == "receipt" && isSameListRefresh) {
+                activeAssistantOverlay = nil
+                overlaySettleWork?.cancel()
+                overlaySettleWork = nil
+            }
             let parsedQuickNotesPage: (index: Int, count: Int)? = {
                 guard let qnp = object["quickNotesPage"] as? [String: Any],
                       let idx = Self.intValue(qnp["index"]),
@@ -796,10 +955,15 @@ final class EnterpriseGlassesLink: PluginLink {
                 activeConversationId = incomingCid
             }
             activeConversationRevision = incomingRev
+            retireActivePromptForSurfaceTransition()
+            let wasOpen = activeConversationOverlay
             conversationTurns = parsedTurns
             conversationState = state
             conversationScrollFromTail = 0
             conversationContinuePrompt = false
+            if !wasOpen {
+                conversationOverlayLineCapacity = 5
+            }
             activeConversationOverlay = true
             renderAssistantConversationOverlay()
 
@@ -853,7 +1017,18 @@ final class EnterpriseGlassesLink: PluginLink {
                 }
             }
 
+        case "message.ui":
+            // Intermediate states (`preparing`, `awaiting_input`, `awaiting_confirmation`, `sending`)
+            // are owned by `prompt.present` and `confirm.request`; finished states (`sent`, `cancelled`,
+            // `failed`, `uncertain`) repaint the underlying thread via `hud.list` or `hud.receipt`
+            // (exact `CapabilityMenu.ts:590-596` contract).
+            break
+
         case "prompt.present":
+            pendingPromptDismissRestoreWork?.cancel()
+            pendingPromptDismissRestoreWork = nil
+            pendingRetryRestoreWork?.cancel()
+            pendingRetryRestoreWork = nil
             dismissNotificationPopupIfActive(restoreUnderlying: false)
             activeConversationOverlay = false
             activeAssistantOverlay = nil
@@ -862,60 +1037,109 @@ final class EnterpriseGlassesLink: PluginLink {
             let pid = (object["promptId"] as? String) ?? (object["id"] as? String) ?? ""
             let question = (object["question"] as? String) ?? "Speak now"
             let binding = (object["presentationBinding"] as? String) ?? (object["binding"] as? String) ?? ""
-            let gen = Self.intValue(object["connectionGeneration"])
-                ?? Int((object["connectionGeneration"] as? String) ?? (object["gen"] as? String) ?? "0")
-                ?? 0
+            let gen: String = {
+                if let s = object["connectionGeneration"] as? String, !s.isEmpty { return s }
+                if let n = Self.intValue(object["connectionGeneration"]) { return String(n) }
+                if let s = object["gen"] as? String, !s.isEmpty { return s }
+                return "0"
+            }()
             let ownerKind = (object["ownerKind"] as? String) ?? ""
             let ownerId = (object["ownerId"] as? String) ?? ""
+            let field = (object["field"] as? String) ?? ""
             let src = (object["source"] as? String) ?? activeMicSource
+            let expiresMs = max(3_000, min(120_000, Self.intValue(object["expiresInMs"]) ?? 45_000))
+            let nextPrompt = ActivePromptState(
+                id: pid,
+                question: question,
+                binding: binding,
+                gen: gen,
+                ownerKind: ownerKind,
+                ownerId: ownerId,
+                field: field,
+                expiresAt: Date().addingTimeInterval(Double(expiresMs) / 1000.0 + 2.0),
+                commitClickedAt: nil
+            )
+            if activePrompt == nil {
+                promptOverlayLineCapacity = 3
+            }
 
             // Inline terminal prompt (`HudPresenter.ts:1441` + `NativeTerminalSurface.ts:1176`)
             if ownerKind == "terminal", case .agentTerminal = surfaceMode {
-                activePrompt = (pid, question, binding, gen, ownerKind, ownerId)
+                activePrompt = nextPrompt
                 activePromptPartial = ""
                 terminalInlinePrompt = (id: pid, question: question, partial: "", transcribing: false, binding: binding, gen: gen)
-                setMicOpen(true, source: src)
+                setMicOpen(true, source: src, refreshSpine: false)
                 renderAgentTerminal()
             } else {
                 terminalInlinePrompt = nil
-                activePrompt = (pid, question, binding, gen, ownerKind, ownerId)
+                activePrompt = nextPrompt
                 activePromptPartial = ""
-                setMicOpen(true, source: src)
+                setMicOpen(true, source: src, refreshSpine: false)
                 renderPromptReplyCard()
             }
             emitUplink("prompt.ack", [
                 "promptId": pid,
                 "presentationBinding": binding,
                 "connectionGeneration": gen,
+                "source": src,
                 "success": true,
             ])
 
         case "prompt.partial":
             let pid = (object["promptId"] as? String) ?? ""
             let text = (object["text"] as? String) ?? ""
-            activePromptPartial = text
-            if var tip = terminalInlinePrompt, pid.isEmpty || tip.id == pid {
+            if var tip = terminalInlinePrompt, (tip.id.isEmpty ? pid.isEmpty : tip.id == pid) {
+                activePromptPartial = text
                 tip.partial = text
                 terminalInlinePrompt = tip
+                if var cur = activePrompt, (cur.id.isEmpty ? pid.isEmpty : cur.id == pid) {
+                    cur.commitClickedAt = nil
+                    activePrompt = cur
+                }
                 renderAgentTerminal()
-            } else if activePrompt != nil {
+            } else if var cur = activePrompt, (cur.id.isEmpty ? pid.isEmpty : cur.id == pid) {
+                cur.commitClickedAt = nil
+                activePrompt = cur
+                activePromptPartial = text
                 renderPromptReplyCard()
             }
 
         case "prompt.cancel":
+            let pid = (object["promptId"] as? String) ?? ""
+            if !pid.isEmpty,
+               let cur = activePrompt, cur.id != pid,
+               terminalInlinePrompt?.id != pid {
+                return
+            }
             let wasInline = terminalInlinePrompt != nil
             terminalInlinePrompt = nil
             activePrompt = nil
             activePromptPartial = ""
-            setMicOpen(JOATSettings.currentMicModeRaw() == "glasses", source: "glasses")
-            if wasInline, case .agentTerminal = surfaceMode {
-                renderAgentTerminal()
-            } else {
-                restoreCurrentBaseSurface()
+            promptOverlayLineCapacity = 3
+            restoreRestingMicState(refreshSpine: false)
+            // Coalesce base-surface restore by 20 ms so synchronous Stage 1 -> Stage 2
+            // (`prompt.cancel` immediately followed by `confirm.request`) or replacement
+            // `prompt.present` transitions in ONE atomic frame with zero flicker back to the list.
+            pendingPromptDismissRestoreWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingPromptDismissRestoreWork = nil
+                guard self.activePrompt == nil, self.activeConfirm == nil else { return }
+                if wasInline, case .agentTerminal = self.surfaceMode {
+                    self.renderAgentTerminal()
+                } else {
+                    self.restoreCurrentBaseSurface()
+                }
             }
+            pendingPromptDismissRestoreWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: work)
 
         case "confirm.request":
             // Cancel any transient notification popup or Stage 1 prompt so Confirm owns the modal stack.
+            pendingPromptDismissRestoreWork?.cancel()
+            pendingPromptDismissRestoreWork = nil
+            pendingRetryRestoreWork?.cancel()
+            pendingRetryRestoreWork = nil
             notificationCardTimer?.cancel()
             notificationCardTimer = nil
             activeNotificationPopup = nil
@@ -925,7 +1149,9 @@ final class EnterpriseGlassesLink: PluginLink {
             terminalInlinePrompt = nil
             activePrompt = nil
             activePromptPartial = ""
+            promptOverlayLineCapacity = 3
             activeConversationOverlay = false
+            restoreRestingMicState(refreshSpine: false)
             let actionId = (object["actionId"] as? String) ?? ""
             let challengeId = (object["challengeId"] as? String) ?? ""
             let sessionId = (object["sessionId"] as? String) ?? ""
@@ -937,73 +1163,28 @@ final class EnterpriseGlassesLink: PluginLink {
             let msgUIActionId = object["messageUIActionId"] as? String
             let isTerminalInput = (purpose == "terminal_input" || diagKind == "terminal" || diagKind == "terminal_input")
             let canRetry = (object["allowRetry"] as? Bool) ?? (diagKind == "messages" || diagKind == "mail" || msgUIActionId != nil)
-            activeConfirm = (actionId, challengeId, sessionId, payloadDigest, previewDigest, isTerminalInput ? "terminal_input" : diagKind, msgUIActionId, canRetry)
-
-            var modalMenu = [
-                G2MenuItemSpec(itemId: MenuID.modalConfirm, itemName: "Confirm"),
-                G2MenuItemSpec(itemId: MenuID.modalCancel, itemName: "Cancel"),
-            ]
-            if canRetry {
-                modalMenu.insert(G2MenuItemSpec(itemId: MenuID.modalRetry, itemName: "Retry"), at: 1)
-            }
-            if let draft = Self.parseMessageDraft(prompt) {
-                let (sl, sr) = makeSpine(label: currentUnderlayTitle())
-                presenter.pushModal(GlassTemplates.joatAssistantConversation(
-                    spineLeft: sl,
-                    spineRight: sr,
-                    turns: [
-                        ("assistant", draft.question),
-                        ("user", draft.body),
-                    ],
-                    state: "ready",
-                    footerText: "tap: confirm · 2x tap: retry",
-                    underlay: currentBasePageSpec,
-                    underlayImagesForClipBottom: { [weak self] clipBottom in
-                        self?.underlayClippedImages(clipTop: nil, clipBottom: clipBottom, dim: false) ?? []
-                    },
-                    menuItems: modalMenu
-                ))
-            } else if diagKind == "messages" || diagKind == "mail" {
-                let (sl, sr) = makeSpine(label: currentUnderlayTitle())
-                presenter.pushModal(GlassTemplates.joatAssistantConversation(
-                    spineLeft: sl,
-                    spineRight: sr,
-                    turns: [
-                        ("assistant", diagKind == "mail" ? "Send email?" : "Send message?"),
-                        ("user", prompt),
-                    ],
-                    state: "ready",
-                    footerText: canRetry ? "tap: confirm · 2x tap: retry" : "tap: confirm · 2x tap: cancel",
-                    underlay: currentBasePageSpec,
-                    underlayImagesForClipBottom: { [weak self] clipBottom in
-                        self?.underlayClippedImages(clipTop: nil, clipBottom: clipBottom, dim: false) ?? []
-                    },
-                    menuItems: modalMenu
-                ))
-            } else {
-                // Exact `HudPageBuilder.confirmationLayout` copy (`HudPageBuilder.ts:461-470`)
-                let (sl, sr) = makeSpine(label: currentUnderlayTitle())
-                let modalTitle = isTerminalInput ? "CHECK WHAT WAS HEARD" : "CONFIRM ACTION"
-                let choices = isTerminalInput
-                    ? "TAP · send   SWIPE · say it again"
-                    : (canRetry ? "TAP · confirm   2X TAP · retry" : "TAP · confirm   SWIPE · cancel")
-                presenter.pushModal(GlassTemplates.joatConfirmationPage(
-                    spineLeft: sl,
-                    spineRight: sr,
-                    title: modalTitle,
-                    question: prompt,
-                    choices: choices,
-                    hint: "8 seconds · timeout cancels",
-                    menuItems: modalMenu
-                ))
-            }
+            activeConfirm = ActiveConfirmState(
+                actionId: actionId,
+                challengeId: challengeId,
+                sessionId: sessionId,
+                payloadDigest: payloadDigest,
+                previewDigest: previewDigest,
+                prompt: prompt,
+                diagnosticKind: isTerminalInput ? "terminal_input" : diagKind,
+                messageUIActionId: msgUIActionId,
+                isTerminalInput: isTerminalInput,
+                canRetry: canRetry
+            )
+            renderActiveConfirmModal()
 
         case "confirm.cancel":
             let actionId = object["actionId"] as? String
             if actionId == nil || activeConfirm?.actionId == actionId {
                 activeConfirm = nil
-                presenter.popModal()
-                restoreCurrentBaseSurface()
+                presenter.popModal(restore: false)
+                if activePrompt == nil && pendingRetryRestoreWork == nil {
+                    restoreCurrentBaseSurface()
+                }
             }
 
         case "navigation.origin.request":
@@ -1059,6 +1240,7 @@ final class EnterpriseGlassesLink: PluginLink {
             if let mapObj = nav["map"] as? [String: Any] {
                 applyNavigationMapObject(mapObj)
             }
+            retireActivePromptForSurfaceTransition()
             surfaceMode = .navigation
             renderNavigation()
             if let req = navRequestId, let sid = navSessionId {
@@ -1071,22 +1253,31 @@ final class EnterpriseGlassesLink: PluginLink {
             }
 
         case "navigation.route":
+            retireActivePromptForSurfaceTransition()
             installNavigationRoute(object)
 
         case "navigation.fix":
             processNavigationFix(object)
 
         case "navigation.resume":
+            retireActivePromptForSurfaceTransition()
             surfaceMode = .navigation
             renderNavigation()
 
         case "navigation.stop":
+            navCoalesceWork?.cancel()
+            navCoalesceWork = nil
             navMapTask?.cancel()
             navMapTask = nil
             navRouteId = nil
             navGeometry.removeAll()
             navSteps.removeAll()
             navLatestBMP4 = nil
+            navLastTurnBadgeBMP4 = nil
+            navLastSchematicBMP4 = nil
+            navLastSchematicPoint = nil
+            navLastSchematicUpdatedAt = .distantPast
+            navLastSchematicManeuver = ""
             navLastFixPoint = nil
             navRemainingDistanceM = nil
             navManeuverDistanceM = nil
@@ -1446,10 +1637,11 @@ final class EnterpriseGlassesLink: PluginLink {
         DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)
     }
 
-    private func currentClockString(now: Date = Date()) -> String {
+    private func currentClockString(now: Date? = nil) -> String {
+        let date = now ?? clockNowProviderForTesting?() ?? Date()
         let cal = Calendar.current
-        let h24 = cal.component(.hour, from: now)
-        let m = cal.component(.minute, from: now)
+        let h24 = cal.component(.hour, from: date)
+        let m = cal.component(.minute, from: date)
         let h12 = h24 % 12 == 0 ? 12 : h24 % 12
         return String(format: "%d:%02d", h12, m)
     }
@@ -1467,27 +1659,88 @@ final class EnterpriseGlassesLink: PluginLink {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    private func scheduleCoalescedNavRender(delay: TimeInterval = 0.05) {
+        navCoalesceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.navCoalesceWork = nil
+            if case .navigation = self.surfaceMode {
+                self.renderNavigation()
+            }
+        }
+        navCoalesceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private func scheduleSpineClockTick() {
         spineClockTimer?.cancel()
-        let now = Date()
+        let now = clockNowProviderForTesting?() ?? Date()
         let sec = Calendar.current.component(.second, from: now)
         let delay = max(1.0, Double(60 - sec) + 0.05)
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.session.isReady else { return }
             self.scheduleSpineClockTick()
-            // Avoid colliding with active BLE image transfers, live Navigation maps,
-            // or active QuickNotes audio capture: defer the 3.5 KB spine clock image
-            // until the link is idle (`EvenDevicesSDK` 3 s chunk timeout / 5 s heartbeat).
-            if self.session.scheduler.inFlight { return }
-            if case .navigation = self.surfaceMode, self.navViewKind == "active" { return }
-            if case .liveVoiceAndNotes = self.surfaceMode, self.lastQuickNotesMode, self.micIsCurrentlyOpen { return }
-            self.refreshVisibleSurfaceForSpineTick()
+            self.runSpineClockMinuteTick()
         }
         spineClockTimer = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    func runSpineClockMinuteTick() {
+        guard session.isReady else { return }
+        // Never wake CoreGraphics or transmit 7-packet `hdr-left` BMP4 images over BLE while
+        // the G2 waveguide optical engine is asleep in `timeoutPageEnter` — eliminates idle
+        // background CPU/battery wakeups and ATT `.withResponse` traffic in the pocket!
+        guard !isDisplayInTimeoutSleep else { return }
+        prewarmCommonHudTilesOffMain()
+        // Avoid colliding with active BLE image transfers, live Navigation maps,
+        // or active QuickNotes audio capture: defer the spine clock image
+        // until the link is idle (`EvenDevicesSDK` 3 s chunk timeout / 5 s heartbeat).
+        if session.scheduler.inFlight
+            || !session.scheduler.hasPageLease
+            || presenter.activeSpec == nil
+            || failedPageRecoveryWork != nil
+            || session.imageProbeRunning {
+            return
+        }
+        if case .navigation = surfaceMode, navViewKind == "guidance" { return }
+        if case .liveVoiceAndNotes = surfaceMode, lastQuickNotesMode, micIsCurrentlyOpen { return }
+        refreshVisibleSurfaceForSpineTick()
+    }
+
+    private func prewarmCommonHudTilesOffMain(extraLabels: [String] = []) {
+        let tabs = homeTabSpecs()
+        let needHomeTabs = !G2HudRasterizer.shared.isHomeTabsTileCached(tabs: tabs)
+        let clock = currentClockString()
+        let acts = activeActivityChips()
+        let mic = micIsCurrentlyOpen
+        var labels: [String] = ["JOAT"]
+        let activeLbl = currentUnderlayTitle()
+        if !labels.contains(activeLbl) { labels.append(activeLbl) }
+        for extra in extraLabels where !labels.contains(extra) { labels.append(extra) }
+        let uncachedPairs: [(String, Bool)] = labels.flatMap { lbl in
+            [false, true].compactMap { mState in
+                G2HudRasterizer.shared.isHeaderSpineCached(clock: clock, label: lbl, activities: acts, micOpen: mState)
+                    ? nil
+                    : (lbl, mState)
+            }
+        }
+        guard needHomeTabs || !uncachedPairs.isEmpty else { return }
+        G2HudRasterizer.renderQueue.async {
+            if needHomeTabs {
+                _ = G2HudRasterizer.shared.renderHomeTabsTile(tabs: tabs)
+            }
+            for (lbl, mState) in uncachedPairs {
+                _ = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: lbl, activities: acts, micOpen: mState)
+            }
+        }
+    }
+
     private func refreshVisibleSurfaceForSpineTick() {
+        guard session.scheduler.hasPageLease,
+              presenter.activeSpec != nil,
+              failedPageRecoveryWork == nil,
+              !session.imageProbeRunning else { return }
         if activeConfirm != nil { return }
         if activePrompt != nil {
             if terminalInlinePrompt != nil, case .agentTerminal = surfaceMode {
@@ -1538,7 +1791,7 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private func activeActivityChips() -> [String] {
         var chips: [String] = []
-        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        let nowMs = (clockNowProviderForTesting?() ?? Date()).timeIntervalSince1970 * 1000.0
         if let pomo = homePanels["pomodoro"]?["pomodoro"] as? [String: Any],
            (pomo["running"] as? Bool) == true {
             let remMs = Self.pomodoroRemainingMs(pomo, nowMs: nowMs)
@@ -1559,8 +1812,10 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func makeSpine(label: String) -> (left: Data, right: Data) {
-        G2HudRasterizer.shared.renderHeaderSpine(
-            clock: currentClockString(),
+        let clock = currentClockString()
+        lastRenderedSpineClock = clock
+        return G2HudRasterizer.shared.renderHeaderSpine(
+            clock: clock,
             label: label,
             activities: activeActivityChips(),
             micOpen: micIsCurrentlyOpen,
@@ -1644,48 +1899,98 @@ final class EnterpriseGlassesLink: PluginLink {
         homeTabOrder.map { (key: $0, label: homeTabDisplayName($0)) }
     }
 
+    /// Returns `true` iff a 4-bit BMP4 tile has at least one lit pixel (non-zero byte after the 118-byte header).
+    /// Completely black (100% clipped) underlay tiles render identically to omitting the container on the
+    /// transparent G2 waveguide while saving 1.4-7.8 seconds of serial BLE ATT writes per skipped tile.
+    private static func isBMP4VisiblyNonEmpty(_ bmp4: Data) -> Bool {
+        guard bmp4.count > 118 else { return false }
+        return bmp4.withUnsafeBytes { raw -> Bool in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+            for i in 118..<bmp4.count where ptr[i] != 0 {
+                return true
+            }
+            return false
+        }
+    }
+
+    private static func tileOverlapsVisibleBand(y: Int, height: Int, clipTop: Int?, clipBottom: Int?) -> Bool {
+        let yEnd = y + height
+        if let ct = clipTop, yEnd <= ct { return false }
+        if let cb = clipBottom, y >= cb { return false }
+        return true
+    }
+
+    private static func croppedUnderlayImageSpec(
+        id: Int,
+        name: String,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        bmp4Data: Data,
+        clipTop: Int?,
+        clipBottom: Int?
+    ) -> G2ImageContainerSpec? {
+        guard isBMP4VisiblyNonEmpty(bmp4Data) else { return nil }
+        if clipTop != nil || clipBottom != nil,
+           let sliced = G2BMP4Encoder.cropVerticalBand(
+               bmp4Data: bmp4Data,
+               pageY: y,
+               clipTop: clipTop,
+               clipBottom: clipBottom
+           ) {
+            guard isBMP4VisiblyNonEmpty(sliced.bmp4Data) else { return nil }
+            return G2ImageContainerSpec(
+                id: id, name: name, x: x, y: sliced.y,
+                width: width, height: sliced.height, bmp4Data: sliced.bmp4Data
+            )
+        }
+        return G2ImageContainerSpec(id: id, name: name, x: x, y: y, width: width, height: height, bmp4Data: bmp4Data)
+    }
+
     private func underlayClippedImages(clipTop: Int?, clipBottom: Int?, dim: Bool) -> [G2ImageContainerSpec] {
         switch surfaceMode {
         case .home:
-            let dateStr = Self.homeDateFormatter.string(from: Date())
-            let weatherStr = "\(ambientTemp) \(ambientCond)".trimmingCharacters(in: .whitespaces)
-            let unreadCount = max(ambientUnread, homeNotificationsCount)
-            let (topBMP, botBMP) = G2HudRasterizer.shared.renderHomeStaticTiles(
-                date: dateStr,
-                weather: weatherStr,
-                unread: unreadCount,
+            let botVisible = Self.tileOverlapsVisibleBand(
+                y: G2HudRasterizer.homeBotY, height: G2HudRasterizer.homeBotHeight,
+                clipTop: clipTop, clipBottom: clipBottom
+            )
+            guard botVisible else { return [] }
+            let botBMP = G2HudRasterizer.shared.renderHomeTabsTile(
                 tabs: homeTabSpecs(),
                 clipTop: clipTop,
                 clipBottom: clipBottom,
                 dim: dim
             )
-            return [
-                G2ImageContainerSpec(
-                    id: 19, name: "home-top", x: 0, y: G2HudRasterizer.headerHeight,
-                    width: G2HudRasterizer.homeTopWidth, height: G2HudRasterizer.homeTopHeight,
-                    bmp4Data: topBMP
-                ),
-                G2ImageContainerSpec(
-                    id: 20, name: "home-bot", x: G2HudRasterizer.homeBotX, y: G2HudRasterizer.homeBotY,
-                    width: G2HudRasterizer.homeBotWidth, height: G2HudRasterizer.homeBotHeight,
-                    bmp4Data: botBMP
-                ),
-            ]
+            guard let spec = Self.croppedUnderlayImageSpec(
+                id: 20, name: "home-bot",
+                x: G2HudRasterizer.homeBotX, y: G2HudRasterizer.homeBotY,
+                width: G2HudRasterizer.homeBotWidth, height: G2HudRasterizer.homeBotHeight,
+                bmp4Data: botBMP, clipTop: clipTop, clipBottom: clipBottom
+            ) else { return [] }
+            return [spec]
         case .list:
-            if let remCard = activeReminderCardDict {
+            if let remCard = activeReminderCardDict,
+               Self.tileOverlapsVisibleBand(y: 35, height: 144, clipTop: clipTop, clipBottom: clipBottom) {
                 let remBMP = G2HudRasterizer.shared.renderReminderCard(
                     from: remCard,
                     clipTop: clipTop,
                     clipBottom: clipBottom,
                     dim: dim
                 )
-                return [
-                    G2ImageContainerSpec(id: 19, name: "rem-card", x: 0, y: 35, width: 288, height: 144, bmp4Data: remBMP),
-                ]
+                if let spec = Self.croppedUnderlayImageSpec(
+                    id: 19, name: "rem-card", x: 0, y: 35, width: 288, height: 144,
+                    bmp4Data: remBMP, clipTop: clipTop, clipBottom: clipBottom
+                ) {
+                    return [spec]
+                }
             }
             return []
         case .navigation:
             guard navViewKind == "guidance", navGeometry.count >= 2 else { return [] }
+            let turnVisible = Self.tileOverlapsVisibleBand(y: 38, height: 56, clipTop: clipTop, clipBottom: clipBottom)
+            let mapVisible = Self.tileOverlapsVisibleBand(y: 56, height: 144, clipTop: clipTop, clipBottom: clipBottom)
+            guard turnVisible || mapVisible else { return [] }
             let geomPairs = navGeometry.map { (lat: $0.latitude, lon: $0.longitude) }
             let fixPair = navLastFixPoint.map { (lat: $0.latitude, lon: $0.longitude) }
             let (turnBMP, mapBMP) = G2HudRasterizer.shared.renderNavigationTiles(
@@ -1702,10 +2007,20 @@ final class EnterpriseGlassesLink: PluginLink {
                 clipBottom: clipBottom,
                 dim: dim
             )
-            return [
-                G2ImageContainerSpec(id: 25, name: "nav-turn", x: 16, y: 38, width: 56, height: 56, bmp4Data: turnBMP),
-                G2ImageContainerSpec(id: 20, name: "nav-map", x: 296, y: 56, width: 264, height: 144, bmp4Data: mapBMP),
-            ]
+            var out: [G2ImageContainerSpec] = []
+            if turnVisible, let spec = Self.croppedUnderlayImageSpec(
+                id: 25, name: "nav-turn", x: 16, y: 38, width: 56, height: 56,
+                bmp4Data: turnBMP, clipTop: clipTop, clipBottom: clipBottom
+            ) {
+                out.append(spec)
+            }
+            if mapVisible, let spec = Self.croppedUnderlayImageSpec(
+                id: 20, name: "nav-map", x: 296, y: 56, width: 264, height: 144,
+                bmp4Data: mapBMP, clipTop: clipTop, clipBottom: clipBottom
+            ) {
+                out.append(spec)
+            }
+            return out
         default:
             return []
         }
@@ -1890,6 +2205,8 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func renderActiveAssistantOverlay() {
+        pendingRetryRestoreWork?.cancel()
+        pendingRetryRestoreWork = nil
         guard let overlay = activeAssistantOverlay else { return }
         let idx = max(0, min(max(0, overlay.pages.count - 1), overlay.pageIndex))
         let body = overlay.pages[safe: idx] ?? overlay.text
@@ -1906,6 +2223,8 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func renderAssistantConversationOverlay() {
+        pendingRetryRestoreWork?.cancel()
+        pendingRetryRestoreWork = nil
         guard activeConversationOverlay else { return }
         let (sl, sr) = makeSpine(label: currentUnderlayTitle())
         // Normal JOAT replies carry NO gesture footer inside the box (`AssistantConversationSurface.ts:110-112`).
@@ -1917,7 +2236,7 @@ final class EnterpriseGlassesLink: PluginLink {
             return nil
         }()
         let turns = conversationTurns.isEmpty ? [("assistant", "Listening…")] : conversationTurns
-        presenter.present(GlassTemplates.joatAssistantConversation(
+        let pageSpec = GlassTemplates.joatAssistantConversation(
             spineLeft: sl,
             spineRight: sr,
             turns: turns,
@@ -1929,8 +2248,19 @@ final class EnterpriseGlassesLink: PluginLink {
             underlayImagesForClipBottom: { [weak self] clipBottom in
                 self?.underlayClippedImages(clipTop: nil, clipBottom: clipBottom, dim: false) ?? []
             },
-            menuItems: buildHomeMenu()
-        ))
+            menuItems: buildHomeMenu(),
+            minLineCapacity: conversationOverlayLineCapacity
+        )
+        // Ratchet minimum line capacity while this conversation stays open so
+        // thinking -> reply -> follow-up updates in place via `updateText` (130 ms)
+        // instead of emitting `rebuildPage` + re-uploading Home BMP4 tiles (5-8 s).
+        if let joatBox = pageSpec.textContainers.first(where: { $0.id == 13 }) {
+            let renderedCap = max(5, joatBox.height / max(1, G2FirmwareText.lineHeight))
+            if renderedCap > conversationOverlayLineCapacity {
+                conversationOverlayLineCapacity = renderedCap
+            }
+        }
+        presenter.present(pageSpec)
     }
 
     /// Stage 1 Messages/Mail/capability reply draft in JOAT's floating box or generic voice prompt page (`HudPresenter.ts:1504-1530`).
@@ -1959,7 +2289,7 @@ final class EnterpriseGlassesLink: PluginLink {
         let footer = (p.ownerKind == "capability")
             ? "tap: search · 2x tap: cancel"
             : "tap: review · 2x tap: cancel"
-        presenter.present(GlassTemplates.joatAssistantConversation(
+        let pageSpec = GlassTemplates.joatAssistantConversation(
             spineLeft: sl,
             spineRight: sr,
             turns: turns,
@@ -1970,13 +2300,57 @@ final class EnterpriseGlassesLink: PluginLink {
             underlayImagesForClipBottom: { [weak self] clipBottom in
                 self?.underlayClippedImages(clipTop: nil, clipBottom: clipBottom, dim: false) ?? []
             },
-            menuItems: buildHomeMenu()
-        ))
+            menuItems: buildHomeMenu(),
+            minLineCapacity: promptOverlayLineCapacity
+        )
+        if let joatBox = pageSpec.textContainers.first(where: { $0.id == 13 }) {
+            let renderedCap = max(3, joatBox.height / max(1, G2FirmwareText.lineHeight))
+            if renderedCap > promptOverlayLineCapacity {
+                promptOverlayLineCapacity = renderedCap
+            }
+        }
+        presenter.present(pageSpec)
     }
 
     private func renderCurrentListPage(title: String, selectable: Bool, hint: String) {
         let upper = title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let (sl, sr) = makeSpine(label: spineLabel(from: title))
+        let lbl = spineLabel(from: title)
+        let clock = currentClockString()
+        let acts = activeActivityChips()
+        let mic = micIsCurrentlyOpen
+        let needRemCard = !upper.hasPrefix("POMODORO") && !(selectable && activeTerminalCard != nil) && activeReminderCardDict != nil
+        if needRemCard, let remCard = activeReminderCardDict {
+            if !G2HudRasterizer.shared.isReminderCardCached(from: remCard)
+                || !G2HudRasterizer.shared.isHeaderSpineCached(clock: clock, label: lbl, activities: acts, micOpen: mic) {
+                offMainRasterGeneration &+= 1
+                let gen = offMainRasterGeneration
+                let remSnapshot = remCard
+                G2HudRasterizer.renderQueue.async { [weak self] in
+                    _ = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: lbl, activities: acts, micOpen: mic)
+                    _ = G2HudRasterizer.shared.renderReminderCard(from: remSnapshot)
+                    DispatchQueue.main.async {
+                        guard let self, self.offMainRasterGeneration == gen,
+                              case .list(let curTitle, let curSel, _, _) = self.surfaceMode else { return }
+                        self.renderCurrentListPage(title: curTitle, selectable: curSel, hint: self.activeListHint)
+                    }
+                }
+                return
+            }
+        } else if !G2HudRasterizer.shared.isHeaderSpineCached(clock: clock, label: lbl, activities: acts, micOpen: mic) {
+            offMainRasterGeneration &+= 1
+            let gen = offMainRasterGeneration
+            G2HudRasterizer.renderQueue.async { [weak self] in
+                _ = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: lbl, activities: acts, micOpen: mic)
+                DispatchQueue.main.async {
+                    guard let self, self.offMainRasterGeneration == gen,
+                          case .list(let curTitle, let curSel, _, _) = self.surfaceMode else { return }
+                    self.renderCurrentListPage(title: curTitle, selectable: curSel, hint: self.activeListHint)
+                }
+            }
+            return
+        }
+        offMainRasterGeneration &+= 1
+        let (sl, sr) = makeSpine(label: lbl)
         if upper.hasPrefix("POMODORO"), let pomo = homePanels["pomodoro"]?["pomodoro"] as? [String: Any] {
             let (tkDim, tkBright) = composeTimekeepingCard(from: pomo)
             let rows = activeListItems.isEmpty ? ["Start focus"] : activeListItems
@@ -2087,22 +2461,47 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     /// Dominant G2 4-mic hardware speaker role (`"self"` / `"other"` / `"unknown"`) over
-    /// the recent speech window ending at `endingAt`.
-    func dominantSpeakerRole(endingAt: Date = Date(), window: TimeInterval = 1.6) -> (role: String, selfFrames: Int, otherFrames: Int) {
+    /// the recent **voiced** speech window ending at `endingAt`.
+    ///
+    /// Note: `EvenDevicesSDK`'s `G2AudioPcmProcessor.swift:60-74` defaults silence and low-energy
+    /// frames (`energyDiff <= 42`) to `lastMode = 0` (`speakerRole: "other"`). We therefore record
+    /// ONLY voiced frames (PCM RMS >= `voicedPcmRmsThreshold`) and classify as `"self"` whenever
+    /// any voiced `"self"` frames occur in the window, reserving `"other"` strictly for sustained
+    /// bystander speech (`selfFrames == 0 && otherFrames >= 3`).
+    nonisolated func dominantSpeakerRole(endingAt: Date = Date(), window: TimeInterval = 1.6) -> (role: String, selfFrames: Int, otherFrames: Int) {
+        // Only drain `audioIngestQueue` when an undecoded PCM frame is actually in flight
+        // (0.000 ms synchronous test injection or final 20 ms tail frame); avoids blocking
+        // `@MainActor` on `.main` CoreBluetooth / heartbeat turns when the queue is already idle.
+        speakerLock.lock()
+        let hasInFlightAudio = pendingAudioIngestFrames > 0
+        speakerLock.unlock()
+        if hasInFlightAudio {
+            audioIngestQueue.sync {}
+        }
         let cutoff = endingAt.addingTimeInterval(-max(0.2, window))
+        let upperBound = endingAt.addingTimeInterval(0.25)
+        speakerLock.lock()
+        let snapshot = recentSpeakerSamples
+        speakerLock.unlock()
         var selfCount = 0
         var otherCount = 0
-        for sample in recentSpeakerSamples where sample.at >= cutoff && sample.at <= endingAt.addingTimeInterval(0.25) {
+        for sample in snapshot where sample.at >= cutoff && sample.at <= upperBound {
             if sample.role == "self" { selfCount += 1 }
             else if sample.role == "other" { otherCount += 1 }
         }
-        if selfCount == 0 && otherCount == 0 {
-            return ("unknown", 0, 0)
-        }
-        if selfCount >= otherCount {
+        if selfCount > 0 {
             return ("self", selfCount, otherCount)
         }
-        return ("other", selfCount, otherCount)
+        if otherCount >= 3 {
+            return ("other", 0, otherCount)
+        }
+        return ("unknown", 0, otherCount)
+    }
+
+    private func clearSpeakerSamples() {
+        speakerLock.lock()
+        recentSpeakerSamples.removeAll()
+        speakerLock.unlock()
     }
 
     private static func formatClockDuration(_ ms: Double) -> String {
@@ -2155,7 +2554,7 @@ final class EnterpriseGlassesLink: PluginLink {
     /// Exact 1:1 port of `TimekeepingCard.ts` (`pomodoro`, `timer`, and `stopwatch` modes) with live wall-clock.
     private func composeTimekeepingCard(from pomo: [String: Any]?) -> (dim: String, bright: String) {
         let w = 240
-        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        let nowMs = (clockNowProviderForTesting?() ?? Date()).timeIntervalSince1970 * 1000.0
         guard let pomo else {
             return (
                 [
@@ -2289,24 +2688,50 @@ final class EnterpriseGlassesLink: PluginLink {
     private func renderHome(force: Bool) {
         homeCoalesceWork?.cancel()
         homeCoalesceWork = nil
+        customDetailActions = []
         // Never call `presenter.reset()` here while a page lease is active: doing so
         // clears `activeSpec` and `lastImageById`, triggering a duplicate `rebuildPage`
         // + 8-image BLE flood when Brain's `hud.rebuild` echoes right after doubleClick.
         // True disconnect/failed/closed recovery resets inside `recreateCurrentSurface()`.
         _ = force
         let activeKey = homeTabOrder[safe: activeHomeTabIndex] ?? "notifications"
-        let nowMs = Date().timeIntervalSince1970 * 1000.0
-        let dateStr = Self.homeDateFormatter.string(from: Date())
+        let clockNow = clockNowProviderForTesting?() ?? Date()
+        let nowMs = clockNow.timeIntervalSince1970 * 1000.0
+        let dateStr = Self.homeDateFormatter.string(from: clockNow)
         let weatherStr = "\(ambientTemp) \(ambientCond)".trimmingCharacters(in: .whitespaces)
         let unreadCount = max(ambientUnread, homeNotificationsCount)
+        let tabs = homeTabSpecs()
+        let clock = currentClockString()
+        let acts = activeActivityChips()
+        let mic = micIsCurrentlyOpen
+
+        // Per `enterprise-ios-sdk.md:482-483`: offload cold CoreGraphics + BMP4 rasterization
+        // off the main queue so CoreBluetooth callbacks and UI never drop frames.
+        // Date, Weather, and Notification unread count render instantly via firmware-font `info`,
+        // so ONLY `home-bot` (the 5 tab icons + labels) and the cropped header spine need rasterization.
+        if !G2HudRasterizer.shared.isHomeTabsTileCached(tabs: tabs)
+            || !G2HudRasterizer.shared.isHeaderSpineCached(clock: clock, label: "JOAT", activities: acts, micOpen: mic) {
+            offMainRasterGeneration &+= 1
+            let gen = offMainRasterGeneration
+            G2HudRasterizer.renderQueue.async { [weak self] in
+                _ = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "JOAT", activities: acts, micOpen: mic)
+                _ = G2HudRasterizer.shared.renderHomeTabsTile(tabs: tabs)
+                DispatchQueue.main.async {
+                    guard let self, self.offMainRasterGeneration == gen, case .home = self.surfaceMode else { return }
+                    self.renderHome(force: false)
+                }
+            }
+            return
+        }
+        offMainRasterGeneration &+= 1
 
         let (spineL, spineR) = makeSpine(label: "JOAT")
-        let (homeTop, homeBot) = G2HudRasterizer.shared.renderHomeStaticTiles(
-            date: dateStr,
-            weather: weatherStr,
-            unread: unreadCount,
-            tabs: homeTabSpecs()
-        )
+        let homeBot = G2HudRasterizer.shared.renderHomeTabsTile(tabs: tabs)
+        let infoLines: [String] = [
+            dateStr,
+            weatherStr,
+            unreadCount > 0 ? "\(unreadCount) unread" : "",
+        ].filter { !$0.isEmpty }
 
         var paneLabels: [String] = []
         var paneValues: [String] = []
@@ -2455,7 +2880,7 @@ final class EnterpriseGlassesLink: PluginLink {
         presentBaseSurface(GlassTemplates.joatHomeOverview(
             spineLeft: spineL,
             spineRight: spineR,
-            homeTop: homeTop,
+            infoLines: infoLines,
             homeBot: homeBot,
             activeTabIndex: activeHomeTabIndex,
             paneLabels: paneLabels,
@@ -2695,24 +3120,92 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private func renderNavigation() {
         let menu = buildNavigationMenu()
-        let (sl, sr) = makeSpine(label: "NAVIGATION")
         let hint = Self.navigationNativeHint(view: navViewKind, rawHint: navViewHint)
 
         if navViewKind == "guidance" && navGeometry.count >= 2 {
             let geomPairs = navGeometry.map { (lat: $0.latitude, lon: $0.longitude) }
             let fixPair = navLastFixPoint.map { (lat: $0.latitude, lon: $0.longitude) }
             let streetForMap = navManeuverLabel ?? navigationStreetLabel(navViewSecondary.isEmpty ? navViewTitle : navViewSecondary)
-            let (turnBMP, mapBMP) = G2HudRasterizer.shared.renderNavigationTiles(
-                maneuver: navManeuver,
-                mode: navMode,
-                geometry: geomPairs,
-                position: fixPair,
-                heading: navHeading,
-                speedMps: navHasSpeed ? navSpeedMps : nil,
-                progressM: navProgressM,
-                maneuverAlongM: navManeuverAlongM,
-                maneuverLabel: streetForMap.isEmpty ? nil : streetForMap
-            )
+            let activeCompressMode = session.scheduler.imageCompressionModeProvider().wireCompressMode
+            let mapMinInterval: TimeInterval = (activeCompressMode == 2 && !session.scheduler.lz4AutoFallbackActive) ? 1.5 : 4.5
+            let quantumM: Double = (navMode == "driving") ? 45.0 : (navMode == "cycling" ? 25.0 : 12.0)
+            let movedSinceMapM: Double = {
+                guard let cur = navLastFixPoint, let prev = navLastSchematicPoint else { return .greatestFiniteMagnitude }
+                return NavigationMapTiles.moveMeters(prev, cur)
+            }()
+            let now = Date()
+            let reuseCachedMap = navLastSchematicBMP4 != nil
+                && navLastTurnBadgeBMP4 != nil
+                && navManeuver == navLastSchematicManeuver
+                && movedSinceMapM < quantumM
+                && now.timeIntervalSince(navLastSchematicUpdatedAt) < mapMinInterval
+            let clock = currentClockString()
+            let acts = activeActivityChips()
+            let mic = micIsCurrentlyOpen
+            let turnBMP: Data
+            let mapBMP: Data
+            if reuseCachedMap, let cachedTurn = navLastTurnBadgeBMP4, let cachedMap = navLastSchematicBMP4 {
+                if !G2HudRasterizer.shared.isHeaderSpineCached(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic) {
+                    offMainRasterGeneration &+= 1
+                    let gen = offMainRasterGeneration
+                    G2HudRasterizer.renderQueue.async { [weak self] in
+                        _ = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic)
+                        DispatchQueue.main.async {
+                            guard let self, self.offMainRasterGeneration == gen, case .navigation = self.surfaceMode else { return }
+                            self.renderNavigation()
+                        }
+                    }
+                    return
+                }
+                turnBMP = cachedTurn
+                mapBMP = cachedMap
+            } else {
+                let speedArg: Double? = navHasSpeed ? navSpeedMps : nil
+                let labelArg: String? = streetForMap.isEmpty ? nil : streetForMap
+                if !G2HudRasterizer.shared.isNavigationTilesCached(
+                    maneuver: navManeuver, mode: navMode, geometry: geomPairs, position: fixPair,
+                    heading: navHeading, speedMps: speedArg, progressM: navProgressM,
+                    maneuverAlongM: navManeuverAlongM, maneuverLabel: labelArg
+                ) || !G2HudRasterizer.shared.isHeaderSpineCached(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic) {
+                    offMainRasterGeneration &+= 1
+                    let gen = offMainRasterGeneration
+                    let man = navManeuver, mode = navMode, hdg = navHeading
+                    let prog = navProgressM, along = navManeuverAlongM
+                    G2HudRasterizer.renderQueue.async { [weak self] in
+                        _ = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic)
+                        _ = G2HudRasterizer.shared.renderNavigationTiles(
+                            maneuver: man, mode: mode, geometry: geomPairs, position: fixPair,
+                            heading: hdg, speedMps: speedArg, progressM: prog,
+                            maneuverAlongM: along, maneuverLabel: labelArg
+                        )
+                        DispatchQueue.main.async {
+                            guard let self, self.offMainRasterGeneration == gen, case .navigation = self.surfaceMode else { return }
+                            self.renderNavigation()
+                        }
+                    }
+                    return
+                }
+                offMainRasterGeneration &+= 1
+                let rendered = G2HudRasterizer.shared.renderNavigationTiles(
+                    maneuver: navManeuver,
+                    mode: navMode,
+                    geometry: geomPairs,
+                    position: fixPair,
+                    heading: navHeading,
+                    speedMps: speedArg,
+                    progressM: navProgressM,
+                    maneuverAlongM: navManeuverAlongM,
+                    maneuverLabel: labelArg
+                )
+                turnBMP = rendered.turnBadge
+                mapBMP = rendered.schematic
+                navLastTurnBadgeBMP4 = turnBMP
+                navLastSchematicBMP4 = mapBMP
+                navLastSchematicPoint = navLastFixPoint
+                navLastSchematicUpdatedAt = now
+                navLastSchematicManeuver = navManeuver
+            }
+            let (sl, sr) = makeSpine(label: "NAVIGATION")
 
             let modeWord = navMode == "driving" ? "Driving" : (navMode == "cycling" ? "Cycling" : "Walking")
             let speedStr = (navHasSpeed && navSpeedMps >= 0.35)
@@ -2730,7 +3223,7 @@ final class EnterpriseGlassesLink: PluginLink {
             }
             let leftRow = G2FirmwareText.fitOneLine(leftParts.isEmpty ? "—" : leftParts.joined(separator: " · "), maxWidth: 188)
 
-            let arrivalDate = Date().addingTimeInterval(max(0, navEtaMin) * 60.0)
+            let arrivalDate = (clockNowProviderForTesting?() ?? Date()).addingTimeInterval(max(0, navEtaMin) * 60.0)
             let af = DateFormatter()
             af.locale = Locale(identifier: "en_US")
             af.dateFormat = "h:mm a"
@@ -2752,6 +3245,24 @@ final class EnterpriseGlassesLink: PluginLink {
             ))
             return
         }
+
+        let clock = currentClockString()
+        let acts = activeActivityChips()
+        let mic = micIsCurrentlyOpen
+        if !G2HudRasterizer.shared.isHeaderSpineCached(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic) {
+            offMainRasterGeneration &+= 1
+            let gen = offMainRasterGeneration
+            G2HudRasterizer.renderQueue.async { [weak self] in
+                _ = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic)
+                DispatchQueue.main.async {
+                    guard let self, self.offMainRasterGeneration == gen, case .navigation = self.surfaceMode else { return }
+                    self.renderNavigation()
+                }
+            }
+            return
+        }
+        offMainRasterGeneration &+= 1
+        let (sl, sr) = makeSpine(label: "NAVIGATION")
 
         if navViewKind == "guidance" {
             presentBaseSurface(GlassTemplates.joatReaderPage(
@@ -3585,11 +4096,25 @@ final class EnterpriseGlassesLink: PluginLink {
             let look = navigationLookahead(stepIdx: 0)
             navViewHint = look.isEmpty ? "double-left stops" : "\(look) · double-left stops"
         }
+        navCoalesceWork?.cancel()
+        navCoalesceWork = nil
+        navLastTurnBadgeBMP4 = nil
+        navLastSchematicBMP4 = nil
+        navLastSchematicPoint = nil
+        navLastSchematicUpdatedAt = .distantPast
+        navLastSchematicManeuver = ""
         if let firstPoint = navGeometry.first {
             navLastFixPoint = firstPoint
         }
         surfaceMode = .navigation
-        renderNavigation()
+        let expectsPhoneFixes = (object["phoneFixes"] as? Bool) ?? false
+        if expectsPhoneFixes {
+            // Coalesce with the immediately-following initial `navigation.fix` so
+            // `nav-map` (19.1 KB, 113 ATT packets) uploads ONCE instead of TWICE.
+            scheduleCoalescedNavRender(delay: 0.05)
+        } else {
+            renderNavigation()
+        }
         emitUplink("navigation.route.ack", [
             "sessionId": sid, "routeId": routeId, "revision": rev, "outcome": "installed"
         ])
@@ -3602,6 +4127,8 @@ final class EnterpriseGlassesLink: PluginLink {
               let lat = (object["latitude"] as? NSNumber)?.doubleValue,
               let lon = (object["longitude"] as? NSNumber)?.doubleValue,
               navGeometry.count >= 2 else { return }
+        navCoalesceWork?.cancel()
+        navCoalesceWork = nil
 
         let current = NavPoint(lat, lon)
         let nowMs = Date().timeIntervalSince1970 * 1000.0
@@ -3864,12 +4391,19 @@ final class EnterpriseGlassesLink: PluginLink {
         dismissNotificationPopupIfActive(restoreUnderlying: false)
         activeConversationOverlay = false
         activeAssistantOverlay = nil
+        customDetailActions = []
         let entering = { if case .agentTerminal = self.surfaceMode { return false } else { return true } }()
         surfaceMode = .agentTerminal
-        if let reqId = object["openingRequestId"] as? String, !reqId.isEmpty {
+        let term = (object["terminal"] as? [String: Any]) ?? object
+        // Real `GlassesTerminal.swift:804` puts `openingRequestId` INSIDE `terminal`, not top-level!
+        if let reqId = (term["openingRequestId"] as? String) ?? (object["openingRequestId"] as? String),
+           !reqId.isEmpty {
             activeListRequestId = reqId
         }
-        let term = (object["terminal"] as? [String: Any]) ?? object
+        if activePrompt == nil {
+            // Clear any finished/empty inline prompt (`transcribing: true`) once a fresh view arrives.
+            terminalInlinePrompt = nil
+        }
 
         let prevConversationId = terminalConversationId
         if let focusDict = term["focus"] as? [String: Any] {
@@ -4069,10 +4603,73 @@ final class EnterpriseGlassesLink: PluginLink {
         ])
     }
 
+    private func renderActiveConfirmModal() {
+        guard let c = activeConfirm else { return }
+        var modalMenu = [
+            G2MenuItemSpec(itemId: MenuID.modalConfirm, itemName: "Confirm"),
+            G2MenuItemSpec(itemId: MenuID.modalCancel, itemName: "Cancel"),
+        ]
+        if c.canRetry {
+            modalMenu.insert(G2MenuItemSpec(itemId: MenuID.modalRetry, itemName: "Retry"), at: 1)
+        }
+        if let draft = Self.parseMessageDraft(c.prompt) {
+            let (sl, sr) = makeSpine(label: currentUnderlayTitle())
+            presenter.pushModal(GlassTemplates.joatAssistantConversation(
+                spineLeft: sl,
+                spineRight: sr,
+                turns: [
+                    ("assistant", draft.question),
+                    ("user", draft.body),
+                ],
+                state: "ready",
+                footerText: "tap: confirm · 2x tap: retry",
+                underlay: currentBasePageSpec,
+                underlayImagesForClipBottom: { [weak self] clipBottom in
+                    self?.underlayClippedImages(clipTop: nil, clipBottom: clipBottom, dim: false) ?? []
+                },
+                menuItems: modalMenu
+            ))
+        } else if c.diagnosticKind == "messages" || c.diagnosticKind == "mail" {
+            let (sl, sr) = makeSpine(label: currentUnderlayTitle())
+            presenter.pushModal(GlassTemplates.joatAssistantConversation(
+                spineLeft: sl,
+                spineRight: sr,
+                turns: [
+                    ("assistant", c.diagnosticKind == "mail" ? "Send email?" : "Send message?"),
+                    ("user", c.prompt),
+                ],
+                state: "ready",
+                footerText: c.canRetry ? "tap: confirm · 2x tap: retry" : "tap: confirm · 2x tap: cancel",
+                underlay: currentBasePageSpec,
+                underlayImagesForClipBottom: { [weak self] clipBottom in
+                    self?.underlayClippedImages(clipTop: nil, clipBottom: clipBottom, dim: false) ?? []
+                },
+                menuItems: modalMenu
+            ))
+        } else {
+            let (sl, sr) = makeSpine(label: currentUnderlayTitle())
+            let modalTitle = c.isTerminalInput ? "CHECK WHAT WAS HEARD" : "CONFIRM ACTION"
+            let choices = c.isTerminalInput
+                ? "TAP · send   SWIPE · say it again"
+                : (c.canRetry ? "TAP · confirm   2X TAP · retry" : "TAP · confirm   SWIPE · cancel")
+            presenter.pushModal(GlassTemplates.joatConfirmationPage(
+                spineLeft: sl,
+                spineRight: sr,
+                title: modalTitle,
+                question: c.prompt,
+                choices: choices,
+                hint: "8 seconds · timeout cancels",
+                menuItems: modalMenu
+            ))
+        }
+    }
+
     private func recreateCurrentSurface() {
         presenter.reset()
         restoreCurrentBaseSurface()
-        if activePrompt != nil {
+        if activeConfirm != nil {
+            renderActiveConfirmModal()
+        } else if activePrompt != nil {
             if terminalInlinePrompt != nil, case .agentTerminal = surfaceMode {
                 renderAgentTerminal()
             } else {
@@ -4085,15 +4682,80 @@ final class EnterpriseGlassesLink: PluginLink {
         } else if activeAssistantOverlay != nil {
             renderActiveAssistantOverlay()
         }
-        if JOATSettings.currentMicModeRaw() == "glasses" || activePrompt != nil || lastQuickNotesMode {
-            setMicOpen(true, source: activeMicSource)
+        let micMode = JOATSettings.currentMicModeRaw()
+        if micMode == "glasses" || micMode == "phone" || activePrompt != nil || lastQuickNotesMode || pendingPttHold {
+            let targetSource = (micMode == "phone" && !pendingPttHold) ? "phone" : activeMicSource
+            setMicOpen(true, source: targetSource, force: true)
         }
     }
 
-    private func acceptActiveConfirm(_ c: (actionId: String, challengeId: String, sessionId: String, payloadDigest: String, previewDigest: String, diagnosticKind: String?, messageUIActionId: String?, canRetry: Bool)) {
+    private func freshTraceId() -> String {
+        "hud-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased())"
+    }
+
+    private func restoreRestingMicState(refreshSpine: Bool = true) {
+        let mode = JOATSettings.currentMicModeRaw()
+        if mode == "phone" {
+            setMicOpen(true, source: "phone", refreshSpine: refreshSpine)
+        } else if mode == "glasses" {
+            setMicOpen(true, source: "glasses", refreshSpine: refreshSpine)
+        } else {
+            setMicOpen(false, source: activeMicSource, refreshSpine: refreshSpine)
+        }
+    }
+
+    private func retireActivePromptForSurfaceTransition() {
+        guard activePrompt != nil || terminalInlinePrompt != nil else { return }
+        pendingPromptDismissRestoreWork?.cancel()
+        pendingPromptDismissRestoreWork = nil
+        terminalInlinePrompt = nil
+        activePrompt = nil
+        activePromptPartial = ""
+        promptOverlayLineCapacity = 3
+        restoreRestingMicState(refreshSpine: false)
+    }
+
+    private func cancelActivePromptFromGlass(_ prompt: ActivePromptState, restoreSurface: Bool) {
+        pendingPromptDismissRestoreWork?.cancel()
+        pendingPromptDismissRestoreWork = nil
+        let wasInline = terminalInlinePrompt != nil
+        terminalInlinePrompt = nil
+        activePrompt = nil
+        activePromptPartial = ""
+        promptOverlayLineCapacity = 3
+        restoreRestingMicState(refreshSpine: false)
+        emitUplink("prompt.cancel", [
+            "promptId": prompt.id,
+            "connectionGeneration": prompt.gen,
+        ])
+        if restoreSurface {
+            if wasInline, case .agentTerminal = surfaceMode {
+                renderAgentTerminal()
+            } else {
+                restoreCurrentBaseSurface()
+            }
+        }
+    }
+
+    private func schedulePostConfirmFallbackRestore() {
+        pendingRetryRestoreWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingRetryRestoreWork = nil
+            if self.activePrompt == nil && self.activeConfirm == nil && self.activeAssistantOverlay == nil && !self.activeConversationOverlay {
+                self.restoreCurrentBaseSurface()
+            }
+        }
+        pendingRetryRestoreWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: work)
+    }
+
+    private func acceptActiveConfirm(_ c: ActiveConfirmState) {
+        pendingRetryRestoreWork?.cancel()
+        pendingRetryRestoreWork = nil
         activeConfirm = nil
-        presenter.popModal()
-        restoreCurrentBaseSurface()
+        presenter.popModal(restore: false)
+        schedulePostConfirmFallbackRestore()
         emitUplink("confirm", [
             "actionId": c.actionId,
             "challengeId": c.challengeId,
@@ -4104,12 +4766,19 @@ final class EnterpriseGlassesLink: PluginLink {
         ])
     }
 
-    private func declineActiveConfirm(_ c: (actionId: String, challengeId: String, sessionId: String, payloadDigest: String, previewDigest: String, diagnosticKind: String?, messageUIActionId: String?, canRetry: Bool)) {
+    private func declineActiveConfirm(_ c: ActiveConfirmState) {
+        pendingRetryRestoreWork?.cancel()
+        pendingRetryRestoreWork = nil
         activeConfirm = nil
-        presenter.popModal()
-        restoreCurrentBaseSurface()
+        presenter.popModal(restore: false)
+        schedulePostConfirmFallbackRestore()
         if let msgId = c.messageUIActionId {
-            emitUplink("input", ["event": ["containerName": "message-cancel", "selectedName": msgId]])
+            var ev: [String: Any] = ["containerName": "message-cancel", "selectedName": msgId]
+            if let b = activeCommsBinding {
+                ev["requestId"] = b.requestId
+                ev["traceId"] = b.selectionId
+            }
+            emitUplink("input", ["event": ev])
         }
         emitUplink("confirm", [
             "actionId": c.actionId,
@@ -4121,16 +4790,19 @@ final class EnterpriseGlassesLink: PluginLink {
         ])
     }
 
-    private func retryActiveConfirm(_ c: (actionId: String, challengeId: String, sessionId: String, payloadDigest: String, previewDigest: String, diagnosticKind: String?, messageUIActionId: String?, canRetry: Bool)) {
+    private func retryActiveConfirm(_ c: ActiveConfirmState) {
         activeConfirm = nil
-        presenter.popModal()
-        restoreCurrentBaseSurface()
-        emitUplink("input", [
-            "event": [
-                "containerName": "message-retry",
-                "selectedName": c.messageUIActionId ?? c.actionId,
-            ]
-        ])
+        presenter.popModal(restore: false)
+        var ev: [String: Any] = [
+            "containerName": "message-retry",
+            "selectedName": c.messageUIActionId ?? c.actionId,
+        ]
+        if let b = activeCommsBinding {
+            ev["requestId"] = b.requestId
+            ev["traceId"] = b.selectionId
+        }
+        schedulePostConfirmFallbackRestore()
+        emitUplink("input", ["event": ev])
     }
 
     private func retireConversationId(_ id: String?) {
@@ -4152,8 +4824,11 @@ final class EnterpriseGlassesLink: PluginLink {
         activeConversationRevision = 0
         conversationTurns.removeAll()
         conversationScrollFromTail = 0
+        conversationOverlayLineCapacity = 5
         conversationContinuePrompt = false
-        restoreCurrentBaseSurface()
+        if activeConfirm == nil && activePrompt == nil && activeNotificationPopup == nil && activeAssistantOverlay == nil {
+            restoreCurrentBaseSurface()
+        }
         if notifyBrain {
             var ev: [String: Any] = [
                 "containerName": "assistant-conversation",
@@ -4167,40 +4842,132 @@ final class EnterpriseGlassesLink: PluginLink {
         }
     }
 
+    private func scheduleFailedPageRecovery(failureReason: String? = nil) {
+        guard !session.imageProbeRunning else { return }
+        failedPageRecoveryWork?.cancel()
+        consecutiveFailedRecoveries += 1
+        // Exponential backoff (0.25s, 0.90s, 3.24s, max 5.0s), with a mandatory >= 0.85s
+        // CoreBluetooth ATT write-ledger drain grace whenever `G2EvenHubSession` failed with
+        // `busy`, `timedOut`, or `transportFailed` (`EvenDevicesG2SDK.swift:235, 268` + `G2EvenHubSession.swift:265`).
+        let baseDelay = min(5.0, 0.25 * pow(3.6, Double(max(0, consecutiveFailedRecoveries - 1))))
+        let needsAttLedgerDrain = (failureReason == "busy" || failureReason == "timedOut" || failureReason == "transportFailed")
+        let delay = needsAttLedgerDrain ? max(0.85, baseDelay) : baseDelay
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.failedPageRecoveryWork = nil
+            if self.session.isReady && !self.session.scheduler.hasPageLease && !self.session.imageProbeRunning {
+                self.recreateCurrentSurface()
+            }
+        }
+        failedPageRecoveryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private var wantsGlassesMicOpen: Bool {
+        let mode = JOATSettings.currentMicModeRaw()
+        if mode == "phone" && !pendingPttHold && activeMicSource == "phone" {
+            return false
+        }
+        if mode == "glasses" {
+            return true
+        }
+        return activePrompt != nil || lastQuickNotesMode || pendingPttHold
+    }
+
+    private func ensureGlassesMicSyncedIfNeeded() {
+        guard session.isReady,
+              session.scheduler.isPageActive,
+              !session.imageProbeRunning,
+              wantsGlassesMicOpen,
+              !session.scheduler.audioEnabled,
+              !session.scheduler.hasPendingAudioEnable,
+              !session.scheduler.inFlight else {
+            return
+        }
+        activeMicSource = "glasses"
+        session.scheduler.enqueueAudioControl(enabled: true, force: true)
+    }
+
     private func handleHubEvent(_ event: EnterpriseHubEvent) {
-        if event.phase == "active" || event.phase == "heartbeat" {
+        // Only reset recovery backoff after a confirmed 5s heartbeat proves the page is
+        // genuinely stable — `phase == "active"` fires on `createPage` ACK before images
+        // upload, so resetting there would turn `createPage -> image fail` into a 250ms loop.
+        if event.phase == "heartbeat" {
             consecutiveFailedRecoveries = 0
+            ensureGlassesMicSyncedIfNeeded()
+        } else if event.phase == "active" {
+            ensureGlassesMicSyncedIfNeeded()
         } else if event.phase == "closed" {
+            let wasIntentionalClose = session.scheduler.consumeIntentionalCloseFlag()
+            isDisplayInTimeoutSleep = false
+            wasBackgroundedByEvenOS = false
             failedPageRecoveryWork?.cancel()
             failedPageRecoveryWork = nil
             presenter.reset()
+            pendingPttHold = false
+            if micIsCurrentlyOpen && activeMicSource == "glasses" {
+                micIsCurrentlyOpen = false
+                emitUplink("device", [
+                    "deviceRole": "glasses",
+                    "connect": isConnected ? "connected" : "disconnected",
+                    "micSource": activeMicSource,
+                    "micOpen": false,
+                ])
+            }
+            // In standalone Direct Enterprise BLE mode (Even consumer app deleted), JOAT Brain is the
+            // sole glasses OS. Any unsolicited firmware `closed` (`abnormalExit` OR idle/standby `exit`)
+            // when JOAT did not call `enqueueShutdown` MUST reclaim the EvenHub page so double-tapping
+            // the R1 Ring wakes JOAT rather than stranding the glasses on G2's built-in Even OS display.
+            let shouldReclaimStandalone = !wasIntentionalClose
+                && JOATSettings.shared.enterprise.transportChoice == .enterprise
+                && session.isReady
+                && !session.hasActiveOtaOperation
+            if event.event == "abnormalExit" || shouldReclaimStandalone {
+                scheduleFailedPageRecovery(failureReason: event.failure)
+            }
             return
         } else if event.phase == "failed" {
+            let _ = session.scheduler.consumeIntentionalCloseFlag()
+            isDisplayInTimeoutSleep = false
+            wasBackgroundedByEvenOS = false
             presenter.reset()
-            failedPageRecoveryWork?.cancel()
-            consecutiveFailedRecoveries += 1
-            // Exponential backoff (0.25s, 0.90s, 3.24s, max 5.0s): fast single-glitch
-            // recovery without spinning in a tight 250ms `createPage` + 4-image crash loop.
-            let delay = min(5.0, 0.25 * pow(3.6, Double(max(0, consecutiveFailedRecoveries - 1))))
-            let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.failedPageRecoveryWork = nil
-                if self.session.isReady && !self.session.scheduler.hasPageLease {
-                    self.recreateCurrentSurface()
-                }
+            pendingPttHold = false
+            if micIsCurrentlyOpen && activeMicSource == "glasses" {
+                micIsCurrentlyOpen = false
+                emitUplink("device", [
+                    "deviceRole": "glasses",
+                    "connect": isConnected ? "connected" : "disconnected",
+                    "micSource": activeMicSource,
+                    "micOpen": false,
+                ])
             }
-            failedPageRecoveryWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            scheduleFailedPageRecovery(failureReason: event.failure)
         }
         guard let ev = event.event else { return }
 
         if ev == "timeoutPageEnter" {
+            isDisplayInTimeoutSleep = true
             return
+        }
+        if ev == "timeoutPageExit" {
+            isDisplayInTimeoutSleep = false
+            wasBackgroundedByEvenOS = false
+            // Always re-assert JOAT's EvenHub page (`rebuildPage` / `createPage` + HUD tiles) when
+            // waking from G2 firmware display-off (`timeoutPage`), because `G2EvenHubSession.emit`
+            // (`G2EvenHubSession.swift:433`) attaches `pageSessionId` even while G2's built-in Even OS
+            // wake screen took display focus on R1 Ring double-tap.
+            if !session.imageProbeRunning {
+                recreateCurrentSurface()
+            }
+            return
+        }
+        if isDisplayInTimeoutSleep && ev != "imuData" && ev != "audioEvent" {
+            isDisplayInTimeoutSleep = false
         }
         if ev == "foregroundEnter" {
             // Exact `EventRouter.ts:706-722`: `tap, then long-press` opens the OS contextual menu
             // overlay and emits `foregroundEnter` shortly after `longPress`. Cancel any live
-            // QuickNotes hold + leading tap so opening the menu does not toggle recording.
+            // QuickNotes hold OR on-demand PTT hold so opening the menu never leaves recording stuck.
             if let started = pendingLongPressStartedAt, Date().timeIntervalSince(started) <= 2.5 {
                 pendingLongPressStartedAt = nil
                 if pendingQuickNotesHold {
@@ -4211,13 +4978,25 @@ final class EnterpriseGlassesLink: PluginLink {
                         "requestId": activeListRequestId ?? "",
                     ]])
                 }
+                if pendingPttHold {
+                    pendingPttHold = false
+                    setMicOpen(false, source: activeMicSource)
+                    emitUplink("input", ["event": [
+                        "containerName": "assistant-conversation",
+                        "selectedName": "ptt_cancel",
+                    ]])
+                }
                 contextualMenuOverlayOpen = true
                 contextualMenuOpenedAt = Date()
                 return
             }
             pendingLongPressStartedAt = nil
-            if !session.scheduler.hasPageLease || event.details["pageSessionId"] == nil || presenter.activeSpec == nil {
-                recreateCurrentSurface()
+            let returningFromEvenOS = wasBackgroundedByEvenOS
+            wasBackgroundedByEvenOS = false
+            if returningFromEvenOS || !session.scheduler.hasPageLease || event.details["pageSessionId"] == nil || presenter.activeSpec == nil {
+                if !session.imageProbeRunning {
+                    recreateCurrentSurface()
+                }
             }
             return
         }
@@ -4225,11 +5004,21 @@ final class EnterpriseGlassesLink: PluginLink {
             if contextualMenuOverlayOpen {
                 contextualMenuOverlayOpen = false
                 contextualMenuOpenedAt = nil
+            } else {
+                wasBackgroundedByEvenOS = true
             }
             return
         }
-        if ev == "menuStartup" || ev == "timeoutPageExit" {
-            if !session.scheduler.hasPageLease || event.details["pageSessionId"] == nil || presenter.activeSpec == nil {
+        if ev == "menuStartup" {
+            let requestedWidget = Self.intValue(event.details["widgetId"])
+            if !session.isReady || session.hasActiveOtaOperation || (requestedWidget != nil && requestedWidget! <= 0) {
+                session.scheduler.enqueueMenuStartupFailed(
+                    errorCode: 1,
+                    errorString: !session.isReady ? "JOAT Brain not ready" : "Invalid widgetId"
+                )
+                return
+            }
+            if !session.imageProbeRunning {
                 recreateCurrentSurface()
             }
             return
@@ -4244,6 +5033,10 @@ final class EnterpriseGlassesLink: PluginLink {
             contextualMenuOpenedAt = nil
             pendingLongPressStartedAt = nil
             pendingQuickNotesHold = false
+            if itemId != MenuID.modalConfirm && itemId != MenuID.modalRetry && itemId != MenuID.modalCancel,
+               let prompt = activePrompt {
+                cancelActivePromptFromGlass(prompt, restoreSurface: false)
+            }
             handleMenuItemClick(itemId)
             return
         }
@@ -4267,6 +5060,13 @@ final class EnterpriseGlassesLink: PluginLink {
                 emitUplink("imu", ["x": x, "y": y, "z": z, "at": Int(Date().timeIntervalSince1970 * 1000)])
             }
             return
+        }
+
+        // `EventRouter.ts:384-394`: any real tap, double-tap, or swipe arriving at our page
+        // proves the OS contextual menu overlay has closed even if `foregroundExit` never came.
+        if contextualMenuOverlayOpen && (ev == "click" || ev == "doubleClick" || ev == "scrollUp" || ev == "scrollDown") {
+            contextualMenuOverlayOpen = false
+            contextualMenuOpenedAt = nil
         }
 
         // Foreground modal confirmation / retry (`EventRouter.ts:412-432`)
@@ -4313,16 +5113,38 @@ final class EnterpriseGlassesLink: PluginLink {
             }
         }
 
-        // Stage 1 Prompt / Reply Draft / Inline Terminal Prompt (`EventRouter.ts` + `NativeTerminalSurface.ts`)
-        if let prompt = activePrompt {
+        // Stage 1 Prompt / Reply Draft / Inline Terminal Prompt (`EventRouter.ts:626-643` + `PromptedInputController.ts:263-316`).
+        // Auto-retires expired or already-committed orphaned prompts so a leaked Stage 1 state can NEVER swallow R1 Ring or temple taps.
+        if let curPrompt = activePrompt, Date() >= curPrompt.expiresAt {
+            retireActivePromptForSurfaceTransition()
+            restoreCurrentBaseSurface()
+        }
+        if var prompt = activePrompt {
             if ev == "click" {
+                let now = Date()
+                if let prevClick = prompt.commitClickedAt, now.timeIntervalSince(prevClick) >= 2.2 {
+                    // Already tapped commit >2.2s ago (past the 1.5s empty-tap latch) with no new partial or confirm:
+                    // retire the orphaned prompt and restore the active surface so taps never stay stuck.
+                    emitUplink("input", [
+                        "event": [
+                            "containerName": "prompt-commit",
+                            "selectedName": prompt.id,
+                            "eventType": "click",
+                            "promptId": prompt.id,
+                            "text": activePromptPartial,
+                        ]
+                    ])
+                    retireActivePromptForSurfaceTransition()
+                    restoreCurrentBaseSurface()
+                    return
+                }
+                prompt.commitClickedAt = now
+                activePrompt = prompt
                 if var tip = terminalInlinePrompt {
                     tip.transcribing = true
                     terminalInlinePrompt = tip
                     renderAgentTerminal()
                 }
-                activePrompt = nil
-                setMicOpen(JOATSettings.currentMicModeRaw() == "glasses", source: "glasses")
                 emitUplink("input", [
                     "event": [
                         "containerName": "prompt-commit",
@@ -4334,22 +5156,23 @@ final class EnterpriseGlassesLink: PluginLink {
                 ])
                 return
             } else if ev == "doubleClick" {
-                let wasInline = terminalInlinePrompt != nil
-                terminalInlinePrompt = nil
-                activePrompt = nil
-                activePromptPartial = ""
-                setMicOpen(JOATSettings.currentMicModeRaw() == "glasses", source: "glasses")
-                emitUplink("prompt.cancel", [
-                    "promptId": prompt.id,
-                    "connectionGeneration": prompt.gen,
-                ])
-                if wasInline, case .agentTerminal = surfaceMode {
-                    renderAgentTerminal()
-                } else {
-                    restoreCurrentBaseSurface()
-                }
+                cancelActivePromptFromGlass(prompt, restoreSurface: true)
+                return
+            } else if ev == "scrollUp" || ev == "scrollDown" || ev == "longPress" || ev == "longPressRelease" {
                 return
             }
+        }
+
+        // Escape hatch if an inline terminal prompt is waiting on transcription (`activePrompt == nil`)
+        // and the wearer double-taps to cancel it without leaving the Agent Terminal screen.
+        if terminalInlinePrompt != nil, activePrompt == nil, ev == "doubleClick" {
+            terminalInlinePrompt = nil
+            activePromptPartial = ""
+            restoreRestingMicState(refreshSpine: false)
+            if case .agentTerminal = surfaceMode {
+                renderAgentTerminal()
+            }
+            return
         }
 
         // Assistant Overlay text page (`HudPresenter.ts:2051-2069`)
@@ -4384,7 +5207,8 @@ final class EnterpriseGlassesLink: PluginLink {
                 let maxScroll = GlassTemplates.joatAssistantConversationMaxScroll(
                     turns: turns,
                     state: conversationState,
-                    showListeningGlyph: false
+                    showListeningGlyph: false,
+                    minLineCapacity: conversationOverlayLineCapacity
                 )
                 conversationScrollFromTail = min(maxScroll, conversationScrollFromTail + 1)
                 renderAssistantConversationOverlay()
@@ -4419,6 +5243,12 @@ final class EnterpriseGlassesLink: PluginLink {
         switch ev {
         case "longPress":
             pendingLongPressStartedAt = Date()
+            let onNewsRefreshTarget: Bool = {
+                if case .home = surfaceMode, (homeTabOrder[safe: activeHomeTabIndex] ?? "") == "news" { return true }
+                if case .list(let title, _, _, _) = surfaceMode, title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "NEWS" { return true }
+                if case .detailCard = surfaceMode, activeReaderTitle.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "NEWS" { return true }
+                return false
+            }()
             if lastQuickNotesMode {
                 pendingQuickNotesHold = true
                 emitUplink("input", ["event": [
@@ -4428,7 +5258,16 @@ final class EnterpriseGlassesLink: PluginLink {
                 ]])
             } else if case .agentTerminal = surfaceMode, terminalState == "running" {
                 emitUplink("terminal.action", ["action": "cancel_terminal", "laneKey": terminalLaneKey])
+            } else if onNewsRefreshTarget {
+                let rev = Self.intValue(homePanels["news"]?["revision"]) ?? 0
+                emitUplink("input", ["event": [
+                    "containerName": "caprefresh",
+                    "selectedName": "NEWS",
+                    "requestId": "panel-news-\(rev)",
+                ]])
             } else if JOATSettings.currentMicModeRaw() == "on_demand" {
+                pendingPttHold = true
+                setMicOpen(true, source: "glasses")
                 emitUplink("input", ["event": ["containerName": "assistant-conversation", "selectedName": "ptt_start", "eventType": "longPress"]])
             }
         case "longPressRelease":
@@ -4438,6 +5277,7 @@ final class EnterpriseGlassesLink: PluginLink {
                Date().timeIntervalSince(openedAt) <= 10.0 {
                 // Release belonged to the OS contextual menu gesture, not a note hold or PTT.
                 pendingQuickNotesHold = false
+                pendingPttHold = false
                 return
             }
             contextualMenuOverlayOpen = false
@@ -4451,7 +5291,8 @@ final class EnterpriseGlassesLink: PluginLink {
                 ]])
             } else if case .agentTerminal = surfaceMode, terminalState == "running" {
                 break
-            } else if JOATSettings.currentMicModeRaw() == "on_demand" {
+            } else if pendingPttHold || JOATSettings.currentMicModeRaw() == "on_demand" {
+                pendingPttHold = false
                 emitUplink("input", ["event": ["containerName": "assistant-conversation", "selectedName": "ptt_end", "eventType": "longPressRelease"]])
             }
         case "scrollUp":
@@ -4565,10 +5406,12 @@ final class EnterpriseGlassesLink: PluginLink {
                 } else {
                     openCapabilityFromGlass(tab)
                 }
-            } else if case .list(let title, _, _, _) = surfaceMode {
-                let idx = Self.intValue(event.details["selectedItemIndex"])
+            } else if case .list(let title, let selectable, _, _) = surfaceMode {
+                guard selectable, !activeListItems.isEmpty else { return }
+                let rawIdx = Self.intValue(event.details["selectedItemIndex"])
                     ?? Self.intValue(event.details["selectedIndex"])
                     ?? activeListSelection
+                let idx = max(0, min(activeListItems.count - 1, rawIdx))
                 activeListSelection = idx
                 if !customDetailActions.isEmpty, let action = customDetailActions[safe: idx] {
                     onExecuteContainerAction?(action)
@@ -4589,16 +5432,23 @@ final class EnterpriseGlassesLink: PluginLink {
                         ])
                         return
                     }
+                    let traceId = freshTraceId()
+                    let reqId = activeListRequestId ?? ""
+                    let upperSel = selected.uppercased()
+                    if upperSel == "MESSAGES" || upperSel == "MAIL" {
+                        activeCommsBinding = (capability: upperSel, requestId: reqId, selectionId: traceId)
+                    }
                     var evPayload: [String: Any] = [
                         "containerName": "capdata",
                         "selectedName": selected,
                         "selectedIndex": idx,
-                        "requestId": activeListRequestId ?? "",
+                        "requestId": reqId,
+                        "traceId": traceId,
                     ]
                     // Exact `CapabilityMenu.ts:1482-1483`: ONLY attach `quickNotesPageIndex` on
                     // the paginated QuickNotes archive list (`quickNotesPage != nil`), NEVER on
                     // `QUICKNOTES · PREP NOTE`, `FINISH`, `DISCARD?`, `AI CUES`, or `REMINDERS`.
-                    if selected.uppercased() == "QUICKNOTES", let qnPage = activeQuickNotesPage {
+                    if upperSel == "QUICKNOTES", let qnPage = activeQuickNotesPage {
                         evPayload["quickNotesPageIndex"] = qnPage.index
                     }
                     emitUplink("input", ["event": evPayload])
@@ -4613,11 +5463,14 @@ final class EnterpriseGlassesLink: PluginLink {
                         "generation": due.generation,
                     ])
                 } else if upper.hasPrefix("MESSAGES") || upper.hasPrefix("MAIL") {
+                    guard activeReaderSelectable else { return }
                     emitUplink("input", [
                         "event": [
                             "containerName": "capmessage",
                             "selectedName": capdataSelectedName(for: activeReaderTitle),
+                            "selectedIndex": 0,
                             "requestId": activeListRequestId ?? "",
+                            "traceId": freshTraceId(),
                         ]
                     ])
                 } else if upper.hasPrefix("QUICKNOTES") {
@@ -4710,17 +5563,59 @@ final class EnterpriseGlassesLink: PluginLink {
                     if !restoreCachedParentList(key: "AGENT TERMINAL") {
                         openCapabilityFromGlass("Agent Terminal")
                     }
+                } else if upper.hasPrefix("MESSAGES · ") {
+                    var evPayload: [String: Any] = [
+                        "containerName": "capability-lifecycle",
+                        "selectedName": "messages-list",
+                        "requestId": activeListRequestId ?? "",
+                    ]
+                    if let b = activeCommsBinding, b.capability == "MESSAGES" {
+                        evPayload["traceId"] = b.selectionId
+                    }
+                    emitUplink("input", ["event": evPayload])
+                    if !restoreCachedParentList(key: "MESSAGES") {
+                        openCapabilityFromGlass("Messages", requestId: activeListRequestId)
+                    }
+                } else if upper.hasPrefix("MAIL · ") {
+                    var evPayload: [String: Any] = [
+                        "containerName": "capability-lifecycle",
+                        "selectedName": "mail-list",
+                        "requestId": activeListRequestId ?? "",
+                    ]
+                    if let b = activeCommsBinding, b.capability == "MAIL" {
+                        evPayload["traceId"] = b.selectionId
+                    }
+                    emitUplink("input", ["event": evPayload])
+                    if !restoreCachedParentList(key: "MAIL") {
+                        openCapabilityFromGlass("Mail", requestId: activeListRequestId)
+                    }
                 } else {
-                    let lifecycleName: String = upper == "AGENT TERMINAL" ? "terminal-home" : "surface-home"
-                    emitUplink("input", [
-                        "event": [
-                            "containerName": "capability-lifecycle",
-                            "selectedName": lifecycleName,
-                            "requestId": activeListRequestId ?? "",
-                        ]
-                    ])
+                    let lifecycleName: String
+                    if upper == "AGENT TERMINAL" {
+                        lifecycleName = "terminal-home"
+                    } else if upper == "MESSAGES" {
+                        lifecycleName = "messages-home"
+                    } else if upper == "MAIL" {
+                        lifecycleName = "mail-home"
+                    } else {
+                        lifecycleName = "surface-home"
+                    }
+                    var evPayload: [String: Any] = [
+                        "containerName": "capability-lifecycle",
+                        "selectedName": lifecycleName,
+                        "requestId": activeListRequestId ?? "",
+                    ]
+                    if (upper == "MESSAGES" || upper == "MAIL"),
+                       let b = activeCommsBinding, b.capability == upper {
+                        evPayload["traceId"] = b.selectionId
+                        activeCommsBinding = nil
+                    }
+                    let epochBefore = session.scheduler.pageEpoch
                     surfaceMode = .home
-                    renderHome(force: true)
+                    emitUplink("input", ["event": evPayload])
+                    if case .home = surfaceMode, session.scheduler.pageEpoch == epochBefore, homeCoalesceWork == nil {
+                        renderHome(force: true)
+                    }
                 }
             case .detailCard:
                 let upper = activeReaderTitle.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -4760,28 +5655,34 @@ final class EnterpriseGlassesLink: PluginLink {
                 } else if upper == "NEWS · ARTICLE" {
                     presentHomePanelList(tab: "news")
                 } else if upper.hasPrefix("MESSAGES") {
-                    emitUplink("input", [
-                        "event": [
-                            "containerName": "capability-lifecycle",
-                            "selectedName": "messages-list",
-                            "requestId": activeListRequestId ?? "",
-                        ]
-                    ])
+                    var evPayload: [String: Any] = [
+                        "containerName": "capability-lifecycle",
+                        "selectedName": "messages-list",
+                        "requestId": activeListRequestId ?? "",
+                    ]
+                    if let b = activeCommsBinding, b.capability == "MESSAGES" {
+                        evPayload["traceId"] = b.selectionId
+                    }
+                    emitUplink("input", ["event": evPayload])
                     if !restoreCachedParentList(key: "MESSAGES") {
                         openCapabilityFromGlass("Messages", requestId: activeListRequestId)
                     }
                 } else if upper.hasPrefix("MAIL") {
-                    emitUplink("input", [
-                        "event": [
-                            "containerName": "capability-lifecycle",
-                            "selectedName": "mail-list",
-                            "requestId": activeListRequestId ?? "",
-                        ]
-                    ])
+                    var evPayload: [String: Any] = [
+                        "containerName": "capability-lifecycle",
+                        "selectedName": "mail-list",
+                        "requestId": activeListRequestId ?? "",
+                    ]
+                    if let b = activeCommsBinding, b.capability == "MAIL" {
+                        evPayload["traceId"] = b.selectionId
+                    }
+                    emitUplink("input", ["event": evPayload])
                     if !restoreCachedParentList(key: "MAIL") {
                         openCapabilityFromGlass("Mail", requestId: activeListRequestId)
                     }
                 } else {
+                    let epochBefore = session.scheduler.pageEpoch
+                    surfaceMode = .home
                     emitUplink("input", [
                         "event": [
                             "containerName": "capability-lifecycle",
@@ -4789,8 +5690,9 @@ final class EnterpriseGlassesLink: PluginLink {
                             "requestId": activeListRequestId ?? "",
                         ]
                     ])
-                    surfaceMode = .home
-                    renderHome(force: true)
+                    if case .home = surfaceMode, session.scheduler.pageEpoch == epochBefore, homeCoalesceWork == nil {
+                        renderHome(force: true)
+                    }
                 }
             case .liveVoiceAndNotes:
                 if lastQuickNotesMode {
@@ -4901,6 +5803,15 @@ final class EnterpriseGlassesLink: PluginLink {
         case MenuID.termVoicePrompt:
             emitUplink("terminal.action", ["action": "begin_terminal_input", "laneKey": terminalLaneKey])
         case MenuID.termBack:
+            stopSurfaceTickers()
+            terminalInlinePrompt = nil
+            emitUplink("input", [
+                "event": [
+                    "containerName": "capability-lifecycle",
+                    "selectedName": "terminal-home",
+                    "requestId": activeListRequestId ?? "",
+                ]
+            ])
             surfaceMode = .home
             renderHome(force: true)
         case MenuID.modalConfirm:
@@ -4926,6 +5837,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private func handleMenuSubitemSwitch(parentId: Int, subId: Int) {
         if parentId == MenuID.qnCuesGroup {
             let nextOn = (subId == MenuID.qnCuesOn)
+            activeReaderCuesEnabled = nextOn
             JOATSettings.shared.notes.aiCuesEnabled = nextOn
             renderLiveVoiceAndNotes()
         } else if parentId == MenuID.qnMicGroup {
@@ -4964,57 +5876,120 @@ final class EnterpriseGlassesLink: PluginLink {
 
     // MARK: - Audio Capture (Zero-Hop G2 PCM + Phone Room Mic Fallback)
 
-    private func setMicOpen(_ open: Bool, source: String) {
-        let changed = (micIsCurrentlyOpen != open)
-        micIsCurrentlyOpen = open
-        activeMicSource = source == "phone" ? "phone" : "glasses"
-        if changed && session.isReady {
-            refreshVisibleSurfaceForSpineTick()
-        }
-        emitUplink("device", [
-            "deviceRole": "glasses",
-            "connect": isConnected ? "connected" : "disconnected",
-            "micSource": activeMicSource,
-            "micOpen": open,
-        ])
-        if open && activeMicSource == "phone" {
-            session.scheduler.enqueueAudioControl(enabled: false)
+    private func setMicOpen(_ open: Bool, source: String, force: Bool = false, refreshSpine: Bool = true) {
+        let resolvedSource = source == "phone" ? "phone" : "glasses"
+        let sourceChanged = (activeMicSource != resolvedSource)
+        activeMicSource = resolvedSource
+
+        if open && resolvedSource == "phone" {
+            let changed = (micIsCurrentlyOpen != true) || sourceChanged
+            micIsCurrentlyOpen = true
+            if refreshSpine && changed && session.isReady {
+                refreshVisibleSurfaceForSpineTick()
+            }
+            emitUplink("device", [
+                "deviceRole": "glasses",
+                "connect": isConnected ? "connected" : "disconnected",
+                "micSource": activeMicSource,
+                "micOpen": true,
+            ])
+            session.scheduler.enqueueAudioControl(enabled: false, force: force)
             startPhoneMic()
+            return
+        }
+
+        stopPhoneMic()
+        if !open {
+            // `EvenDevicesSDK` revokes PCM delivery immediately on disable (`G2EvenHubSession.swift:318`).
+            let changed = (micIsCurrentlyOpen != false) || sourceChanged
+            micIsCurrentlyOpen = false
+            if refreshSpine && changed && session.isReady {
+                refreshVisibleSurfaceForSpineTick()
+            }
+            emitUplink("device", [
+                "deviceRole": "glasses",
+                "connect": isConnected ? "connected" : "disconnected",
+                "micSource": activeMicSource,
+                "micOpen": false,
+            ])
+            session.scheduler.enqueueAudioControl(enabled: false, force: force)
         } else {
-            stopPhoneMic()
-            session.scheduler.enqueueAudioControl(enabled: open)
+            // Opening the 4-mic glasses array: only report `micIsCurrentlyOpen = true` immediately
+            // if `session.scheduler.audioEnabled` is ALREADY firmware-acknowledged; otherwise
+            // `session.scheduler.onAudioStateChanged(true)` updates `micIsCurrentlyOpen`, notifies
+            // Brain, and refreshes the spine as soon as firmware ACKs `audioControl(enabled: true)`.
+            let alreadyAcked = session.scheduler.audioEnabled
+            let changed = (micIsCurrentlyOpen != alreadyAcked) || sourceChanged
+            micIsCurrentlyOpen = alreadyAcked
+            if refreshSpine && changed && session.isReady {
+                refreshVisibleSurfaceForSpineTick()
+            }
+            if alreadyAcked || sourceChanged {
+                emitUplink("device", [
+                    "deviceRole": "glasses",
+                    "connect": isConnected ? "connected" : "disconnected",
+                    "micSource": activeMicSource,
+                    "micOpen": alreadyAcked,
+                ])
+            }
+            session.scheduler.enqueueAudioControl(enabled: true, force: force)
         }
     }
 
+    /// Minimum decoded Int16 PCM RMS required to treat a glasses audio frame as voiced speech
+    /// (filtering out silence frames that `G2AudioPcmProcessor` defaults to `speakerRole: "other"`).
+    private static let voicedPcmRmsThreshold: Double = 200.0
+
     private func ingestGlassesAudio(_ pcm: Data, speakerRole: String = "unknown", direction: Int? = nil) {
         guard !pcm.isEmpty, pcm.count.isMultiple(of: 2) else { return }
-        lastGlassesSpeakerRole = speakerRole
-        lastGlassesDirection = direction
-        let now = Date()
-        recentSpeakerSamples.append(SpeakerSample(at: now, role: speakerRole, direction: direction))
-        if recentSpeakerSamples.count > 48 {
-            recentSpeakerSamples.removeFirst(recentSpeakerSamples.count - 48)
-        }
         if !warmZeroFrameSkipped {
             warmZeroFrameSkipped = true
             if pcm.allSatisfy({ $0 == 0 }) || pcm.allSatisfy({ $0 == 0xFF }) {
                 return
             }
         }
-        // Per `enterprise-ios-sdk.md:175, 420-421`: copy PCM off the main queue
-        // immediately so unpacking, metering, and STT conversion never block CoreBluetooth.
+        if lastGlassesSpeakerRole != speakerRole {
+            lastGlassesSpeakerRole = speakerRole
+        }
+        if lastGlassesDirection != direction {
+            lastGlassesDirection = direction
+        }
+        // Per `enterprise-ios-sdk.md:175, 420-421`: copy PCM off `@MainActor` immediately and
+        // run ONE single pass on `audioIngestQueue` for bit-inversion, RMS voiced-gating,
+        // speaker-role tracking, metering, and STT delivery — with ZERO bounce back to `.main`.
+        let invertOther = (speakerRole == "other")
+        let sampleCount = pcm.count / 2
+        let now = Date()
         let sink = onAudio
         let meter = audioMeter
-        audioIngestQueue.async {
-            let sampleCount = pcm.count / 2
+        let threshold = Self.voicedPcmRmsThreshold
+        speakerLock.lock()
+        pendingAudioIngestFrames += 1
+        speakerLock.unlock()
+        audioIngestQueue.async { [weak self] in
             var samples = [Int16](repeating: 0, count: sampleCount)
-            let invertOther = (speakerRole == "other")
+            var sumSq: Double = 0
             pcm.withUnsafeBytes { raw in
                 let ptr = raw.bindMemory(to: Int16.self)
                 for i in 0..<sampleCount {
                     let rawSample = Int16(littleEndian: ptr[i])
-                    samples[i] = invertOther ? Int16(bitPattern: ~UInt16(bitPattern: rawSample)) : rawSample
+                    let decoded = invertOther ? Int16(bitPattern: ~UInt16(bitPattern: rawSample)) : rawSample
+                    samples[i] = decoded
+                    let d = Double(decoded)
+                    sumSq += d * d
                 }
+            }
+            let rms = sampleCount > 0 ? sqrt(sumSq / Double(sampleCount)) : 0
+            if let self {
+                self.speakerLock.lock()
+                if rms >= threshold {
+                    self.recentSpeakerSamples.append(SpeakerSample(at: now, role: speakerRole, direction: direction))
+                    if self.recentSpeakerSamples.count > 48 {
+                        self.recentSpeakerSamples.removeFirst(self.recentSpeakerSamples.count - 48)
+                    }
+                }
+                self.pendingAudioIngestFrames = max(0, self.pendingAudioIngestFrames - 1)
+                self.speakerLock.unlock()
             }
             meter.add(source: "glasses", speaker: speakerRole, pcm: samples)
             sink?(samples)
@@ -5022,51 +5997,140 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func startPhoneMic() {
-        guard phoneMicEngine == nil else { return }
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        let hwFormat = input.outputFormat(forBus: 0)
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: 16_000,
-            channels: 1,
-            interleaved: true
-        ), let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
+        guard !phoneMicWanted else { return }
+        phoneMicWanted = true
+        phoneMicGeneration &+= 1
+        let gen = phoneMicGeneration
+        phoneMicBox.setGeneration(gen)
+        // Yield KeepAlive's `.playback` silence engine BEFORE activating `.playAndRecord`
+        // and querying `engine.inputNode.outputFormat(forBus: 0)`.
+        onPhoneMicStateChanged?(true)
+
+        if let overrideStarter = phoneMicStarterOverrideForTesting {
+            if !overrideStarter() {
+                phoneMicWanted = false
+                if activeMicSource == "phone" {
+                    micIsCurrentlyOpen = false
+                }
+                onPhoneMicStateChanged?(false)
+            }
             return
         }
-        input.installTap(onBus: 0, bufferSize: 1_600, format: hwFormat) { [weak self] buffer, _ in
-            let ratio = 16_000.0 / hwFormat.sampleRate
-            let outCapacity = AVAudioFrameCount(max(1, Int(ceil(Double(buffer.frameLength) * ratio))))
-            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else { return }
-            var err: NSError?
-            var consumed = false
-            converter.convert(to: outBuf, error: &err) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return buffer
-            }
-            guard err == nil, outBuf.frameLength > 0, let channel = outBuf.int16ChannelData?[0] else { return }
-            let arr = Array(UnsafeBufferPointer(start: channel, count: Int(outBuf.frameLength)))
-            self?.onAudio?(arr)
+        #if targetEnvironment(simulator)
+        if Bundle.main.bundleIdentifier == nil {
+            // Unbundled `simctl spawn` CLI test runners must not open the host Mac's
+            // physical/Bluetooth AirPods HFP input via CoreSimulator AURemoteIO.
+            return
         }
-        do {
-            try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP])
-            try AVAudioSession.sharedInstance().setActive(true)
-            try engine.start()
-            phoneMicEngine = engine
-        } catch {
-            Log.add("enterprise phone mic start failed: \(error)")
+        #endif
+
+        let audioSink = self.onAudio
+        phoneMicQueue.async { [weak self, box = self.phoneMicBox] in
+            box.stopCurrent()
+            guard box.isCurrent(gen) else { return }
+
+            let rollbackOnMain: (String) -> Void = { message in
+                DispatchQueue.main.async {
+                    Log.add(message)
+                    guard let self, self.phoneMicGeneration == gen, self.phoneMicWanted else { return }
+                    self.phoneMicWanted = false
+                    if self.activeMicSource == "phone" {
+                        self.micIsCurrentlyOpen = false
+                    }
+                    self.onPhoneMicStateChanged?(false)
+                }
+            }
+
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .measurement,
+                    options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP]
+                )
+                try session.setActive(true)
+            } catch {
+                rollbackOnMain("enterprise phone mic session failed: \(error)")
+                return
+            }
+
+            guard box.isCurrent(gen) else { return }
+            guard session.isInputAvailable, session.maximumInputNumberOfChannels > 0 else {
+                rollbackOnMain("enterprise phone mic unavailable (isInputAvailable=\(session.isInputAvailable) maxInCh=\(session.maximumInputNumberOfChannels))")
+                return
+            }
+
+            let engine = AVAudioEngine()
+            let input = engine.inputNode
+            let hwFormat = input.outputFormat(forBus: 0)
+            guard hwFormat.sampleRate > 0,
+                  hwFormat.channelCount > 0,
+                  let targetFormat = AVAudioFormat(
+                      commonFormat: .pcmFormatInt16,
+                      sampleRate: 16_000,
+                      channels: 1,
+                      interleaved: true
+                  ),
+                  let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
+                rollbackOnMain("enterprise phone mic unavailable (sampleRate=\(hwFormat.sampleRate) ch=\(hwFormat.channelCount))")
+                return
+            }
+            input.installTap(onBus: 0, bufferSize: 1_600, format: hwFormat) { buffer, _ in
+                guard box.isCurrent(gen) else { return }
+                let ratio = 16_000.0 / hwFormat.sampleRate
+                let outCapacity = AVAudioFrameCount(max(1, Int(ceil(Double(buffer.frameLength) * ratio))))
+                guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else { return }
+                var err: NSError?
+                var consumed = false
+                converter.convert(to: outBuf, error: &err) { _, outStatus in
+                    if consumed {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    consumed = true
+                    outStatus.pointee = .haveData
+                    return buffer
+                }
+                guard err == nil, outBuf.frameLength > 0, let channel = outBuf.int16ChannelData?[0] else { return }
+                let arr = Array(UnsafeBufferPointer(start: channel, count: Int(outBuf.frameLength)))
+                audioSink?(arr)
+            }
+            do {
+                try engine.start()
+            } catch {
+                input.removeTap(onBus: 0)
+                rollbackOnMain("enterprise phone mic start failed: \(error)")
+                return
+            }
+            if !box.installIfCurrent(engine, generation: gen) {
+                input.removeTap(onBus: 0)
+                engine.stop()
+            }
         }
     }
 
     private func stopPhoneMic() {
-        phoneMicEngine?.inputNode.removeTap(onBus: 0)
-        phoneMicEngine?.stop()
-        phoneMicEngine = nil
+        guard phoneMicWanted else { return }
+        phoneMicWanted = false
+        phoneMicGeneration &+= 1
+        phoneMicBox.setGeneration(phoneMicGeneration)
+        if phoneMicStarterOverrideForTesting != nil {
+            onPhoneMicStateChanged?(false)
+            return
+        }
+        #if targetEnvironment(simulator)
+        if Bundle.main.bundleIdentifier == nil {
+            onPhoneMicStateChanged?(false)
+            return
+        }
+        #endif
+        phoneMicQueue.async { [weak self, box = self.phoneMicBox] in
+            box.stopCurrent()
+            DispatchQueue.main.async {
+                guard let self, !self.phoneMicWanted else { return }
+                self.onPhoneMicStateChanged?(false)
+            }
+        }
     }
 
     private func emitUplink(_ kind: String, _ payload: [String: Any]) {
@@ -5083,13 +6147,70 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 }
 
+private final class PhoneMicEngineBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var engine: AVAudioEngine?
+
+    func setGeneration(_ gen: UInt64) {
+        lock.lock()
+        generation = gen
+        lock.unlock()
+    }
+
+    func isCurrent(_ gen: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation == gen
+    }
+
+    func installIfCurrent(_ newEngine: AVAudioEngine, generation gen: UInt64) -> Bool {
+        lock.lock()
+        guard generation == gen else {
+            lock.unlock()
+            return false
+        }
+        let previous = engine
+        engine = newEngine
+        lock.unlock()
+        if let previous {
+            previous.inputNode.removeTap(onBus: 0)
+            previous.stop()
+        }
+        return true
+    }
+
+    func stopCurrent() {
+        lock.lock()
+        let current = engine
+        engine = nil
+        lock.unlock()
+        if let current {
+            current.inputNode.removeTap(onBus: 0)
+            current.stop()
+        }
+    }
+}
+
 // MARK: - Dual-Mode Transport Multiplexer (Enterprise Direct BLE <-> Even Hub Loopback)
 
 @MainActor
 final class GlassesLinkMultiplexer: PluginLink {
+    private final class AtomicTransportChoice: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: GlassesTransportChoice
+        init(_ initial: GlassesTransportChoice) { self.storage = initial }
+        var value: GlassesTransportChoice {
+            get { lock.lock(); defer { lock.unlock() }; return storage }
+            set { lock.lock(); storage = newValue; lock.unlock() }
+        }
+    }
+
     let enterprise: EnterpriseGlassesLink
     let loopback: LoopbackServer
     private let settings: JOATSettings
+    private let transportChoiceCache: AtomicTransportChoice
+    private var transportCancellable: AnyCancellable?
 
     var onUplink: ((String, [String: Any], String) -> Void)?
     var onAudio: (([Int16]) -> Void)?
@@ -5121,17 +6242,19 @@ final class GlassesLinkMultiplexer: PluginLink {
         self.enterprise = enterprise
         self.loopback = loopback
         self.settings = settings
+        let cache = AtomicTransportChoice(settings.enterprise.transportChoice)
+        self.transportChoiceCache = cache
+        self.transportCancellable = settings.enterprise.$transportChoice.sink { next in
+            cache.value = next
+        }
 
         self.enterprise.onUplink = { [weak self] kind, obj, raw in
             guard let self, self.usingEnterpriseTransport else { return }
             self.onUplink?(kind, obj, raw)
         }
-        self.enterprise.onAudio = { [weak self] samples in
-            guard let self else { return }
-            let choice = JOATSettings.resolveDefaultStore().string(forKey: JOATSettings.EnterpriseGlassesSettings.transportKey)
-                .flatMap(GlassesTransportChoice.init(rawValue:)) ?? .enterprise
-            guard choice != .evenHub else { return }
-            self.onAudio?(samples)
+        self.enterprise.onAudio = { [weak self, cache] samples in
+            guard cache.value != .evenHub else { return }
+            self?.onAudio?(samples)
         }
         self.enterprise.onPluginConnected = { [weak self] in
             guard let self, self.usingEnterpriseTransport else { return }
@@ -5142,12 +6265,9 @@ final class GlassesLinkMultiplexer: PluginLink {
             guard let self, !self.usingEnterpriseTransport else { return }
             self.onUplink?(kind, obj, raw)
         }
-        self.loopback.onAudio = { [weak self] samples in
-            guard let self else { return }
-            let choice = JOATSettings.resolveDefaultStore().string(forKey: JOATSettings.EnterpriseGlassesSettings.transportKey)
-                .flatMap(GlassesTransportChoice.init(rawValue:)) ?? .enterprise
-            guard choice != .enterprise else { return }
-            self.onAudio?(samples)
+        self.loopback.onAudio = { [weak self, cache] samples in
+            guard cache.value != .enterprise else { return }
+            self?.onAudio?(samples)
         }
         self.loopback.onPluginConnected = { [weak self] in
             guard let self, !self.usingEnterpriseTransport else { return }

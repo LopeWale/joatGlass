@@ -31,8 +31,8 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
     lazy var enterpriseLink = EnterpriseGlassesLink(session: enterpriseSession)
     lazy var linkMultiplexer = GlassesLinkMultiplexer(enterprise: enterpriseLink, loopback: server)
     let keepAlive = KeepAlive()
-    /// Answers the wearer: Apple dictation, taught the assistant's name.
-    let stt = Transcriber(kind: .dictation(words: ["JOAT", "Hey JOAT"]), label: "dictation")
+    /// Answers the wearer: Apple dictation, taught the assistant's wake names.
+    let stt = Transcriber(kind: .dictation(words: WakeGate.sttContextualWords), label: "dictation")
     let voice = Voice()
     /// Prep notes for QuickNotes' AI cues (Prep.swift, Cues.swift).
     let prep = Prep(claude: OnPhoneAI.shared.claude)
@@ -97,7 +97,13 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         }
         BleDiagnostics.shared.activeLink = linkMultiplexer
         BleDiagnostics.shared.isActiveLinkConnected = { [linkMultiplexer] in linkMultiplexer.isAnyGlassesConnected }
+        enterpriseSession.onTransportWakeActivity = { [keepAlive] in
+            keepAlive.check()
+        }
         enterpriseSession.bootIfPossible()
+        enterpriseLink.onPhoneMicStateChanged = { [keepAlive] active in
+            keepAlive.setPhoneMicActive(active)
+        }
         syncLegacyLoopbackLifecycle(reason: reason, rebuildIfIdle: false)
         keepAlive.start()
         let b = Brain(server: server, stt: stt, shadow: nil, voice: voice, macTerminal: macTerminal, multiplexer: linkMultiplexer)

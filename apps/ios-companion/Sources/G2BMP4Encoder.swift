@@ -19,6 +19,98 @@ enum G2BMP4Encoder {
         (((width + 1) / 2) + 3) & ~3
     }
 
+    /// Reads `(width, height)` directly from a valid 4-bit `"BM"` BMP4 header (`biWidth`, `abs(biHeight)`).
+    static func dimensions(of bmp4Data: Data) -> (width: Int, height: Int)? {
+        guard bmp4Data.count >= headerByteCount,
+              bmp4Data[bmp4Data.startIndex] == 0x42,
+              bmp4Data[bmp4Data.startIndex + 1] == 0x4D else {
+            return nil
+        }
+        let s = bmp4Data.startIndex
+        let w = Int(Int32(bitPattern:
+            UInt32(bmp4Data[s + 18])
+            | (UInt32(bmp4Data[s + 19]) << 8)
+            | (UInt32(bmp4Data[s + 20]) << 16)
+            | (UInt32(bmp4Data[s + 21]) << 24)
+        ))
+        let rawH = Int(Int32(bitPattern:
+            UInt32(bmp4Data[s + 22])
+            | (UInt32(bmp4Data[s + 23]) << 8)
+            | (UInt32(bmp4Data[s + 24]) << 16)
+            | (UInt32(bmp4Data[s + 25]) << 24)
+        ))
+        let h = abs(rawH)
+        guard (minWidth...maxWidth).contains(w), (minHeight...maxHeight).contains(h) else {
+            return nil
+        }
+        return (w, h)
+    }
+
+    /// Slices a bottom-up 4-bit `"BM"` BMP4 tile to the visible vertical band overlapping
+    /// `[clipTop ..< clipBottom]` in page coordinates (clamping slice height to `>= minHeight`
+    /// inside `[pageY ..< pageY + height]` for EvenHub's `20..144` container rule).
+    /// Eliminates transmitting 80-130 all-zero clipped scanlines over serial BLE (`compressMode: 0`)
+    /// while rendering 100% identical pixels on the 576x288 G2 display.
+    static func cropVerticalBand(
+        bmp4Data: Data,
+        pageY: Int,
+        clipTop: Int?,
+        clipBottom: Int?
+    ) -> (y: Int, height: Int, bmp4Data: Data)? {
+        guard let dim = dimensions(of: bmp4Data) else { return nil }
+        let s = bmp4Data.startIndex
+        let rawH = Int(Int32(bitPattern:
+            UInt32(bmp4Data[s + 22])
+            | (UInt32(bmp4Data[s + 23]) << 8)
+            | (UInt32(bmp4Data[s + 24]) << 16)
+            | (UInt32(bmp4Data[s + 25]) << 24)
+        ))
+        guard rawH > 0 else {
+            return (pageY, dim.height, bmp4Data)
+        }
+        let visTop = max(pageY, clipTop ?? pageY)
+        let visBottom = min(pageY + dim.height, clipBottom ?? (pageY + dim.height))
+        guard visBottom > visTop else { return nil }
+
+        let rawSliceH = visBottom - visTop
+        let sliceH = min(dim.height, max(minHeight, rawSliceH))
+        let sliceTop = max(pageY, min(visTop, pageY + dim.height - sliceH))
+        if sliceTop == pageY && sliceH == dim.height {
+            return (pageY, dim.height, bmp4Data)
+        }
+
+        let localTop = sliceTop - pageY
+        let stride = rowStrideBytes(width: dim.width)
+        let firstFileRow = dim.height - (localTop + sliceH)
+        let byteStart = s + headerByteCount + firstFileRow * stride
+        let pixelDataSize = sliceH * stride
+        guard byteStart >= s + headerByteCount,
+              byteStart + pixelDataSize <= bmp4Data.endIndex else {
+            return (pageY, dim.height, bmp4Data)
+        }
+
+        let fileSize = headerByteCount + pixelDataSize
+        var out = Data(capacity: fileSize)
+        out.append(bmp4Data[s ..< (s + headerByteCount)])
+        writeUInt32LE(UInt32(fileSize), into: &out, at: 2)
+        writeInt32LE(Int32(sliceH), into: &out, at: 22)
+        writeUInt32LE(UInt32(pixelDataSize), into: &out, at: 34)
+        out.append(bmp4Data[byteStart ..< (byteStart + pixelDataSize)])
+        return (sliceTop, sliceH, out)
+    }
+
+    private static func writeUInt32LE(_ value: UInt32, into data: inout Data, at offset: Int) {
+        let le = value.littleEndian
+        data[offset] = UInt8(truncatingIfNeeded: le)
+        data[offset + 1] = UInt8(truncatingIfNeeded: le >> 8)
+        data[offset + 2] = UInt8(truncatingIfNeeded: le >> 16)
+        data[offset + 3] = UInt8(truncatingIfNeeded: le >> 24)
+    }
+
+    private static func writeInt32LE(_ value: Int32, into data: inout Data, at offset: Int) {
+        writeUInt32LE(UInt32(bitPattern: value), into: &data, at: offset)
+    }
+
     /// Encode row-major top-to-bottom 4-bit levels (`0...15`) into a `BMP4`
     /// (`compressMode: 0`) payload.
     static func encode4BitLevels(_ levels: [UInt8], width: Int, height: Int) -> Data? {

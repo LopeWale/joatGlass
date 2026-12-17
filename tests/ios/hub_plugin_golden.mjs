@@ -628,17 +628,20 @@ function verifyTrace(trace, golden, hub) {
     { cp: '05_home_quicknotes', row: 4, cursor: ' \n \n \n \n>' },
   ];
   const homePaneContents = [];
-  for (const ht of homeTabs) {
+    for (const ht of homeTabs) {
     const p = pageAt(ht.cp);
     if (!p) continue;
     checkBoxMatch(ht.cp, findByName(p, 'text', 'rule'), golden.home.rule, ['x', 'y', 'width', 'height', 'borderWidth', 'borderColor']);
     checkBoxMatch(ht.cp, findByName(p, 'text', 'pane-l'), golden.home.paneLabels, ['id', 'x', 'y', 'width', 'height', 'textColor', 'paddingLength']);
     checkBoxMatch(ht.cp, findByName(p, 'text', 'pane'), golden.home.pane, ['id', 'x', 'y', 'width', 'height', 'textColor', 'paddingLength', 'isEventCapture']);
     checkBoxMatch(ht.cp, findByName(p, 'text', 'hint'), golden.home.hint, ['id', 'x', 'y', 'width', 'height', 'paddingLength']);
+    const infoBox = findByName(p, 'text', 'info');
+    assert(Boolean(infoBox) && infoBox.containerId === 2 && (infoBox.content ?? '').trim().length > 0, `[${ht.cp}] missing firmware-font top-left 'info' container (Date/Weather/Unread)`);
+    assert(!findByName(p, 'image', 'home-top'), `[${ht.cp}] 'home-top' image container must be replaced by firmware-font 'info'`);
     const cursor = findByName(p, 'text', 'tab-cursor');
     assert(cursor?.content === ht.cursor, `[${ht.cp}] tab-cursor expected ${JSON.stringify(ht.cursor)}, got ${JSON.stringify(cursor?.content)}`);
-    assert(Boolean(findByName(p, 'image', 'hdr-left')) && Boolean(findByName(p, 'image', 'hdr-right')), `[${ht.cp}] missing 24px raster spine`);
-    assert(Boolean(findByName(p, 'image', 'home-top')) && Boolean(findByName(p, 'image', 'home-bot')), `[${ht.cp}] missing static home-top/home-bot tiles`);
+    assert(Boolean(findByName(p, 'image', 'hdr-left')) && Boolean(findByName(p, 'image', 'hdr-right')), `[${ht.cp}] missing raster header spine`);
+    assert(Boolean(findByName(p, 'image', 'home-bot')), `[${ht.cp}] missing static home-bot tabs tile`);
     const paneText = findByName(p, 'text', 'pane')?.content ?? '';
     homePaneContents.push(paneText);
     if (ht.row !== 0) {
@@ -761,15 +764,27 @@ function verifyTrace(trace, golden, hub) {
     assert(gen?.content?.trim() === golden.assistantConversation.stage1Footer, `[19_messages_stage1_prompt] footer expected '${golden.assistantConversation.stage1Footer}', got ${JSON.stringify(gen?.content?.trim())}`);
     assert((wearer?.content ?? '').includes('■ □'), `[19_messages_stage1_prompt] listening glyph '■ □' missing on wearer row`);
   }
+  const msgStage1Reopened = pageAt('19c_messages_stage1_reopened_after_cancel');
+  if (msgStage1Reopened) {
+    const wearer = findByName(msgStage1Reopened, 'text', 'wearer-turns')?.content ?? '';
+    assert(
+      wearer.includes('■ □') && !wearer.includes('Running 5 minutes late'),
+      `[19c_messages_stage1_reopened_after_cancel] cancelled draft leaked onto reopened Stage 1 Reply: ${JSON.stringify(wearer)}`,
+    );
+  }
   const msgStage2 = pageAt('20_messages_stage2_review');
   if (msgStage2) {
     const gen = findByName(msgStage2, 'text', 'generation');
     const joat = findByName(msgStage2, 'text', 'joat-turns');
     const wearer = findByName(msgStage2, 'text', 'wearer-turns');
+    const underMain = findByName(msgStage2, 'text', 'main');
     assert(gen?.content?.trim() === golden.assistantConversation.stage2Footer, `[20_messages_stage2_review] footer expected '${golden.assistantConversation.stage2Footer}', got ${JSON.stringify(gen?.content?.trim())}`);
     assert((joat?.content ?? '').includes('Alex Rivera'), `[20_messages_stage2_review] missing recipient in joat-turns`);
     assert((wearer?.content ?? '').includes('Running 5 minutes late'), `[20_messages_stage2_review] missing spoken draft in wearer-turns`);
     assert(cpMap.get('20_messages_stage2_review')?.state?.modalActive === true, `[20_messages_stage2_review] modalActive must be true`);
+    const underLines = (underMain?.content ?? '').split('\n');
+    const contLine = underLines.find((l) => l.includes('starts in 12 minutes'));
+    assert(contLine !== undefined && /^\s{4,}starts in 12 minutes/.test(contLine), `[20_messages_stage2_review] cutTextAbove MUST preserve hanging indent on continuation line, got ${JSON.stringify(contLine)}`);
   }
 
   // 3f. Reminders: List without card, Split Card with card, Detail text page, Productivity due/saved
@@ -927,13 +942,49 @@ function verifyTrace(trace, golden, hub) {
     assert(main?.xPosition === 0 && main?.width === 576, `[17b_assistant_overlay_answer] answer overlay must be inset:false (x=0,w=576)`);
     assert((hint?.content ?? '').trim() === 'tap: dismiss', `[17b_assistant_overlay_answer] expected 'tap: dismiss', got ${JSON.stringify(hint?.content)}`);
   }
+  const sendNewStage1 = pageAt('18a2_messages_send_new_stage1');
+  if (sendNewStage1) {
+    const joat = findByName(sendNewStage1, 'text', 'joat-turns');
+    const wearer = findByName(sendNewStage1, 'text', 'wearer-turns');
+    const gen = findByName(sendNewStage1, 'text', 'generation');
+    const underList = findByName(sendNewStage1, 'list', 'list');
+    assert((joat?.content ?? '').includes('Who should I text?'), `[18a2_messages_send_new_stage1] missing recipient question, got ${JSON.stringify(joat?.content)}`);
+    assert((wearer?.content ?? '').includes('■ □'), `[18a2_messages_send_new_stage1] listening glyph '■ □' missing`);
+    assert(gen?.content?.trim() === golden.assistantConversation.stage1Footer, `[18a2_messages_send_new_stage1] unexpected footer ${JSON.stringify(gen?.content)}`);
+    if (underList) {
+      const cap = Math.floor(((underList.height ?? 0) - 2 * (underList.paddingLength ?? 0)) / 40);
+      const count = (underList.itemContainer?.itemNames ?? []).length;
+      assert(count <= cap, `[18a2_messages_send_new_stage1] cutListAbove left ${count} rows in ${underList.height}px (cap=${cap}) — would vertically slice row ${cap}!`);
+    }
+  }
+  const sendNewBody = pageAt('18a4_messages_send_new_body_stage1');
+  if (sendNewBody) {
+    const joat = findByName(sendNewBody, 'text', 'joat-turns');
+    assert((joat?.content ?? '').includes('What should I say to +15550104242?'), `[18a4_messages_send_new_body_stage1] missing body question, got ${JSON.stringify(joat?.content)}`);
+  }
+  const sendNewReceipt = pageAt('18a5_messages_send_new_sent_receipt');
+  if (sendNewReceipt) {
+    const main = findByName(sendNewReceipt, 'text', 'main');
+    const hint = findByName(sendNewReceipt, 'text', 'hint');
+    assert((main?.content ?? '').includes('Sent to +15550104242'), `[18a5_messages_send_new_sent_receipt] Send New receipt was wiped or missing! got ${JSON.stringify(main?.content)}`);
+    assert((hint?.content ?? '').trim() === 'tap: dismiss', `[18a5_messages_send_new_sent_receipt] expected 'tap: dismiss', got ${JSON.stringify(hint?.content)}`);
+  }
+  const msgRestored = pageAt('21_messages_restored_after_confirm');
+  if (msgRestored) {
+    const main = findByName(msgRestored, 'text', 'main');
+    const hint = findByName(msgRestored, 'text', 'hint');
+    const body = main?.content ?? '';
+    assert(body.includes('Alex Rivera') && body.includes('You: Running 5 minutes late, see you soon.'), `[21_messages_restored_after_confirm] expected restored Alex Rivera thread with newly sent reply, got ${JSON.stringify(body)}`);
+    assert((hint?.content ?? '').includes('tap: reply') && (hint?.content ?? '').includes('2x tap: back'), `[21_messages_restored_after_confirm] expected conversation hint, got ${JSON.stringify(hint?.content)}`);
+    assert(!cpMap.get('21_messages_restored_after_confirm')?.state?.hasActiveAssistantOverlay, `[21_messages_restored_after_confirm] unexpected error/receipt overlay covering restored conversation`);
+  }
   const msgConv = pageAt('18b_messages_reader');
   if (msgConv) {
     const main = findByName(msgConv, 'text', 'main');
     const hint = findByName(msgConv, 'text', 'hint');
     assert(main?.xPosition === 12 && main?.width === 552 && main?.height === 197, `[18b_messages_reader] MESSAGES · CONVERSATION must be 7-line ScrollBox (12,35,552x197), got (${main?.xPosition},${main?.yPosition},${main?.width}x${main?.height})`);
-    const occurrences = ((main?.content ?? '').match(/Alex Rivera/g) ?? []).length;
-    assert(occurrences === 1, `[18b_messages_reader] contextLabel duplicated 'Alex Rivera' (${occurrences} times)!`);
+    const nonEmptyLines = (main?.content ?? '').split('\n').map((l) => l.trim()).filter(Boolean);
+    assert(nonEmptyLines[0] === 'Alex Rivera' && nonEmptyLines[1] !== 'Alex Rivera', `[18b_messages_reader] contextLabel duplicated at top of conversation: ${JSON.stringify(nonEmptyLines.slice(0, 3))}`);
     assert((hint?.content ?? '').includes('swipe: scroll') && (hint?.content ?? '').includes('2x tap: back'), `[18b_messages_reader] unexpected ScrollBox hint: ${JSON.stringify(hint?.content)}`);
   }
   const mailSetup = pageAt('18c_mail_setup');
@@ -1141,7 +1192,13 @@ async function buildHubPluginReferencePages(hub, trace) {
     const entByName = new Map((ent.imageObjects ?? []).map((im) => [im.containerName, im]));
     for (const im of wirePage.imageObjects) {
       const src = entByName.get(im.containerName);
-      if (src?.bmp4Base64) im.bmp4Base64 = src.bmp4Base64;
+      if (src?.bmp4Base64) {
+        im.bmp4Base64 = src.bmp4Base64;
+        if (typeof src.xPosition === 'number') im.xPosition = src.xPosition;
+        if (typeof src.yPosition === 'number') im.yPosition = src.yPosition;
+        if (typeof src.width === 'number') im.width = src.width;
+        if (typeof src.height === 'number') im.height = src.height;
+      }
     }
     return wirePage;
   }
@@ -1358,9 +1415,13 @@ async function buildHubPluginReferencePages(hub, trace) {
   }, nowMs);
   out['23_timekeeping_pomodoro'] = finalizeHubPage(pomoSplit, '23_timekeeping_pomodoro');
 
+  const msgBodyLines = hub.FirmwareText.hangingLines(
+    'Alex Rivera: Gate changed from B14 to C22. Boarding group 2 starts in 12 minutes.',
+    544,
+  );
   const msgConvLayout = builder.textPageLayout(
-    'Alex Rivera\nAlex: Gate changed from B14 to C22.\nYou: Thanks! Heading there right now.\nAlex: Boarding group 2 starts in 12 minutes.',
-    { status: 'MESSAGES', hint: 'swipe: scroll · tap: reply · left x2: back' },
+    `Alex Rivera\n\n${msgBodyLines.join('\n')}`,
+    { status: 'MESSAGES', hint: 'tap: reply · swipe: scroll · left x2: back' },
     { inset: true, scrollLines: 7 },
   );
   out['18b_messages_reader'] = finalizeHubPage(msgConvLayout, '18b_messages_reader');
@@ -1378,8 +1439,13 @@ async function buildHubPluginReferencePages(hub, trace) {
   );
   out['26b_confirmation_terminal_input'] = finalizeHubPage(confTermLayout, '26b_confirmation_terminal_input');
 
-  const qnLiveLayout = builder.textPageLayout(
+  const qnLiveBody = hub.FirmwareText.paginateFromEnd(
     'We should ship the Enterprise SDK verification harness before Friday and make sure every surface matches the golden hub-plugin geometry.',
+    544,
+    7,
+  )[0] ?? ' ';
+  const qnLiveLayout = builder.textPageLayout(
+    qnLiveBody,
     { status: 'QUICKNOTES', hint: 'tap: record · hold: talk · menu: options' },
     { inset: true },
   );

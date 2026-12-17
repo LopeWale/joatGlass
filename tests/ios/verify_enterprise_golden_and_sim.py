@@ -187,6 +187,7 @@ async function boot() {
           })
         : undefined;
       const total = textObject.length + listObject.length + imageObject.length;
+      const tStart = performance.now();
       let ok: any;
       if (!created) {
         ok = await bridge.createStartUpPageContainer(new CreateStartUpPageContainer({
@@ -200,8 +201,11 @@ async function boot() {
           ...(menuObject ? { menuObject } : {}),
         }));
       }
+      const tPage = performance.now();
+      let imgCount = 0;
       for (const img of p.imageObjects || []) {
         if (img.pngBase64) {
+          imgCount += 1;
           const bytes = decodeB64(img.pngBase64);
           await bridge.updateImageRawData(new ImageRawDataUpdate({
             containerID: img.containerId,
@@ -210,7 +214,11 @@ async function boot() {
           }));
         }
       }
-      console.log(`[seam-rendered:${idx}:${entry.name}:ok=${JSON.stringify(ok)}]`);
+      const tEnd = performance.now();
+      const pageMs = Math.round((tPage - tStart) * 10) / 10;
+      const imgMs = Math.round((tEnd - tPage) * 10) / 10;
+      const totalMs = Math.round((tEnd - tStart) * 10) / 10;
+      console.log(`[seam-rendered:${idx}:${entry.name}:ok=${JSON.stringify(ok)}:pageMs=${pageMs}:imgMs=${imgMs}:totalMs=${totalMs}:imgs=${imgCount}]`);
     } finally {
       busy = false;
     }
@@ -522,16 +530,31 @@ def run_simulator_replay(
             )
             wait_port(SIM_PORT, 20.0)
 
+            sim_timings: dict[str, dict] = {}
             for idx, entry in enumerate(sim_payload):
                 name = entry["name"]
+                t_trigger = time.monotonic()
                 if idx > 0:
                     http_json(f"http://127.0.0.1:{SIM_PORT}/api/input", {"action": "click"})
                 marker_prefix = f"[seam-rendered:{idx}:{name}:"
-                console_text = wait_console_marker(SIM_PORT, marker_prefix, timeout_s=15.0)
+                console_text = wait_console_marker(SIM_PORT, marker_prefix, timeout_s=35.0 if idx == 0 else 15.0)
+                host_wait_ms = round((time.monotonic() - t_trigger) * 1000.0, 1)
                 ok_token = ""
+                sim_page_ms = 0.0
+                sim_img_ms = 0.0
+                sim_total_ms = 0.0
                 for line in reversed(console_text.splitlines()):
                     if marker_prefix in line:
-                        ok_token = line.split("ok=", 1)[-1].split("]", 1)[0].strip()
+                        tail = line.split(marker_prefix, 1)[-1].split("]", 1)[0]
+                        fields = {}
+                        for part in tail.split(":"):
+                            if "=" in part:
+                                k, v = part.split("=", 1)
+                                fields[k.strip()] = v.strip()
+                        ok_token = fields.get("ok", "")
+                        sim_page_ms = float(fields.get("pageMs", 0.0))
+                        sim_img_ms = float(fields.get("imgMs", 0.0))
+                        sim_total_ms = float(fields.get("totalMs", 0.0))
                         break
                 if ok_token not in ("0", "true"):
                     rebuild_failures.append(f"[SIM:{name}] page rebuild rejected by evenhub-simulator (ok={ok_token})")
@@ -544,6 +567,12 @@ def run_simulator_replay(
                 optical = Image.merge("RGB", (zeros, alpha, zeros))
 
                 if entry["kind"] == "enterprise":
+                    sim_timings[name] = {
+                        "simPageMs": sim_page_ms,
+                        "simImgMs": sim_img_ms,
+                        "simTotalMs": sim_total_ms,
+                        "hostWaitMs": host_wait_ms,
+                    }
                     save_path = out_dir / f"seam_{name}.png"
                     optical.save(save_path)
                     if copy_to_dir:
@@ -552,13 +581,13 @@ def run_simulator_replay(
                     ent_alpha_map[name] = alpha
                     ent_optical_map[name] = optical
                     lit = count_lit(alpha, (0, 0, alpha.width, alpha.height))
-                    print(f"  [SIM {idx + 1:02d}/{len(sim_payload):02d}] {name}: {optical.size} lit={lit} ok={ok_token} -> {save_path.name}", flush=True)
+                    print(f"  [SIM {idx + 1:02d}/{len(sim_payload):02d}] {name}: sim={sim_total_ms:.1f}ms (page={sim_page_ms:.1f} img={sim_img_ms:.1f}) lit={lit} ok={ok_token} -> {save_path.name}", flush=True)
                 else:
                     base_name = entry["baseName"]
                     hub_alpha_map[base_name] = alpha
                     hub_optical_map[base_name] = optical
                     lit = count_lit(alpha, (0, 0, alpha.width, alpha.height))
-                    print(f"  [HUB {idx + 1:02d}/{len(sim_payload):02d}] {base_name}: {optical.size} lit={lit} ok={ok_token}", flush=True)
+                    print(f"  [HUB {idx + 1:02d}/{len(sim_payload):02d}] {base_name}: sim={sim_total_ms:.1f}ms lit={lit} ok={ok_token}", flush=True)
         finally:
             if sim_proc is not None:
                 sim_proc.terminate()
@@ -599,12 +628,90 @@ def run_simulator_replay(
         canvas.save(cmp_path)
         if copy_to_dir:
             canvas.save(copy_to_dir / f"compare_{base_name}.png")
+        if diff_px > 64:
+            rebuild_failures.append(
+                f"Side-by-side optical drift vs authoritative hub-plugin on '{base_name}': diffPx={diff_px} (> 64 px limit)"
+            )
     if hub_keys:
         print(f"  [COMPARE] Wrote {len(hub_keys)} side-by-side hub-plugin vs Enterprise PNGs -> {compare_dir}", flush=True)
 
     opt_failures, opt_counts = audit_optical_screenshots(render_cps, png_map)
     opt_counts["simulatorRebuildChecks"] = len(sim_payload)
-    return rebuild_failures + opt_failures, opt_counts
+    opt_counts["sideBySideParityChecks"] = len(hub_keys)
+    return rebuild_failures + opt_failures, opt_counts, sim_timings
+
+
+def print_and_save_timing_report(trace: dict, sim_timings: dict[str, dict], out_path: Path) -> list[str]:
+    print("\n=== REAL PROCESS + SIMULATOR vs SDK BLE TIMING REPORT (EvenDevicesSDK 0.1.0-beta.17) ===", flush=True)
+    print("  SDK wire basis: G2BusinessWire.swift:37-65 (singleATT=182B @ MTU185 -> 174B/pkt, serial .withResponse),", flush=True)
+    print("  G2EvenHubCommands.swift:217 (4096B image chunks), EvenDevicesG2SDK.swift:268 (3000ms chunk timeout),", flush=True)
+    print("  G2EvenHubSession.swift:316,338-371 (single-flight lock + 5000ms native heartbeat insertion).", flush=True)
+    hdr = (
+        f"  {'Checkpoint':<34} {'CPUms':>6} {'Simms':>6} {'Cmds(R/T/I)':>11} {'ImgKB':>6} "
+        f"{'ATT247':>6} {'Txt(I/A)ms':>11} {'Full247(I/A)ms':>15} {'Full185(I/A)ms':>15} {'MaxChkA':>7}"
+    )
+    print(hdr, flush=True)
+    print("  " + "-" * (len(hdr) - 2), flush=True)
+    rows = []
+    timing_failures: list[str] = []
+    # Checkpoints that intentionally perform two distinct setup steps (e.g. mount terminal + open inline prompt).
+    multi_step_allowlist = {"28b_terminal_inline_prompt"}
+    large_graphic_surfaces = {
+        "07_notif_browse_1_of_3": 4200,
+        "08_notif_browse_2_of_2": 4200,
+        "09_reminders_split": 7400,
+        "10_notif_over_reminders": 4200,
+        "11_navigation_active": 7400,
+        "12_notif_over_navigation": 4500,
+        "28b_terminal_inline_prompt": 3600,
+    }
+    home_overview_surfaces = {
+        "01_home_notifications", "02_home_reminders", "03_home_news",
+        "04_home_pomodoro", "05_home_quicknotes",
+        "17_home_restored_after_joat", "29_clean_final_home",
+    }
+    for cp in trace.get("checkpoints", []):
+        name = cp["name"]
+        t = cp.get("timing", {})
+        st = sim_timings.get(name, {})
+        cpu_ms = float(t.get("mainThreadCpuMs", 0.0))
+        sim_ms = float(st.get("simTotalMs", 0.0))
+        r_c = int(cp.get("deltaRebuildCommands", 0))
+        t_c = int(cp.get("deltaTextCommands", 0))
+        i_c = int(cp.get("deltaImageCommands", 0))
+        wire_img_b = int(t.get("wireImageBytes", 0))
+        img_kb = float(wire_img_b) / 1024.0
+        att247 = int(t.get("attPacketsMtu247", 0))
+        txt_i = int(t.get("bleTimeToTextIdle185Ms", 0))
+        txt_a = int(t.get("bleTimeToTextAudio185Ms", 0))
+        full247_i = int(t.get("bleTotalIdle247Ms", 0))
+        full247_a = int(t.get("bleTotalAudio247Ms", 0))
+        full_i = int(t.get("bleTotalIdle185Ms", 0))
+        full_a = int(t.get("bleTotalAudio185Ms", 0))
+        max_chk = int(t.get("maxImageChunkAudio185Ms", 0))
+        lag_limit_247 = 4200 if name in home_overview_surfaces else large_graphic_surfaces.get(name, 3000)
+        warn = " !>3s" if max_chk >= 3000 else (" !LAG" if full247_a >= lag_limit_247 else "")
+        if r_c > 1 and name not in multi_step_allowlist:
+            warn += " !2xREB"
+            timing_failures.append(f"[{name}] emitted {r_c} rebuildPage/createPage commands for a single transition (expected <= 1)")
+        if max_chk >= 3000:
+            timing_failures.append(f"[{name}] max image chunk {max_chk}ms >= 3000ms EvenDevicesSDK chunk timeout")
+        if full247_a >= lag_limit_247:
+            timing_failures.append(f"[{name}] iOS MTU247 BLE airtime {full247_a}ms >= {lag_limit_247}ms (!LAG threshold)")
+        if name in home_overview_surfaces:
+            if wire_img_b > 15600:
+                timing_failures.append(f"[{name}] Overview wireImageBytes {wire_img_b}B > 15600B budget (home-top must stay 0-byte firmware font!)")
+            if full247_i >= 2600 or full247_a >= 4200:
+                timing_failures.append(f"[{name}] Overview MTU247 BLE airtime idle={full247_i}ms audio={full247_a}ms exceeds <2600ms/<4200ms budget")
+        print(
+            f"  {name:<34} {cpu_ms:6.2f} {sim_ms:6.1f} {f'{r_c}/{t_c}/{i_c}':>11} {img_kb:6.1f} "
+            f"{att247:6d} {f'{txt_i}/{txt_a}':>11} {f'{full247_i}/{full247_a}':>15} {f'{full_i}/{full_a}':>15} {max_chk:7d}{warn}",
+            flush=True,
+        )
+        rows.append({"checkpoint": name, "timing": t, "simulator": st})
+    out_path.write_text(json.dumps({"checkpoints": rows}, indent=2), encoding="utf-8")
+    print(f"  Timing profile saved -> {out_path}", flush=True)
+    return timing_failures
 
 
 def main() -> None:
@@ -627,12 +734,18 @@ def main() -> None:
 
     if args.reuse_trace is None:
         print("=== STEP 1: Running REAL EnterpriseGlassesLink Live-Seam Harness ===", flush=True)
-        subprocess.run(
+        seam_proc = subprocess.run(
             ["xcrun", "swift", str(ROOT / "tests/ios/run_enterprise_live_seam.swift"), str(trace_path)],
             cwd=ROOT,
             env=env,
-            check=True,
+            capture_output=True,
+            text=True,
         )
+        if seam_proc.returncode != 0:
+            sys.stderr.write(seam_proc.stdout[-4000:])
+            sys.stderr.write(seam_proc.stderr[-4000:])
+            sys.exit(seam_proc.returncode)
+        print(f"  Live-seam trace captured cleanly -> {trace_path}", flush=True)
 
     print("\n=== STEP 2: Running Hub-Plugin Golden Contract + Real @evenrealities/pretext Audit ===", flush=True)
     golden_proc = subprocess.run(
@@ -651,10 +764,11 @@ def main() -> None:
     hub_pages = json.loads(hub_pages_path.read_text(encoding="utf-8")) if hub_pages_path.exists() else {}
     optical_failures: list[str] = []
     optical_counts: dict[str, int] = {}
+    sim_timings: dict[str, dict] = {}
 
     if not args.skip_sim:
         print("\n=== STEP 3: Replaying ALL Enterprise & Hub-Plugin Reference Screens in REAL evenhub-simulator ===", flush=True)
-        optical_failures, optical_counts = run_simulator_replay(
+        optical_failures, optical_counts, sim_timings = run_simulator_replay(
             trace, args.out_dir / "screenshots", hub_pages=hub_pages, copy_to_dir=args.copy_artifacts
         )
         total_opt = sum(optical_counts.values())
@@ -666,9 +780,15 @@ def main() -> None:
             for f in optical_failures:
                 print(f"  [OPTICAL FAIL] {f}", file=sys.stderr)
 
-    if golden_proc.returncode != 0 or optical_failures:
+    timing_failures = print_and_save_timing_report(trace, sim_timings, args.out_dir / "timing_profile.json")
+    if timing_failures:
+        print("\nBLE TIMING / REBUILD BUDGET FAILURES DETECTED:", file=sys.stderr)
+        for tf in timing_failures:
+            print(f"  [TIMING FAIL] {tf}", file=sys.stderr)
+
+    if golden_proc.returncode != 0 or optical_failures or timing_failures:
         sys.exit(1)
-    print("\nALL GOLDEN + PRETEXT + LIVE-SEAM OPTICAL CHECKS PASSED!", flush=True)
+    print("\nALL GOLDEN + PRETEXT + LIVE-SEAM OPTICAL + BLE TIMING HARD GATES PASSED!", flush=True)
 
 
 if __name__ == "__main__":

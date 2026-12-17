@@ -607,22 +607,20 @@ final class Messages: VoiceCommand, HoldableChannel {
         }
         if let g = Grammar.match(Self.newMessageRe, said, groups: ["recipient", "body"]),
            let name = g["recipient"], let body = g["body"] {
-            // "my wife", a nickname, a number not in Contacts (Recipients).
-            Recipients.resolveAll(name) { [weak self] result in
+            // Single Source of Truth across Contacts + active 1:1 Mac threads.
+            resolveRecipient(name) { [weak self] result in
                 guard let self else { return }
                 switch result {
                 case .exact(let resolved):
-                    self.draft(label: resolved.label, recipient: resolved.handle, body: body)
+                    self.draft(label: resolved.label, recipient: resolved.handle, body: body,
+                               threadId: self.resolveMacThreadId(for: resolved.label, preferGroup: false),
+                               isGroupOverride: false)
                 case .ambiguous(let candidates):
                     self.presentAmbiguousRecipients(
                         query: name, candidates: candidates, pendingBody: body, fromMessagesSurface: false
                     )
                 case .notFound:
-                    if let fallback = self.fallbackMatchForKnownThread(name) {
-                        self.draft(label: fallback.label, recipient: fallback.handle, body: body)
-                    } else {
-                        self.finish("I can't find \(name) in your contacts.")
-                    }
+                    self.finish("I can't find \(name) in your contacts.")
                 }
             }
             return CommandReply(text: "", activated: false)
@@ -631,25 +629,21 @@ final class Messages: VoiceCommand, HoldableChannel {
            let rawWho = g["recipient"] {
             let who = rawWho.trimmingCharacters(in: CharacterSet(charactersIn: " .,!?"))
             guard Self.isLikelyRecipientOnlyTarget(who) else { return nil }
-            Recipients.resolveAll(who) { [weak self] result in
+            resolveRecipient(who) { [weak self] result in
                 guard let self else { return }
                 switch result {
                 case .exact(let resolved):
+                    let tid = self.resolveMacThreadId(for: resolved.label, preferGroup: false)
                     self.askVoicePrompt("What should I say to \(resolved.label)?", field: "body") { [weak self] answer in
-                        self?.draft(label: resolved.label, recipient: resolved.handle, body: answer)
+                        self?.draft(label: resolved.label, recipient: resolved.handle, body: answer,
+                                    threadId: tid, isGroupOverride: false)
                     }
                 case .ambiguous(let candidates):
                     self.presentAmbiguousRecipients(
                         query: who, candidates: candidates, pendingBody: nil, fromMessagesSurface: false
                     )
                 case .notFound:
-                    if let fallback = self.fallbackMatchForKnownThread(who) {
-                        self.askVoicePrompt("What should I say to \(fallback.label)?", field: "body") { [weak self] answer in
-                            self?.draft(label: fallback.label, recipient: fallback.handle, body: answer)
-                        }
-                    } else {
-                        self.finish("I can't find \(who) in your contacts.")
-                    }
+                    self.finish("I can't find \(who) in your contacts.")
                 }
             }
             return CommandReply(text: "", activated: false)
@@ -657,22 +651,82 @@ final class Messages: VoiceCommand, HoldableChannel {
         return nil
     }
 
-    private func fallbackMatchForKnownThread(_ rawName: String) -> Recipients.Match? {
+    /// Unified recipient resolution (Single Source of Truth) shared by HUD `+ New message`,
+    /// voice grammar (`"text <name>"`), and JOAT AI `draft_message` tool calls.
+    func resolveRecipient(
+        _ rawName: String,
+        seconds: Double = 12,
+        completion: @escaping @MainActor (Recipients.LookupResult) -> Void
+    ) {
         let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: ".,!?"))
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty else {
+            Task { @MainActor in completion(.notFound) }
+            return
+        }
+        if let exactThread = fallbackMatchForKnownThread(trimmed),
+           exactThread.label.caseInsensitiveCompare(trimmed) == .orderedSame {
+            Task { @MainActor in completion(.exact(exactThread)) }
+            return
+        }
+        Recipients.resolveAll(rawName, seconds: seconds) { [weak self] result in
+            guard let self else {
+                completion(result)
+                return
+            }
+            switch result {
+            case .exact, .ambiguous:
+                completion(result)
+            case .notFound:
+                let threadCandidates = self.fallbackMatchesForKnownThreads(trimmed)
+                if threadCandidates.count == 1 {
+                    completion(.exact(threadCandidates[0]))
+                } else if threadCandidates.count > 1 {
+                    completion(.ambiguous(threadCandidates))
+                } else {
+                    completion(.notFound)
+                }
+            }
+        }
+    }
+
+    private func fallbackMatchForKnownThread(_ rawName: String) -> Recipients.Match? {
+        let matches = fallbackMatchesForKnownThreads(rawName)
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    private func fallbackMatchesForKnownThreads(_ rawName: String) -> [Recipients.Match] {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".,!?"))
+        guard !trimmed.isEmpty else { return [] }
         if let directRow = macRows.first(where: { !$0.group && $0.label.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-            return Recipients.Match(label: directRow.label, handle: replyRecipient(directRow.label, isGroupOverride: false))
+            return [Recipients.Match(label: directRow.label, handle: replyRecipient(directRow.label, isGroupOverride: false))]
         }
         if let exactMacKey = macThreads.keys.first(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }),
            hasMacThread(exactMacKey) {
-            return Recipients.Match(label: exactMacKey, handle: replyRecipient(exactMacKey))
+            return [Recipients.Match(label: exactMacKey, handle: replyRecipient(exactMacKey))]
         }
         if let incoming = texts.last(where: { $0.from.caseInsensitiveCompare(trimmed) == .orderedSame && !$0.outgoing && !$0.isGroupMessage && $0.handle != nil }),
            let handle = incoming.handle {
-            return Recipients.Match(label: incoming.from, handle: handle)
+            return [Recipients.Match(label: incoming.from, handle: handle)]
         }
-        return nil
+        // Word/phonetic match against active 1-1 Mac correspondents (e.g. saying "Tunde" for active thread "Tunde Bakare").
+        guard trimmed.filter(\.isLetter).count >= 4 else { return [] }
+        var seen = Set<String>()
+        var scored: [(score: Int, match: Recipients.Match)] = []
+        for row in macRows where !row.group {
+            let key = row.label.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            let s = Recipients.nameSimilarityScore(names: [row.label], query: trimmed)
+            if s > 0 {
+                scored.append((s, Recipients.Match(label: row.label, handle: replyRecipient(row.label, isGroupOverride: false))))
+            }
+        }
+        scored.sort { $0.score > $1.score }
+        if let top = scored.first?.score {
+            return scored.filter { $0.score == top }.map(\.match)
+        }
+        return []
     }
 
     static let noTarget = "No recent text to reply to. Open Messages and choose one."
@@ -828,21 +882,54 @@ final class Messages: VoiceCommand, HoldableChannel {
         case .to: via = "handle"
         }
         Log.add("text out via the Mac (\(via)): to=\(item.label) (\(item.body.count) chars)")
-        if item.uiAction == nil { hud.receipt("Sending to \(item.label)…") }
+        let onThisThread = (threadId != nil && activeThread?.id == threadId)
+            || (threadSender?.caseInsensitiveCompare(item.label) == .orderedSame)
+        // Record provisional in-flight row (`▷`) immediately so `MESSAGES · CONVERSATION`
+        // and `MESSAGES` update on the lens at once instead of staying frozen while
+        // Tailscale + AppleScript + macOS `imagent` (`chat.db`) run.
+        texts.removeAll { $0.id == item.id }
+        texts.append(Text(id: item.id, from: item.label, handle: item.recipient, body: item.body,
+                          at: Date(), outgoing: true, threadId: threadId, isGroup: item.group != nil))
+        lastSendGlyph[item.id] = "▷"
+        if onThisThread {
+            onThreadChange?()
+        } else {
+            hud.receipt("Sending to \(item.label)…")
+        }
+        onChange?()
+
         mac?.send(route, text: item.body, clientId: item.id) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success:
                 self.finishSent(item, threadId: threadId)
-                // The Mac's history now holds the sent text: show it there.
-                if let tid = threadId, !tid.isEmpty {
-                    self.refreshHistory(threadId: tid)
-                } else {
-                    self.refreshHistory(item.label)
+                // The Mac's history now holds the sent text: poll immediately and once more
+                // after 2 s so macOS `imagent` -> `chat.db` flush is picked up cleanly.
+                let syncMac = { [weak self] in
+                    guard let self else { return }
+                    if let tid = threadId, !tid.isEmpty {
+                        self.refreshHistory(threadId: tid)
+                    } else {
+                        self.refreshHistory(item.label)
+                    }
+                    self.refreshFromMac()
                 }
-                self.refreshFromMac()
+                syncMac()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: syncMac)
             case .failure(let failure):
                 Log.add("text out via the Mac failed: \(failure.possiblySent ? "maybe sent" : "not sent")")
+                if failure.possiblySent {
+                    self.lastSendGlyph[item.id] = "?"
+                    self.persist()
+                } else {
+                    self.texts.removeAll { $0.id == item.id }
+                    self.lastSendGlyph.removeValue(forKey: item.id)
+                }
+                if (threadId != nil && self.activeThread?.id == threadId)
+                    || (self.threadSender?.caseInsensitiveCompare(item.label) == .orderedSame) {
+                    self.onThreadChange?()
+                }
+                self.onChange?()
                 if let a = item.uiAction, let d = self.draftUI, d.id == a {
                     self.ui(d, failure.possiblySent ? "uncertain" : "failed", failure.text)
                 }
@@ -851,21 +938,27 @@ final class Messages: VoiceCommand, HoldableChannel {
         }
     }
 
-    /// A confirmed text went out: it joins the thread, and the glasses say so.
+    /// A confirmed text went out: it joins the thread (`▶`), and the glasses say so.
     private func finishSent(_ item: Outgoing, threadId: String? = nil) {
+        texts.removeAll { $0.id == item.id }
         texts.append(Text(id: item.id, from: item.label, handle: item.recipient, body: item.body,
                           at: Date(), outgoing: true, threadId: threadId, isGroup: item.group != nil))
+        lastSendGlyph[item.id] = "▶"
         persist()
         markConversationRead(item.label, threadId: threadId, acknowledgeCards: true)
         Log.add("text out sent: to=\(item.label)")
+        let onThisThread = (threadId != nil && activeThread?.id == threadId)
+            || (threadSender?.caseInsensitiveCompare(item.label) == .orderedSame)
         if let a = item.uiAction, let d = draftUI, d.id == a {
             ui(d, "sent", "Sent to \(item.label).")
             // Back on the thread with the reply as its newest row (▶).
-            if (threadId != nil && activeThread?.id == threadId) || threadSender == item.label {
+            if onThisThread {
                 onThreadChange?()
             } else {
                 hud.receipt("Sent to \(item.label).")
             }
+        } else if onThisThread {
+            onThreadChange?()
         } else {
             finish("Sent to \(item.label).")
         }
@@ -1089,7 +1182,8 @@ final class Messages: VoiceCommand, HoldableChannel {
         return "Messages · 0 recent"
     }
 
-    /// Fetch the Mac's conversation list, then repaint the picker.
+    /// Fetch the Mac's conversation list, then repaint the picker ONLY if visible rows actually changed
+    /// (prevents a redundant second `rebuildPage` + firmware cursor reset ~100 ms after opening `MESSAGES`).
     func refreshFromMac() {
         guard let mac, mac.configured else { return }
         macRowsFailed = false
@@ -1097,7 +1191,11 @@ final class Messages: VoiceCommand, HoldableChannel {
             do {
                 let rows = try await mac.threads()
                 guard let self else { return }
-                self.macRows = rows
+                let before = self.pageListWithTargets()
+                let beforeItems = (before.list["items"] as? [String]) ?? []
+                if !rows.isEmpty || self.macRows.isEmpty {
+                    self.macRows = rows
+                }
                 self.macRowsLoaded = true
                 self.macRowsFailed = false
                 // Remember 1-1 threads after group threads so a colliding label always preserves 1-1 priority.
@@ -1107,12 +1205,20 @@ final class Messages: VoiceCommand, HoldableChannel {
                 for row in rows where !row.group {
                     self.rememberMacThread(label: row.label, group: false, id: row.id)
                 }
-                self.onChange?()
+                let after = self.pageListWithTargets()
+                let afterItems = (after.list["items"] as? [String]) ?? []
+                if afterItems != beforeItems || after.targets != before.targets {
+                    self.onChange?()
+                }
             } catch {
                 guard let self else { return }
+                let beforeItems = (self.pageListWithTargets().list["items"] as? [String]) ?? []
                 self.macRowsFailed = true
                 Log.add("messages page: the Mac's conversations did not load (\((error as NSError).code))")
-                self.onChange?()
+                let afterItems = (self.pageListWithTargets().list["items"] as? [String]) ?? []
+                if afterItems != beforeItems {
+                    self.onChange?()
+                }
             }
         }
     }
@@ -1148,7 +1254,32 @@ final class Messages: VoiceCommand, HoldableChannel {
 
     func pageListWithTargets() -> (list: [String: Any], targets: [ThreadTarget]) {
         if !macRows.isEmpty {
-            let shown = Array(macRows.prefix(18))
+            let now = Date()
+            var merged = macRows
+            for t in texts where t.outgoing && (lastSendGlyph[t.id] == "▷" || now.timeIntervalSince(t.at) <= 2 * Self.recentOutgoingOverlayWindow) {
+                let cleanBody = t.body.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                let suffix = (lastSendGlyph[t.id] == "▷") ? " ▷" : ""
+                let snippet = "You: \(cleanBody)\(suffix)"
+                if let idx = merged.firstIndex(where: { row in
+                    if let tid = t.threadId, !tid.isEmpty { return row.id == tid }
+                    return row.group == t.isGroupMessage && row.label.caseInsensitiveCompare(t.from) == .orderedSame
+                }) {
+                    if t.at >= merged[idx].at || lastSendGlyph[t.id] == "▷" {
+                        let cur = merged[idx]
+                        merged[idx] = MacMessages.ThreadRow(
+                            id: cur.id, label: cur.label, group: cur.group,
+                            preview: snippet, at: max(cur.at, t.at), unread: false
+                        )
+                    }
+                } else {
+                    merged.append(MacMessages.ThreadRow(
+                        id: t.canonicalThreadKey, label: t.from, group: t.isGroupMessage,
+                        preview: snippet, at: t.at, unread: false
+                    ))
+                }
+            }
+            merged.sort { $0.at > $1.at }
+            let shown = Array(merged.prefix(18))
             var rows = [Self.newMessageRow]
             var targets: [ThreadTarget] = []
             for row in shown {
@@ -1190,13 +1321,15 @@ final class Messages: VoiceCommand, HoldableChannel {
         for t in texts.reversed() where seenKeys.insert(t.canonicalThreadKey).inserted {
             latestByThread.append(t)
         }
+        latestByThread.sort { $0.at > $1.at }
         let shown = Array(latestByThread.prefix(18))
         var rows = [Self.newMessageRow]
         var targets: [ThreadTarget] = []
         for last in shown {
             let preview = last.body.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
             let who = last.outgoing ? "You: " : last.speaker.map { "\($0): " } ?? ""
-            rows.append("[\(Cards.age(last.at))] \(last.from) · \(who)\(preview)")
+            let suffix = (last.outgoing && lastSendGlyph[last.id] == "▷") ? " ▷" : ""
+            rows.append("[\(Cards.age(last.at))] \(last.from) · \(who)\(preview)\(suffix)")
             targets.append(ThreadTarget(id: last.canonicalThreadKey, label: last.from, group: last.isGroupMessage))
         }
         if shown.isEmpty { rows.append("No texts yet · connect your Mac over Tailscale") }
@@ -1214,8 +1347,44 @@ final class Messages: VoiceCommand, HoldableChannel {
         markConversationRead(target.label, threadId: macTid, acknowledgeCards: true)
         if requestId != nil, let macTid { refreshHistory(threadId: macTid) }
         if let macTid, let history = macHistory[macTid], !history.isEmpty {
-            let lines = history.reversed().map { e -> String in
-                "\(e.fromMe ? "You" : (e.person.isEmpty ? target.label : e.person)): \(e.text)"
+            struct DisplayEntry {
+                let order: Int
+                let at: Date
+                let fromMe: Bool
+                let person: String
+                let text: String
+                var glyph: String?
+            }
+            var combined: [DisplayEntry] = history.enumerated().map { idx, e in
+                DisplayEntry(order: idx, at: e.at, fromMe: e.fromMe, person: e.person, text: e.text, glyph: nil)
+            }
+            let now = Date()
+            var nextOrder = combined.count
+            for t in texts where t.outgoing
+                && ((t.threadId == macTid)
+                    || (t.threadId == nil && t.from.caseInsensitiveCompare(target.label) == .orderedSame && t.isGroupMessage == target.group))
+                && (lastSendGlyph[t.id] == "▷" || now.timeIntervalSince(t.at) <= 2 * Self.recentOutgoingOverlayWindow) {
+                let g = lastSendGlyph[t.id] ?? "▶"
+                if let existingIdx = combined.lastIndex(where: {
+                    $0.fromMe && $0.text == t.body && abs($0.at.timeIntervalSince(t.at)) <= 60
+                }) {
+                    combined[existingIdx].glyph = g
+                } else {
+                    combined.append(DisplayEntry(order: nextOrder, at: t.at, fromMe: true, person: "", text: t.body, glyph: g))
+                    nextOrder += 1
+                }
+            }
+            combined.sort { $0.at != $1.at ? $0.at < $1.at : $0.order < $1.order }
+            let newestFirst = Array(combined.reversed())
+            let lines = newestFirst.enumerated().map { i, e -> String in
+                let who = e.fromMe ? "You" : (e.person.isEmpty ? target.label : e.person)
+                let mark: String
+                if e.fromMe, let g = e.glyph, (i == 0 || g == "▷") {
+                    mark = " \(g)"
+                } else {
+                    mark = ""
+                }
+                return "\(who): \(e.text)\(mark)"
             }
             return ["title": "MESSAGES · CONVERSATION", "items": [String](),
                     "body": "\(target.label)\n\n" + lines.joined(separator: "\n"),
@@ -1329,16 +1498,28 @@ final class Messages: VoiceCommand, HoldableChannel {
         // Held: the card stays on the glasses, with what was heard, while
         // the contact is looked up; the next question replaces it.
         prompts?.ask(question, ownerKind: "messages", ownerId: d.id, field: "recipient", hold: true) { [weak self] said in
-            guard let self, self.draftUI === d else { return }
-            guard let said, !said.isEmpty else { self.ui(d, "cancelled", "Message cancelled."); return }
+            guard let self, self.draftUI === d else {
+                self?.prompts?.cancel("stale message draft")
+                return
+            }
+            guard let said, !said.isEmpty else {
+                self.prompts?.cancel("message cancelled")
+                self.ui(d, "cancelled", "Message cancelled.")
+                return
+            }
             self.prompts?.note("\(Self.fit(said, units: 40)) · looking up…")
-            // "my wife", a nickname, a number not in Contacts (Recipients).
-            Recipients.resolveAll(said) { [weak self] result in
-                guard let self, self.draftUI === d else { return }
+            self.resolveRecipient(said) { [weak self] result in
+                guard let self, self.draftUI === d else {
+                    self?.prompts?.cancel("stale message draft")
+                    return
+                }
                 switch result {
                 case .exact(let match):
                     d.label = match.label
                     d.recipient = match.handle
+                    if d.threadId == nil {
+                        d.threadId = self.resolveMacThreadId(for: match.label, preferGroup: false)
+                    }
                     self.askBody(d)
                 case .ambiguous(let candidates):
                     self.prompts?.cancel("ambiguous recipient")
@@ -2079,16 +2260,19 @@ final class Messages: VoiceCommand, HoldableChannel {
             askVoicePrompt("Who should I text?", field: "recipient", hold: true) { [weak self] whoAnswer in
                 guard let self else { return }
                 self.prompts?.note("\(Self.fit(whoAnswer, units: 40)) · looking up…")
-                Recipients.resolveAll(whoAnswer) { [weak self] result in
+                self.resolveRecipient(whoAnswer) { [weak self] result in
                     guard let self else { return }
                     switch result {
                     case .exact(let resolved):
+                        let tid = self.resolveMacThreadId(for: resolved.label, preferGroup: false)
                         if let body = capturedBody, !body.isEmpty {
                             self.prompts?.cancel("recipient resolved")
-                            self.draft(label: resolved.label, recipient: resolved.handle, body: body)
+                            self.draft(label: resolved.label, recipient: resolved.handle, body: body,
+                                       threadId: tid, isGroupOverride: false)
                         } else {
                             self.askVoicePrompt("What should I say to \(resolved.label)?", field: "body") { [weak self] bodyAnswer in
-                                self?.draft(label: resolved.label, recipient: resolved.handle, body: bodyAnswer)
+                                self?.draft(label: resolved.label, recipient: resolved.handle, body: bodyAnswer,
+                                            threadId: tid, isGroupOverride: false)
                             }
                         }
                     case .ambiguous(let candidates):
@@ -2097,19 +2281,8 @@ final class Messages: VoiceCommand, HoldableChannel {
                             query: whoAnswer, candidates: candidates, pendingBody: capturedBody, fromMessagesSurface: false
                         )
                     case .notFound:
-                        if let resolved = self.fallbackMatchForKnownThread(whoAnswer) {
-                            if let body = capturedBody, !body.isEmpty {
-                                self.prompts?.cancel("recipient resolved")
-                                self.draft(label: resolved.label, recipient: resolved.handle, body: body)
-                            } else {
-                                self.askVoicePrompt("What should I say to \(resolved.label)?", field: "body") { [weak self] bodyAnswer in
-                                    self?.draft(label: resolved.label, recipient: resolved.handle, body: bodyAnswer)
-                                }
-                            }
-                        } else {
-                            self.prompts?.cancel("no contact matched")
-                            self.finish("I can't find \(whoAnswer) in your contacts.")
-                        }
+                        self.prompts?.cancel("no contact matched")
+                        self.finish("I can't find \(whoAnswer) in your contacts.")
                     }
                 }
             }
@@ -2117,7 +2290,7 @@ final class Messages: VoiceCommand, HoldableChannel {
         }
 
         let lookupResult: Recipients.LookupResult = await withCheckedContinuation { cont in
-            Recipients.resolveAll(who, seconds: 6) { result in
+            resolveRecipient(who, seconds: 6) { result in
                 cont.resume(returning: result)
             }
         }
@@ -2138,15 +2311,14 @@ final class Messages: VoiceCommand, HoldableChannel {
                 claimsLens: true
             )
         case .notFound:
-            guard let fallback = fallbackMatchForKnownThread(who) else {
-                finish("I can't find \(who) in your contacts.")
-                return PhoneToolOutcome("No contact matched \(who).", claimsLens: true)
-            }
-            resolved = fallback
+            finish("I can't find \(who) in your contacts.")
+            return PhoneToolOutcome("No contact matched \(who).", claimsLens: true)
         }
 
+        let resolvedTid = resolveMacThreadId(for: resolved.label, preferGroup: false)
         if let body = cleanBody, !body.isEmpty {
-            draft(label: resolved.label, recipient: resolved.handle, body: body)
+            draft(label: resolved.label, recipient: resolved.handle, body: body,
+                  threadId: resolvedTid, isGroupOverride: false)
             return PhoneToolOutcome(
                 confirm.hasPending
                     ? "Message to \(resolved.label) is awaiting touchpad confirmation on the glasses."
@@ -2157,7 +2329,8 @@ final class Messages: VoiceCommand, HoldableChannel {
 
         let question = "What should I say to \(resolved.label)?"
         askVoicePrompt(question, field: "body") { [weak self] answer in
-            self?.draft(label: resolved.label, recipient: resolved.handle, body: answer)
+            self?.draft(label: resolved.label, recipient: resolved.handle, body: answer,
+                        threadId: resolvedTid, isGroupOverride: false)
         }
         return PhoneToolOutcome("Asked the wearer on the glasses: \(question)", claimsLens: true)
     }

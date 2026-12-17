@@ -114,6 +114,9 @@ final class JOATSettings: ObservableObject {
         "joat.enterprise.autoConnect",
         "joat.enterprise.autoSyncTime",
         "joat.enterprise.imageCompression",
+        "joat.enterprise.imageCompressionMigratedToLZ4V1",
+        "joat.enterprise.imageCompressionRevertedToBMP4V2",
+        "joat.enterprise.imageCompressionCleanV3",
         "joat.enterprise.preferredSN",
         "joat.enterprise.savedPairs.v1",
     ]
@@ -664,6 +667,8 @@ final class JOATSettings: ObservableObject {
         static let autoConnectKey = "joat.enterprise.autoConnect"
         static let autoSyncTimeKey = "joat.enterprise.autoSyncTime"
         static let imageCompressionKey = "joat.enterprise.imageCompression"
+        static let imageCompressionRevertedKey = "joat.enterprise.imageCompressionRevertedToBMP4V2"
+        static let imageCompressionCleanV3Key = "joat.enterprise.imageCompressionCleanV3"
         static let preferredSNKey = "joat.enterprise.preferredSN"
         static let savedPairsKey = "joat.enterprise.savedPairs.v1"
 
@@ -725,8 +730,17 @@ final class JOATSettings: ObservableObject {
             }
             self.autoConnectSavedPair = d.object(forKey: Self.autoConnectKey) == nil ? true : d.bool(forKey: Self.autoConnectKey)
             self.autoSyncTimeOnConnect = d.object(forKey: Self.autoSyncTimeKey) == nil ? true : d.bool(forKey: Self.autoSyncTimeKey)
-            let rawComp = d.string(forKey: Self.imageCompressionKey) ?? EnterpriseImageCompressionMode.uncompressed.rawValue
-            self.imageCompressionMode = EnterpriseImageCompressionMode(rawValue: rawComp) ?? .uncompressed
+            if !d.bool(forKey: Self.imageCompressionRevertedKey) || !d.bool(forKey: Self.imageCompressionCleanV3Key) {
+                // Reset any install carrying a leftover experimental LZ4 mode (`lz4_lvgl`, `lz4_frame`,
+                // `lz4_size_prefixed`, `lz4_raw_block`) from hardware probing back to verified BMP4 Mode 0.
+                self.imageCompressionMode = .uncompressed
+                d.set(EnterpriseImageCompressionMode.uncompressed.rawValue, forKey: Self.imageCompressionKey)
+                d.set(true, forKey: Self.imageCompressionRevertedKey)
+                d.set(true, forKey: Self.imageCompressionCleanV3Key)
+            } else {
+                let rawComp = d.string(forKey: Self.imageCompressionKey) ?? EnterpriseImageCompressionMode.uncompressed.rawValue
+                self.imageCompressionMode = EnterpriseImageCompressionMode(rawValue: rawComp) ?? .uncompressed
+            }
             self.preferredSerialNumber = d.string(forKey: Self.preferredSNKey) ?? ""
             self.allSavedPairs = Self.decodeSavedPairs(from: d)
         }
@@ -836,20 +850,14 @@ final class JOATSettings: ObservableObject {
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: nil,
-            queue: nil
+            queue: .main
         ) { [weak self] notification in
             if let sender = notification.object as AnyObject?,
                ObjectIdentifier(sender) != observedDefaultsId {
                 return
             }
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    self?.reloadFromDefaultsIfNeeded()
-                }
-            } else {
-                DispatchQueue.main.async { [weak self] in
-                    self?.reloadFromDefaultsIfNeeded()
-                }
+            MainActor.assumeIsolated {
+                self?.reloadFromDefaultsIfNeeded()
             }
         }
     }

@@ -130,6 +130,71 @@ func runEntry() {
 runEntry()
 
 #else
+import Network
+
+/// Tiny real loopback HTTP server for `MacMessages` inside the live-seam harness so
+/// confirmed Send New & Reply requests complete real `POST /v1/send` round-trips and
+/// trigger `Messages.finishSent` (`hud.receipt` + `onThreadChange` + `onChange`).
+private final class LoopbackMacMessagesStub: @unchecked Sendable {
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "joat.seam.macstub")
+    private(set) var port: UInt16 = 0
+    private(set) var sentRequests: [String] = []
+
+    func start() -> String? {
+        let ready = DispatchSemaphore(value: 0)
+        guard let params = try? NWParameters.tcp.copy() as? NWParameters else { return nil }
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        guard let listener = try? NWListener(using: params) else { return nil }
+        self.listener = listener
+        listener.stateUpdateHandler = { [weak self] state in
+            if case .ready = state {
+                self?.port = listener.port?.rawValue ?? 0
+                ready.signal()
+            } else if case .failed = state {
+                ready.signal()
+            }
+        }
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.handle(conn)
+        }
+        listener.start(queue: queue)
+        _ = ready.wait(timeout: .now() + 2.0)
+        guard port > 0 else { return nil }
+        return "http://127.0.0.1:\(port)"
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
+            let reqStr = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let firstLine = reqStr.components(separatedBy: "\r\n").first ?? ""
+            let bodyJSON: String
+            if firstLine.contains("POST /v1/send") {
+                self?.sentRequests.append(reqStr)
+                bodyJSON = "{\"ok\":true}"
+            } else if firstLine.contains("/v1/threads") {
+                bodyJSON = "{\"threads\":[]}"
+            } else if firstLine.contains("/v1/history") {
+                bodyJSON = "{\"messages\":[]}"
+            } else {
+                bodyJSON = "{\"ok\":true}"
+            }
+            let bodyData = Data(bodyJSON.utf8)
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
+            var resp = Data(header.utf8)
+            resp.append(bodyData)
+            conn.send(content: resp, completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+        }
+    }
+}
 
 private func jsonSafe(_ value: Any) -> Any {
     if let d = value as? Data {
@@ -156,11 +221,199 @@ private final class LiveSeamG2SDK: G2NativeSDKProtocol {
     var onEvenHubEvent: ((EnterpriseHubEvent) -> Void)?
     var onOtaEvent: ((EnterpriseOtaProgressEvent) -> Void)?
 
+    /// Exact BLE wire-fragmentation & airtime model derived directly from
+    /// `EvenDevicesSDK 0.1.0-beta.17` sources:
+    /// - `G2BusinessWire.swift:37-65`: `frameLimit = min(acknowledged, singleATT)`,
+    ///   `capacity = min(255, frameLimit - 8)`, `lastCapacity = capacity - 2`
+    /// - `G2EvenHubCommands.swift:217`: 4,096 B image fragments (`updateImage`)
+    /// - `EvenDevicesG2SDK.swift:268, 401-402, 1070-1074`: serial `.withResponse` per ATT packet,
+    ///   3,000 ms timeout per logical command / 4 KB image chunk
+    /// - `G2EvenHubSession.swift:185, 316, 338-371`: single-flight lock (`page.pendingID`),
+    ///   5,000 ms native SDK heartbeat renewal between chunks / while active
+    struct BleProfile {
+        let label: String
+        let singleATTMax: Int       // iOS peripheral.maximumWriteValueLength(for: .withoutResponse)
+        let attRttIdleMs: Double    // 1 BLE connection interval (.withResponse -> didWriteValueFor)
+        let attRttAudioMs: Double   // contended RTT while 4-mic LC3 6402 STREAM notifications run
+        let fwTextAckMs: Double     // firmware LVGL text update + 8402 ACK
+        let fwPageAckMs: Double     // firmware createPage/rebuildPage layout + 8402 ACK
+        let fwImageChunkAckMs: Double // firmware 4 KB image fragment decode/store + 8402 ACK
+
+        /// Exact `G2BusinessFrame.requests` packet count (`G2BusinessWire.swift:44-65`).
+        func attPacketCount(logicalPayloadBytes: Int) -> Int {
+            let frameLimit = singleATTMax // writeLimit = min(acknowledged, singleATT)
+            guard logicalPayloadBytes > 0, frameLimit >= 11 else { return 1 }
+            let capacity = min(255, frameLimit - 8)
+            let lastCapacity = capacity - 2
+            var offset = 0
+            var slices = 0
+            while offset < logicalPayloadBytes {
+                let remaining = logicalPayloadBytes - offset
+                let size = remaining <= lastCapacity ? remaining : min(capacity, remaining - 1)
+                offset += size
+                slices += 1
+            }
+            return max(1, slices)
+        }
+    }
+
+    // Standard iOS BLE MTU 185 (singleATT=182, cap=174) and high-MTU 247 (singleATT=244, cap=236).
+    static let profileMtu185 = BleProfile(
+        label: "ios_mtu185", singleATTMax: 182,
+        attRttIdleMs: 30.0, attRttAudioMs: 55.0,
+        fwTextAckMs: 35.0, fwPageAckMs: 65.0, fwImageChunkAckMs: 180.0
+    )
+    static let profileMtu247 = BleProfile(
+        label: "ios_mtu247", singleATTMax: 244,
+        attRttIdleMs: 22.5, attRttAudioMs: 45.0,
+        fwTextAckMs: 35.0, fwPageAckMs: 65.0, fwImageChunkAckMs: 180.0
+    )
+    static let profileMtu150Min = BleProfile(
+        label: "sdk_min_mtu150", singleATTMax: 147,
+        attRttIdleMs: 30.0, attRttAudioMs: 55.0,
+        fwTextAckMs: 35.0, fwPageAckMs: 65.0, fwImageChunkAckMs: 180.0
+    )
+
+    struct CommandWireEstimate {
+        let logicalBytes: Int
+        let imageBytes: Int
+        let imageChunks: Int
+        let attPackets185: Int
+        let attPackets247: Int
+        let attPackets150: Int
+        let idleMs185: Double
+        let audioMs185: Double
+        let idleMs247: Double
+        let audioMs247: Double
+        let maxChunkAudioMs185: Double
+        let maxChunkIdleMs185: Double
+        let maxChunkAudioMs150: Double
+    }
+
+    static func estimateLogicalProtobufBytes(name: String, parameters: [String: Any]) -> Int {
+        switch name {
+        case "updateText":
+            let content = (parameters["content"] as? String) ?? ""
+            let cname = (parameters["containerName"] as? String) ?? ""
+            return 28 + cname.utf8.count + content.utf8.count
+        case "updateImage":
+            let data = (parameters["data"] as? Data) ?? Data()
+            let cname = (parameters["containerName"] as? String) ?? ""
+            let chunks = max(1, (data.count + 4095) / 4096)
+            return data.count + chunks * (40 + cname.utf8.count)
+        case "createPage", "rebuildPage":
+            var bytes = 24
+            for t in (parameters["textObjects"] as? [[String: Any]] ?? []) {
+                let c = (t["content"] as? String) ?? ""
+                let n = (t["containerName"] as? String) ?? ""
+                bytes += 42 + n.utf8.count + c.utf8.count
+            }
+            for l in (parameters["listObjects"] as? [[String: Any]] ?? []) {
+                let n = (l["containerName"] as? String) ?? ""
+                let ic = l["itemContainer"] as? [String: Any]
+                let names = ic?["itemNames"] as? [String] ?? []
+                bytes += 46 + n.utf8.count + names.reduce(0) { $0 + 3 + $1.utf8.count }
+            }
+            for im in (parameters["imageObjects"] as? [[String: Any]] ?? []) {
+                let n = (im["containerName"] as? String) ?? ""
+                bytes += 26 + n.utf8.count
+            }
+            if let menu = parameters["menu"] as? [String: Any],
+               let items = menu["items"] as? [[String: Any]] {
+                bytes += 8
+                for m in items {
+                    let n = (m["itemName"] as? String) ?? ""
+                    bytes += 14 + n.utf8.count
+                    for sub in (m["subItems"] as? [[String: Any]] ?? []) {
+                        let sn = (sub["itemName"] as? String) ?? ""
+                        bytes += 8 + sn.utf8.count
+                    }
+                }
+            }
+            return bytes
+        default:
+            return 24
+        }
+    }
+
+    static func estimateCommandWire(name: String, parameters: [String: Any]) -> CommandWireEstimate {
+        if name == "updateImage", let data = parameters["data"] as? Data {
+            let cname = (parameters["containerName"] as? String) ?? ""
+            let chunks = max(1, (data.count + 4095) / 4096)
+            var rem = data.count
+            var att185 = 0, att247 = 0, att150 = 0
+            var idle185 = 0.0, audio185 = 0.0, idle247 = 0.0, audio247 = 0.0
+            var maxChunkAudio185 = 0.0, maxChunkIdle185 = 0.0, maxChunkAudio150 = 0.0
+            for _ in 0..<chunks {
+                let chunkDataBytes = min(4096, rem)
+                rem -= chunkDataBytes
+                let pbBytes = chunkDataBytes + 40 + cname.utf8.count
+                let p185 = profileMtu185.attPacketCount(logicalPayloadBytes: pbBytes)
+                let p247 = profileMtu247.attPacketCount(logicalPayloadBytes: pbBytes)
+                let p150 = profileMtu150Min.attPacketCount(logicalPayloadBytes: pbBytes)
+                att185 += p185; att247 += p247; att150 += p150
+                let cIdle185 = Double(p185) * profileMtu185.attRttIdleMs + profileMtu185.fwImageChunkAckMs
+                let cAudio185 = Double(p185) * profileMtu185.attRttAudioMs + profileMtu185.fwImageChunkAckMs
+                let cIdle247 = Double(p247) * profileMtu247.attRttIdleMs + profileMtu247.fwImageChunkAckMs
+                let cAudio247 = Double(p247) * profileMtu247.attRttAudioMs + profileMtu247.fwImageChunkAckMs
+                let cAudio150 = Double(p150) * profileMtu150Min.attRttAudioMs + profileMtu150Min.fwImageChunkAckMs
+                idle185 += cIdle185; audio185 += cAudio185
+                idle247 += cIdle247; audio247 += cAudio247
+                maxChunkIdle185 = max(maxChunkIdle185, cIdle185)
+                maxChunkAudio185 = max(maxChunkAudio185, cAudio185)
+                maxChunkAudio150 = max(maxChunkAudio150, cAudio150)
+            }
+            return CommandWireEstimate(
+                logicalBytes: estimateLogicalProtobufBytes(name: name, parameters: parameters),
+                imageBytes: data.count,
+                imageChunks: chunks,
+                attPackets185: att185,
+                attPackets247: att247,
+                attPackets150: att150,
+                idleMs185: idle185,
+                audioMs185: audio185,
+                idleMs247: idle247,
+                audioMs247: audio247,
+                maxChunkAudioMs185: maxChunkAudio185,
+                maxChunkIdleMs185: maxChunkIdle185,
+                maxChunkAudioMs150: maxChunkAudio150
+            )
+        }
+        let pbBytes = estimateLogicalProtobufBytes(name: name, parameters: parameters)
+        let p185 = profileMtu185.attPacketCount(logicalPayloadBytes: pbBytes)
+        let p247 = profileMtu247.attPacketCount(logicalPayloadBytes: pbBytes)
+        let p150 = profileMtu150Min.attPacketCount(logicalPayloadBytes: pbBytes)
+        let isPage = (name == "createPage" || name == "rebuildPage")
+        let fw185 = isPage ? profileMtu185.fwPageAckMs : profileMtu185.fwTextAckMs
+        let fw247 = isPage ? profileMtu247.fwPageAckMs : profileMtu247.fwTextAckMs
+        let idle185 = Double(p185) * profileMtu185.attRttIdleMs + fw185
+        let audio185 = Double(p185) * profileMtu185.attRttAudioMs + fw185
+        let idle247 = Double(p247) * profileMtu247.attRttIdleMs + fw247
+        let audio247 = Double(p247) * profileMtu247.attRttAudioMs + fw247
+        let audio150 = Double(p150) * profileMtu150Min.attRttAudioMs + fw185
+        return CommandWireEstimate(
+            logicalBytes: pbBytes,
+            imageBytes: 0,
+            imageChunks: 0,
+            attPackets185: p185,
+            attPackets247: p247,
+            attPackets150: p150,
+            idleMs185: idle185,
+            audioMs185: audio185,
+            idleMs247: idle247,
+            audioMs247: audio247,
+            maxChunkAudioMs185: audio185,
+            maxChunkIdleMs185: idle185,
+            maxChunkAudioMs150: audio150
+        )
+    }
+
     struct RecordedCommand {
         let index: Int
         let checkpoint: String
         let name: String
         let parameters: [String: Any]
+        let wire: CommandWireEstimate
     }
 
     var currentCheckpoint = "boot"
@@ -188,7 +441,8 @@ private final class LiveSeamG2SDK: G2NativeSDKProtocol {
         completion: @escaping (Result<[String: Any], EnterpriseCommandError>) -> Void
     ) {
         let idx = commands.count
-        commands.append(RecordedCommand(index: idx, checkpoint: currentCheckpoint, name: name, parameters: parameters))
+        let wire = Self.estimateCommandWire(name: name, parameters: parameters)
+        commands.append(RecordedCommand(index: idx, checkpoint: currentCheckpoint, name: name, parameters: parameters, wire: wire))
 
         if name == "createPage" || name == "rebuildPage" {
             activeTexts.removeAll()
@@ -213,7 +467,12 @@ private final class LiveSeamG2SDK: G2NativeSDKProtocol {
             }
         } else if name == "updateImage", let cid = parameters["containerId"] as? Int {
             if let data = parameters["data"] as? Data {
-                activeImageBMP4Base64[cid] = data.base64EncodedString()
+                let compressMode = (parameters["compressMode"] as? Int) ?? 0
+                guard compressMode == 0 else {
+                    fatalError("LiveSeamG2SDK: unexpected non-zero compressMode=\(compressMode) for cid=\(cid) — default wire mode MUST be stripe-free compressMode=0 BMP4!")
+                }
+                let rawBMP4 = data
+                activeImageBMP4Base64[cid] = rawBMP4.base64EncodedString()
             }
         }
         completion(.success(["ok": true]))
@@ -383,6 +642,10 @@ private func runLiveSeamJourney(outPath: String) async {
     )
     session.bootIfPossible()
     let link = EnterpriseGlassesLink(session: session)
+    let fixedSeamDate = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 60.0) * 60.0 + 15.0)
+    let fixedNowMs = fixedSeamDate.timeIntervalSince1970 * 1000.0
+    link.clockNowProviderForTesting = { fixedSeamDate }
+    defer { session.disconnect() }
 
     var uplinks: [[String: Any]] = []
     link.onUplink = { kind, obj, _ in
@@ -401,10 +664,17 @@ private func runLiveSeamJourney(outPath: String) async {
             phase: .ready, failure: nil
         ))
     }
-    await waitAsync(0.22)
+    await waitAsync(0.38)
+    var bootDrain = 0
+    while session.scheduler.hasPendingWork && bootDrain < 10 {
+        bootDrain += 1
+        await waitAsync(0.05)
+    }
 
     var hb: UInt32 = 1
+    var mainThreadCpuAccumMs = 0.0
     func sendHubGesture(_ event: String, details: [String: Any] = [:]) {
+        let t0 = CFAbsoluteTimeGetCurrent()
         hb += 1
         sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
@@ -414,33 +684,138 @@ private func runLiveSeamJourney(outPath: String) async {
             operation: UInt64(hb), phase: "active", event: event,
             failure: nil, heartbeatCount: hb, details: details
         ))
+        mainThreadCpuAccumMs += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
     }
 
     func sendDownlink(_ kind: String, _ payload: [String: Any] = [:]) {
+        let t0 = CFAbsoluteTimeGetCurrent()
         var frame = payload
         frame["kind"] = kind
         link.send(frame)
+        mainThreadCpuAccumMs += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
     }
 
     var checkpoints: [[String: Any]] = []
     var lastCmdMark = 0
 
+    func beginCheckpoint(_ name: String) async {
+        var drain = 0
+        while session.scheduler.hasPendingWork && drain < 12 {
+            drain += 1
+            await waitAsync(0.05)
+        }
+        mainThreadCpuAccumMs = 0.0
+        sdk.currentCheckpoint = name
+    }
+
     func captureCheckpoint(_ name: String) async {
+        let tWait0 = CFAbsoluteTimeGetCurrent()
         await waitAsync(0.22)
-        let slice = sdk.commands[lastCmdMark..<sdk.commands.count]
+        var drainBudget = 0
+        while session.scheduler.hasPendingWork && drainBudget < 10 {
+            drainBudget += 1
+            await waitAsync(0.05)
+        }
+        let settleWallMs = (CFAbsoluteTimeGetCurrent() - tWait0) * 1000.0
+        let cpuMs = mainThreadCpuAccumMs
+        mainThreadCpuAccumMs = 0.0
+
+        let slice = sdk.commands.filter { $0.checkpoint == name }
         let deltaRebuild = slice.filter { $0.name == "rebuildPage" || $0.name == "createPage" }.count
         let deltaText = slice.filter { $0.name == "updateText" }.count
         let deltaImage = slice.filter { $0.name == "updateImage" }.count
         lastCmdMark = sdk.commands.count
+        sdk.currentCheckpoint = "_cleanup"
+
+        // Aggregate exact SDK-derived BLE airtime & fragmentation metrics for this transition
+        let logicalBytes = slice.reduce(0) { $0 + $1.wire.logicalBytes }
+        let imageBytes = slice.reduce(0) { $0 + $1.wire.imageBytes }
+        let imageChunks = slice.reduce(0) { $0 + $1.wire.imageChunks }
+        let att185 = slice.reduce(0) { $0 + $1.wire.attPackets185 }
+        let att247 = slice.reduce(0) { $0 + $1.wire.attPackets247 }
+        let att150 = slice.reduce(0) { $0 + $1.wire.attPackets150 }
+
+        var timeToTextIdle185 = 0.0
+        var timeToTextAudio185 = 0.0
+        var timeToTextIdle247 = 0.0
+        var timeToFirstImageIdle185 = 0.0
+        var timeToFirstImageAudio185 = 0.0
+        var sawFirstImage = false
+        var totalIdle185 = 0.0
+        var totalAudio185 = 0.0
+        var totalIdle247 = 0.0
+        var totalAudio247 = 0.0
+        var maxChunkIdle185 = 0.0
+        var maxChunkAudio185 = 0.0
+        var maxChunkAudio150 = 0.0
+
+        for cmd in slice {
+            totalIdle185 += cmd.wire.idleMs185
+            totalAudio185 += cmd.wire.audioMs185
+            totalIdle247 += cmd.wire.idleMs247
+            totalAudio247 += cmd.wire.audioMs247
+            if cmd.name == "createPage" || cmd.name == "rebuildPage" || cmd.name == "updateText" {
+                timeToTextIdle185 = totalIdle185
+                timeToTextAudio185 = totalAudio185
+                timeToTextIdle247 = totalIdle247
+            }
+            if cmd.name == "updateImage", !sawFirstImage {
+                sawFirstImage = true
+                timeToFirstImageIdle185 = totalIdle185
+                timeToFirstImageAudio185 = totalAudio185
+            }
+            if cmd.name == "updateImage" {
+                maxChunkIdle185 = max(maxChunkIdle185, cmd.wire.maxChunkIdleMs185)
+                maxChunkAudio185 = max(maxChunkAudio185, cmd.wire.maxChunkAudioMs185)
+                maxChunkAudio150 = max(maxChunkAudio150, cmd.wire.maxChunkAudioMs150)
+            }
+        }
+        // Native SDK inserts a heartbeat round-trip (~65 ms idle / ~90 ms audio) every 5,000 ms
+        // (`G2EvenHubSession.swift:316, 338-371`) between ACKed chunks!
+        let hbInsertionsIdle185 = Int(totalIdle185 / 5000.0)
+        let hbInsertionsAudio185 = Int(totalAudio185 / 5000.0)
+        totalIdle185 += Double(hbInsertionsIdle185) * 65.0
+        totalAudio185 += Double(hbInsertionsAudio185) * 90.0
+
+        let timingInfo: [String: Any] = [
+            "mainThreadCpuMs": (cpuMs * 100).rounded() / 100,
+            "settleWallMs": (settleWallMs * 10).rounded() / 10,
+            "wireLogicalBytes": logicalBytes,
+            "wireImageBytes": imageBytes,
+            "imageChunks4KB": imageChunks,
+            "attPacketsMtu185": att185,
+            "attPacketsMtu247": att247,
+            "attPacketsMtu150": att150,
+            "bleTimeToTextIdle185Ms": timeToTextIdle185.rounded(),
+            "bleTimeToTextAudio185Ms": timeToTextAudio185.rounded(),
+            "bleTimeToTextIdle247Ms": timeToTextIdle247.rounded(),
+            "bleTimeToFirstImageIdle185Ms": timeToFirstImageIdle185.rounded(),
+            "bleTimeToFirstImageAudio185Ms": timeToFirstImageAudio185.rounded(),
+            "bleTotalIdle185Ms": totalIdle185.rounded(),
+            "bleTotalAudio185Ms": totalAudio185.rounded(),
+            "bleTotalIdle247Ms": totalIdle247.rounded(),
+            "bleTotalAudio247Ms": totalAudio247.rounded(),
+            "maxImageChunkIdle185Ms": maxChunkIdle185.rounded(),
+            "maxImageChunkAudio185Ms": maxChunkAudio185.rounded(),
+            "maxImageChunkAudio150Ms": maxChunkAudio150.rounded(),
+            "heartbeatInsertionsIdle185": hbInsertionsIdle185,
+            "heartbeatInsertionsAudio185": hbInsertionsAudio185,
+            "risks3sChunkTimeoutAtMtu185Audio": maxChunkAudio185 >= 3000.0,
+            "risks3sChunkTimeoutAtMtu150Audio": maxChunkAudio150 >= 3000.0,
+        ]
 
         let names = Set(sdk.activeTexts.values.compactMap { $0["containerName"] as? String })
         let genText = (sdk.activeTexts[15]?["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hintText = (sdk.activeTexts[4]?["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let mainBox = sdk.activeTexts[1]
+        let isAssistantOverlay = (mainBox?["xPosition"] as? Int) == 0 && (mainBox?["width"] as? Int) == 576 && hintText.contains("tap: dismiss")
         let stateInfo: [String: Any] = [
             "modalActive": link.presenter.modalActive,
             "hasActiveNotificationPopup": names.contains("note-frame"),
             "activeConversationOverlay": names.contains("conversation") && !link.presenter.modalActive && genText != "tap: review · 2x tap: cancel",
             "hasActivePrompt": names.contains("conversation") && genText == "tap: review · 2x tap: cancel",
             "hasActiveConfirm": link.presenter.modalActive,
+            "hasActiveAssistantOverlay": isAssistantOverlay,
         ]
         checkpoints.append([
             "name": name,
@@ -448,6 +823,7 @@ private func runLiveSeamJourney(outPath: String) async {
             "deltaRebuildCommands": deltaRebuild,
             "deltaTextCommands": deltaText,
             "deltaImageCommands": deltaImage,
+            "timing": timingInfo,
             "state": stateInfo,
             "page": sdk.snapshotActivePageJSON(),
         ])
@@ -456,7 +832,7 @@ private func runLiveSeamJourney(outPath: String) async {
     // -------------------------------------------------------------------------
     // Populate realistic + adversarial wide-glyph Home data
     // -------------------------------------------------------------------------
-    let nowMs = Date().timeIntervalSince1970 * 1000.0
+    let nowMs = fixedNowMs
     let notifCards: [[String: Any]] = [
         [
             "id": "notif-1", "app": "Messages", "sender": "Alex Rivera",
@@ -505,7 +881,7 @@ private func runLiveSeamJourney(outPath: String) async {
         "[1d] Grocery list: avocados, oat milk, espresso beans, sourdough",
     ]
 
-    sdk.currentCheckpoint = "01_home_notifications"
+    await beginCheckpoint("01_home_notifications")
     sendDownlink("hud.ambient", ["temperature": "72°", "condition": "Clear", "unread": 3])
     sendDownlink("hud.notifications", ["cards": notifCards])
     sendDownlink("hud.panel", ["tab": "planner", "rows": plannerRows])
@@ -515,24 +891,24 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("01_home_notifications")
 
     // Real live swipe through ALL 5 Home tabs (must emit 0 updateImage & 0 rebuildPage!)
-    sdk.currentCheckpoint = "02_home_reminders"
+    await beginCheckpoint("02_home_reminders")
     sendHubGesture("scrollDown")
     await captureCheckpoint("02_home_reminders")
 
-    sdk.currentCheckpoint = "03_home_news"
+    await beginCheckpoint("03_home_news")
     sendHubGesture("scrollDown")
     await captureCheckpoint("03_home_news")
 
-    sdk.currentCheckpoint = "04_home_pomodoro"
+    await beginCheckpoint("04_home_pomodoro")
     sendHubGesture("scrollDown")
     await captureCheckpoint("04_home_pomodoro")
 
-    sdk.currentCheckpoint = "05_home_quicknotes"
+    await beginCheckpoint("05_home_quicknotes")
     sendHubGesture("scrollDown")
     await captureCheckpoint("05_home_quicknotes")
 
     // Idempotency check: duplicate downlinks must emit ZERO redundant BLE writes!
-    sdk.currentCheckpoint = "06_home_idempotency"
+    await beginCheckpoint("06_home_idempotency")
     sendDownlink("hud.ambient", ["temperature": "72°", "condition": "Clear", "unread": 3])
     sendDownlink("hud.notifications", ["cards": notifCards])
     sendDownlink("hud.panel", ["tab": "planner", "rows": plannerRows])
@@ -541,14 +917,14 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("06_home_idempotency")
 
     // Swipe back to Notifications tab (index 0) and tap to browse floating NotificationCard!
-    sdk.currentCheckpoint = "07_notif_browse_1_of_3"
     sendHubGesture("scrollDown") // wraps 4 -> 0 (Notifications)
     await waitAsync(0.04)
+    await beginCheckpoint("07_notif_browse_1_of_3")
     sendHubGesture("click") // browseNotifications()
     await captureCheckpoint("07_notif_browse_1_of_3")
 
     // Tap NotificationCard to step 1/3 -> next unread (1/2)
-    sdk.currentCheckpoint = "08_notif_browse_2_of_2"
+    await beginCheckpoint("08_notif_browse_2_of_2")
     sendHubGesture("click")
     await captureCheckpoint("08_notif_browse_2_of_2")
 
@@ -557,7 +933,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await waitAsync(0.04)
 
     // Reminders list WITHOUT reminderCard (`Reminders.swift` `REMINDERS · 3 OPEN` -> full-width list, NO empty card!)
-    sdk.currentCheckpoint = "09a_reminders_list_no_card"
+    await beginCheckpoint("09a_reminders_list_no_card")
     sendDownlink("hud.list", [
         "title": "REMINDERS · 3 OPEN",
         "requestId": "req-rem-open",
@@ -572,7 +948,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("09a_reminders_list_no_card")
 
     // Reminders detail (`REMINDERS · DETAIL` sends non-empty items -> MUST render 16px-inset text page!)
-    sdk.currentCheckpoint = "09b_reminders_detail"
+    await beginCheckpoint("09b_reminders_detail")
     sendDownlink("hud.list", [
         "title": "REMINDERS · DETAIL",
         "requestId": "req-rem-detail",
@@ -588,7 +964,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("09b_reminders_detail")
 
     // Reminders productivity.view (due -> inset: false text page; saved -> 5s receipt overlay)
-    sdk.currentCheckpoint = "09c_reminders_productivity_due"
+    await beginCheckpoint("09c_reminders_productivity_due")
     sendDownlink("productivity.view", [
         "productivity": [
             "domain": "reminders",
@@ -604,7 +980,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("09c_reminders_productivity_due")
 
     // Reminders split card (with long reminder row titles testing 236px half-width list limit!)
-    sdk.currentCheckpoint = "09_reminders_split"
+    await beginCheckpoint("09_reminders_split")
     sendDownlink("hud.list", [
         "title": "REMINDERS",
         "requestId": "req-rem-1",
@@ -626,7 +1002,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("09_reminders_split")
 
     // Reminders productivity.view saved receipt over Reminders split card
-    sdk.currentCheckpoint = "09d_reminders_productivity_saved"
+    await beginCheckpoint("09d_reminders_productivity_saved")
     sendDownlink("productivity.view", [
         "productivity": [
             "domain": "reminders",
@@ -641,7 +1017,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await waitAsync(0.04)
 
     // Spontaneous NotificationCard over active Reminders split card!
-    sdk.currentCheckpoint = "10_notif_over_reminders"
+    await beginCheckpoint("10_notif_over_reminders")
     sendDownlink("hud.text", [
         "containerId": 2,
         "contentKind": "notification",
@@ -655,7 +1031,7 @@ private func runLiveSeamJourney(outPath: String) async {
     // -------------------------------------------------------------------------
     // Navigation: FULL flow with REAL Navigation.swift & NavigationMaps.swift payloads!
     // -------------------------------------------------------------------------
-    sdk.currentCheckpoint = "11a_nav_saved_places"
+    await beginCheckpoint("11a_nav_saved_places")
     sendDownlink("hud.list", [
         "title": "NAVIGATION",
         "requestId": "nav-list-1",
@@ -669,7 +1045,7 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("11a_nav_saved_places")
 
-    sdk.currentCheckpoint = "11b_nav_destination"
+    await beginCheckpoint("11b_nav_destination")
     sendDownlink("navigation.view", [
         "sessionId": "nav-seam-1",
         "requestId": "nav-req-dest",
@@ -686,7 +1062,7 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("11b_nav_destination")
 
-    sdk.currentCheckpoint = "11c_nav_repair"
+    await beginCheckpoint("11c_nav_repair")
     sendDownlink("navigation.view", [
         "sessionId": "nav-seam-1",
         "requestId": "nav-req-repair",
@@ -709,11 +1085,11 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("11c_nav_repair")
 
     // Verify swipeDown moves inline '▶ ' cursor on repair text page in place!
-    sdk.currentCheckpoint = "11c2_nav_repair_cursor_moved"
+    await beginCheckpoint("11c2_nav_repair_cursor_moved")
     sendHubGesture("scrollDown")
     await captureCheckpoint("11c2_nav_repair_cursor_moved")
 
-    sdk.currentCheckpoint = "11d_nav_mode"
+    await beginCheckpoint("11d_nav_mode")
     sendDownlink("navigation.view", [
         "sessionId": "nav-seam-1",
         "requestId": "nav-req-mode",
@@ -731,7 +1107,7 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("11d_nav_mode")
 
-    sdk.currentCheckpoint = "11e_nav_preview"
+    await beginCheckpoint("11e_nav_preview")
     sendDownlink("navigation.view", [
         "sessionId": "nav-seam-1",
         "requestId": "nav-req-preview",
@@ -755,7 +1131,7 @@ private func runLiveSeamJourney(outPath: String) async {
 
     // REAL NavigationMaps.swift `navigation.route` wire schema:
     // `latitude`/`longitude`, `steps[].id`/`distanceAlongRouteM`, NO `totalDistanceM`!
-    sdk.currentCheckpoint = "11_navigation_active"
+    await beginCheckpoint("11_navigation_active")
     sendDownlink("navigation.route", [
         "sessionId": "nav-seam-1",
         "requestId": "nav-req-route",
@@ -808,7 +1184,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("11_navigation_active")
 
     // Spontaneous NotificationCard over active Navigation HUD!
-    sdk.currentCheckpoint = "12_notif_over_navigation"
+    await beginCheckpoint("12_notif_over_navigation")
     sendDownlink("hud.text", [
         "containerId": 2,
         "contentKind": "notification",
@@ -820,7 +1196,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await waitAsync(0.04)
 
     // Navigation off-route warning & arrived screens
-    sdk.currentCheckpoint = "11g_nav_off_route"
+    await beginCheckpoint("11g_nav_off_route")
     sendDownlink("navigation.view", [
         "sessionId": "nav-seam-1",
         "requestId": "nav-req-off",
@@ -841,7 +1217,7 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("11g_nav_off_route")
 
-    sdk.currentCheckpoint = "11h_nav_arrived"
+    await beginCheckpoint("11h_nav_arrived")
     sendDownlink("navigation.view", [
         "sessionId": "nav-seam-1",
         "requestId": "nav-req-arrived",
@@ -874,7 +1250,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await waitAsync(0.04)
 
     // JOAT Assistant Conversation: thinking state over cut Home
-    sdk.currentCheckpoint = "13_joat_thinking_over_home"
+    await beginCheckpoint("13_joat_thinking_over_home")
     sendDownlink("assistant.conversation", [
         "operation": "replace",
         "state": "thinking",
@@ -885,7 +1261,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("13_joat_thinking_over_home")
 
     // JOAT Assistant Conversation: ready multi-line reply over cut Home
-    sdk.currentCheckpoint = "14_joat_reply_over_home"
+    await beginCheckpoint("14_joat_reply_over_home")
     sendDownlink("assistant.conversation", [
         "operation": "replace",
         "state": "ready",
@@ -897,7 +1273,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("14_joat_reply_over_home")
 
     // JOAT Assistant Conversation: long 12-line reply + over-scroll up (12x) -> single scrollDown test!
-    sdk.currentCheckpoint = "15_joat_long_scroll_up"
+    await beginCheckpoint("15_joat_long_scroll_up")
     sendDownlink("assistant.conversation", [
         "operation": "replace",
         "state": "ready",
@@ -912,16 +1288,16 @@ private func runLiveSeamJourney(outPath: String) async {
     }
     await captureCheckpoint("15_joat_long_scroll_up")
 
-    sdk.currentCheckpoint = "16_joat_long_scroll_down_1"
+    await beginCheckpoint("16_joat_long_scroll_down_1")
     sendHubGesture("scrollDown")
     await captureCheckpoint("16_joat_long_scroll_down_1")
 
-    sdk.currentCheckpoint = "17_home_restored_after_joat"
+    await beginCheckpoint("17_home_restored_after_joat")
     sendHubGesture("doubleClick")
     await captureCheckpoint("17_home_restored_after_joat")
 
     // Assistant Overlay answer page (full-width inset:false, tap dismisses back to Home)
-    sdk.currentCheckpoint = "17b_assistant_overlay_answer"
+    await beginCheckpoint("17b_assistant_overlay_answer")
     sendDownlink("assistant.overlay", [
         "operation": "replace",
         "presentation": "answer",
@@ -931,66 +1307,163 @@ private func runLiveSeamJourney(outPath: String) async {
     sendHubGesture("click")
     await waitAsync(0.04)
 
-    // Messages thread list -> Messages conversation (ScrollBox + contextLabel MUST NOT duplicate!) -> Stage 1 -> Stage 2 -> restore!
-    sdk.currentCheckpoint = "18a_messages_list"
-    sendDownlink("hud.list", [
-        "title": "MESSAGES",
-        "requestId": "msg-list-1",
-        "hint": "tap: open · left x2: home",
-        "items": [
-            "Alex Rivera · 2m · Gate changed from B14 to C22 boarding soon",
-            "Sarah Chen · 14m · Quarterly design review moved to Conference Room B",
-            "Maya Lin · 1h · Table by the window is ready whenever you arrive",
-            "Mom · 3h · Are you still coming over for Sunday dinner this weekend?",
-        ],
-    ])
-    await captureCheckpoint("18a_messages_list")
+    // Real E2E Messages flow driven by real CapabilityMenu + Messages + Prompts + ConfirmGate
+    // (ZERO hand-faked prompt.present / confirm.request!):
+    // Home menu -> MESSAGES -> tap Row 0 (Send New) -> live recipient -> tap commit -> body prompt
+    // -> cancel -> tap Row 1 (Alex Rivera) -> MESSAGES · CONVERSATION -> tap Reply -> live partial
+    // -> tap commit -> Stage 2 Review -> tap Confirm -> restored conversation!
+    do {
+        let resetMessagesStore = {
+            UserDefaults.standard.removeObject(forKey: Messages.storeKey)
+            UserDefaults.standard.removeObject(forKey: "joat.messages.macthreads.v1")
+            UserDefaults.standard.removeObject(forKey: "joat.messages.readthrough.v1")
+            UserDefaults.standard.removeObject(forKey: "joat.messages.readthrough.thread.v1")
+        }
+        resetMessagesStore()
+        defer { resetMessagesStore() }
 
-    sdk.currentCheckpoint = "18b_messages_reader"
-    sendDownlink("hud.list", [
-        "title": "MESSAGES · CONVERSATION",
-        "requestId": "msg-read-1",
-        "contextLabel": "Alex Rivera",
-        "body": "Alex Rivera\nAlex: Gate changed from B14 to C22.\nYou: Thanks! Heading there right now.\nAlex: Boarding group 2 starts in 12 minutes.",
-        "hint": "tap: reply · left x2: back",
-    ])
-    await captureCheckpoint("18b_messages_reader")
+        let macStub = LoopbackMacMessagesStub()
+        let macURL = macStub.start() ?? "http://127.0.0.1:9"
+        defer { macStub.stop() }
 
-    sdk.currentCheckpoint = "19_messages_stage1_prompt"
-    sendDownlink("prompt.present", [
-        "promptId": "p-msg-1",
-        "question": "What do you want to say to Alex Rivera?",
-        "presentationBinding": "b-1",
-        "connectionGeneration": 1,
-        "ownerKind": "messages",
-        "ownerId": "thread-alex",
-    ])
-    await captureCheckpoint("19_messages_stage1_prompt")
+        let msgHud = Hud(link: link)
+        let msgConfirm = ConfirmGate(link: link)
+        let msgCards = Cards(link: link)
+        let msgPrompts = Prompts(link: link)
+        var seamUtteranceEpoch = 1
+        msgPrompts.onResetUtterance = { _ in
+            seamUtteranceEpoch += 1
+            return seamUtteranceEpoch
+        }
+        let msgReminders = Reminders(link: link, hud: msgHud, confirm: msgConfirm)
+        let msgNotes = QuickNotes(link: link, hud: msgHud)
+        let msgPanels = PanelPublisher(link: link)
+        let msgCapMenu = CapabilityMenu(link: link, panels: msgPanels, reminders: msgReminders, cards: msgCards, quickNotes: msgNotes)
+        let msgFeature = Messages(hud: msgHud, confirm: msgConfirm, cards: msgCards)
+        msgFeature.mac = MacMessages(config: MacMessages.Config(url: macURL, token: "seam-test"))
+        msgFeature.link = link
+        msgFeature.prompts = msgPrompts
+        msgFeature.onChange = { msgCapMenu.refreshMessages() }
+        msgFeature.onThreadChange = { msgCapMenu.refreshThread() }
+        msgCapMenu.messages = msgFeature
+        msgFeature.arrivedFromMac(
+            MacMessages.Incoming(
+                id: 7001,
+                thread: "seam-thread-alex",
+                label: "Alex Rivera",
+                person: "Alex",
+                group: false,
+                replyable: true,
+                text: "Gate changed from B14 to C22. Boarding group 2 starts in 12 minutes.",
+                at: Date().addingTimeInterval(-120),
+                attachment: false
+            ),
+            quiet: true
+        ) {}
+        msgFeature.arrivedFromMac(
+            MacMessages.Incoming(
+                id: 7002,
+                thread: "seam-thread-sarah",
+                label: "Sarah Chen",
+                person: "Sarah",
+                group: false,
+                replyable: true,
+                text: "Quarterly design review moved to Conference Room B",
+                at: Date().addingTimeInterval(-840),
+                attachment: false
+            ),
+            quiet: true
+        ) {}
+        await waitAsync(0.10)
 
-    sdk.currentCheckpoint = "19b_messages_stage1_partial"
-    sendDownlink("prompt.partial", ["text": "Running 5 minutes late, see you soon."])
-    await captureCheckpoint("19b_messages_stage1_partial")
+        let savedOnUplink = link.onUplink
+        link.onUplink = { kind, obj, _ in
+            if msgCapMenu.uplinkKinds.contains(kind) { msgCapMenu.handle(kind: kind, message: obj) }
+            if msgPrompts.uplinkKinds.contains(kind) { msgPrompts.handle(kind: kind, message: obj) }
+            if msgConfirm.uplinkKinds.contains(kind) { msgConfirm.handle(kind: kind, message: obj) }
+        }
+        defer { link.onUplink = savedOnUplink }
 
-    sdk.currentCheckpoint = "20_messages_stage2_review"
-    sendDownlink("confirm.request", [
-        "actionId": "act-msg-1",
-        "challengeId": "ch-msg-1",
-        "sessionId": "s-1",
-        "payloadDigest": "pd-1",
-        "previewDigest": "pr-1",
-        "prompt": "Send to Alex Rivera? “Running 5 minutes late, see you soon.”",
-        "diagnosticKind": "messages",
-        "messageUIActionId": "mui-1",
-        "allowRetry": true,
-    ])
-    await captureCheckpoint("20_messages_stage2_review")
+        // Open Messages via Home contextual menu (MenuID.homeMessages = 101)
+        await beginCheckpoint("18a_messages_list")
+        sendHubGesture("menuItemClick", details: ["itemId": 101, "pageSessionId": 1])
+        await captureCheckpoint("18a_messages_list")
 
-    sdk.currentCheckpoint = "21_messages_restored_after_confirm"
-    sendHubGesture("click") // confirms send -> pops modal & restores Messages reader
-    await captureCheckpoint("21_messages_restored_after_confirm")
+        // Real Send New: tap Row 0 ("New message · voice recipient + text")
+        await beginCheckpoint("18a2_messages_send_new_stage1")
+        sendHubGesture("click", details: ["selectedItemIndex": UInt64(0), "pageSessionId": 1])
+        await captureCheckpoint("18a2_messages_send_new_stage1")
+
+        // Live speech on Send New recipient prompt
+        await beginCheckpoint("18a3_messages_send_new_partial")
+        msgPrompts.hearing("+15550104242")
+        await captureCheckpoint("18a3_messages_send_new_partial")
+
+        // Tap prompt-commit -> resolves recipient -> Stage 1 "What should I say to +15550104242?"
+        await beginCheckpoint("18a4_messages_send_new_body_stage1")
+        sendHubGesture("click")
+        await captureCheckpoint("18a4_messages_send_new_body_stage1")
+
+        // Complete Send New: speak body -> tap commit -> Stage 2 -> tap Confirm -> real HTTP POST /v1/send
+        // -> `"Sent to +15550104242."` receipt MUST survive immediate `onChange?()` same-list refresh!
+        msgPrompts.hearing("Be there in 5 minutes")
+        await waitAsync(0.05)
+        sendHubGesture("click") // Stage 1 -> Stage 2 Review
+        await waitAsync(0.08)
+        await beginCheckpoint("18a5_messages_send_new_sent_receipt")
+        sendHubGesture("click") // Stage 2 Confirm -> real MacMessages HTTP 200 OK -> receipt overlay
+        await waitAsync(0.25)
+        await captureCheckpoint("18a5_messages_send_new_sent_receipt")
+
+        // Tap dismiss on receipt overlay -> restores refreshed MESSAGES list cleanly
+        sendHubGesture("click")
+        await waitAsync(0.10)
+
+        // Real Conversation open: tap Alex Rivera's row dynamically
+        await beginCheckpoint("18b_messages_reader")
+        let alexRowIdx = (link.presenter.activeSpec?.listContainers.first?.items.firstIndex(where: { $0.contains("Alex Rivera") }) ?? 1)
+        sendHubGesture("click", details: ["selectedItemIndex": UInt64(alexRowIdx), "pageSessionId": 1])
+        await captureCheckpoint("18b_messages_reader")
+
+        // Real Reply: tap MESSAGES · CONVERSATION -> capmessage -> Messages.beginReply -> Prompts.ask!
+        await beginCheckpoint("19_messages_stage1_prompt")
+        sendHubGesture("click")
+        await captureCheckpoint("19_messages_stage1_prompt")
+
+        // Live speech partial on Reply Stage 1
+        let firstReplyEpoch = seamUtteranceEpoch
+        await beginCheckpoint("19b_messages_stage1_partial")
+        msgPrompts.hearing("Running 5 minutes late, see you soon.", utteranceEpoch: firstReplyEpoch)
+        await captureCheckpoint("19b_messages_stage1_partial")
+
+        // Wearer cancels (`2x tap`) and IMMEDIATELY re-clicks (`click`) <2s later to reopen Stage 1 Reply,
+        // while unfinalized STT from `firstReplyEpoch` tries to continue the cancelled draft!
+        sendHubGesture("doubleClick") // closes Stage 1 back to MESSAGES · CONVERSATION
+        await waitAsync(0.04)
+        await beginCheckpoint("19c_messages_stage1_reopened_after_cancel")
+        sendHubGesture("click") // reopens Stage 1 Reply (`seamUtteranceEpoch > firstReplyEpoch`)
+        await waitAsync(0.03)
+        msgPrompts.hearing("Running 5 minutes late, see you soon. actually never mind", utteranceEpoch: firstReplyEpoch)
+        _ = msgPrompts.heard("Running 5 minutes late, see you soon.", spokeUntil: Date(), utteranceEpoch: firstReplyEpoch)
+        await captureCheckpoint("19c_messages_stage1_reopened_after_cancel")
+
+        // Now speak the intended fresh reply in the new epoch and tap prompt-commit -> Stage 2 Review!
+        msgPrompts.hearing("Running 5 minutes late, see you soon.", utteranceEpoch: seamUtteranceEpoch)
+        await waitAsync(0.03)
+        await beginCheckpoint("20_messages_stage2_review")
+        sendHubGesture("click")
+        await captureCheckpoint("20_messages_stage2_review")
+
+        // Tap Confirm -> real MacMessages HTTP 200 OK -> Messages.finishSent -> onThreadChange()
+        // -> restores MESSAGES · CONVERSATION with `"You: Running 5 minutes late, see you soon. ▶"` at top!
+        await beginCheckpoint("21_messages_restored_after_confirm")
+        sendHubGesture("click")
+        await waitAsync(0.25)
+        await captureCheckpoint("21_messages_restored_after_confirm")
+    }
 
     // Mail Setup (with items non-empty -> MUST render as 16px-inset text page!) + Mail Conversation ScrollBox
-    sdk.currentCheckpoint = "18c_mail_setup"
+    await beginCheckpoint("18c_mail_setup")
     sendDownlink("hud.list", [
         "title": "MAIL · SETUP",
         "requestId": "mail-setup-1",
@@ -1003,7 +1476,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("18c_mail_setup")
 
     // News article ScrollBox
-    sdk.currentCheckpoint = "21b_news_article"
+    await beginCheckpoint("21b_news_article")
     sendDownlink("hud.list", [
         "title": "NEWS · ARTICLE",
         "requestId": "news-art-1",
@@ -1015,7 +1488,7 @@ private func runLiveSeamJourney(outPath: String) async {
 
     // QuickNotes live + AI cue popup (floating NotificationCard over dimmed QuickNotes!)
     // QuickNotes: List (`+ Create new note` + saved notes), Prep Picker, Saved Voice Note, Live Note + AI Cue Popup + Finish Controls!
-    sdk.currentCheckpoint = "21c_quicknotes_list"
+    await beginCheckpoint("21c_quicknotes_list")
     sendDownlink("hud.list", [
         "title": "QUICKNOTES",
         "requestId": "qn-list-1",
@@ -1030,7 +1503,7 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("21c_quicknotes_list")
 
-    sdk.currentCheckpoint = "21d_quicknotes_prep_picker"
+    await beginCheckpoint("21d_quicknotes_prep_picker")
     sendDownlink("hud.list", [
         "title": "QUICKNOTES · PREP NOTE",
         "requestId": "qn-list-1",
@@ -1040,7 +1513,7 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("21d_quicknotes_prep_picker")
 
-    sdk.currentCheckpoint = "21e_quicknotes_saved_note"
+    await beginCheckpoint("21e_quicknotes_saved_note")
     sendDownlink("hud.list", [
         "title": "QUICKNOTES · NOTE",
         "requestId": "qn-list-1",
@@ -1051,7 +1524,7 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("21e_quicknotes_saved_note")
 
-    sdk.currentCheckpoint = "22a_quicknotes_live"
+    await beginCheckpoint("22a_quicknotes_live")
     sendDownlink("hud.list", [
         "title": "QUICKNOTES · NEW NOTE",
         "requestId": "qn-live-1",
@@ -1061,7 +1534,7 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("22a_quicknotes_live")
 
-    sdk.currentCheckpoint = "22_quicknotes_ai_cue_popup"
+    await beginCheckpoint("22_quicknotes_ai_cue_popup")
     sendDownlink("hud.text", [
         "containerId": 2,
         "contentKind": "notification",
@@ -1070,11 +1543,11 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("22_quicknotes_ai_cue_popup")
 
-    sdk.currentCheckpoint = "22b_quicknotes_restored"
+    await beginCheckpoint("22b_quicknotes_restored")
     sendHubGesture("doubleClick")
     await captureCheckpoint("22b_quicknotes_restored")
 
-    sdk.currentCheckpoint = "22c_quicknotes_finish"
+    await beginCheckpoint("22c_quicknotes_finish")
     sendDownlink("hud.list", [
         "title": "QUICKNOTES · FINISH",
         "requestId": "qn-live-1",
@@ -1085,8 +1558,8 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("22c_quicknotes_finish")
 
     // Timekeeping Split Card: ALL THREE MODES (Pomodoro, Timer, Stopwatch!)
-    let tkNowMs = Date().timeIntervalSince1970 * 1000.0
-    sdk.currentCheckpoint = "23_timekeeping_pomodoro"
+    let tkNowMs = fixedNowMs
+    await beginCheckpoint("23_timekeeping_pomodoro")
     sendDownlink("hud.panel", [
         "tab": "pomodoro",
         "pomodoro": [
@@ -1105,7 +1578,7 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("23_timekeeping_pomodoro")
 
-    sdk.currentCheckpoint = "24_timekeeping_timer"
+    await beginCheckpoint("24_timekeeping_timer")
     sendDownlink("hud.panel", [
         "tab": "pomodoro",
         "pomodoro": [
@@ -1115,7 +1588,7 @@ private func runLiveSeamJourney(outPath: String) async {
             "timer": [
                 "active": true, "running": true,
                 "lengthMs": 5 * 60_000, "remainingMs": 3 * 60_000 + 20_000,
-                "endsAtUnixMs": Date().timeIntervalSince1970 * 1000.0 + 200_000,
+                "endsAtUnixMs": fixedNowMs + 200_000,
             ],
         ],
         "rows": ["Pause timer", "Reset 5 min", "Preset 10 min", "Switch to Pomodoro"],
@@ -1128,7 +1601,7 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("24_timekeeping_timer")
 
-    sdk.currentCheckpoint = "25_timekeeping_stopwatch"
+    await beginCheckpoint("25_timekeeping_stopwatch")
     sendDownlink("hud.panel", [
         "tab": "pomodoro",
         "pomodoro": [
@@ -1151,7 +1624,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("25_timekeeping_stopwatch")
 
     // Generic Confirmation Gate (long wide-character prompt testing 5-line cap + SWIPE cancel!)
-    sdk.currentCheckpoint = "26_confirmation_generic"
+    await beginCheckpoint("26_confirmation_generic")
     sendDownlink("confirm.request", [
         "actionId": "act-del-1",
         "challengeId": "ch-del-1",
@@ -1166,7 +1639,7 @@ private func runLiveSeamJourney(outPath: String) async {
     await waitAsync(0.04)
 
     // Terminal Voice-Check Confirmation Gate (`purpose: "terminal_input"`)
-    sdk.currentCheckpoint = "26b_confirmation_terminal_input"
+    await beginCheckpoint("26b_confirmation_terminal_input")
     sendDownlink("confirm.request", [
         "actionId": "act-term-1",
         "challengeId": "ch-term-1",
@@ -1184,7 +1657,7 @@ private func runLiveSeamJourney(outPath: String) async {
     // -------------------------------------------------------------------------
     // Agent Terminal: ALL 3 LEVELS with EXACT REAL GlassesTerminal.swift payloads!
     // -------------------------------------------------------------------------
-    sdk.currentCheckpoint = "27a_terminal_fleet_picker"
+    await beginCheckpoint("27a_terminal_fleet_picker")
     sendDownlink("hud.list", [
         "title": "AGENT TERMINAL",
         "requestId": "term-fleet-1",
@@ -1203,7 +1676,7 @@ private func runLiveSeamJourney(outPath: String) async {
     ])
     await captureCheckpoint("27a_terminal_fleet_picker")
 
-    sdk.currentCheckpoint = "27b_terminal_session_picker"
+    await beginCheckpoint("27b_terminal_session_picker")
     sendDownlink("hud.list", [
         "title": "AGENT TERMINAL · CLAUDE",
         "requestId": "term-sess-1",
@@ -1223,10 +1696,10 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("27b_terminal_session_picker")
 
     // Level 3 Compact Ready (`podH=31`, 5 body lines, REAL `approvals: Int` + `lanesDetail` + `workspace`!)
-    sdk.currentCheckpoint = "27c_terminal_compact_ready"
+    await beginCheckpoint("27c_terminal_compact_ready")
     sendDownlink("agent_terminal.view", [
-        "openingRequestId": "term-req-0",
         "terminal": [
+            "openingRequestId": "term-req-0",
             "conversationId": "conv-claude-1",
             "focus": "Claude",
             "workspace": "/Users/joatakinwale/Developer/joatGlass",
@@ -1250,10 +1723,10 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("27c_terminal_compact_ready")
 
     // Level 3 Working (`podH=58`, 4 body lines)
-    sdk.currentCheckpoint = "27_terminal_working"
+    await beginCheckpoint("27_terminal_working")
     sendDownlink("agent_terminal.view", [
-        "openingRequestId": "term-req-1",
         "terminal": [
+            "openingRequestId": "term-req-1",
             "conversationId": "conv-claude-1",
             "focus": "Claude",
             "workspace": "/Users/joatakinwale/Developer/joatGlass",
@@ -1277,10 +1750,10 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("27_terminal_working")
 
     // Level 3 Approval (`approvals: 1` as Int! -> `expanded` tier `podH=87`, `bw=2`, `bc=15`, 3 body lines!)
-    sdk.currentCheckpoint = "28_terminal_approval"
+    await beginCheckpoint("28_terminal_approval")
     sendDownlink("agent_terminal.view", [
-        "openingRequestId": "term-req-2",
         "terminal": [
+            "openingRequestId": "term-req-2",
             "conversationId": "conv-claude-1",
             "focus": "Claude",
             "workspace": "/Users/joatakinwale/Developer/joatGlass",
@@ -1305,10 +1778,10 @@ private func runLiveSeamJourney(outPath: String) async {
     await captureCheckpoint("28_terminal_approval")
 
     // Level 3 Inline Terminal Voice Prompt (`ownerKind: "terminal"` -> `expanded` tier `podH=85` inside Agent Terminal!)
-    sdk.currentCheckpoint = "28b_terminal_inline_prompt"
+    await beginCheckpoint("28b_terminal_inline_prompt")
     sendDownlink("agent_terminal.view", [
-        "openingRequestId": "term-req-3",
         "terminal": [
+            "openingRequestId": "term-req-3",
             "conversationId": "conv-claude-1",
             "focus": "Claude",
             "workspace": "/Users/joatakinwale/Developer/joatGlass",
@@ -1342,11 +1815,11 @@ private func runLiveSeamJourney(outPath: String) async {
     await waitAsync(0.04)
 
     // Final clean return Home (3x doubleClick: Live Session -> Session Picker -> Fleet Picker -> Home!)
-    sdk.currentCheckpoint = "29_clean_final_home"
     sendHubGesture("doubleClick") // Live Session -> Session Picker (`terminal-sessions`)
-    await waitAsync(0.04)
+    await waitAsync(0.06)
     sendHubGesture("doubleClick") // Session Picker -> Fleet Picker (`terminal-agents`)
-    await waitAsync(0.04)
+    await waitAsync(0.06)
+    await beginCheckpoint("29_clean_final_home")
     sendHubGesture("doubleClick") // Fleet Picker -> Home (`terminal-home`)
     await captureCheckpoint("29_clean_final_home")
 
@@ -1357,6 +1830,19 @@ private func runLiveSeamJourney(outPath: String) async {
             "checkpoint": cmd.checkpoint,
             "name": cmd.name,
             "parameters": jsonSafe(cmd.parameters),
+            "wire": [
+                "logicalBytes": cmd.wire.logicalBytes,
+                "imageBytes": cmd.wire.imageBytes,
+                "imageChunks": cmd.wire.imageChunks,
+                "attPacketsMtu185": cmd.wire.attPackets185,
+                "attPacketsMtu247": cmd.wire.attPackets247,
+                "attPacketsMtu150": cmd.wire.attPackets150,
+                "idleMs185": cmd.wire.idleMs185.rounded(),
+                "audioMs185": cmd.wire.audioMs185.rounded(),
+                "idleMs247": cmd.wire.idleMs247.rounded(),
+                "audioMs247": cmd.wire.audioMs247.rounded(),
+                "maxChunkAudioMs185": cmd.wire.maxChunkAudioMs185.rounded(),
+            ],
         ]
     }
     let root: [String: Any] = [

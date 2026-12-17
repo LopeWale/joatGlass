@@ -416,7 +416,11 @@ class ClaudeCliReplyEngine(_CliSeat):
             # the model saw the tool and asked for approval (live 2026-09-03);
             # with it, it called get_weather and answered in 4.3 s.
             command += ["--allowedTools", "mcp__joat__*"]
-        command += ["--resume", self._session_id] if resuming else ["--session-id", self._session_id]
+        if self._session_ttl_s <= 0:
+            # Stateless worker/chore turns never resume — keep them out of Claude Code's session list.
+            command += ["--no-session-persistence"]
+        else:
+            command += ["--resume", self._session_id] if resuming else ["--session-id", self._session_id]
         return command
 
     async def _turn(self, text: str, resuming: bool) -> AsyncIterator[str]:

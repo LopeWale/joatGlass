@@ -61,9 +61,9 @@ struct EnterpriseGlassesCard: View {
             return "Connected to \(EnterpriseLicenseStore.maskSerial(sn)) · HB \(session.heartbeatCount) · Role \(session.lastSpeakerRole)"
         }
         if let summary = session.licenseSummary {
-            return "\(settings.enterprise.transportChoice.title) · \(summary.count) licensed G2 (\(summary.appID))"
+            return "Direct BLE · \(summary.count) licensed G2 (\(summary.appID))"
         }
-        return "Tap to import com.joat.brain.licenses.json or switch transport"
+        return "Tap to import com.joat.brain.licenses.json or pair G2"
     }
 }
 
@@ -109,11 +109,19 @@ struct EnterpriseGlassesSheet: View {
                 allowedContentTypes: [.json],
                 allowsMultipleSelection: false
             ) { result in
-                guard case .success(let urls) = result, let url = urls.first else { return }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
-                    _ = try? session.importLicenseJSON(data)
+                switch result {
+                case .failure(let err):
+                    session.reportUIError("License import failed: \(err.localizedDescription)")
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    do {
+                        let data = try Data(contentsOf: url)
+                        _ = try session.importLicenseJSON(data)
+                    } catch {
+                        session.reportUIError("License import failed: \(error.localizedDescription)")
+                    }
                 }
             }
             .fileImporter(
@@ -251,9 +259,23 @@ struct EnterpriseGlassesSheet: View {
             HStack {
                 Text("Connection State")
                 Spacer()
-                Text(session.overallPhase.rawValue)
+                let displayedPhase: String = session.hasAuthenticatedPair
+                    ? (session.isReady ? EnterpriseConnectionPhase.ready.rawValue : "syncing clock…")
+                    : session.overallPhase.rawValue
+                let phaseColor: Color = {
+                    if session.hasAuthenticatedPair { return JoatTheme.accent }
+                    switch session.overallPhase {
+                    case .ready: return JoatTheme.accent
+                    case .failed: return .red
+                    case .connecting, .waitingForForeground, .enterpriseAuthorizing, .businessAuthenticating, .retrying:
+                        return .orange
+                    case .discovered, .disconnected:
+                        return .secondary
+                    }
+                }()
+                Text(displayedPhase)
                     .font(.caption.monospaced())
-                    .foregroundStyle(session.isReady ? JoatTheme.accent : .secondary)
+                    .foregroundStyle(phaseColor)
             }
             HStack {
                 Text("Temples")
@@ -273,7 +295,7 @@ struct EnterpriseGlassesSheet: View {
                 }
             }
 
-            if session.isReady {
+            if session.hasAuthenticatedPair {
                 Button("Disconnect Active G2", role: .destructive) {
                     session.disconnect()
                 }
@@ -300,12 +322,13 @@ struct EnterpriseGlassesSheet: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Connect") {
+                    let isActiveCandidate = (session.readySerialNumber == c.serialNumber)
+                    Button(isActiveCandidate ? "Connected" : "Connect") {
                         session.connect(serialNumber: c.serialNumber)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(JoatTheme.accent)
-                    .disabled(!c.hasBothSides || !c.isLicensed)
+                    .disabled(isActiveCandidate || session.isConnectInProgressOrRetrying || !c.hasBothSides || !c.isLicensed)
                 }
             }
         }
@@ -328,10 +351,12 @@ struct EnterpriseGlassesSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Reconnect") {
+                        let isActiveSaved = (session.readySerialNumber == pair.serialNumber)
+                        Button(isActiveSaved ? "Connected" : "Reconnect") {
                             session.connectSavedPair(pair)
                         }
                         .buttonStyle(.bordered)
+                        .disabled(isActiveSaved || session.isConnectInProgressOrRetrying)
                     }
                     .swipeActions(edge: .trailing) {
                         Button("Forget", role: .destructive) {
@@ -349,7 +374,7 @@ struct EnterpriseGlassesSheet: View {
                 get: { enterpriseSettings.imageCompressionMode },
                 set: { session.applyImageCompressionMode($0) }
             )) {
-                ForEach(EnterpriseImageCompressionMode.allCases) { mode in
+                ForEach(EnterpriseImageCompressionMode.userSelectableCases) { mode in
                     Text(mode.title).tag(mode)
                 }
             }
@@ -413,6 +438,24 @@ struct EnterpriseGlassesSheet: View {
         Section {
             LabeledContent("Heartbeats Confirmed", value: "\(session.heartbeatCount)")
             LabeledContent("4-Mic Speaker Role", value: session.lastSpeakerRole)
+            LabeledContent("BLE RTT (Page / Text / Img)") {
+                let p = session.lastPageRttMs.map { "\($0)ms" } ?? "—"
+                let t = session.avgTextRttMs.map { "\($0)ms" } ?? (session.lastTextRttMs.map { "\($0)ms" } ?? "—")
+                let i = session.avgImageRttMs.map { "\($0)ms" } ?? (session.lastImageMetric.map { "\($0.durationMs)ms" } ?? "—")
+                Text("\(p) / \(t) / \(i)")
+                    .font(.caption.monospaced())
+            }
+            if let gMs = session.lastGestureToAckMs {
+                LabeledContent("Gesture → Glass ACK") {
+                    Text("\(gMs) ms")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(gMs < 500 ? JoatTheme.accent : .orange)
+                }
+            }
+            LabeledContent("BLE Cmds / .busy Retries") {
+                Text("\(session.totalBleCommands) · \(session.busyCollisionCount) busy")
+                    .font(.caption.monospaced())
+            }
             LabeledContent("Last Clock Sync") {
                 if let syncedAt = session.lastClockSyncAt {
                     Text(syncedAt.formatted(date: .omitted, time: .shortened))

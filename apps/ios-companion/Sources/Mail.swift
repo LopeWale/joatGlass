@@ -794,14 +794,21 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
     private func askRecipient(_ d: Draft, question: String, tries: Int) {
         ui(d, "awaiting_input", question)
         prompts?.ask(question, ownerKind: "messages", ownerId: d.id, field: "recipient", hold: true) { [weak self] said in
-            guard let self, self.draftUI === d else { return }
+            guard let self, self.draftUI === d else {
+                self?.prompts?.cancel("stale mail draft")
+                return
+            }
             guard let said, !said.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                self.prompts?.cancel("email cancelled")
                 self.ui(d, "cancelled", "Email cancelled.")
                 return
             }
             self.prompts?.note("\(Self.fit(said, units: 40)) · looking up…")
             self.resolveEmailRecipient(said) { [weak self] match in
-                guard let self, self.draftUI === d else { return }
+                guard let self, self.draftUI === d else {
+                    self?.prompts?.cancel("stale mail draft")
+                    return
+                }
                 guard let match else {
                     if tries > 1 {
                         self.askRecipient(
@@ -841,15 +848,22 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         let question = "What should the email to \(Self.fit(d.recipientLabel, units: 36)) say?"
         ui(d, "awaiting_input", question)
         prompts?.ask(question, ownerKind: "messages", ownerId: d.id, field: "body", hold: true) { [weak self] said in
-            guard let self, self.draftUI === d else { return }
+            guard let self, self.draftUI === d else {
+                self?.prompts?.cancel("stale mail draft")
+                return
+            }
             let clean = said?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !clean.isEmpty else {
+                self.prompts?.cancel("email cancelled")
                 self.ui(d, "cancelled", "Email cancelled.")
                 return
             }
             self.prompts?.note("Preparing email…")
             self.generateSubject(for: clean) { [weak self] subject in
-                guard let self, self.draftUI === d else { return }
+                guard let self, self.draftUI === d else {
+                    self?.prompts?.cancel("stale mail draft")
+                    return
+                }
                 d.subject = subject
                 self.prompts?.cancel("moving to confirm")
                 self.confirmUIDraft(d, body: clean)
@@ -881,6 +895,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
                 self.ui(d, "cancelled", "Email was not sent because confirmation could not be verified.")
             case .accepted:
                 self.ui(d, "sending", "Sending to \(d.recipientLabel)…")
+                self.hud.receipt(d.isReply ? "Sending reply to \(d.recipientLabel)…" : "Sending email to \(d.recipientLabel)…")
                 self.deliverDraft(
                     account: d.account,
                     recipientLabel: d.recipientLabel,
@@ -1844,8 +1859,9 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
                 return
             }
 
-            let rankedPool = Array(Self.rankCandidates(pool, for: lower).prefix(250))
-            if let idx = await Self.pickEmailCandidate(said: cleaned, candidates: rankedPool),
+            let rankedPool = Self.plausibleEmailCandidates(pool, for: lower, limit: 25)
+            if !rankedPool.isEmpty,
+               let idx = await Self.pickEmailCandidate(said: cleaned, candidates: rankedPool),
                rankedPool.indices.contains(idx) {
                 let picked = rankedPool[idx]
                 await once.fire(Recipients.Match(label: picked.label, handle: picked.email))
@@ -1935,30 +1951,27 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         Set(text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init).filter { $0.count >= 2 })
     }
 
-    private static func rankCandidates(_ all: [EmailCandidate], for query: String) -> [EmailCandidate] {
-        let words = Set(query.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
-        func score(_ c: EmailCandidate) -> Int {
-            var best = 0
-            for n in (c.names + [c.email]) {
-                let low = n.lowercased()
-                var s = 0
-                for w in words where w.count >= 2 {
-                    if low.contains(w) { s += 3 * w.count }
-                }
-                best = max(best, s)
-            }
-            return best
+    private static func plausibleEmailCandidates(_ all: [EmailCandidate], for query: String, limit: Int = 25) -> [EmailCandidate] {
+        if Recipients.isRelationshipQuery(query) {
+            return Array(all.prefix(min(limit, 40)))
         }
         return all.enumerated()
-            .map { (idx: $0.offset, item: $0.element, s: score($0.element)) }
+            .compactMap { idx, item -> (idx: Int, item: EmailCandidate, s: Int)? in
+                let emailUser = item.email.split(separator: "@").first.map(String.init) ?? ""
+                let s = Recipients.nameSimilarityScore(names: item.names + (emailUser.isEmpty ? [] : [emailUser]), query: query)
+                return s > 0 ? (idx, item, s) : nil
+            }
             .sorted { $0.s != $1.s ? $0.s > $1.s : $0.idx < $1.idx }
+            .prefix(limit)
             .map(\.item)
     }
 
     private static func pickEmailCandidate(said: String, candidates: [EmailCandidate]) async -> Int? {
+        let count = candidates.count
+        guard count > 0 else { return nil }
         let instructions = """
         You pick which email recipient the speaker means. They may say a first name, nickname, \
-        organization, or relationship. Reply with ONLY the 1-based number of the matching recipient, \
+        organization, or relationship. Reply with ONLY the single 1-based integer number of the matching recipient, \
         or 0 when none fits.
         """
         let rows = candidates.enumerated().map { idx, c in
@@ -1966,18 +1979,11 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         }.joined(separator: "\n")
         let prompt = "They said: \"\(said)\"\n\nRecipients:\n\(rows)"
 
-        func parseIndex(_ text: String) -> Int? {
-            guard let n = text.split(whereSeparator: { !$0.isNumber }).first.flatMap({ Int($0) }), n > 0 else {
-                return nil
-            }
-            return n - 1
-        }
-
         let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
         if model.isAvailable {
             if let response = try? await LanguageModelSession(model: model, tools: [], instructions: instructions)
                 .respond(to: prompt, options: GenerationOptions()),
-               let idx = parseIndex(response.content) {
+               let idx = Recipients.parsePickedIndex(response.content, candidateCount: count) {
                 return idx
             }
         }
@@ -1985,7 +1991,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         guard OnPhoneAI.shared.anyConfigured else { return nil }
         return await withCheckedContinuation { cont in
             OnPhoneAI.shared.complete(instructions: instructions, text: prompt, macLink: nil) { result in
-                cont.resume(returning: (try? result.get()).flatMap(parseIndex))
+                cont.resume(returning: (try? result.get()).flatMap { Recipients.parsePickedIndex($0, candidateCount: count) })
             }
         }
     }
@@ -2213,10 +2219,14 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
             }
         }
 
+        let prevItems = notify ? ((pageList().list["items"] as? [String]) ?? []) : []
         built.sort { $0.at > $1.at }
         threads = built
         if notify {
-            onChange?()
+            let nextItems = (pageList().list["items"] as? [String]) ?? []
+            if nextItems != prevItems {
+                onChange?()
+            }
         }
     }
 

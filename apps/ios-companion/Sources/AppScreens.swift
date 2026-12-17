@@ -660,23 +660,25 @@ struct HomeView: View {
                 }
                 .padding(.vertical, 10)
 
-                Divider()
+                if enterpriseSettings.transportChoice != .enterprise {
+                    Divider()
 
-                HStack {
-                    Label("After Glasses Off/On", systemImage: "eyeglasses")
-                        .font(.subheadline)
-                    Spacer()
-                    Picker(
-                        "After Glasses Off/On",
-                        selection: $micSettings.resumePolicy
-                    ) {
-                        ForEach(MicResumeChoice.allCases) { choice in
-                            Text(choice.title).tag(choice)
+                    HStack {
+                        Label("After Glasses Off/On", systemImage: "eyeglasses")
+                            .font(.subheadline)
+                        Spacer()
+                        Picker(
+                            "After Glasses Off/On",
+                            selection: $micSettings.resumePolicy
+                        ) {
+                            ForEach(MicResumeChoice.allCases) { choice in
+                                Text(choice.title).tag(choice)
+                            }
                         }
+                        .labelsHidden()
                     }
-                    .labelsHidden()
+                    .padding(.vertical, 10)
                 }
-                .padding(.vertical, 10)
 
                 Divider()
 
@@ -1166,8 +1168,8 @@ private struct MacMessagesMetricTile: View {
         let statusValue = macMessages.reachable
             ? "iMessage Relay · Live"
             : (macMessages.configured ? "iMessage Relay · Standby" : "Not linked")
-        let detailText = macMessages.hostLabel.map { "Texts only · \($0)" }
-            ?? (macMessages.configured ? "Texts only · Mac relay" : "Pair via build_ios.sh")
+        let detailText = macMessages.hostLabel.map { "No Shortcuts · \($0)" }
+            ?? (macMessages.configured ? "Direct Mac Relay · No Shortcuts" : "Pair via build_ios.sh")
         let tintColor: Color = macMessages.reachable
             ? JoatTheme.accent
             : (macMessages.configured ? JoatTheme.amber : .secondary)
@@ -3497,9 +3499,11 @@ struct DiagnosticsView: View {
                         Text(mode.title).tag(mode)
                     }
                 }
-                Picker("After Glasses Off/On", selection: $micSettings.resumePolicy) {
-                    ForEach(MicResumeChoice.allCases) { choice in
-                        Text(choice.title).tag(choice)
+                if enterpriseSettings.transportChoice != .enterprise {
+                    Picker("After Glasses Off/On", selection: $micSettings.resumePolicy) {
+                        ForEach(MicResumeChoice.allCases) { choice in
+                            Text(choice.title).tag(choice)
+                        }
                     }
                 }
                 LabeledContent("Bluetooth", value: enterpriseSession.bluetoothState.humanDescription)

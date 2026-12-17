@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 #if canImport(CoreBluetooth)
 import CoreBluetooth
 #endif
@@ -46,6 +47,8 @@ enum G2OtaPackageInspector {
         case invalidMagic
         case invalidHeader
         case invalidVersionPrefix
+        case invalidTargetVersion
+        case corruptedComponent
 
         var errorDescription: String? {
             switch self {
@@ -53,15 +56,55 @@ enum G2OtaPackageInspector {
                 return "Not a valid Even G2 .evenota firmware package."
             case .invalidVersionPrefix:
                 return "Package version header does not match Even G2 (expected s200_*)."
+            case .invalidTargetVersion:
+                return "Package version number is invalid for G2 firmware readback."
+            case .corruptedComponent:
+                return "Firmware package failed component bounds or CRC32 verification."
             }
         }
     }
 
+    /// Exact mirror of `G2OtaVersions.isValidTarget` (`G2OtaVersionWire.swift:17-30`).
+    static func isValidTargetVersion(_ version: String) -> Bool {
+        var digits = version.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+        if digits.first == "V" || digits.first == "v" { digits = digits.dropFirst() }
+        guard (1...11).contains(digits.utf8.count) else { return false }
+        var result: [UInt64] = []
+        for part in digits.split(separator: ".", omittingEmptySubsequences: false) {
+            guard !part.isEmpty, part.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let value = UInt64(part) else { return false }
+            result.append(value)
+        }
+        while result.last == 0 { result.removeLast() }
+        return !result.isEmpty
+    }
+
+    /// Exact mirror of `G2OtaWire.imageCrc` (`G2OtaWire.swift:59-73`):
+    /// Castagnoli CRC32 (`0x1edc6f41`), MSB-first, initial state 0, no final XOR.
+    private static let castagnoliTable: [UInt32] = (0..<256).map { i in
+        var value = UInt32(i) << 24
+        for _ in 0..<8 {
+            value = (value << 1) ^ ((value >> 31 == 0) ? 0 : 0x1edc6f41)
+        }
+        return value
+    }
+
+    static func castagnoliCrc(_ body: Data) -> UInt32 {
+        var crc: UInt32 = 0
+        for byte in body {
+            crc = (crc << 8) ^ castagnoliTable[Int(crc >> 24) ^ Int(byte)]
+        }
+        return crc
+    }
+
     static func inspect(_ bytes: Data) throws -> G2OtaPackageMetadata {
         let data = Data(bytes)
+        func u32(_ at: Int) -> UInt32 {
+            (0..<4).reduce(UInt32(0)) { $0 | UInt32(data[at + $1]) << ($1 * 8) }
+        }
         guard data.count >= 80 else { throw InspectionError.tooSmall }
         guard data[0..<8].elementsEqual("EVENOTA\0".utf8) else { throw InspectionError.invalidMagic }
-        let count = Int((0..<4).reduce(UInt32(0)) { $0 | UInt32(data[8 + $1]) << ($1 * 8) })
+        let count = Int(u32(8))
         guard count > 0, count <= (data.count - 80) / (16 + 128) else { throw InspectionError.invalidHeader }
         let footer = 64 + count * 16
         guard footer + 8 <= data.count, data[footer..<(footer + 8)].elementsEqual("evenota\0".utf8) else {
@@ -78,12 +121,98 @@ enum G2OtaPackageInspector {
             throw InspectionError.invalidVersionPrefix
         }
         let label = String(version.dropFirst("s200_".count))
+        guard isValidTargetVersion(label) else {
+            throw InspectionError.invalidTargetVersion
+        }
+        var start = footer + 16
+        for i in 0..<count {
+            let entry = 64 + i * 16
+            guard entry + 16 <= data.count else { throw InspectionError.corruptedComponent }
+            let entryStart = Int(u32(entry + 4))
+            let length = Int(u32(entry + 8))
+            let crc = u32(entry + 12)
+            guard entryStart == start,
+                  length >= 128,
+                  length <= data.count - start,
+                  data[(start + 20)..<(start + 24)].elementsEqual("EVEN".utf8),
+                  Int(u32(start + 8)) == length - 128,
+                  u32(start + 12) == crc else {
+                throw InspectionError.corruptedComponent
+            }
+            let end = start + length
+            let body = data.subdata(in: (start + 128)..<end)
+            guard castagnoliCrc(body) == crc else {
+                throw InspectionError.corruptedComponent
+            }
+            start = end
+        }
+        guard start == data.count else {
+            throw InspectionError.corruptedComponent
+        }
         return G2OtaPackageMetadata(
             rawVersion: version,
             targetVersion: label,
             componentCount: count,
             byteCount: data.count
         )
+    }
+}
+
+/// Pure-Swift mirror of `G2BusinessFrame.magicRandom(in:)` (`G2BusinessWire.swift:18-23, 108-148`).
+/// Firmware echoes only the low byte (`1...255`) while `EvenDevicesSDK` correlates the full
+/// `magicRandom` without masking, so business payloads MUST carry a single nonzero byte magic.
+enum G2BusinessMagicHelper {
+    static func nextFirmwareMagic(after current: UInt8) -> UInt8 {
+        current == UInt8.max ? 1 : current + 1
+    }
+
+    static func extractProtobufMagicRandom(from payload: Data) -> UInt64? {
+        let bytes = Array(payload)
+        var offset = 0
+        var magic: UInt64?
+        while offset < bytes.count {
+            guard let key = readVarint(bytes, at: &offset), key >> 3 != 0 else { return nil }
+            switch key & 7 {
+            case 0:
+                guard let value = readVarint(bytes, at: &offset) else { return nil }
+                if key >> 3 == 2 {
+                    guard magic == nil else { return nil }
+                    magic = value
+                }
+            case 1:
+                guard bytes.count - offset >= 8 else { return nil }
+                offset += 8
+            case 2:
+                guard let length = readVarint(bytes, at: &offset),
+                      length <= UInt64(bytes.count - offset) else { return nil }
+                offset += Int(length)
+            case 5:
+                guard bytes.count - offset >= 4 else { return nil }
+                offset += 4
+            default:
+                return nil
+            }
+        }
+        return magic
+    }
+
+    static func extractFirmwareSafeMagicRandom(from payload: Data) -> UInt64? {
+        guard let magic = extractProtobufMagicRandom(from: payload),
+              (1...255).contains(magic) else { return nil }
+        return magic
+    }
+
+    private static func readVarint(_ bytes: [UInt8], at offset: inout Int) -> UInt64? {
+        var result: UInt64 = 0
+        for shift in stride(from: 0, through: 63, by: 7) {
+            guard offset < bytes.count else { return nil }
+            let byte = bytes[offset]
+            offset += 1
+            if shift == 63 && byte > 1 { return nil }
+            result |= UInt64(byte & 0x7f) << shift
+            if byte & 0x80 == 0 { return result }
+        }
+        return nil
     }
 }
 
@@ -405,7 +534,8 @@ final class RealEvenDevicesG2Adapter: G2NativeSDKProtocol {
         payload: Data,
         completion: @escaping (Result<Data, Error>) -> Void
     ) {
-        guard let svc = G2BusinessService(rawValue: serviceRaw) else {
+        guard let svc = G2BusinessService(rawValue: serviceRaw),
+              let magicRandom = G2BusinessMagicHelper.extractFirmwareSafeMagicRandom(from: payload) else {
             completion(.failure(EnterpriseCommandError.invalidArguments))
             return
         }
@@ -413,7 +543,7 @@ final class RealEvenDevicesG2Adapter: G2NativeSDKProtocol {
             side: side == .left ? .left : .right,
             service: svc,
             payload: payload,
-            magicRandom: UInt64.random(in: 1...UInt64.max),
+            magicRandom: magicRandom,
             responseRequired: true
         ) { result in
             Self.onMain {
@@ -736,17 +866,34 @@ final class EnterpriseLicenseStore {
 
 // MARK: - Single-Flight ACK-Paced BLE Command Scheduler
 
+/// Real on-device BLE command timing metric (`enterprise-ios-sdk.md:510-513`).
+/// Captures wall-clock CoreBluetooth RTT from `executeEvenHubCommand` submission
+/// to firmware ACK so real hardware latency is directly observable (not assumed from simulator).
+struct G2CommandTimingMetric: Equatable {
+    let command: String
+    let detail: String
+    let payloadBytes: Int
+    let durationMs: Int
+    let retries: Int
+    let audioActive: Bool
+    let succeeded: Bool
+    let errorSummary: String?
+    let at: Date
+}
+
 /// Serializes all `EvenDevicesSDK` EvenHub commands so `G2EvenHubSession`'s
 /// single-in-flight lock (`G2EvenHubError.busy`) never drops updates.
 /// Coalesces rapid `updateText` bursts per `containerId`, deduplicates `BMP4`
-/// image tiles by hash with `110 ms` spacing, and retries `.busy` heartbeat
-/// collisions cleanly.
+/// image tiles by hash, and retries `.busy` heartbeat collisions cleanly.
 @MainActor
 final class G2CommandScheduler {
-    static let imageGapSeconds: TimeInterval = 0.0
+    /// Official Even display pacing floor (`https://hub.evenrealities.com/docs/build/display`,
+    /// "Image sends are paced at 100ms — Treat 100ms as a floor"): minimum 110 ms start-to-start
+    /// spacing between consecutive `updateImage` dispatches (`HudVisualSurface.ts:244`).
+    static let imageGapSeconds: TimeInterval = 0.110
     static let busyRetryDelaySeconds: TimeInterval = 0.065
-    static let maxBusyRetries = 6
-    static let maxAudioNotReadyRetries = 8
+    static let maxBusyRetries = 8
+    static let maxAudioNotReadyRetries = 24
 
     /// Uploads primary content / left-panel tiles (`home-top`, `home-bot`, `rem-card`, `nav-turn`, `nav-map`)
     /// ahead of the top header spine (`hdr-left`=17, `hdr-right`=18) so the primary HUD renders
@@ -774,6 +921,7 @@ final class G2CommandScheduler {
         let content: String
         let textColor: Int?
         let epoch: UInt64
+        let onResult: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
     }
 
     private struct PendingImagePatch {
@@ -783,6 +931,7 @@ final class G2CommandScheduler {
         let hash: Int
         let epoch: UInt64
         let forceUncompressed: Bool
+        let allowFallbackOnReject: Bool
         let onResult: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
     }
 
@@ -799,10 +948,18 @@ final class G2CommandScheduler {
         let epoch: UInt64
     }
 
+    private struct PendingUnpagedOp {
+        let name: String
+        let parameters: [String: Any]
+        let onDone: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
+    }
+
     var executor: Executor?
     var imageCompressionModeProvider: () -> EnterpriseImageCompressionMode = { .uncompressed }
     var onImageTransferMetric: ((G2ImageTransferMetric) -> Void)?
+    var onCommandMetric: ((G2CommandTimingMetric) -> Void)?
     var onImageCompressionFallback: ((EnterpriseImageCompressionMode) -> Void)?
+    var onAudioStateChanged: ((Bool) -> Void)?
 
     private(set) var pageEpoch: UInt64 = 0
     private(set) var isPageActive = false
@@ -811,14 +968,21 @@ final class G2CommandScheduler {
     private(set) var audioEnabled = false
     private(set) var lz4AutoFallbackActive = false
 
+    var hasPendingAudioEnable: Bool { pendingAudioEnabled == true }
+    var hasPendingWork: Bool {
+        inFlight || !pendingLifecycle.isEmpty || !pendingUnpaged.isEmpty || !pendingMenuResponses.isEmpty
+            || pendingAudioEnabled != nil || pendingImuControl != nil || !pendingText.isEmpty || !pendingImages.isEmpty
+    }
+
     private var ready = false
     private var failedPageEpoch: UInt64?
-    private var lastImageSentAt: Date = .distantPast
+    private var lastImageStartedAt: Date = .distantPast
     private var lastSentImageHashes: [Int: Int] = [:]
     private var inFlightImageHashes: [Int: Int] = [:]
     private var mountedImageIdsForEpoch: Set<Int> = []
     private var consecutiveTextDispatches = 0
     private var pendingLifecycle: [PendingLifecycleOp] = []
+    private var pendingUnpaged: [PendingUnpagedOp] = []
     private var pendingMenuResponses: [PendingMenuSubitemOp] = []
     private var pendingAudioEnabled: Bool?
     private var pendingAudioForceSend = false
@@ -830,9 +994,16 @@ final class G2CommandScheduler {
     private var currentBusyRetries = 0
     private var currentAudioNotReadyRetries = 0
     private var closeWaiters: [() -> Void] = []
+    private var pendingIntentionalCloseEvent = false
+
+    func consumeIntentionalCloseFlag() -> Bool {
+        let wasIntentional = pendingIntentionalCloseEvent
+        pendingIntentionalCloseEvent = false
+        return wasIntentional
+    } []
 
     static func backoffDelay(attempt: Int, jitterFactor: Double = Double.random(in: 0.80...1.25)) -> TimeInterval {
-        let base = min(0.60, 0.045 * pow(2.0, Double(max(0, attempt - 1))))
+        let base = min(0.75, 0.055 * pow(2.0, Double(max(0, attempt - 1))))
         return base * jitterFactor
     }
 
@@ -843,6 +1014,7 @@ final class G2CommandScheduler {
             if isPageActive { violations.append("isPageActive while !ready") }
             if hasPageLease { violations.append("hasPageLease while !ready") }
             if !pendingLifecycle.isEmpty { violations.append("pendingLifecycle non-empty while !ready") }
+            if !pendingUnpaged.isEmpty { violations.append("pendingUnpaged non-empty while !ready") }
             if !pendingMenuResponses.isEmpty { violations.append("pendingMenuResponses non-empty while !ready") }
             if !closeWaiters.isEmpty { violations.append("closeWaiters non-empty while !ready") }
         }
@@ -861,6 +1033,14 @@ final class G2CommandScheduler {
         return violations
     }
 
+    private func setAudioEnabledState(_ enabled: Bool, forceNotify: Bool = false) {
+        let changed = (audioEnabled != enabled)
+        audioEnabled = enabled
+        if changed || forceNotify {
+            onAudioStateChanged?(enabled)
+        }
+    }
+
     private func drainCloseWaiters() {
         let waiters = closeWaiters
         closeWaiters.removeAll()
@@ -873,8 +1053,12 @@ final class G2CommandScheduler {
             isPageActive = false
             hasPageLease = false
             inFlight = false
+            let wasAudioEnabled = audioEnabled
             audioEnabled = false
+            let droppedText = pendingText
+            let droppedImages = pendingImages
             pendingLifecycle.removeAll()
+            pendingUnpaged.removeAll()
             pendingMenuResponses.removeAll()
             pendingAudioEnabled = nil
             pendingAudioForceSend = false
@@ -882,14 +1066,21 @@ final class G2CommandScheduler {
             imuEnabled = false
             pendingText.removeAll()
             pendingImages.removeAll()
+            lastImageStartedAt = .distantPast
             lastSentImageHashes.removeAll()
             inFlightImageHashes.removeAll()
             mountedImageIdsForEpoch.removeAll()
             consecutiveTextDispatches = 0
             currentBusyRetries = 0
             currentAudioNotReadyRetries = 0
+            pendingIntentionalCloseEvent = false
             retryWork?.cancel()
             retryWork = nil
+            if wasAudioEnabled {
+                onAudioStateChanged?(false)
+            }
+            droppedText.values.forEach { $0.onResult?(.failure(.disconnected)) }
+            droppedImages.values.forEach { $0.onResult?(.failure(.disconnected)) }
             drainCloseWaiters()
         } else {
             pump()
@@ -908,7 +1099,7 @@ final class G2CommandScheduler {
         case "closed", "failed":
             isPageActive = false
             hasPageLease = false
-            audioEnabled = false
+            setAudioEnabledState(false)
             imuEnabled = false
             pendingImuControl = nil
             pendingMenuResponses.removeAll()
@@ -921,10 +1112,37 @@ final class G2CommandScheduler {
             if !hasPageSessionId {
                 isPageActive = false
                 hasPageLease = false
+                setAudioEnabledState(false)
+                imuEnabled = false
+                pendingImuControl = nil
+                pendingMenuResponses.removeAll()
             }
         default:
             break
         }
+    }
+
+    /// Sends the sole permitted unpaged one-way command (`G2EvenHubSession.swift:139-159`)
+    /// when firmware sends `menuStartup` but the host cannot mount a page.
+    func enqueueMenuStartupFailed(
+        errorCode: Int,
+        errorString: String,
+        completion: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil
+    ) {
+        guard ready, !hasPageLease, !isPageActive else {
+            completion?(.failure(ready ? .busy : .notReady))
+            return
+        }
+        let safeMsg = G2UTF8.fit(errorString, maxBytes: 199)
+        pendingUnpaged.append(PendingUnpagedOp(
+            name: "menuStartupFailed",
+            parameters: [
+                "errorCode": max(0, errorCode),
+                "errorString": safeMsg,
+            ],
+            onDone: completion
+        ))
+        pump()
     }
 
     func enqueueMenuSubitemResponse(parentItemId: Int, subItemId: Int, status: Int = 0) {
@@ -956,6 +1174,9 @@ final class G2CommandScheduler {
         }
         pageEpoch &+= 1
         failedPageEpoch = nil
+        pendingIntentionalCloseEvent = false
+        let supersededText = pendingText
+        let supersededImages = pendingImages
         pendingMenuResponses.removeAll()
         pendingText.removeAll()
         pendingImages.removeAll()
@@ -967,6 +1188,8 @@ final class G2CommandScheduler {
             consecutiveTextDispatches = 0
             pendingLifecycle.removeAll { $0.name == "createPage" || $0.name == "rebuildPage" }
         }
+        supersededText.values.forEach { $0.onResult?(.failure(.cancelled)) }
+        supersededImages.values.forEach { $0.onResult?(.failure(.cancelled)) }
         pendingLifecycle.append(PendingLifecycleOp(name: effectiveName, parameters: effectiveParams, onDone: completion))
         pump()
     }
@@ -976,9 +1199,12 @@ final class G2CommandScheduler {
             completion?()
             return
         }
+        pendingIntentionalCloseEvent = true
         if let completion {
             closeWaiters.append(completion)
         }
+        let supersededText = pendingText
+        let supersededImages = pendingImages
         pendingMenuResponses.removeAll()
         pendingText.removeAll()
         pendingImages.removeAll()
@@ -986,18 +1212,30 @@ final class G2CommandScheduler {
         pendingAudioForceSend = false
         pendingImuControl = nil
         pendingLifecycle.removeAll { $0.name != "shutdownPage" }
+        supersededText.values.forEach { $0.onResult?(.failure(.cancelled)) }
+        supersededImages.values.forEach { $0.onResult?(.failure(.cancelled)) }
         pendingLifecycle.append(PendingLifecycleOp(name: "shutdownPage", parameters: ["exitMode": exitMode], onDone: nil))
         pump()
     }
 
-    func enqueueTextUpdate(containerId: Int, containerName: String, content: String, textColor: Int? = nil) {
-        guard failedPageEpoch != pageEpoch else { return }
+    func enqueueTextUpdate(
+        containerId: Int,
+        containerName: String,
+        content: String,
+        textColor: Int? = nil,
+        onResult: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil
+    ) {
+        guard failedPageEpoch != pageEpoch else {
+            onResult?(.failure(.cancelled))
+            return
+        }
         pendingText[containerId] = PendingTextPatch(
             containerId: containerId,
             containerName: containerName,
             content: content,
             textColor: textColor,
-            epoch: pageEpoch
+            epoch: pageEpoch,
+            onResult: onResult
         )
         pump()
     }
@@ -1007,6 +1245,7 @@ final class G2CommandScheduler {
         containerName: String,
         bmp4Data: Data,
         forceUncompressed: Bool = false,
+        allowFallbackOnReject: Bool = true,
         onResult: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil
     ) {
         guard failedPageEpoch != pageEpoch else {
@@ -1015,6 +1254,7 @@ final class G2CommandScheduler {
         }
         let hash = bmp4Data.hashValue
         if !forceUncompressed,
+           allowFallbackOnReject,
            (lastSentImageHashes[containerId] == hash || inFlightImageHashes[containerId] == hash),
            pendingImages[containerId] == nil {
             return
@@ -1026,6 +1266,7 @@ final class G2CommandScheduler {
             hash: hash,
             epoch: pageEpoch,
             forceUncompressed: forceUncompressed,
+            allowFallbackOnReject: allowFallbackOnReject,
             onResult: onResult
         )
         pump()
@@ -1066,15 +1307,24 @@ final class G2CommandScheduler {
             let opEpoch = pageEpoch
             sendCommand(name: op.name, parameters: op.parameters, onDone: op.onDone, executor: executor) { [weak self] result in
                 guard let self else { return }
+                var keepLeaseForAwaitingExit = false
                 switch result {
-                case .success:
+                case .success(let info):
                     if op.name == "createPage" || op.name == "rebuildPage" {
                         self.isPageActive = true
                         self.hasPageLease = true
                     } else if op.name == "shutdownPage" {
-                        self.isPageActive = false
-                        self.hasPageLease = false
-                        self.audioEnabled = false
+                        // `G2EvenHubSession.swift:290-298`: exitMode=1 returns `awaitingExit: true`
+                        // and keeps the page lease + 5 s heartbeat alive until scoped `exit`.
+                        if (info["awaitingExit"] as? Bool) == true {
+                            keepLeaseForAwaitingExit = true
+                            self.isPageActive = true
+                            self.hasPageLease = true
+                        } else {
+                            self.isPageActive = false
+                            self.hasPageLease = false
+                            self.setAudioEnabledState(false)
+                        }
                     }
                 case .failure:
                     if op.name == "createPage" || op.name == "rebuildPage" {
@@ -1083,6 +1333,8 @@ final class G2CommandScheduler {
                         // Purge any text/image/menu patches queued for this failed page epoch so
                         // `pump()` never fires orphaned `updateImage`/`updateText` against the
                         // previous PageDefinition (which fails with SDK `.invalidArguments`).
+                        let droppedText = self.pendingText.filter { $0.value.epoch == opEpoch }
+                        let droppedImages = self.pendingImages.filter { $0.value.epoch == opEpoch }
                         self.pendingText = self.pendingText.filter { $0.value.epoch != opEpoch }
                         self.pendingImages = self.pendingImages.filter { $0.value.epoch != opEpoch }
                         self.pendingMenuResponses = self.pendingMenuResponses.filter { $0.epoch != opEpoch }
@@ -1090,15 +1342,25 @@ final class G2CommandScheduler {
                             self.lastSentImageHashes.removeAll()
                             self.inFlightImageHashes.removeAll()
                         }
+                        droppedText.values.forEach { $0.onResult?(.failure(.cancelled)) }
+                        droppedImages.values.forEach { $0.onResult?(.failure(.cancelled)) }
                     } else if op.name == "shutdownPage" {
                         self.isPageActive = false
                         self.hasPageLease = false
-                        self.audioEnabled = false
+                        self.setAudioEnabledState(false)
                     }
                 }
-                if op.name == "shutdownPage" {
+                if op.name == "shutdownPage" && !keepLeaseForAwaitingExit {
                     self.drainCloseWaiters()
                 }
+                op.onDone?(result)
+            }
+            return
+        }
+
+        if !hasPageLease && !isPageActive && !pendingUnpaged.isEmpty {
+            let op = pendingUnpaged.removeFirst()
+            sendCommand(name: op.name, parameters: op.parameters, onDone: op.onDone, executor: executor) { result in
                 op.onDone?(result)
             }
             return
@@ -1122,18 +1384,31 @@ final class G2CommandScheduler {
         }
 
         // Drop stale text/image patches from older page epochs BEFORE deciding audio/image order.
+        let staleText = pendingText.filter { $0.value.epoch != pageEpoch }
+        let staleImages = pendingImages.filter { $0.value.epoch != pageEpoch }
         pendingText = pendingText.filter { $0.value.epoch == pageEpoch }
         pendingImages = pendingImages.filter { $0.value.epoch == pageEpoch }
+        staleText.values.forEach { $0.onResult?(.failure(.cancelled)) }
+        staleImages.values.forEach { $0.onResult?(.failure(.cancelled)) }
 
-        // Disabling audio is ALWAYS immediate (never hold mic open while stopping).
-        if let targetAudio = pendingAudioEnabled, targetAudio == false {
+        // Audio control (`enabled: false` or `enabled: true`) is a single 1-packet EvenHub command
+        // (`< 40 ms` RTT) and MUST dispatch immediately once `isPageActive == true` so first power-on
+        // under `Always On (Glasses Mic)` never leaves the 4-mic array muted behind multi-second or
+        // failed initial image uploads (`https://hub.evenrealities.com/docs/enterprise/native`).
+        if let targetAudio = pendingAudioEnabled {
             pendingAudioEnabled = nil
             let wasForce = pendingAudioForceSend
             pendingAudioForceSend = false
-            if wasForce || audioEnabled != false {
-                sendCommand(name: "audioControl", parameters: ["enabled": false], executor: executor) { [weak self] result in
-                    if case .success = result {
-                        self?.audioEnabled = false
+            if wasForce || targetAudio != audioEnabled {
+                sendCommand(name: "audioControl", parameters: ["enabled": targetAudio], executor: executor) { [weak self] result in
+                    guard let self else { return }
+                    switch result {
+                    case .success:
+                        self.setAudioEnabledState(targetAudio, forceNotify: true)
+                    case .failure:
+                        if targetAudio {
+                            self.setAudioEnabledState(false, forceNotify: true)
+                        }
                     }
                 }
                 return
@@ -1166,28 +1441,15 @@ final class G2CommandScheduler {
             !mountedImageIdsForEpoch.contains($0) && Self.imageUploadPriority(containerId: $0) <= 1
         }
 
-        // Enabling 4-mic LC3 audio (50 pkt/s BLE traffic) runs immediately UNLESS unmounted
-        // initial page images for this freshly created page are still draining. Letting initial
-        // boot images finish on a quiet BLE radio eliminates audio-vs-image packet contention!
-        if let targetAudio = pendingAudioEnabled, targetAudio == true, !hasUnmountedInitialImage {
-            pendingAudioEnabled = nil
-            let wasForce = pendingAudioForceSend
-            pendingAudioForceSend = false
-            if wasForce || targetAudio != audioEnabled {
-                sendCommand(name: "audioControl", parameters: ["enabled": true], executor: executor) { [weak self] result in
-                    if case .success = result {
-                        self?.audioEnabled = true
-                    }
-                }
-                return
-            }
-        }
-
         // Anti-starvation: NEVER let continuous 1 Hz `updateText` streams (Navigation GPS,
-        // Pomodoro, Terminal) starve unmounted primary images (`nav-turn`, `nav-map`,
-        // `home-top`, `home-bot`, `rem-card`) or any pending image waiting past 2 text sends.
+        // Pomodoro, Terminal) starve any unmounted initial image (`nav-turn`, `nav-map`,
+        // `home-bot`, `rem-card`, `hdr-left`, `hdr-right`) or any pending image waiting past 2 text sends.
+        // While the 110ms image-path floor (`imageGapSeconds`) is cooling down, allow up to 2 immediate
+        // `updateText` updates (e.g. `tab-cursor` + `pane` on a Home swipe) with 0 stall, then hold the
+        // link quiet for the next image so runaway text floods cannot crowd out initial image mounts.
+        let imagePathReady = Date().timeIntervalSince(lastImageStartedAt) >= Self.imageGapSeconds
         let imageShouldPreemptText = !prioritizedImageIds.isEmpty && (
-            hasUnmountedPrimaryImage || consecutiveTextDispatches >= 2
+            consecutiveTextDispatches >= 2 || (imagePathReady && (hasUnmountedPrimaryImage || hasUnmountedInitialImage))
         )
 
         if !imageShouldPreemptText,
@@ -1205,13 +1467,15 @@ final class G2CommandScheduler {
             if let textColor = patch.textColor {
                 params["textColor"] = max(0, min(4, textColor))
             }
-            sendCommand(name: "updateText", parameters: params, executor: executor)
+            sendCommand(name: "updateText", parameters: params, onDone: patch.onResult, executor: executor) { result in
+                patch.onResult?(result)
+            }
             return
         }
 
         if let nextImageId = prioritizedImageIds.first,
            let patch = pendingImages.first(where: { $0.key == nextImageId })?.value {
-            let elapsed = Date().timeIntervalSince(lastImageSentAt)
+            let elapsed = Date().timeIntervalSince(lastImageStartedAt)
             if elapsed < Self.imageGapSeconds {
                 schedulePump(after: Self.imageGapSeconds - elapsed)
                 return
@@ -1225,6 +1489,7 @@ final class G2CommandScheduler {
                 : imageCompressionModeProvider()
             let encoded = G2ImageCodec.encode(patch.data, mode: requestedMode)
             let startedAt = Date()
+            lastImageStartedAt = startedAt
             let params: [String: Any] = [
                 "containerId": patch.containerId,
                 "containerName": patch.containerName,
@@ -1234,7 +1499,6 @@ final class G2CommandScheduler {
             sendCommand(name: "updateImage", parameters: params, pendingImagePatch: patch, executor: executor) { [weak self] result in
                 guard let self else { return }
                 let now = Date()
-                self.lastImageSentAt = now
                 let durationMs = max(0, Int((now.timeIntervalSince(startedAt) * 1000.0).rounded()))
                 let errText: String? = {
                     if case .failure(let e) = result { return e.rawValue }
@@ -1267,12 +1531,18 @@ final class G2CommandScheduler {
                     self.mountedImageIdsForEpoch.insert(patch.containerId)
                     patch.onResult?(result)
                 case .failure(let err):
-                    if err == .deviceRejected && encoded.compressMode == 2 && !patch.forceUncompressed {
-                        // Firmware rejected this LZ4 framing -> auto-fallback to compressMode: 0
-                        // and re-queue the exact raw BMP4 tile immediately!
+                    if self.lastImageStartedAt == startedAt {
+                        self.lastImageStartedAt = .distantPast
+                    }
+                    if (err == .deviceRejected || err == .transportFailed) && encoded.compressMode == 2 && !patch.forceUncompressed && patch.allowFallbackOnReject {
+                        // Firmware rejected or timed out on this LZ4 framing -> permanently fall back to compressMode=0.
+                        // `G2EvenHubSession.fail(page)` retires the active page when updateImage fails
+                        // after its native retry (`G2EvenHubSession.swift:263-265, 272-274, 415-419`): ONLY
+                        // re-queue in-place if the page lease is still live; otherwise report the
+                        // failure so page recovery cleanly rebuilds with compressMode=0!
                         self.lz4AutoFallbackActive = true
                         self.onImageCompressionFallback?(encoded.mode)
-                        if self.pendingImages[patch.containerId] == nil {
+                        if self.isPageActive && self.hasPageLease && self.pendingImages[patch.containerId] == nil {
                             self.pendingImages[patch.containerId] = PendingImagePatch(
                                 containerId: patch.containerId,
                                 containerName: patch.containerName,
@@ -1280,6 +1550,7 @@ final class G2CommandScheduler {
                                 hash: patch.hash,
                                 epoch: imageEpoch,
                                 forceUncompressed: true,
+                                allowFallbackOnReject: false,
                                 onResult: patch.onResult
                             )
                         } else {
@@ -1291,20 +1562,6 @@ final class G2CommandScheduler {
                 }
             }
             return
-        }
-
-        // If audio enable was deferred only behind unmounted images and none remain, fire it now.
-        if let targetAudio = pendingAudioEnabled {
-            pendingAudioEnabled = nil
-            let wasForce = pendingAudioForceSend
-            pendingAudioForceSend = false
-            if wasForce || targetAudio != audioEnabled {
-                sendCommand(name: "audioControl", parameters: ["enabled": targetAudio], executor: executor) { [weak self] result in
-                    if case .success = result {
-                        self?.audioEnabled = targetAudio
-                    }
-                }
-            }
         }
     }
 
@@ -1318,18 +1575,51 @@ final class G2CommandScheduler {
     ) {
         inFlight = true
         let epochAtSend = pageEpoch
+        let startedAt = Date()
+        let audioAtSend = audioEnabled
+        let retriesSoFar = currentBusyRetries + currentAudioNotReadyRetries
+        let detail = (parameters["containerName"] as? String) ?? ""
+        let payloadBytes: Int = {
+            if let data = parameters["data"] as? Data { return data.count }
+            if let content = parameters["content"] as? String { return content.utf8.count }
+            return 0
+        }()
         executor(name, parameters) { [weak self] result in
             guard let self else { return }
             self.inFlight = false
+            let finishedAt = Date()
+            let durationMs = max(0, Int((finishedAt.timeIntervalSince(startedAt) * 1000.0).rounded()))
             switch result {
             case .success:
                 self.currentBusyRetries = 0
                 if name == "audioControl" {
                     self.currentAudioNotReadyRetries = 0
                 }
+                self.onCommandMetric?(G2CommandTimingMetric(
+                    command: name,
+                    detail: detail,
+                    payloadBytes: payloadBytes,
+                    durationMs: durationMs,
+                    retries: retriesSoFar,
+                    audioActive: audioAtSend,
+                    succeeded: true,
+                    errorSummary: nil,
+                    at: finishedAt
+                ))
                 onComplete?(result)
                 self.pump()
             case .failure(let err):
+                self.onCommandMetric?(G2CommandTimingMetric(
+                    command: name,
+                    detail: detail,
+                    payloadBytes: payloadBytes,
+                    durationMs: durationMs,
+                    retries: retriesSoFar,
+                    audioActive: audioAtSend,
+                    succeeded: false,
+                    errorSummary: err.rawValue,
+                    at: finishedAt
+                ))
                 let isRetryableOp = ["updateText", "updateImage", "audioControl", "imuControl", "createPage", "rebuildPage", "shutdownPage", "menuSubitemResponse"].contains(name)
                 if err == .busy,
                    self.currentBusyRetries < Self.maxBusyRetries,
@@ -1382,7 +1672,8 @@ final class G2CommandScheduler {
                 containerName: cname,
                 content: content,
                 textColor: parameters["textColor"] as? Int,
-                epoch: pageEpoch
+                epoch: pageEpoch,
+                onResult: onDone
             )
         } else if name == "updateImage",
                   let id = parameters["containerId"] as? Int,
@@ -1399,6 +1690,7 @@ final class G2CommandScheduler {
                     hash: data.hashValue,
                     epoch: pageEpoch,
                     forceUncompressed: isUncompressed,
+                    allowFallbackOnReject: true,
                     onResult: onDone
                 )
             }
@@ -1483,6 +1775,13 @@ final class EnterpriseG2SessionManager: ObservableObject {
     @Published private(set) var lz4FallbackNotice: String?
     @Published private(set) var imageProbeStatus: String?
     @Published private(set) var imageProbeRunning = false
+    @Published private(set) var lastPageRttMs: Int?
+    @Published private(set) var lastTextRttMs: Int?
+    @Published private(set) var avgTextRttMs: Int?
+    @Published private(set) var avgImageRttMs: Int?
+    @Published private(set) var lastGestureToAckMs: Int?
+    @Published private(set) var busyCollisionCount = 0
+    @Published private(set) var totalBleCommands = 0
 
     /// Non-published audio direction updated silently per frame so SwiftUI does not
     /// re-render `HomeView` / sheets 10-50 times per second during glasses speech.
@@ -1497,39 +1796,110 @@ final class EnterpriseG2SessionManager: ObservableObject {
     var onHubEvent: ((EnterpriseHubEvent) -> Void)?
     var onBusinessEvent: ((EnterpriseBusinessFrameEvent) -> Void)?
     var onAudioPCM: ((_ pcmData: Data, _ speakerRole: String, _ direction: Int?) -> Void)?
+    var onTransportWakeActivity: (() -> Void)?
 
+    var hasAuthenticatedPair: Bool { readySerialNumber != nil }
     var isReady: Bool { readySerialNumber != nil && !readySyncInFlight }
+    var hasActiveOtaOperation: Bool { activeOtaOperationId != nil }
+
+    /// Minimum interval before repeating automatic `0x80` `syncTime` across transient BLE reconnects
+    /// when no timezone or system-clock drift was detected. Initial connect (`lastClockSyncAt == nil`)
+    /// and any reconnect with `clockDriftDetected == true` ALWAYS sync immediately.
+    static let minAutoClockResyncInterval: TimeInterval = 30 * 60
+
+    /// Dead-man fallback threshold strictly exceeding `EvenDevicesSDK`'s max 30 s `G2ReconnectBackoff`
+    /// (`G2ReconnectBackoff.swift:15`) so host supervision never races `readyRecoveryPair`.
+    static let nativeDisconnectDeadmanSeconds: TimeInterval = 32.0
+
+    private static let nonRetryableFailures: Set<String> = [
+        "proofNotFound",
+        "authorizationMalformedResult",
+        "authorizationSerialMismatch",
+        "authorizationSignatureRejected",
+        "businessAuthorizationViolation",
+        "bluetoothUnavailable",
+    ]
+
+    static func autoReconnectBackoffDelay(attempt: Int) -> TimeInterval {
+        let table: [TimeInterval] = [1.2, 2.5, 5.0, 10.0, 20.0]
+        return table[min(max(0, attempt - 1), table.count - 1)]
+    }
 
     private let settings: JOATSettings
     private let sdkFactory: SDKFactory
     private let hasInjectedSDKFactory: Bool
     private let foregroundActiveProvider: () -> Bool
+    private let preConnectDiscoveryTimeout: TimeInterval
     private var sdk: G2NativeSDKProtocol?
     private var sessionOwnerEpoch: UInt64 = 0
     private var discoveredBySerial: [String: [EnterpriseTempleSide: UUID]] = [:]
+    /// Tracks sides discovered via `.discovered` in the CURRENT `EvenDevicesG2SDK` instance since
+    /// the last Bluetooth reset (`EvenDevicesG2SDK.swift:477-492, 768`). When both `.left` and `.right`
+    /// are cached in `EvenDevicesG2SDK.candidates[sn]`, `connectG2(serialNumber: sn, endpointIDs: nil)`
+    /// skips CoreBluetooth UUID retrieval and reconnects even while the iPhone is locked in background.
+    private var sdkCachedSidesBySerial: [String: Set<EnterpriseTempleSide>] = [:]
     private var sideGenerations: [EnterpriseTempleSide: UInt64] = [:]
     private var readySessionGeneration: UInt64?
     private var readySyncInFlight = false
     private var activeOtaOperationId: Int64?
     private var autoConnectAttempted = false
     private var pendingAutoConnectSerial: String?
+    private var desiredAutoReconnectSerial: String?
+    private var preConnectDiscoverySerial: String?
+    private var preConnectDiscoveryWork: DispatchWorkItem?
+    private var autoReconnectWork: DispatchWorkItem?
+    private var disconnectedWatchdogWork: DispatchWorkItem?
+    private var waitingForForegroundRescueWork: DispatchWorkItem?
+    private var autoReconnectFailureCount = 0
+    private var sawBackgroundWaitingForForeground = false
     private var lastClockSyncOffsetMinutes: Int?
     private var lastPublishedSpeakerRoleAt: Date = .distantPast
+    private var pendingGestureAt: Date?
+    private var recentTextRttSamples: [Int] = []
+    private var recentImageRttSamples: [Int] = []
+    private var activeAudioEndpointID: UUID?
+    private var lastAudioEndpointPacketAt: Date = .distantPast
     private var driftObservers: [NSObjectProtocol] = []
+    private var settingsCancellables: Set<AnyCancellable> = []
     #if canImport(CoreBluetooth)
     private var bluetoothMonitor: PassiveBluetoothPowerMonitor?
     #endif
+
+    /// True iff the live `EvenDevicesG2SDK` instance holds both `.left` and `.right` `CBPeripheral`
+    /// advertisements in its in-memory `candidates` map (`EvenDevicesG2SDK.swift:491, 795`).
+    func sdkHasCachedPeripherals(for serialNumber: String) -> Bool {
+        let sides = sdkCachedSidesBySerial[serialNumber] ?? []
+        return sides.contains(.left) && sides.contains(.right)
+    }
+
+    /// True whenever `EvenDevicesG2SDK` already owns an in-flight connection, auth,
+    /// foreground-wait, or reconnect backoff so manual deferred connect calls never
+    /// collide (`.busy`) or wipe `readyRecoveryPair` (`EvenDevicesG2SDK.swift:196-208`).
+    var isConnectInProgressOrRetrying: Bool {
+        if readySyncInFlight || preConnectDiscoveryWork != nil { return true }
+        let activePhases: Set<EnterpriseConnectionPhase> = [
+            .connecting, .waitingForForeground, .enterpriseAuthorizing, .businessAuthenticating, .retrying,
+        ]
+        return activePhases.contains(overallPhase)
+            || activePhases.contains(leftPhase)
+            || activePhases.contains(rightPhase)
+    }
 
     init(
         licenseStore: EnterpriseLicenseStore = EnterpriseLicenseStore(),
         settings: JOATSettings = .shared,
         sdkFactory: SDKFactory? = nil,
         initialBluetoothState: EnterpriseBluetoothState? = nil,
-        foregroundActiveProvider: (() -> Bool)? = nil
+        foregroundActiveProvider: (() -> Bool)? = nil,
+        preConnectDiscoveryTimeout: TimeInterval? = nil
     ) {
         self.licenseStore = licenseStore
         self.settings = settings
         self.hasInjectedSDKFactory = (sdkFactory != nil)
+        // Covers >= 2 full Apple low-power BLE peripheral advertising intervals (2 x 1.285 s = 2.57 s)
+        // so sleeping G2 temples populate `EvenDevicesG2SDK.candidates[sn]` on foreground connect (exits
+        // immediately in ~100-300 ms via `.discovered` once both sides advertise, `line 2727`).
+        self.preConnectDiscoveryTimeout = preConnectDiscoveryTimeout ?? (sdkFactory == nil ? 2.60 : 0.0)
         self.foregroundActiveProvider = foregroundActiveProvider ?? {
             #if canImport(UIKit)
             guard Bundle.main.bundleIdentifier != nil else { return true }
@@ -1570,13 +1940,54 @@ final class EnterpriseG2SessionManager: ObservableObject {
             self.lastImageMetric = metric
             if metric.succeeded {
                 self.imageUploadCount += 1
+                self.recentImageRttSamples.append(metric.durationMs)
+                if self.recentImageRttSamples.count > 16 {
+                    self.recentImageRttSamples.removeFirst(self.recentImageRttSamples.count - 16)
+                }
+                let sum = self.recentImageRttSamples.reduce(0, +)
+                self.avgImageRttMs = sum / max(1, self.recentImageRttSamples.count)
             } else {
                 self.imageFailureCount += 1
             }
             Log.add("g2 img \(metric.containerName) mode=\(metric.mode.shortLabel) raw=\(metric.rawBytes)B wire=\(metric.wireBytes)B chunks=\(metric.chunks) ms=\(metric.durationMs) ok=\(metric.succeeded)\(metric.errorSummary.map { " err=\($0)" } ?? "")")
         }
+        self.scheduler.onCommandMetric = { [weak self] metric in
+            guard let self else { return }
+            self.totalBleCommands += 1
+            if !metric.succeeded, metric.errorSummary == EnterpriseCommandError.busy.rawValue {
+                self.busyCollisionCount += 1
+            }
+            if metric.succeeded {
+                switch metric.command {
+                case "createPage", "rebuildPage":
+                    self.lastPageRttMs = metric.durationMs
+                    if let gAt = self.pendingGestureAt {
+                        let gMs = max(0, Int((metric.at.timeIntervalSince(gAt) * 1000.0).rounded()))
+                        if gMs <= 15_000 { self.lastGestureToAckMs = gMs }
+                        self.pendingGestureAt = nil
+                    }
+                    Log.add("g2 ble \(metric.command) rtt=\(metric.durationMs)ms audio=\(metric.audioActive ? "on" : "off") retries=\(metric.retries)")
+                case "updateText":
+                    self.lastTextRttMs = metric.durationMs
+                    self.recentTextRttSamples.append(metric.durationMs)
+                    if self.recentTextRttSamples.count > 16 {
+                        self.recentTextRttSamples.removeFirst(self.recentTextRttSamples.count - 16)
+                    }
+                    let sum = self.recentTextRttSamples.reduce(0, +)
+                    self.avgTextRttMs = sum / max(1, self.recentTextRttSamples.count)
+                    if let gAt = self.pendingGestureAt {
+                        let gMs = max(0, Int((metric.at.timeIntervalSince(gAt) * 1000.0).rounded()))
+                        if gMs <= 15_000 { self.lastGestureToAckMs = gMs }
+                        self.pendingGestureAt = nil
+                    }
+                default:
+                    break
+                }
+            }
+        }
         self.scheduler.onImageCompressionFallback = { [weak self] failedMode in
             guard let self else { return }
+            self.settings.enterprise.imageCompressionMode = .uncompressed
             self.lz4FallbackNotice = "\(failedMode.shortLabel) rejected by G2 firmware — fell back to safe BMP4 (mode 0)."
             Log.add("g2 img auto-fallback: \(failedMode.rawValue) rejected -> compressMode=0")
         }
@@ -1588,6 +1999,76 @@ final class EnterpriseG2SessionManager: ObservableObject {
             sdk.executeEvenHubCommand(name: name, parameters: params, completion: completion)
         }
         installSystemObservers()
+        installSettingsObservers()
+    }
+
+    func reportUIError(_ message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lastError = trimmed
+    }
+
+    private func cancelReconnectTimers(cancelPreConnect: Bool = true) {
+        autoReconnectWork?.cancel()
+        autoReconnectWork = nil
+        disconnectedWatchdogWork?.cancel()
+        disconnectedWatchdogWork = nil
+        waitingForForegroundRescueWork?.cancel()
+        waitingForForegroundRescueWork = nil
+        if cancelPreConnect {
+            preConnectDiscoveryWork?.cancel()
+            preConnectDiscoveryWork = nil
+            preConnectDiscoverySerial = nil
+        }
+    }
+
+    private func armForegroundWaitingStallRescueIfNeeded(serialNumber: String) {
+        guard settings.enterprise.autoConnectSavedPair,
+              activeOtaOperationId == nil,
+              !serialNumber.isEmpty else { return }
+        waitingForForegroundRescueWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.waitingForForegroundRescueWork = nil
+            guard self.settings.enterprise.autoConnectSavedPair,
+                  self.activeOtaOperationId == nil,
+                  !self.hasAuthenticatedPair,
+                  !self.isReady,
+                  self.isForegroundActive,
+                  self.overallPhase == .waitingForForeground else { return }
+            self.sawBackgroundWaitingForForeground = false
+            self.leftPhase = .disconnected
+            self.rightPhase = .disconnected
+            self.overallPhase = .disconnected
+            self.autoReconnectFailureCount = 0
+            self.connect(serialNumber: serialNumber)
+        }
+        waitingForForegroundRescueWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.95, execute: work)
+    }
+
+    private func installSettingsObservers() {
+        settings.enterprise.$autoConnectSavedPair
+            .dropFirst()
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                if !enabled {
+                    self.pendingAutoConnectSerial = nil
+                    self.desiredAutoReconnectSerial = nil
+                    self.autoReconnectFailureCount = 0
+                    self.cancelReconnectTimers(cancelPreConnect: false)
+                } else if self.desiredAutoReconnectSerial == nil {
+                    self.desiredAutoReconnectSerial = self.readySerialNumber ?? self.preferredSavedPair()?.serialNumber
+                }
+                // Keep the live `EvenDevicesG2SDK`'s `autoReconnect` aligned with the Settings toggle
+                // whenever idle so toggling OFF actually disables SDK-level autoReconnect.
+                if !self.isReady && !self.isConnectInProgressOrRetrying,
+                   self.sdk != nil,
+                   let data = self.licenseStore.loadRawData() {
+                    try? self.initializeSDK(with: data, autoReconnectOverride: enabled)
+                }
+            }
+            .store(in: &settingsCancellables)
     }
 
     deinit {
@@ -1597,10 +2078,22 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     /// Updates observed CoreBluetooth power state and automatically drains any
-    /// cold-launch saved-pair connect deferred while Bluetooth was `.unknown`.
+    /// cold-launch or post-reset saved-pair connect deferred while Bluetooth was unavailable.
     func notifyBluetoothState(_ state: EnterpriseBluetoothState) {
         if bluetoothState != state {
             bluetoothState = state
+        }
+        if state != .poweredOn && state != .unknown {
+            // `EvenDevicesG2SDK.swift:768` clears `candidates.removeAll()` whenever CoreBluetooth
+            // leaves `.poweredOn` (excluding initial `.unknown`). Mirror that boundary exactly so
+            // background reconnect never assumes stale `candidates` survived a Bluetooth reset.
+            sdkCachedSidesBySerial.removeAll()
+            cancelReconnectTimers(cancelPreConnect: true)
+            if settings.enterprise.autoConnectSavedPair,
+               let target = readySerialNumber ?? desiredAutoReconnectSerial ?? preferredSavedPair()?.serialNumber {
+                desiredAutoReconnectSerial = target
+                pendingAutoConnectSerial = target
+            }
         }
         switch state {
         case .poweredOn:
@@ -1609,9 +2102,10 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 || lastError == "G2 pair: bluetoothUnavailable" {
                 lastError = nil
             }
-            if let pending = pendingAutoConnectSerial, !isReady, overallPhase != .connecting {
-                pendingAutoConnectSerial = nil
-                if isForegroundActive {
+            let candidate = pendingAutoConnectSerial ?? (!hasAuthenticatedPair && !isReady && settings.enterprise.autoConnectSavedPair ? desiredAutoReconnectSerial : nil)
+            if let pending = candidate, !hasAuthenticatedPair, !isReady, !isConnectInProgressOrRetrying {
+                if isForegroundActive || sdkHasCachedPeripherals(for: pending) {
+                    pendingAutoConnectSerial = nil
                     connect(serialNumber: pending)
                 } else {
                     pendingAutoConnectSerial = pending
@@ -1628,12 +2122,26 @@ final class EnterpriseG2SessionManager: ObservableObject {
 
     func handleAppDidBecomeActive() {
         checkClockDrift()
-        guard let pending = pendingAutoConnectSerial,
-              bluetoothState == .poweredOn,
-              !isReady,
-              overallPhase != .connecting else { return }
+        guard bluetoothState == .poweredOn, !hasAuthenticatedPair, !isReady else { return }
+        if sawBackgroundWaitingForForeground && overallPhase == .waitingForForeground {
+            // `EvenDevicesG2SDK` drains `pendingConnection` synchronously on `didBecomeActiveNotification`
+            // (`EvenDevicesG2SDK.swift:152-159`), immediately transitioning out of `.waitingForForeground`.
+            // If `overallPhase` is STILL `.waitingForForeground` after returning from background, rescue it now.
+            sawBackgroundWaitingForForeground = false
+            leftPhase = .disconnected
+            rightPhase = .disconnected
+            overallPhase = .disconnected
+        } else if overallPhase == .waitingForForeground,
+                  let stalledSN = pendingAutoConnectSerial ?? desiredAutoReconnectSerial ?? preferredSavedPair()?.serialNumber {
+            armForegroundWaitingStallRescueIfNeeded(serialNumber: stalledSN)
+        }
+        guard !isConnectInProgressOrRetrying else { return }
+        let target = pendingAutoConnectSerial
+            ?? (settings.enterprise.autoConnectSavedPair ? (desiredAutoReconnectSerial ?? preferredSavedPair()?.serialNumber) : nil)
+        guard let serial = target, !serial.isEmpty else { return }
         pendingAutoConnectSerial = nil
-        connect(serialNumber: pending)
+        autoReconnectFailureCount = 0
+        connect(serialNumber: serial)
     }
 
     func checkClockDrift(now: Date = Date()) {
@@ -1709,6 +2217,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
            !isReady,
            let saved = preferredSavedPair() {
             autoConnectAttempted = true
+            desiredAutoReconnectSerial = saved.serialNumber
             // EvenDevicesG2SDK creates a fresh CBCentralManager starting in `.unknown`.
             // Calling connectG2 before `.poweredOn` (or while backgrounded) immediately
             // emits `.failed(.bluetoothUnavailable)` / `.waitingForForeground`. Defer until
@@ -1769,7 +2278,30 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     func connect(serialNumber: String) {
+        if readySerialNumber == serialNumber {
+            pendingAutoConnectSerial = nil
+            cancelReconnectTimers(cancelPreConnect: true)
+            if lastError?.contains(": busy") == true {
+                lastError = nil
+            }
+            if overallPhase != .ready {
+                overallPhase = .ready
+            }
+            return
+        }
+        if isConnectInProgressOrRetrying,
+           (desiredAutoReconnectSerial == serialNumber || preConnectDiscoverySerial == serialNumber) {
+            return
+        }
+        if readySerialNumber != nil {
+            disconnect()
+        }
         lastError = nil
+        cancelReconnectTimers(cancelPreConnect: true)
+        sawBackgroundWaitingForForeground = false
+        if settings.enterprise.autoConnectSavedPair {
+            desiredAutoReconnectSerial = serialNumber
+        }
         if sdk == nil {
             guard let data = licenseStore.loadRawData() else {
                 lastError = "Import your com.joat.brain.licenses.json file first."
@@ -1782,7 +2314,44 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 return
             }
         }
+        // Populate `EvenDevicesG2SDK.candidates[serialNumber]` via a brief bounded scan before
+        // `connectG2` when foregrounded so subsequent background/locked-screen link drops can
+        // reconnect via `connectG2(serialNumber: sn, endpointIDs: nil)` without `.waitingForForeground`.
+        // Always stops scanning BEFORE `connectG2` to avoid 2.4 GHz scan-vs-connect contention.
+        if !sdkHasCachedPeripherals(for: serialNumber),
+           preConnectDiscoveryTimeout > 0,
+           isForegroundActive,
+           bluetoothState == .poweredOn {
+            preConnectDiscoverySerial = serialNumber
+            overallPhase = .connecting
+            sdk?.scan()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.preConnectDiscoverySerial == serialNumber else { return }
+                self.finishConnectDispatch(serialNumber: serialNumber)
+            }
+            preConnectDiscoveryWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + preConnectDiscoveryTimeout, execute: work)
+            return
+        }
+        finishConnectDispatch(serialNumber: serialNumber)
+    }
+
+    private func finishConnectDispatch(serialNumber: String) {
+        preConnectDiscoveryWork?.cancel()
+        preConnectDiscoveryWork = nil
+        preConnectDiscoverySerial = nil
         stopScan()
+        if sdkHasCachedPeripherals(for: serialNumber) {
+            overallPhase = .connecting
+            sdk?.connectG2(serialNumber: serialNumber, leftEndpoint: nil, rightEndpoint: nil)
+            return
+        }
+        guard isForegroundActive else {
+            pendingAutoConnectSerial = serialNumber
+            sawBackgroundWaitingForForeground = true
+            overallPhase = .waitingForForeground
+            return
+        }
         let saved = settings.enterprise.savedPair(for: serialNumber)
         let left = discoveredBySerial[serialNumber]?[.left] ?? saved.flatMap { UUID(uuidString: $0.leftUUID) }
         let right = discoveredBySerial[serialNumber]?[.right] ?? saved.flatMap { UUID(uuidString: $0.rightUUID) }
@@ -1795,12 +2364,19 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     func disconnect() {
+        cancelReconnectTimers(cancelPreConnect: true)
+        pendingAutoConnectSerial = nil
+        desiredAutoReconnectSerial = nil
+        autoReconnectFailureCount = 0
+        sawBackgroundWaitingForForeground = false
         stopScan()
         scheduler.setReady(false)
         sdk?.disconnect()
         readySerialNumber = nil
         readySessionGeneration = nil
         readySyncInFlight = false
+        activeAudioEndpointID = nil
+        lastAudioEndpointPacketAt = .distantPast
         sideGenerations.removeAll()
         leftPhase = .disconnected
         rightPhase = .disconnected
@@ -1894,12 +2470,17 @@ final class EnterpriseG2SessionManager: ObservableObject {
         onRestoreWorkspace?()
     }
 
-    /// Re-enables LZ4 attempts after the user changes `imageCompressionMode` in settings.
+    /// Re-enables LZ4 attempts after the user changes `imageCompressionMode` in settings
+    /// and immediately re-uploads all active workspace images in the newly selected wire mode.
     func applyImageCompressionMode(_ mode: EnterpriseImageCompressionMode) {
         settings.enterprise.imageCompressionMode = mode
         scheduler.resetCompressionFallback()
         lz4FallbackNotice = nil
+        imageProbeStatus = nil
         scheduler.invalidateImageCache()
+        if isReady && !imageProbeRunning {
+            onRestoreWorkspace?()
+        }
     }
 
     /// Live hardware benchmark/probe: temporarily opens a dedicated visual test card on the G2
@@ -1975,13 +2556,15 @@ final class EnterpriseG2SessionManager: ObservableObject {
             containerId: 29,
             containerName: "probe-img",
             bmp4Data: rawBMP,
-            forceUncompressed: (mode == .uncompressed)
+            forceUncompressed: (mode == .uncompressed),
+            allowFallbackOnReject: false
         ) { [weak self] result in
             guard let self else { return }
             let ms = max(0, Int((Date().timeIntervalSince(startedAt) * 1000.0).rounded()))
             self.imageProbeRunning = false
             switch result {
             case .success:
+                self.settings.enterprise.imageCompressionMode = prevMode
                 let metric = G2ImageTransferMetric(
                     containerName: "probe-img",
                     mode: mode,
@@ -1998,10 +2581,52 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 completion?(metric)
             case .failure(let err):
                 self.settings.enterprise.imageCompressionMode = prevMode
-                self.imageProbeStatus = "FAILED (\(err.rawValue)) for \(mode.shortLabel) after \(ms) ms — restored \(prevMode.shortLabel)."
+                if err == .cancelled {
+                    self.imageProbeStatus = nil
+                } else {
+                    self.imageProbeStatus = "FAILED (\(err.rawValue)) for \(mode.shortLabel) after \(ms) ms — restored \(prevMode.shortLabel)."
+                }
                 completion?(nil)
             }
         }
+    }
+
+    /// Sequentially probes all 4 LZ4 `compressMode: 2` wire framings against the live G2 firmware
+    /// and stops at the first firmware-accepted mode so the wearer can confirm the striped test box
+    /// on the lens. Restores `.uncompressed` cleanly if firmware rejects every LZ4 mode.
+    func autoProbeBestImageCompression(completion: ((EnterpriseImageCompressionMode?) -> Void)? = nil) {
+        guard isReady, sdk != nil else {
+            imageProbeStatus = "Connect your G2 glasses first."
+            completion?(nil)
+            return
+        }
+        let candidates: [EnterpriseImageCompressionMode] = [.lz4Frame, .lz4SizePrefixed, .lz4RawBlock, .lz4Lvgl]
+        func tryNext(_ idx: Int) {
+            guard idx < candidates.count else {
+                self.settings.enterprise.imageCompressionMode = .uncompressed
+                self.scheduler.resetCompressionFallback()
+                self.imageProbeRunning = false
+                self.imageProbeStatus = "All 4 LZ4 modes were rejected by firmware — restored safe \(EnterpriseImageCompressionMode.uncompressed.shortLabel)."
+                if self.isReady {
+                    self.restoreWorkspaceOnGlasses()
+                }
+                completion?(nil)
+                return
+            }
+            let mode = candidates[idx]
+            self.testImageCompressionOnHardware(mode: mode) { [weak self] metric in
+                guard let self else { return }
+                if let metric, metric.succeeded {
+                    self.imageProbeRunning = false
+                    self.imageProbeStatus = "AUTO-DETECTED \(mode.shortLabel): \(metric.rawBytes)B -> \(metric.wireBytes)B (\(metric.chunks)ch) in \(metric.durationMs) ms. Verify striped box on glass!"
+                    completion?(mode)
+                } else {
+                    self.imageProbeRunning = true
+                    tryNext(idx + 1)
+                }
+            }
+        }
+        tryNext(0)
     }
 
     // MARK: - Private SDK Lifecycle
@@ -2014,12 +2639,14 @@ final class EnterpriseG2SessionManager: ObservableObject {
         return settings.enterprise.allSavedPairs.first
     }
 
-    private func initializeSDK(with licenseData: Data) throws {
+    private func initializeSDK(with licenseData: Data, autoReconnectOverride: Bool? = nil) throws {
         // Advance ownerEpoch BEFORE retiring the previous SDK so synchronous or late
         // callbacks from the old owner cannot mutate state of the new instance
         // (mirrors `examples/ios/EnterpriseSDKExample/GlassesViewController.swift`).
         sessionOwnerEpoch &+= 1
         let epoch = sessionOwnerEpoch
+        cancelReconnectTimers(cancelPreConnect: true)
+        sdkCachedSidesBySerial.removeAll()
         #if canImport(EvenDevicesSDK)
         if let real = sdk as? RealEvenDevicesG2Adapter {
             real.retireOwner()
@@ -2030,7 +2657,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         sdk = try sdkFactory(
             Self.namespace,
             licenseData,
-            true,
+            autoReconnectOverride ?? settings.enterprise.autoConnectSavedPair,
             { [weak self] event in
                 guard let self, self.sessionOwnerEpoch == epoch else { return }
                 self.handleConnectionEvent(event)
@@ -2050,11 +2677,145 @@ final class EnterpriseG2SessionManager: ObservableObject {
         )
     }
 
+    private func resolveReconnectTargetSerial(from eventSerial: String) -> String? {
+        if !eventSerial.isEmpty { return eventSerial }
+        if let desired = desiredAutoReconnectSerial, !desired.isEmpty { return desired }
+        if let ready = readySerialNumber, !ready.isEmpty { return ready }
+        return preferredSavedPair()?.serialNumber
+    }
+
+    private func scheduleHostAutoReconnect(serialNumber: String, delay: TimeInterval, passiveForegroundScan: Bool) {
+        guard settings.enterprise.autoConnectSavedPair,
+              activeOtaOperationId == nil,
+              !serialNumber.isEmpty else { return }
+        desiredAutoReconnectSerial = serialNumber
+        autoReconnectWork?.cancel()
+        disconnectedWatchdogWork?.cancel()
+        disconnectedWatchdogWork = nil
+        if passiveForegroundScan,
+           isForegroundActive,
+           bluetoothState == .poweredOn,
+           !sdkHasCachedPeripherals(for: serialNumber) {
+            sdk?.scan()
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.autoReconnectWork = nil
+            guard self.settings.enterprise.autoConnectSavedPair,
+                  self.activeOtaOperationId == nil,
+                  self.desiredAutoReconnectSerial == serialNumber,
+                  !self.hasAuthenticatedPair,
+                  !self.isReady else {
+                self.stopScan()
+                return
+            }
+            guard self.bluetoothState == .poweredOn else {
+                self.stopScan()
+                self.pendingAutoConnectSerial = serialNumber
+                return
+            }
+            if !self.isForegroundActive && self.overallPhase == .waitingForForeground && self.sdkHasCachedPeripherals(for: serialNumber) {
+                self.sawBackgroundWaitingForForeground = false
+                self.leftPhase = .disconnected
+                self.rightPhase = .disconnected
+                self.overallPhase = .disconnected
+            }
+            guard !self.isConnectInProgressOrRetrying else { return }
+            if self.isForegroundActive || self.sdkHasCachedPeripherals(for: serialNumber) {
+                self.finishConnectDispatch(serialNumber: serialNumber)
+            } else {
+                self.stopScan()
+                self.pendingAutoConnectSerial = serialNumber
+            }
+        }
+        autoReconnectWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, delay), execute: work)
+    }
+
+    private func armDisconnectedDeadmanIfNeeded(serialNumber: String) {
+        guard settings.enterprise.autoConnectSavedPair,
+              activeOtaOperationId == nil,
+              autoReconnectWork == nil,
+              !serialNumber.isEmpty else { return }
+        disconnectedWatchdogWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.disconnectedWatchdogWork = nil
+            guard self.settings.enterprise.autoConnectSavedPair,
+                  self.activeOtaOperationId == nil,
+                  !self.hasAuthenticatedPair,
+                  !self.isReady,
+                  !self.isConnectInProgressOrRetrying,
+                  self.desiredAutoReconnectSerial == serialNumber else { return }
+            self.scheduleHostAutoReconnect(serialNumber: serialNumber, delay: 0.10, passiveForegroundScan: true)
+        }
+        disconnectedWatchdogWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.nativeDisconnectDeadmanSeconds, execute: work)
+    }
+
     private func handleConnectionEvent(_ event: EnterpriseConnectionEvent) {
-        if event.phase == .discovered, let side = event.side, let endpoint = event.endpointID {
+        if let side = event.side, let endpoint = event.endpointID,
+           !event.serialNumber.isEmpty,
+           [.discovered, .connecting, .enterpriseAuthorizing, .businessAuthenticating, .ready].contains(event.phase) {
+            if event.phase == .discovered {
+                sdkCachedSidesBySerial[event.serialNumber, default: []].insert(side)
+            }
+            let changed = discoveredBySerial[event.serialNumber]?[side] != endpoint
             discoveredBySerial[event.serialNumber, default: [:]][side] = endpoint
-            rebuildCandidates()
-            return
+            if event.phase == .discovered || changed {
+                rebuildCandidates()
+            }
+            if event.phase == .discovered {
+                if preConnectDiscoveryWork != nil,
+                   preConnectDiscoverySerial == event.serialNumber,
+                   sdkHasCachedPeripherals(for: event.serialNumber) {
+                    finishConnectDispatch(serialNumber: event.serialNumber)
+                }
+                return
+            }
+        }
+
+        // Official `EvenDevicesSDK` / `flutter_enterprise_sdk/example/lib/main.dart:220-228`:
+        // `connectG2` emits `(side: nil, phase: .failed, failure: "busy")` when a session is already
+        // active, mid-handshake, OR while CoreBluetooth is still draining `cancelPeripheralConnection`
+        // (`!canceling.isEmpty`, `EvenDevicesG2SDK.swift:196, 565`).
+        onTransportWakeActivity?()
+        let nativeHandshakePhases: Set<EnterpriseConnectionPhase> = [
+            .connecting, .enterpriseAuthorizing, .businessAuthenticating, .retrying,
+        ]
+        let hasNativeTempleHandshake = nativeHandshakePhases.contains(leftPhase) || nativeHandshakePhases.contains(rightPhase)
+        if event.phase == .failed && event.failure == "busy" {
+            if readySerialNumber != nil || readySyncInFlight {
+                if readySerialNumber != nil && overallPhase != .ready {
+                    overallPhase = .ready
+                }
+                return
+            }
+            if hasNativeTempleHandshake || preConnectDiscoveryWork != nil {
+                return
+            }
+            // `readySerialNumber == nil` and neither temple owns a native handshake: `connectG2` was
+            // rejected because `!canceling.isEmpty` (`EvenDevicesG2SDK.swift:196`) while the peer temple's
+            // disconnect barrier is still draining. Clear optimistic `.connecting` and retry after drain!
+            if settings.enterprise.autoConnectSavedPair,
+               activeOtaOperationId == nil,
+               let targetSN = resolveReconnectTargetSerial(from: event.serialNumber) {
+                leftPhase = .disconnected
+                rightPhase = .disconnected
+                overallPhase = .disconnected
+                if lastError == "G2 pair: busy" { lastError = nil }
+                Log.add("enterprise g2 connect hit SDK canceling barrier (.busy); retrying after 1.35s drain")
+                scheduleHostAutoReconnect(serialNumber: targetSN, delay: 1.35, passiveForegroundScan: false)
+                return
+            }
+        }
+
+        if [.connecting, .enterpriseAuthorizing, .businessAuthenticating, .retrying].contains(event.phase) {
+            sawBackgroundWaitingForForeground = false
+            waitingForForegroundRescueWork?.cancel()
+            waitingForForegroundRescueWork = nil
+            disconnectedWatchdogWork?.cancel()
+            disconnectedWatchdogWork = nil
         }
 
         if let side = event.side {
@@ -2067,6 +2828,16 @@ final class EnterpriseG2SessionManager: ObservableObject {
             }
         } else {
             if overallPhase != event.phase { overallPhase = event.phase }
+            // `EvenDevicesG2SDK.retireSession` (`EvenDevicesG2SDK.swift:575`) ONLY emits whole-pair
+            // `(side: nil, phase: .disconnected)` without per-temple `.disconnected` events. Clear
+            // orphaned per-temple handshake phases so `isConnectInProgressOrRetrying` never deadlocks.
+            if event.phase == .disconnected || event.phase == .waitingForForeground {
+                if leftPhase != .disconnected { leftPhase = .disconnected }
+                if rightPhase != .disconnected { rightPhase = .disconnected }
+            } else if event.phase == .failed && event.failure != "busy" && readySerialNumber == nil {
+                if leftPhase != .disconnected && leftPhase != .failed { leftPhase = .disconnected }
+                if rightPhase != .disconnected && rightPhase != .failed { rightPhase = .disconnected }
+            }
         }
 
         if let failure = event.failure {
@@ -2082,6 +2853,13 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
 
         if event.phase == .ready && event.side == nil {
+            cancelReconnectTimers(cancelPreConnect: true)
+            autoReconnectFailureCount = 0
+            sawBackgroundWaitingForForeground = false
+            if scanning { stopScan() }
+            if settings.enterprise.autoConnectSavedPair {
+                desiredAutoReconnectSerial = event.serialNumber
+            }
             if readySerialNumber == event.serialNumber,
                readySessionGeneration == event.sessionGeneration,
                (isReady || readySyncInFlight) {
@@ -2098,10 +2876,18 @@ final class EnterpriseG2SessionManager: ObservableObject {
             return
         }
 
-        let matchesReadyOwner = event.serialNumber == readySerialNumber && event.sessionGeneration == readySessionGeneration
+        let supersedesOrMatchesReadyOwner: Bool = {
+            guard let curSN = readySerialNumber else { return false }
+            guard event.serialNumber.isEmpty || event.serialNumber == curSN else { return false }
+            guard let readyGen = readySessionGeneration else { return true }
+            return event.sessionGeneration >= readyGen
+        }()
         if event.phase == .connecting ||
-            (matchesReadyOwner && event.phase != .ready && event.failure != "busy") {
+            (supersedesOrMatchesReadyOwner && event.phase != .ready && event.phase != .discovered && event.failure != "busy") {
             let wasReady = readySerialNumber != nil
+            if wasReady && settings.enterprise.autoConnectSavedPair, let prevSN = readySerialNumber {
+                desiredAutoReconnectSerial = prevSN
+            }
             readySerialNumber = nil
             readySessionGeneration = nil
             readySyncInFlight = false
@@ -2110,10 +2896,92 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 onPairDisconnected?()
             }
         }
+
+        // Background `.waitingForForeground` rescue (`EvenDevicesG2SDK.swift:477-492, 888`):
+        // SDK's internal `maybeReconnect()` always passes non-nil `reconnectEndpoints`, stalling
+        // in `.waitingForForeground` whenever the iPhone screen is locked or another app is active.
+        // When `EvenDevicesG2SDK.candidates[sn]` already caches both `.left` and `.right` peripherals,
+        // `connectG2(serialNumber: sn, endpointIDs: nil)` bypasses that guard and reconnects in background.
+        if event.phase == .waitingForForeground && event.side == nil {
+            disconnectedWatchdogWork?.cancel()
+            disconnectedWatchdogWork = nil
+            if settings.enterprise.autoConnectSavedPair,
+               activeOtaOperationId == nil,
+               let targetSN = resolveReconnectTargetSerial(from: event.serialNumber) {
+                desiredAutoReconnectSerial = targetSN
+                if !isForegroundActive {
+                    sawBackgroundWaitingForForeground = true
+                    if bluetoothState == .poweredOn && sdkHasCachedPeripherals(for: targetSN) {
+                        let delay = autoReconnectFailureCount == 0
+                            ? 0.12
+                            : Self.autoReconnectBackoffDelay(attempt: autoReconnectFailureCount)
+                        Log.add("enterprise g2 background rescue via cached peripherals sn=\(EnterpriseLicenseStore.maskSerial(targetSN))")
+                        scheduleHostAutoReconnect(serialNumber: targetSN, delay: delay, passiveForegroundScan: false)
+                    } else {
+                        pendingAutoConnectSerial = targetSN
+                    }
+                } else {
+                    // App is already foreground `.active` (e.g. transient `.inactive` flicker from
+                    // Notification/Control Center or Dynamic Island while `maybeReconnect` ran):
+                    // self-rescue if SDK's `didBecomeActiveNotification` did not immediately advance it.
+                    armForegroundWaitingStallRescueIfNeeded(serialNumber: targetSN)
+                }
+            }
+            return
+        }
+
+        // Host Auto-Reconnect Supervisor (`EvenDevicesG2SDK.swift:581-595`):
+        // `EvenDevicesG2SDK.fail()` retires with `reconnect: false` after a single transient failure,
+        // leaving `Connection State: failed` permanently unless the host schedules bounded backoff retries.
+        if event.phase == .failed {
+            if let failure = event.failure, Self.nonRetryableFailures.contains(failure) {
+                if failure != "busy" && failure != "bluetoothUnavailable" {
+                    cancelReconnectTimers(cancelPreConnect: false)
+                    desiredAutoReconnectSerial = nil
+                    pendingAutoConnectSerial = nil
+                    autoReconnectFailureCount = 0
+                }
+                return
+            }
+            if settings.enterprise.autoConnectSavedPair,
+               activeOtaOperationId == nil,
+               let targetSN = resolveReconnectTargetSerial(from: event.serialNumber) {
+                autoReconnectFailureCount += 1
+                let delay = Self.autoReconnectBackoffDelay(attempt: autoReconnectFailureCount)
+                Log.add("enterprise g2 scheduling reconnect #\(autoReconnectFailureCount) in \(String(format: "%.1f", delay))s (\(event.failure ?? "failed"))")
+                scheduleHostAutoReconnect(serialNumber: targetSN, delay: delay, passiveForegroundScan: true)
+            }
+            return
+        }
+
+        if event.phase == .disconnected && event.side == nil {
+            if settings.enterprise.autoConnectSavedPair,
+               activeOtaOperationId == nil,
+               let targetSN = resolveReconnectTargetSerial(from: event.serialNumber) {
+                armDisconnectedDeadmanIfNeeded(serialNumber: targetSN)
+            }
+        }
+    }
+
+    private func shouldAutoSyncClockOnReady(now: Date = Date()) -> Bool {
+        guard settings.enterprise.autoSyncTimeOnConnect,
+              !scheduler.hasPageLease,
+              !scheduler.isPageActive,
+              sdk != nil else {
+            return false
+        }
+        let currentOffset = TimeZone.current.secondsFromGMT(for: now) / 60
+        let offsetChanged = lastClockSyncOffsetMinutes != nil && lastClockSyncOffsetMinutes != currentOffset
+        if offsetChanged && !clockDriftDetected {
+            clockDriftDetected = true
+        }
+        if clockDriftDetected { return true }
+        guard let lastSync = lastClockSyncAt else { return true }
+        return now.timeIntervalSince(lastSync) >= Self.minAutoClockResyncInterval
     }
 
     private func completeReadySequence(serialNumber: String, sessionGeneration: UInt64) {
-        if settings.enterprise.autoSyncTimeOnConnect, !scheduler.hasPageLease, !scheduler.isPageActive, let sdk {
+        if shouldAutoSyncClockOnReady(), let sdk {
             readySyncInFlight = true
             sdk.syncTime { [weak self] result in
                 guard let self,
@@ -2145,10 +3013,26 @@ final class EnterpriseG2SessionManager: ObservableObject {
         // never re-renders the view tree dozens of times per second on the main queue.
         if event.event == "audioEvent",
            let pcm = event.details["audioPcm"] as? Data {
+            // `EvenDevicesG2SDK.swift:629` subscribes `6402` on BOTH left and right endpoints,
+            // and `G2EvenHubSession.swift:227-236` decodes each endpoint independently. Guard
+            // against dual-temple interleaving so two endpoints never double-speed the mono STT stream.
+            let now = Date()
+            if let active = activeAudioEndpointID, active != event.endpointID {
+                if event.side == "right" && now.timeIntervalSince(lastAudioEndpointPacketAt) >= 0.08 {
+                    activeAudioEndpointID = event.endpointID
+                } else if now.timeIntervalSince(lastAudioEndpointPacketAt) < 0.25 {
+                    return
+                } else {
+                    activeAudioEndpointID = event.endpointID
+                }
+            } else {
+                activeAudioEndpointID = event.endpointID
+            }
+            lastAudioEndpointPacketAt = now
+
             let role = (event.details["speakerRole"] as? String) ?? "unknown"
             let direction = event.details["direction"] as? Int
             lastAudioDirection = direction
-            let now = Date()
             if role != lastSpeakerRole && (lastSpeakerRole == "-" || now.timeIntervalSince(lastPublishedSpeakerRoleAt) >= 1.5) {
                 lastPublishedSpeakerRoleAt = now
                 lastSpeakerRole = role
@@ -2156,6 +3040,12 @@ final class EnterpriseG2SessionManager: ObservableObject {
             onAudioPCM?(pcm, role, direction)
             return
         }
+
+        if event.phase == "closed" || event.phase == "failed" {
+            activeAudioEndpointID = nil
+            lastAudioEndpointPacketAt = .distantPast
+        }
+        onTransportWakeActivity?()
 
         if event.heartbeatCount > heartbeatCount {
             heartbeatCount = event.heartbeatCount
@@ -2169,6 +3059,13 @@ final class EnterpriseG2SessionManager: ObservableObject {
         if (event.details["source"] as? String) == "ring" {
             ringGestureCount += 1
             lastRingEventAt = Date()
+            if let evName = event.event {
+                Log.add("g2 r1 ring event=\(evName) kind=\((event.details["kind"] as? String) ?? "system")")
+            }
+        }
+
+        if ["click", "doubleClick", "scrollUp", "scrollDown", "longPress"].contains(event.event) {
+            pendingGestureAt = Date()
         }
 
         if let failure = event.failure {

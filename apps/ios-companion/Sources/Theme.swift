@@ -154,8 +154,8 @@ struct JoatHeroCard<Footer: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 13, style: .continuous)
                         .fill(statusColor.opacity(0.16))
@@ -168,7 +168,7 @@ struct JoatHeroCard<Footer: View>: View {
                         .foregroundStyle(statusColor)
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     if let eyebrow, !eyebrow.isEmpty {
                         Text(eyebrow.uppercased())
                             .font(.system(size: 10, weight: .bold, design: .rounded))
@@ -178,13 +178,9 @@ struct JoatHeroCard<Footer: View>: View {
                     Text(title)
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.primary)
-                    Text(subtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
 
                 if let actionTitle, let action {
                     Button(actionTitle, action: action)
@@ -192,7 +188,15 @@ struct JoatHeroCard<Footer: View>: View {
                         .buttonStyle(.borderedProminent)
                         .tint(JoatTheme.accent)
                         .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
+            }
+
+            if !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             footer()

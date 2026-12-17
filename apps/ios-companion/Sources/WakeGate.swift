@@ -8,12 +8,21 @@ import Foundation
 /// request-headed "Joe, can you…" / "Joe, what's…") while ignoring casual
 /// bystander speech such as "Joe said he'd be late" or "Joe, pass the salt".
 enum WakeGate {
-    /// Longest first, so "hey joat" strips before "joat" matches.
+    /// Single source of truth for Apple on-device STT contextual vocabulary bias
+    /// (`AnalysisContext.contextualStrings[.general]`) covering both "JOAT" and "Tolu".
+    static let sttContextualWords: [String] = [
+        "JOAT", "Hey JOAT", "Tolu", "Hey Tolu", "Jolt", "Joke",
+    ]
+
+    /// Longest first, so "hey joat" / "hey tolu" strips before single tokens match.
     static let words: [[String]] = [
         "hey joat", "hey jote", "hey joats", "hey jotes", "hey jode", "hey joad", "hey choat",
         "hey joke", "hey jokes", "hey choke", "hey jot", "hey jolt",
+        "hey tolu", "hey tulu", "hey tolo",
         "yo joat", "yo jote", "yo joats", "yo jotes",
+        "yo tolu", "yo tulu", "yo tolo",
         "joat", "jote", "joats", "jotes", "jode", "joad", "choat",
+        "tolu", "tulu", "tolo",
     ].sorted { $0.count > $1.count }.map { $0.split(separator: " ").map(String.init) }
 
     /// Sentence-opening phonetic variants written by Apple's `DictationTranscriber`
@@ -26,6 +35,7 @@ enum WakeGate {
     /// alone (or when `progressiveShortDictation` finalizes the name before a brief pause).
     private static let standaloneCallTokens: Set<String> = [
         "joat", "jote", "joats", "jotes", "jode", "joad", "choat", "joe", "jo", "jot", "jolt", "joke", "jokes",
+        "tolu", "tulu", "tolo",
     ]
 
     /// Brief spoken hesitation or polite interjections that may precede a wake phrase.
@@ -56,14 +66,18 @@ enum WakeGate {
     /// (excludes ambiguous dictation words like "jot", "jolt", "joke", and bare "joe <verb>").
     private static let explicitRecordingWords: [[String]] = [
         "hey joat", "hey jote", "hey joats", "hey jotes", "hey jode", "hey joad", "hey choat",
+        "hey tolu", "hey tulu", "hey tolo",
         "yo joat", "yo jote", "yo joats", "yo jotes",
+        "yo tolu", "yo tulu", "yo tolo",
         "joat", "jote", "joats", "jotes", "jode", "joad", "choat",
+        "tolu", "tulu", "tolo",
     ].sorted { $0.count > $1.count }.map { $0.split(separator: " ").map(String.init) }
 
     private static let explicitRecordingAnchored: [[String]] = []
 
     private static let explicitRecordingStandalone: Set<String> = [
         "joat", "jote", "joats", "jotes", "jode", "joad", "choat",
+        "tolu", "tulu", "tolo",
     ]
 
     /// Strict wake check used while a QuickNote recording/hold lane is open so normal

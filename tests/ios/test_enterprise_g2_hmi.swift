@@ -346,7 +346,8 @@ private func testCommandSchedulerCoalescingDedupeAndBusyRetry() async {
     let retryContents = executed.filter { $0.name == "updateText" }.compactMap { $0.params["content"] as? String }
     expect(retryContents.filter { $0 == "retry-ok" }.count == 2, "Retries .busy once and succeeds")
 
-    // Test image hash dedupe and immediate ACK-serialized dispatch (0ms artificial gap, matching hub commit 7e17bfe)
+    // Test image hash dedupe and official 100ms image-path pacing floor (`https://hub.evenrealities.com/docs/build/display`:
+    // "Each updateImageRawData holds the image path for 100ms... Treat 100ms as a floor").
     let bmpA = G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 3, count: 200 * 100), width: 200, height: 100)!
     let bmpB = G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 9, count: 200 * 100), width: 200, height: 100)!
     let countBeforeImg = executed.count
@@ -355,10 +356,12 @@ private func testCommandSchedulerCoalescingDedupeAndBusyRetry() async {
     await waitAsync(0.01)
     expectEqual(executed.count - countBeforeImg, 1, "Deduplicates identical BMP4 image hash")
 
-    expectEqual(G2CommandScheduler.imageGapSeconds, 0.0, "Zero artificial image sleep gap after firmware ACK")
+    expect(G2CommandScheduler.imageGapSeconds >= 0.100, "Respects official >=100ms image-path pacing floor")
     scheduler.enqueueImageUpdate(containerId: 20, containerName: "navmap", bmp4Data: bmpB)
-    await waitAsync(0.01)
-    expectEqual(executed.count - countBeforeImg, 2, "Sends distinct image immediately after previous ACK with zero artificial stall")
+    await waitAsync(0.02)
+    expectEqual(executed.count - countBeforeImg, 1, "Holds burst second image inside 100ms pacing window")
+    await waitAsync(0.14)
+    expectEqual(executed.count - countBeforeImg, 2, "Flushes second distinct image cleanly once 110ms pacing floor elapses")
 
     scheduler.enqueueAudioControl(enabled: true)
     await waitAsync(0.03)
@@ -563,8 +566,9 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
         "rows": ["Standup at 10am"],
         "activate": true,
     ])
-    await waitAsync(0.55)
-    expect(mockSDK.sentHubCommands.contains { $0.name == "createPage" }, "Multiplexer routes home.state to Enterprise createPage")
+    await waitAsync(0.85)
+    expect(mockSDK.sentHubCommands.contains { $0.name == "createPage" },
+           "Multiplexer routes home.state to Enterprise createPage (cmds=\(mockSDK.sentHubCommands.map(\.name)) ready=\(session.isReady) lease=\(session.scheduler.hasPageLease) transport=\(JOATSettings.shared.enterprise.transportChoice.rawValue))")
     expect(multiplexer.usingEnterpriseTransport, "usingEnterpriseTransport == true in .enterprise mode")
 
     // Switch to evenHub -> routes away from EnterpriseGlassesLink
@@ -773,7 +777,7 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     let createCountAtBoot = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
     expectEqual(createCountAtBoot, 1, "E2E boot emits exactly 1 createPage")
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 1, event: "doubleClick"))
-    await waitAsync(0.25)
+    await waitAsync(0.35)
     let imagesBeforeSwipe = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "scrollDown"))
     await waitAsync(0.15)
@@ -1074,7 +1078,7 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expect(noteFrameH < 120, "1-line NotificationCard hugs content height (~70px), got \(noteFrameH)")
     // Close notification popup and swipe to News -> must show ONLY News, zero notification bleed & zero image uploads!
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "doubleClick"))
-    await waitAsync(0.08)
+    await waitAsync(0.35)
     let imgsBeforeNews = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "scrollDown"))
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "scrollDown"))
@@ -1112,22 +1116,25 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expectEqual(convGen.trimmingCharacters(in: .whitespaces), "", "Normal JOAT conversation card has ZERO gesture footer")
     expect(convTexts.contains { ($0["containerName"] as? String) == "pane" }, "JOAT conversation preserves cut Home underlay above card")
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "doubleClick"))
-    await waitAsync(0.08)
+    await waitAsync(0.35)
 
     // Verify parseMessageDraft matches Stage 2 Messages/Mail reply draft contract
     let parsedDraft = EnterpriseGlassesLink.parseMessageDraft("Send to Alex Rivera? “On my way”")
     expectEqual(parsedDraft?.question, "What do you want to say to Alex Rivera?", "parseMessageDraft extracts recipient question")
     expectEqual(parsedDraft?.body, "On my way", "parseMessageDraft extracts reply body")
 
-    let topUpdatesBeforeAmbient = mockSDK.sentHubCommands.filter {
-        $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
+    let imgUpdatesBeforeAmbient = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
+    let infoUpdatesBeforeAmbient = mockSDK.sentHubCommands.filter {
+        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "info"
     }.count
     enterpriseLink.send(["kind": "hud.ambient", "temperature": "72°F", "condition": "Clear"])
     await waitAsync(0.12)
-    let topUpdatesAfterAmbient = mockSDK.sentHubCommands.filter {
-        $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
+    let imgUpdatesAfterAmbient = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
+    let infoUpdatesAfterAmbient = mockSDK.sentHubCommands.filter {
+        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "info"
     }.count
-    expect(topUpdatesAfterAmbient > topUpdatesBeforeAmbient, "hud.ambient updates 'home-top' 150x92 BMP4 weather tile")
+    expect(infoUpdatesAfterAmbient > infoUpdatesBeforeAmbient && imgUpdatesAfterAmbient == imgUpdatesBeforeAmbient,
+           "hud.ambient updates firmware-font 'info' in-place via updateText with ZERO updateImage BLE writes")
 
     // Verify Enterprise IMU control scheduling & QuickNotes speakerRole tagging
     enterpriseLink.send(["kind": "imu.control", "open": true, "paceMs": 100])
@@ -1306,9 +1313,11 @@ private func testSeededPropertyBasedAndStateMachineInvariants() async {
         ("notifications", "Notifications"), ("planner", "Reminders"),
         ("news", "News"), ("pomodoro", "Pomodoro"), ("quicknotes", "QuickNotes"),
     ]
-    let (hTop, hBot) = G2HudRasterizer.shared.renderHomeStaticTiles(date: "Sat, Dec 12", weather: "72° Clear", unread: 2, tabs: homeTabs)
+    let hBot = G2HudRasterizer.shared.renderHomeTabsTile(tabs: homeTabs)
     let baseHome = GlassTemplates.joatHomeOverview(
-        spineLeft: hdrL, spineRight: hdrR, homeTop: hTop, homeBot: hBot,
+        spineLeft: hdrL, spineRight: hdrR,
+        infoLines: ["Sat, Dec 12", "72° Clear", "2 unread"],
+        homeBot: hBot,
         activeTabIndex: 2, paneLabels: ["5m", "12m", "20m", "1h", "2h", "3h", "4h"],
         paneValues: (1...7).map { "Row \($0) headline summary" },
         hint: "tap: open · swipe: tabs", menuItems: []
@@ -1385,7 +1394,7 @@ private func testSeededPropertyBasedAndStateMachineInvariants() async {
         ])
     }
     link.send(["kind": "hud.rebuild"])
-    await waitAsync(0.06)
+    await waitAsync(0.35)
 
     var expectedTab = 0
     for step in 0..<60 {
