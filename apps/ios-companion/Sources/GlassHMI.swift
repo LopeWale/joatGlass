@@ -2119,37 +2119,26 @@ enum GlassTemplates {
         )
     }
 
-    /// 9. Hybrid Active Navigation HUD (`NavigationCard.ts` + `NavigationHud.ts`:
-    /// 56x56 turn badge + 3-line top maneuver + SPD/LEFT/ETA pod + 264x144 schematic).
+    /// The map's top edge lines up with the turn arrow, and the next direction sits under the
+    /// map on the same two text rows as ETA and the progress bar.
+    static let navMapBox = (x: 296, y: 38, width: 264, height: 144)
+    static let navNextBox = (x: 296, y: 192, width: 264, height: 54)
+
+    /// 9. Active Navigation: turn arrow, current direction, SPD/LEFT/ETA pod, route map, next direction.
     static func joatNavigationActive(
         spineLeft: Data,
         spineRight: Data,
         turnBadgeBMP4: Data,
         schematicBMP4: Data,
         maneuverText: String,
+        nextText: String,
         podLabels: String,
         podValues: String,
         hint: String,
         menuItems: [G2MenuItemSpec] = []
     ) -> G2PageSpec {
-        // Fit `main` strictly into <= 3 lines at innerWidth=196 (204 - 2*4), preserving
-        // `navigationTopManeuverBody`'s exact 3-row structure (`"{dist} · {primary}"`, street, `Then …`).
-        let fittedManeuver: String = {
-            let parts = maneuverText
-                .replacingOccurrences(of: "\r\n", with: "\n")
-                .components(separatedBy: "\n")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-            if parts.count >= 3 {
-                return parts.prefix(3).map { G2FirmwareText.fitOneLine($0, maxWidth: 196) }.joined(separator: "\n")
-            }
-            if parts.count == 2 {
-                let row1 = G2FirmwareText.fitOneLine(parts[0], maxWidth: 196)
-                let row2 = G2FirmwareText.fitLines(parts[1], maxWidth: 196, maxLines: 2)
-                return "\(row1)\n\(row2)"
-            }
-            return G2FirmwareText.fitLines(maneuverText, maxWidth: 196, maxLines: 3)
-        }()
+        let fittedManeuver = G2FirmwareText.fitLines(maneuverText, maxWidth: 196, maxLines: 3)
+        let fittedNext = G2FirmwareText.fitLines(nextText, maxWidth: navNextBox.width, maxLines: 2)
         let fittedPodLabels = podLabels
             .components(separatedBy: "\n")
             .prefix(3)
@@ -2183,10 +2172,14 @@ enum GlassTemplates {
                     id: 4, name: "hint", x: 12, y: 253, width: 552, height: 35,
                     content: G2FirmwareText.fitOneLine(formattedHint, maxWidth: 544), textColor: 1, paddingLength: 4, zOrderIndex: 5
                 ),
+                G2TextContainerSpec(
+                    id: 30, name: "nav-next", x: navNextBox.x, y: navNextBox.y, width: navNextBox.width, height: navNextBox.height,
+                    content: fittedNext, textColor: 3, zOrderIndex: 10
+                ),
             ],
             imageContainers: spineImages(left: spineLeft, right: spineRight, startZ: 6) + [
                 G2ImageContainerSpec(id: 25, name: "nav-turn", x: 16, y: 38, width: 56, height: 56, bmp4Data: turnBadgeBMP4, zOrderIndex: 8),
-                G2ImageContainerSpec(id: 20, name: "nav-map", x: 296, y: 56, width: 264, height: 144, bmp4Data: schematicBMP4, zOrderIndex: 9),
+                G2ImageContainerSpec(id: 20, name: "nav-map", x: navMapBox.x, y: navMapBox.y, width: navMapBox.width, height: navMapBox.height, bmp4Data: schematicBMP4, zOrderIndex: 9),
             ],
             menuItems: menuItems
         )

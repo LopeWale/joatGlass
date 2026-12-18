@@ -915,7 +915,14 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     audioLock.unlock()
     expectEqual(countAfterWarmup, 0, "0xFF warmup frame for 'other' is skipped")
     session.onAudioPCM?(Data([0xFE, 0xFF]), "other", nil)
-    await waitAsync(0.03)
+    // Audio is delivered from a background queue, which can take longer on a busy Mac.
+    for _ in 0..<200 {
+        audioLock.lock()
+        let arrived = !capturedSamples.isEmpty
+        audioLock.unlock()
+        if arrived { break }
+        await waitAsync(0.01)
+    }
     audioLock.lock()
     let capturedSnapshot = capturedSamples
     audioLock.unlock()

@@ -48,6 +48,13 @@ SIM_PORT = 9997
 PLUGIN_PORT = 5297
 
 
+# The next direction moved from the third direction row to under the map, and the map moved up.
+REDESIGNED_AREAS = {
+    "11_navigation_active": ((288, 36, 576, 250), (80, 93, 284, 124)),
+    "12_notif_over_navigation": ((288, 36, 576, 250), (80, 93, 284, 124)),
+}
+
+
 def decode_bmp4_to_png_b64(bmp4_b64: str) -> str:
     raw = base64.b64decode(bmp4_b64)
     if len(raw) <= 118 or raw[0:2] != b"BM":
@@ -630,8 +637,13 @@ def run_simulator_replay(
         ent_img = ent_optical_map.get(base_name)
         if hub_img is None or ent_img is None:
             continue
-        hub_a = hub_alpha_map[base_name].tobytes()
-        ent_a = ent_alpha_map[base_name].tobytes()
+        hub_alpha, ent_alpha = hub_alpha_map[base_name].copy(), ent_alpha_map[base_name].copy()
+        # Areas redesigned on purpose: their position and text are checked in hub_plugin_golden.mjs.
+        for box in REDESIGNED_AREAS.get(base_name, ()):
+            hub_alpha.paste(0, box)
+            ent_alpha.paste(0, box)
+        hub_a = hub_alpha.tobytes()
+        ent_a = ent_alpha.tobytes()
         diff_px = sum(1 for x, y in zip(hub_a, ent_a) if abs(x - y) > 25)
         print(f"  [PARITY] {base_name}: diffPx={diff_px}", flush=True)
         w, h = hub_img.size

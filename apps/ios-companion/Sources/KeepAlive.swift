@@ -33,6 +33,8 @@ final class KeepAlive: ObservableObject {
     private var engine: AVAudioEngine?
     private var observers: [NSObjectProtocol] = []
     private var watchdog: Timer?
+    /// Runs on the same 15 s timer, in the background too.
+    var onWatchdogTick: (() -> Void)?
     private var fastRetryWork: DispatchWorkItem?
     private var fastRetryAttempt = 0
     #if canImport(UIKit)
@@ -74,7 +76,10 @@ final class KeepAlive: ObservableObject {
         wanted = true
         observe()
         if watchdog == nil {
-            let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in self?.check() }
+            let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
+                self?.check()
+                self?.onWatchdogTick?()
+            }
             RunLoop.main.add(timer, forMode: .common)
             watchdog = timer
         }

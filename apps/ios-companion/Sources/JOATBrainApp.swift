@@ -77,6 +77,10 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         enterpriseSession.onTransportWakeActivity = { [keepAlive] in
             keepAlive.check()
         }
+        keepAlive.onWatchdogTick = { [enterpriseSession] in
+            MainActor.assumeIsolated { _ = enterpriseSession.checkLink(reason: "15 s check") }
+        }
+        enterpriseSession.onNeedsForeground = { needed in Self.showReconnectNotice(needed) }
         enterpriseSession.bootIfPossible()
         enterpriseLink.onPhoneMicStateChanged = { [keepAlive] active in
             keepAlive.setPhoneMicActive(active)
@@ -105,15 +109,41 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
                 task.setTaskCompleted(success: true)
                 return
             }
-            Task { @MainActor in
-                self?.scheduleBackgroundRefresh()
-                // Per EvenDevicesSDK docs, explicit-pair CoreBluetooth retrieval requires
-                // foreground `.active`; check clock drift & audio keep-alive only in background.
-                self?.enterpriseSession.checkClockDrift()
-                self?.keepAlive.check()
-                refreshTask.setTaskCompleted(success: true)
+            let work = Task { @MainActor in
+                guard let self else {
+                    refreshTask.setTaskCompleted(success: false)
+                    return
+                }
+                self.scheduleBackgroundRefresh()
+                self.keepAlive.check()
+                var link = self.enterpriseSession.checkLink(reason: "background refresh")
+                // iOS gives about 30 s; hold it while the glasses reconnect.
+                let deadline = Date().addingTimeInterval(20)
+                while link == .reconnecting, Date() < deadline, !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    link = self.enterpriseSession.checkLink(reason: "background refresh")
+                }
+                Log.add("background refresh: glasses \(link.rawValue)")
+                refreshTask.setTaskCompleted(success: link == .connected || link == .idle)
             }
+            refreshTask.expirationHandler = { work.cancel() }
         }
+    }
+
+    private static let reconnectNoticeId = "joat.glasses.reconnect"
+
+    private static func showReconnectNotice(_ needed: Bool) {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let center = UNUserNotificationCenter.current()
+        guard needed else {
+            center.removeDeliveredNotifications(withIdentifiers: [reconnectNoticeId])
+            center.removePendingNotificationRequests(withIdentifiers: [reconnectNoticeId])
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = "Glasses disconnected"
+        content.body = "Open JOAT Brain to reconnect them."
+        center.add(UNNotificationRequest(identifier: reconnectNoticeId, content: content, trigger: nil))
     }
 
     func scheduleBackgroundRefresh() {
@@ -425,6 +455,7 @@ struct ContentView: View {
             Log.add("scene \(new)")
             if new == .background {
                 JOATRuntime.shared.scheduleBackgroundRefresh()
+                JOATRuntime.shared.enterpriseSession.checkLink(reason: "app closed or phone locked")
             } else if new == .active {
                 keepAlive.check()
                 JOATRuntime.shared.stt.check()

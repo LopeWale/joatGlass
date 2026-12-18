@@ -255,6 +255,15 @@ final class EnterpriseGlassesLink: PluginLink {
     private var navPolicyMaxAccuracyM: Double = 45.0
     private var navLastMapCenter: NavPoint?
     private var navLastFixPoint: NavPoint?
+    /// When the last position arrived. Past `navFixStaleAfter` the page says so instead of
+    /// showing the old speed as if it were live.
+    private var navLastFixAt: Date?
+    private var navStaleWork: DispatchWorkItem?
+    var navFixStaleAfter: TimeInterval = 15
+    private var navFixIsStale: Bool {
+        guard navGeometry.count >= 2, let at = navLastFixAt else { return false }
+        return Date().timeIntervalSince(at) >= navFixStaleAfter
+    }
     private var navLatestBMP4: Data?
     private var navLastTurnBadgeBMP4: Data?
     private var navLastSchematicBMP4: Data?
@@ -1293,6 +1302,9 @@ final class EnterpriseGlassesLink: PluginLink {
             navLastSchematicUpdatedAt = .distantPast
             navLastSchematicManeuver = ""
             navLastFixPoint = nil
+            navStaleWork?.cancel()
+            navStaleWork = nil
+            navLastFixAt = nil
             navRemainingDistanceM = nil
             navManeuverDistanceM = nil
             navProgressFraction = nil
@@ -1717,7 +1729,7 @@ final class EnterpriseGlassesLink: PluginLink {
             || session.imageProbeRunning {
             return
         }
-        if case .navigation = surfaceMode, navViewKind == "guidance" { return }
+        if case .navigation = surfaceMode, navViewKind == "guidance", !navFixIsStale { return }
         if case .liveVoiceAndNotes = surfaceMode, lastQuickNotesMode, micIsCurrentlyOpen { return }
         refreshVisibleSurfaceForSpineTick()
     }
@@ -2004,7 +2016,7 @@ final class EnterpriseGlassesLink: PluginLink {
         case .navigation:
             guard navViewKind == "guidance", navGeometry.count >= 2 else { return [] }
             let turnVisible = Self.tileOverlapsVisibleBand(y: 38, height: 56, clipTop: clipTop, clipBottom: clipBottom)
-            let mapVisible = Self.tileOverlapsVisibleBand(y: 56, height: 144, clipTop: clipTop, clipBottom: clipBottom)
+            let mapVisible = Self.tileOverlapsVisibleBand(y: GlassTemplates.navMapBox.y, height: GlassTemplates.navMapBox.height, clipTop: clipTop, clipBottom: clipBottom)
             guard turnVisible || mapVisible else { return [] }
             let geomPairs = navGeometry.map { (lat: $0.latitude, lon: $0.longitude) }
             let fixPair = navLastFixPoint.map { (lat: $0.latitude, lon: $0.longitude) }
@@ -2030,7 +2042,8 @@ final class EnterpriseGlassesLink: PluginLink {
                 out.append(spec)
             }
             if mapVisible, let spec = Self.croppedUnderlayImageSpec(
-                id: 20, name: "nav-map", x: 296, y: 56, width: 264, height: 144,
+                id: 20, name: "nav-map", x: GlassTemplates.navMapBox.x, y: GlassTemplates.navMapBox.y,
+                width: GlassTemplates.navMapBox.width, height: GlassTemplates.navMapBox.height,
                 bmp4Data: mapBMP, clipTop: clipTop, clipBottom: clipBottom
             ) {
                 out.append(spec)
@@ -2686,7 +2699,12 @@ final class EnterpriseGlassesLink: PluginLink {
         return mi < 10 ? String(format: "%.1f mi", mi) : "\(Int(mi.rounded())) mi"
     }
 
-    private func navigationStreetLabel(_ instruction: String) -> String {
+    /// `limit` is for the small label drawn inside the map picture. Text containers pass nil.
+    private func navigationStreetLabel(_ instruction: String, limit: Int? = 28) -> String {
+        func cut(_ s: String) -> String {
+            guard let limit, s.count > limit else { return s }
+            return "\(String(s.prefix(limit - 1)).trimmingCharacters(in: .whitespaces))…"
+        }
         let compact = instruction.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         guard !compact.isEmpty else { return "" }
         if let regex = try? NSRegularExpression(pattern: #"\b(?:onto|on to|into|on|toward|towards|at|to)\s+(.+?)[.\s]*$"#, options: [.caseInsensitive]),
@@ -2694,10 +2712,10 @@ final class EnterpriseGlassesLink: PluginLink {
            let r = Range(match.range(at: 1), in: compact) {
             let street = String(compact[r]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !street.isEmpty {
-                return street.count > 28 ? "\(String(street.prefix(27)).trimmingCharacters(in: .whitespaces))…" : street
+                return cut(street)
             }
         }
-        return compact.count > 28 ? "\(String(compact.prefix(27)).trimmingCharacters(in: .whitespaces))…" : compact
+        return cut(compact)
     }
 
     private func renderHome(force: Bool) {
@@ -3063,28 +3081,74 @@ final class EnterpriseGlassesLink: PluginLink {
         }
     }
 
+    private static let streetAbbreviations: [String: String] = [
+        "street": "St", "avenue": "Ave", "boulevard": "Blvd", "drive": "Dr", "road": "Rd", "lane": "Ln",
+        "court": "Ct", "place": "Pl", "square": "Sq", "terrace": "Ter", "parkway": "Pkwy", "highway": "Hwy",
+        "expressway": "Expy", "freeway": "Fwy", "memorial": "Mem", "north": "N", "south": "S", "east": "E",
+        "west": "W", "northeast": "NE", "northwest": "NW", "southeast": "SE", "southwest": "SW",
+    ]
+
+    private static func abbreviateStreet(_ text: String) -> String {
+        text.components(separatedBy: " ").map { streetAbbreviations[$0.lowercased()] ?? $0 }.joined(separator: " ")
+    }
+
+    private static func dropTowardPart(_ text: String) -> String {
+        guard let r = text.range(of: #"\s+towards?\s+"#, options: [.regularExpression, .caseInsensitive]) else { return text }
+        return String(text[..<r.lowerBound])
+    }
+
+    /// Wraps to `maxLines` using the fullest wording that fits: as given, with common
+    /// abbreviations, then without the "toward …" part. Dots are the last resort.
+    static func navigationFit(_ choices: [String], maxWidth: Int, maxLines: Int) -> String {
+        for text in choices {
+            let lines = G2FirmwareText.wrapParagraphs(text, maxWidth: maxWidth)
+            if lines.count <= maxLines { return lines.joined(separator: "\n") }
+        }
+        return G2FirmwareText.fitLines(choices.last ?? "", maxWidth: maxWidth, maxLines: maxLines)
+    }
+
+    static func navigationStreetChoices(_ street: String) -> [String] {
+        let short = abbreviateStreet(street)
+        return [street, short, dropTowardPart(short)]
+    }
+
+    static func navigationLeadRow(distance: String, title: String, maxWidth: Int = 196) -> String {
+        let parts = [distance, title].filter { !$0.isEmpty }
+        let lead = parts.isEmpty ? "Continue" : parts.joined(separator: " · ")
+        return navigationFit([lead, lead.replacingOccurrences(of: "Make a U-turn", with: "U-turn")], maxWidth: maxWidth, maxLines: 1)
+    }
+
+    /// Current direction: distance and turn on row 1, the street on rows 2 and 3.
     private func navigationTopManeuverBody(width: Int = 196) -> String {
         let dist = navManeuverDistanceM.map { formatNavigationDistance($0) } ?? ""
         let primary = Self.navigationFoldWhitespace(navViewTitle)
-        let leadParts = [dist, primary].filter { !$0.isEmpty }
-        let lead = leadParts.isEmpty ? "Continue" : leadParts.joined(separator: " · ")
-        var rows = [G2FirmwareText.fitOneLine(lead, maxWidth: width)]
+        let leadRow = Self.navigationLeadRow(distance: dist, title: primary, maxWidth: width)
 
         var secondary = Self.navigationFoldWhitespace(navViewSecondary)
         if !primary.isEmpty && secondary.lowercased().hasPrefix("\(primary.lowercased()) ") {
             secondary = String(secondary.dropFirst(primary.count)).trimmingCharacters(in: .whitespaces)
         }
-        let street = navigationStreetLabel(secondary)
+        let street = navigationStreetLabel(secondary, limit: nil)
         let effectiveStreet = street.isEmpty ? secondary : street
-        let thenLine = Self.navigationThenSegments(from: navViewHint)
+        guard !effectiveStreet.isEmpty, effectiveStreet.lowercased() != primary.lowercased() else { return leadRow }
+        return leadRow + "\n" + Self.navigationFit(Self.navigationStreetChoices(effectiveStreet), maxWidth: width, maxLines: 2)
+    }
 
-        if !effectiveStreet.isEmpty && effectiveStreet.lowercased() != primary.lowercased() {
-            rows.append(G2FirmwareText.fitOneLine(effectiveStreet, maxWidth: width))
+    /// Next direction, shown under the map: "Then ← N Halsted St", with its distance when that fits.
+    private func navigationNextBody(width: Int = GlassTemplates.navNextBox.width) -> String {
+        let next = Self.navigationThenSegments(from: navViewHint)
+        guard !next.isEmpty else { return " " }
+        if G2FirmwareText.width(next) <= width { return next }
+        let parts = next.components(separatedBy: " · ")
+        guard parts.count > 1, let distance = parts.last else {
+            return Self.navigationFit(Self.navigationStreetChoices(next), maxWidth: width, maxLines: 2)
         }
-        if !thenLine.isEmpty && rows.count < 3 {
-            rows.append(G2FirmwareText.fitOneLine(thenLine, maxWidth: width))
-        }
-        return rows.prefix(3).joined(separator: "\n")
+        let turn = parts.dropLast().joined(separator: " · ")
+        let short = Self.abbreviateStreet(turn)
+        for head in [turn, short] where G2FirmwareText.width(head) <= width { return "\(head)\n\(distance)" }
+        return Self.navigationFit(
+            [next, "\(short) · \(distance)", "\(Self.dropTowardPart(short)) · \(distance)", turn, short, Self.dropTowardPart(short)],
+            maxWidth: width, maxLines: 2)
     }
 
     private func navigationGuidanceTextBody(width: Int = 544) -> String {
@@ -3295,7 +3359,7 @@ final class EnterpriseGlassesLink: PluginLink {
             let speedStr = (navHasSpeed && navSpeedMps >= 0.35)
                 ? "\(max(0, Int((navSpeedMps * 2.23693629).rounded()))) mph"
                 : "0 mph"
-            let speedRow = G2FirmwareText.fitOneLine("\(speedStr) · \(modeWord)", maxWidth: 188)
+            let speedRow = G2FirmwareText.fitOneLine(navFixIsStale ? "No GPS signal" : "\(speedStr) · \(modeWord)", maxWidth: 188)
 
             var leftParts: [String] = []
             let remDist = navRemainingDistanceM ?? max(0, navTotalM - navProgressM)
@@ -3322,6 +3386,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 turnBadgeBMP4: turnBMP,
                 schematicBMP4: mapBMP,
                 maneuverText: navigationTopManeuverBody(width: 196),
+                nextText: navigationNextBody(),
                 podLabels: "SPD\nLEFT\nETA",
                 podValues: [speedRow, leftRow, etaRow, barRow].joined(separator: "\n"),
                 hint: hint,
@@ -4096,10 +4161,30 @@ final class EnterpriseGlassesLink: PluginLink {
         guard let nextStep = navSteps[safe: stepIdx],
               let following = navSteps[safe: stepIdx + 1] else { return "" }
         let arrow = Self.maneuverArrow(following.maneuver)
-        let street = navigationStreetLabel(following.instruction)
+        let street = navigationStreetLabel(following.instruction, limit: nil)
         let label = street.isEmpty ? Self.maneuverTitle(following.maneuver) : street
         let legM = max(0, following.alongM - nextStep.alongM)
         return legM >= 5 ? "Then \(arrow) \(label) · \(formatNavigationDistance(legM))" : "Then \(arrow) \(label)"
+    }
+
+    private func noteNavigationFixArrived() {
+        navLastFixAt = Date()
+        navStaleWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.navFixIsStale else { return }
+            self.navStaleWork = nil
+            Log.add("navigation: no position for \(Int(self.navFixStaleAfter)) s")
+            self.renderNavigationIfShowing()
+        }
+        navStaleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + navFixStaleAfter + 0.05, execute: work)
+    }
+
+    /// Progress keeps counting behind other pages, but only repaints while Navigation is open,
+    /// so a position never pulls the wearer out of Messages or Home.
+    private func renderNavigationIfShowing() {
+        guard case .navigation = surfaceMode else { return }
+        renderNavigation()
     }
 
     private func installNavigationRoute(_ object: [String: Any]) {
@@ -4194,6 +4279,7 @@ final class EnterpriseGlassesLink: PluginLink {
             navLastFixPoint = firstPoint
         }
         surfaceMode = .navigation
+        noteNavigationFixArrived()
         let expectsPhoneFixes = (object["phoneFixes"] as? Bool) ?? false
         if expectsPhoneFixes {
             // Coalesce with the immediately-following initial `navigation.fix` so
@@ -4220,6 +4306,7 @@ final class EnterpriseGlassesLink: PluginLink {
         let current = NavPoint(lat, lon)
         let nowMs = Date().timeIntervalSince1970 * 1000.0
         navLastFixPoint = current
+        noteNavigationFixArrived()
         if let h = (object["heading"] as? NSNumber)?.doubleValue, h.isFinite {
             navHeading = h
         }
@@ -4232,6 +4319,9 @@ final class EnterpriseGlassesLink: PluginLink {
                 let moved = NavigationMapTiles.moveMeters(prev.point, current)
                 navSpeedMps = moved < 1.5 ? 0 : min(65.0, moved / dt)
                 navHasSpeed = true
+            } else if dt > 30.0 {
+                navSpeedMps = 0
+                navHasSpeed = false
             }
         }
         navLastSpeedSample = (point: current, atMs: nowMs)
@@ -4244,7 +4334,7 @@ final class EnterpriseGlassesLink: PluginLink {
             navViewTitle = "Finding your position"
             navViewSecondary = "GPS accuracy is low"
             navViewHint = "Pause safely · double-left stops"
-            renderNavigation()
+            renderNavigationIfShowing()
             navLastStateSeq += 1
             emitUplink("navigation.state", [
                 "sessionId": sid, "routeId": routeId, "revision": navRouteRevision,
@@ -4308,7 +4398,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 navViewTitle = "Off route"
                 navViewSecondary = "Stop when safe"
                 navViewHint = "Rerouting · double-left stops"
-                renderNavigation()
+                renderNavigationIfShowing()
                 navLastStateSeq += 1
                 emitUplink("navigation.state", [
                     "sessionId": sid, "routeId": routeId, "revision": navRouteRevision,
@@ -4332,7 +4422,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 navViewTitle = "Finding your position"
                 navViewSecondary = "Route match is uncertain"
                 navViewHint = "Pause safely · double-left stops"
-                renderNavigation()
+                renderNavigationIfShowing()
             }
             return
         }
@@ -4355,7 +4445,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 navViewTitle = "You have arrived"
                 navViewSecondary = navDestinationLabel.isEmpty ? "Destination" : navDestinationLabel
                 navViewHint = "tap: finish"
-                renderNavigation()
+                renderNavigationIfShowing()
                 navLastStateSeq += 1
                 emitUplink("navigation.state", [
                     "sessionId": sid, "routeId": routeId, "revision": navRouteRevision,
@@ -4398,7 +4488,7 @@ final class EnterpriseGlassesLink: PluginLink {
             navViewTitle = "Wrong direction"
             navViewSecondary = "Turn around when safe"
             navViewHint = "Route resumes · double-left stops"
-            renderNavigation()
+            renderNavigationIfShowing()
             navLastStateSeq += 1
             emitUplink("navigation.state", [
                 "sessionId": sid, "routeId": routeId, "revision": navRouteRevision,
@@ -4430,7 +4520,7 @@ final class EnterpriseGlassesLink: PluginLink {
         let look = navigationLookahead(stepIdx: stepIdx)
         navViewHint = look.isEmpty ? "double-left stops" : "\(look) · double-left stops"
 
-        renderNavigation()
+        renderNavigationIfShowing()
 
         navLastStateSeq += 1
         if stepIdx != navLastStepIdx || navLastStateSeq == 1 {

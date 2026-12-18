@@ -626,7 +626,7 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
 }
 
 @MainActor
-private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0) async -> (
+private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0, foreground: (() -> Bool)? = nil) async -> (
     sdk: HostileEvenHubMockSDK,
     session: EnterpriseG2SessionManager,
     link: EnterpriseGlassesLink,
@@ -658,7 +658,8 @@ private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0) 
             sdk.onEvenHubEvent = onHub
             sdk.onOtaEvent = onOta
             return sdk
-        }
+        },
+        foregroundActiveProvider: foreground
     )
     session.bootIfPossible()
     let link = EnterpriseGlassesLink(session: session)
@@ -4733,6 +4734,198 @@ private func runAllFailureModeTests(repoRoot: String) async {
         await waitAsync(0.5)
         check(pages() == homePages + 1, "29e: on Home a new chip MUST appear straight away (pages=\(pages() - homePages))")
         check(sdk.protocolViolations.isEmpty, "29e: no SDK rule broken (\(sdk.protocolViolations))")
+    }
+
+    print("\n=== TEST 30: Navigation text fits, values stay live, link recovers with the phone locked ===")
+    do {
+        var foreground = true
+        let h = await makeHarness(foreground: { foreground })
+        defer { h.cleanup() }
+        let lat0 = 41.92000, lon0 = -87.64620
+        let mLat = 1.0 / 111_194.93
+        func texts() -> [String: G2TextContainerSpec] {
+            Dictionary((h.link.presenter.activeSpec?.textContainers ?? []).map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        }
+        func text(_ name: String) -> String { texts()[name]?.content ?? "" }
+        func waitFor(_ limit: TimeInterval = 3, _ done: () -> Bool) async {
+            let end = Date().addingTimeInterval(limit)
+            while !done() && Date() < end { await waitAsync(0.02) }
+        }
+        /// 1,000 m straight north: first turn at 400 m, second at 800 m, arrival at 1,000 m.
+        func route(_ id: String, first: String, second: String) {
+            h.link.send([
+                "kind": "navigation.route", "sessionId": "t30", "routeId": id, "revision": 1, "phoneFixes": true,
+                "destinationLabel": "Cafe", "etaMinutes": 10.0,
+                "plan": [
+                    "mode": "walking", "totalDistanceM": 1000.0,
+                    "geometry": [["latitude": lat0, "longitude": lon0], ["latitude": lat0 + 1000 * mLat, "longitude": lon0]],
+                    "steps": [
+                        ["id": "a", "maneuver": "turn_right", "instruction": first, "distanceAlongRouteM": 400.0],
+                        ["id": "b", "maneuver": "turn_left", "instruction": second, "distanceAlongRouteM": 800.0],
+                        ["id": "c", "maneuver": "arrive", "instruction": "Arrive at Cafe", "distanceAlongRouteM": 1000.0],
+                    ],
+                ],
+            ])
+        }
+        func fix(_ along: Double, speed: Double) {
+            h.link.send(["kind": "navigation.fix", "sessionId": "t30", "latitude": lat0 + along * mLat, "longitude": lon0,
+                         "accuracy": 6.0, "heading": 0.0, "speed": speed])
+        }
+
+        // 30a: real street names, none cut off.
+        let streets = [
+            "N Halsted St", "W Fullerton Ave", "Martin Luther King Jr Drive", "South Michigan Avenue",
+            "Massachusetts Avenue Northwest", "North Lake Shore Drive", "Dr Martin Luther King Jr Memorial Parkway",
+            "West Diversey Parkway toward Interstate 90 West", "Avenue of the Americas", "N Milwaukee Ave toward Kennedy Expressway",
+            "Old Orchard Shopping Center Access Road", "Frederick Douglass Boulevard",
+        ]
+        for (i, street) in streets.enumerated() {
+            let next = streets[(i + 6) % streets.count]
+            route("fit-\(i)", first: "Turn right onto \(street)", second: "Turn left onto \(next)")
+            fix(10, speed: 1.3)
+            let lead = String(street.split(separator: " ")[0].prefix(1))
+            await waitFor { text("main").contains("Turn right\n\(lead)") && text("nav-next").hasPrefix("Then ←") }
+            let main = text("main").components(separatedBy: "\n"), then = text("nav-next").components(separatedBy: "\n")
+            check(!text("main").contains("…") && !text("nav-next").contains("…"),
+                  "30a: '\(street)' then '\(next)' MUST NOT be cut off (main=\(main), next=\(then))")
+            check(main.count <= 3 && main.allSatisfy { G2FirmwareText.width($0) <= 196 }
+                    && then.count <= 2 && then.allSatisfy { G2FirmwareText.width($0) <= 264 },
+                  "30a: '\(street)' MUST fit its rows (main=\(main), next=\(then))")
+        }
+        let maneuvers = ["Turn left", "Turn right", "Keep left", "Keep right", "Make a U-turn", "Arrive", "Start route", "Continue"]
+        let leadRows = maneuvers.flatMap { turn in
+            ["now", "950 ft", "0.5 mi", "8.8 mi", "188 mi"].map { EnterpriseGlassesLink.navigationLeadRow(distance: $0, title: turn) }
+        }
+        check(leadRows.allSatisfy { !$0.contains("…") && !$0.contains("\n") && G2FirmwareText.width($0) <= 196 },
+              "30a: every distance and turn MUST fit on the first row (\(leadRows.filter { $0.contains("…") || G2FirmwareText.width($0) > 196 }))")
+        check(G2FirmwareText.fitOneLine("Martin Luther King Jr Drive toward Interstate 90", maxWidth: 196).contains("…"),
+              "Negative control 30a-neg: the old one-row rule DOES cut this name")
+
+        // 30b: phone locked. Every position changes what the glasses are told, without rebuilding the page.
+        route("live", first: "Turn right onto W Fullerton Ave", second: "Turn left onto N Halsted St")
+        fix(0, speed: 1.3)
+        await waitFor { text("main").hasPrefix("0.2 mi") && text("nav-val").hasPrefix("3 mph") }
+        await waitAsync(0.4)
+        foreground = false
+        var mark = h.sdk.commands.count
+        func sent(_ name: String) -> [String] {
+            h.sdk.commands[mark...].filter { $0.name == "updateText" && ($0.parameters["containerName"] as? String) == name }
+                .compactMap { $0.parameters["content"] as? String }
+        }
+        func rebuilds() -> Int { h.sdk.commands[mark...].filter { $0.name == "createPage" || $0.name == "rebuildPage" }.count }
+        var podRows: [[String]] = [], leads: [String] = []
+        for (along, speed) in [(80.0, 0.5), (160.0, 1.0), (240.0, 1.5), (320.0, 2.0), (390.0, 2.5)] {
+            let before = sent("nav-val").count
+            fix(along, speed: speed)
+            await waitFor { sent("nav-val").count > before }
+            podRows.append((sent("nav-val").last ?? "").components(separatedBy: "\n"))
+            leads.append(text("main").components(separatedBy: "\n")[0])
+        }
+        func column(_ i: Int) -> [String] { podRows.map { $0.count > i ? $0[i] : "missing" } }
+        check(column(0) == ["1 mph · Walking", "2 mph · Walking", "3 mph · Walking", "4 mph · Walking", "6 mph · Walking"],
+              "30b: speed MUST follow each position (\(column(0)))")
+        check(column(1) == ["0.6 mi · 9 min", "0.5 mi · 8 min", "0.5 mi · 8 min", "0.4 mi · 7 min", "0.4 mi · 6 min"],
+              "30b: distance and minutes left MUST count down (\(column(1)))")
+        check(Set(column(2)).count >= 3 && Set(column(3)).count >= 3, "30b: arrival time and progress bar MUST move (\(column(2)), \(column(3)))")
+        check(leads == ["0.2 mi · Turn right", "800 ft · Turn right", "500 ft · Turn right", "250 ft · Turn right", "30 ft · Turn right"],
+              "30b: distance to the turn MUST count down (\(leads))")
+        check(sent("main").last == text("main") && rebuilds() == 0,
+              "30b: the glasses MUST hold the newest direction with no page rebuild (rebuilds=\(rebuilds()))")
+        await waitAsync(0.3)
+        let turnBefore = h.link.presenter.activeSpec?.imageContainers.first { $0.name == "nav-turn" }?.bmp4Data
+        fix(420, speed: 1.3)
+        await waitFor { text("main").contains("N Halsted St") && h.link.presenter.activeSpec?.imageContainers.first { $0.name == "nav-turn" }?.bmp4Data != turnBefore }
+        check(text("main").contains("Turn left\nN Halsted St") && text("nav-next").contains("Cafe")
+                && h.link.presenter.activeSpec?.imageContainers.first { $0.name == "nav-turn" }?.bmp4Data != turnBefore && rebuilds() == 0,
+              "30b: passing a turn MUST change the direction, the next step and the arrow (main=\(text("main")), next=\(text("nav-next")))")
+        check(h.sdk.commands[mark...].contains { $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "nav-map" },
+              "30b: the map MUST be redrawn while the phone is locked")
+
+        // 30c: sections line up.
+        let t = texts()
+        let images = Dictionary((h.link.presenter.activeSpec?.imageContainers ?? []).map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        if let main = t["main"], let lbl = t["nav-lbl"], let val = t["nav-val"], let next = t["nav-next"], let pod = t["nav-pod"],
+           let turn = images["nav-turn"], let map = images["nav-map"] {
+            let line = 27
+            check(turn.y == map.y && turn.x == pod.x && next.x == map.x && next.width == map.width, "30c: arrow and map share a top edge; columns share left edges")
+            check(main.x + main.paddingLength == val.x + val.paddingLength && lbl.y == val.y, "30c: direction text and pod values share a left edge")
+            check(next.y == val.y + 2 * line, "30c: the next direction MUST sit on the ETA and progress rows (\(next.y) vs \(val.y + 2 * line))")
+            check(576 - (map.x + map.width) == pod.x && map.y + map.height <= next.y && pod.x + pod.width <= map.x && main.x + main.width <= map.x,
+                  "30c: equal side margins and no overlap")
+        } else { check(false, "30c: page is missing a section (\(t.keys.sorted()), \(images.keys.sorted()))") }
+
+        // 30d: positions stop, then come back.
+        h.link.navFixStaleAfter = 0.4
+        mark = h.sdk.commands.count
+        for _ in 0..<5 { fix(430, speed: 1.3); await waitAsync(0.12) }
+        check(text("nav-val").hasPrefix("3 mph"), "Negative control 30d-neg: steady positions MUST NOT be called lost (\(text("nav-val")))")
+        await waitFor { text("nav-val").hasPrefix("No GPS signal") }
+        check(sent("nav-val").last?.hasPrefix("No GPS signal") == true && text("main").contains("N Halsted St") && rebuilds() == 0,
+              "30d: lost GPS MUST replace the old speed and keep the direction (\(text("nav-val")))")
+        fix(440, speed: 1.3)
+        await waitFor { text("nav-val").hasPrefix("3 mph") }
+        check(text("nav-val").hasPrefix("3 mph"), "30d: the speed MUST come back with the next position")
+        h.link.navFixStaleAfter = 15
+
+        // 30e: another page stays open while positions arrive, and Navigation returns up to date.
+        h.link.presentCustomGlassContainer(GlassContainerSpec(kind: .detailCard(title: "Messages", subtitle: nil, body: "Dinner at 7?", actions: [])))
+        await waitFor { texts()["nav-pod"] == nil }
+        for along in [500.0, 560.0, 620.0] { fix(along, speed: 1.3); await waitAsync(0.1) }
+        check(texts()["nav-pod"] == nil && text("main").contains("Dinner at 7?"), "30e: a position MUST NOT replace the page being read (\(texts().keys.sorted()))")
+        h.link.send(["kind": "navigation.resume", "sessionId": "t30"])
+        await waitFor { text("main").contains("Turn left") }
+        check(text("main").hasPrefix("600 ft · Turn left"), "30e: returning to Navigation MUST show the newest distance (\(text("main")))")
+        check(h.sdk.protocolViolations.isEmpty, "30: no SDK rule broken (\(h.sdk.protocolViolations))")
+
+        // 30f: the link, phone locked.
+        let sn = "G2SN0012345678", right = UUID()
+        let prevAuto = JOATSettings.shared.enterprise.autoConnectSavedPair
+        JOATSettings.shared.enterprise.autoConnectSavedPair = true
+        defer { JOATSettings.shared.enterprise.autoConnectSavedPair = prevAuto }
+        var generation: UInt64 = 1
+        func conn(_ side: EnterpriseTempleSide?, _ phase: EnterpriseConnectionPhase) {
+            h.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: side,
+                endpointID: side.map { $0 == .left ? h.leftID : right }, sessionGeneration: generation, attemptGeneration: nil, phase: phase, failure: nil))
+        }
+        func ready() { generation += 1; conn(.left, .ready); conn(.right, .ready); conn(nil, .ready) }
+        var notices: [Bool] = []
+        h.session.onNeedsForeground = { notices.append($0) }
+        h.session.notifyBluetoothState(.poweredOn)
+        ready()
+        check(h.session.checkLink(reason: "test") == .connected, "30f precondition: connected")
+        h.sdk.connectAttempts.removeAll()
+        h.session.notifyBluetoothState(.poweredOff)
+        conn(nil, .disconnected)
+        check(h.session.checkLink(reason: "test") == .idle, "30f: Bluetooth off MUST NOT start a reconnect")
+        h.session.notifyBluetoothState(.poweredOn)
+        conn(nil, .waitingForForeground)
+        let first = h.session.checkLink(reason: "test"), again = h.session.checkLink(reason: "test")
+        await waitAsync(0.2)
+        check(first == .needsForeground && again == .needsForeground && notices == [true] && h.sdk.connectAttempts.isEmpty,
+              "30f: when iOS blocks a locked reconnect the wearer MUST be told once (\(first), \(again), \(notices))")
+        conn(.left, .discovered); conn(.right, .discovered)
+        check(h.session.checkLink(reason: "test") == .reconnecting, "30f: glasses seen again MUST reconnect")
+        await waitFor { !h.sdk.connectAttempts.isEmpty }
+        let attempt = h.sdk.connectAttempts.first
+        check(h.sdk.connectAttempts.count == 1 && attempt?.left == nil && attempt?.right == nil,
+              "30f: the reconnect MUST work with the phone locked (\(h.sdk.connectAttempts))")
+        _ = h.session.checkLink(reason: "test")
+        await waitAsync(0.2)
+        check(h.sdk.connectAttempts.count == 1, "30f: a check during a reconnect MUST NOT start a second one (\(h.sdk.connectAttempts.count))")
+        ready()
+        check(notices == [true, false] && h.session.checkLink(reason: "test") == .connected, "30f: the notice MUST clear once connected (\(notices))")
+        h.sdk.connectAttempts.removeAll()
+        h.session.disconnect()
+        check(h.session.checkLink(reason: "test") == .idle && h.sdk.connectAttempts.isEmpty, "Negative control 30f-neg: Disconnect MUST stay disconnected")
+        check(h.session.onNeedsForeground != nil && notices.count == 2, "30f: Disconnect MUST NOT send a notice")
+
+        // 30g: position stream and app wiring.
+        let t0 = Date()
+        check(!PhoneLocation.streamIsQuiet(lastActivity: t0, now: t0.addingTimeInterval(9)) && PhoneLocation.streamIsQuiet(lastActivity: t0, now: t0.addingTimeInterval(10)),
+              "30g: a position stream quiet for 10 s MUST be restarted, not sooner")
+        let app = (try? String(contentsOfFile: "\(repoRoot)/apps/ios-companion/Sources/JOATBrainApp.swift", encoding: .utf8)) ?? ""
+        check(app.contains("checkLink(reason: \"background refresh\")") && app.contains("keepAlive.onWatchdogTick") && app.contains("refreshTask.expirationHandler"),
+              "30g: the background refresh and the 15 s timer MUST check the glasses link")
     }
 
     print("\n============================================================")

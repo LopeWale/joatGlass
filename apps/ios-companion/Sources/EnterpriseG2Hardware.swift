@@ -1897,6 +1897,11 @@ final class EnterpriseG2SessionManager: ObservableObject {
     var onBusinessEvent: ((EnterpriseBusinessFrameEvent) -> Void)?
     var onAudioPCM: ((_ pcmData: Data, _ speakerRole: String, _ direction: Int?) -> Void)?
     var onTransportWakeActivity: (() -> Void)?
+    /// `true` when the phone must be opened to get the glasses back, `false` once they are back.
+    var onNeedsForeground: ((Bool) -> Void)?
+    private var reportedNeedsForeground = false
+    /// Glasses left in their case must not cause a notice.
+    private var hasBeenReady = false
 
     var hasAuthenticatedPair: Bool { readySerialNumber != nil }
     var isReady: Bool { readySerialNumber != nil && !readySyncInFlight }
@@ -2258,6 +2263,51 @@ final class EnterpriseG2SessionManager: ObservableObject {
         pendingAutoConnectSerial = nil
         autoReconnectFailureCount = 0
         connect(serialNumber: serial)
+    }
+
+    enum LinkCheck: String {
+        /// Nothing to do: no pair wanted, Bluetooth off, or an update is running.
+        case idle
+        case connected
+        case reconnecting
+        /// iOS only lets a locked phone reconnect to glasses it has seen since Bluetooth came on.
+        case needsForeground
+    }
+
+    /// Finds a dropped link that nothing is retrying and starts a reconnect. Runs every 15 s,
+    /// when the app goes to the background, and from the background refresh task.
+    @discardableResult
+    func checkLink(reason: String) -> LinkCheck {
+        checkClockDrift()
+        if hasAuthenticatedPair || isReady || readySyncInFlight {
+            return .connected
+        }
+        // `desired` is cleared by Disconnect and by permanent licence errors; leave those alone.
+        guard settings.enterprise.autoConnectSavedPair,
+              activeOtaOperationId == nil,
+              sdk != nil,
+              bluetoothState == .poweredOn,
+              let serial = desiredAutoReconnectSerial ?? pendingAutoConnectSerial, !serial.isEmpty else {
+            return .idle
+        }
+        if autoReconnectWork != nil || disconnectedWatchdogWork != nil { return .reconnecting }
+        let foreground = isForegroundActive
+        if !foreground && !sdkHasCachedPeripherals(for: serial) {
+            guard !isConnectInProgressOrRetrying || overallPhase == .waitingForForeground else { return .reconnecting }
+            pendingAutoConnectSerial = serial
+            if hasBeenReady && !reportedNeedsForeground {
+                reportedNeedsForeground = true
+                Log.add("enterprise g2 link down, phone must be opened to reconnect (\(reason))")
+                onNeedsForeground?(true)
+            }
+            return .needsForeground
+        }
+        if isConnectInProgressOrRetrying && (foreground || overallPhase != .waitingForForeground) {
+            return .reconnecting
+        }
+        Log.add("enterprise g2 link down, reconnecting (\(reason), app=\(foreground ? "front" : "background"))")
+        scheduleHostAutoReconnect(serialNumber: serial, delay: 0.05, passiveForegroundScan: false)
+        return .reconnecting
     }
 
     func checkClockDrift(now: Date = Date()) {
@@ -3072,7 +3122,12 @@ final class EnterpriseG2SessionManager: ObservableObject {
             pendingAutoConnectSerial = nil
             if lastError != nil { lastError = nil }
             persistDiscoveredEndpointsIfAvailable(serialNumber: event.serialNumber)
-            Log.add("enterprise g2 pair ready sn=\(EnterpriseLicenseStore.maskSerial(event.serialNumber))")
+            Log.add("enterprise g2 pair ready sn=\(EnterpriseLicenseStore.maskSerial(event.serialNumber)) app=\(isForegroundActive ? "front" : "background") canReconnectLocked=\(sdkHasCachedPeripherals(for: event.serialNumber))")
+            hasBeenReady = true
+            if reportedNeedsForeground {
+                reportedNeedsForeground = false
+                onNeedsForeground?(false)
+            }
             completeReadySequence(serialNumber: event.serialNumber, sessionGeneration: event.sessionGeneration)
             return
         }

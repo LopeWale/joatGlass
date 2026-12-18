@@ -293,7 +293,9 @@ function buildGoldenContracts(hub) {
       pod: { id: 26, ...nav.NAVIGATION_POD_FRAME, borderWidth: 1, borderColor: 6, borderRadius: 4 },
       labels: { id: 27, ...nav.NAVIGATION_POD_LABELS, textColor: 2 },
       values: { id: 28, ...nav.NAVIGATION_POD_VALUES, textColor: 4 },
-      map: { id: 20, ...nav.NAVIGATION_SCHEMATIC_CARD },
+      // Moved up to line up with the turn arrow and make room for the next direction below it.
+      map: { id: 20, ...nav.NAVIGATION_SCHEMATIC_CARD, y: nav.NAVIGATION_TURN_BADGE.y },
+      next: { id: 30, x: 296, y: 192, width: 264, height: 54, textColor: 3 },
     },
     agentTerminal: {
       roster: { id: 8, x: term.rosterX, y: term.rosterY, width: term.rosterWidth, height: term.rosterHeight, paddingLength: term.rosterPadding, borderWidth: term.rosterBorderWidth, borderColor: term.rosterBorderColor },
@@ -897,10 +899,12 @@ function verifyTrace(trace, golden, hub) {
     checkBoxMatch('11_navigation_active', findByName(navPage, 'text', 'nav-lbl'), golden.navigationActive.labels, ['id', 'x', 'y', 'width', 'height', 'textColor']);
     checkBoxMatch('11_navigation_active', findByName(navPage, 'text', 'nav-val'), golden.navigationActive.values, ['id', 'x', 'y', 'width', 'height', 'textColor']);
     checkBoxMatch('11_navigation_active', findByName(navPage, 'image', 'nav-map'), golden.navigationActive.map, ['id', 'x', 'y', 'width', 'height']);
+    checkBoxMatch('11_navigation_active', findByName(navPage, 'text', 'nav-next'), golden.navigationActive.next, ['id', 'x', 'y', 'width', 'height', 'textColor']);
     const navMain = findByName(navPage, 'text', 'main')?.content ?? '';
+    const navNext = findByName(navPage, 'text', 'nav-next')?.content ?? '';
     const navVal = findByName(navPage, 'text', 'nav-val')?.content ?? '';
     const navHint = findByName(navPage, 'text', 'hint')?.content ?? '';
-    assert(navMain.includes('Turn right') && navMain.includes('W Fullerton Ave') && navMain.includes('Then ← N Halsted St'), `[11_navigation_active] top maneuver body missing distance/street/lookahead: ${JSON.stringify(navMain)}`);
+    assert(navMain.includes('Turn right') && navMain.includes('W Fullerton Ave') && navNext.includes('Then ← N Halsted St') && !`${navMain}${navNext}`.includes('…'), `[11_navigation_active] direction missing or cut off: ${JSON.stringify([navMain, navNext])}`);
     assert(navVal.includes('3 mph · Walking'), `[11_navigation_active] SPD row missing '· Walking': ${JSON.stringify(navVal)}`);
     const barRow = navVal.split('\n')[3] ?? '';
     assert(barRow.length === 9 && /^[━─]+$/.test(barRow), `[11_navigation_active] expected 9-cell progress bar (width=188), got len=${barRow.length} ${JSON.stringify(barRow)}`);
