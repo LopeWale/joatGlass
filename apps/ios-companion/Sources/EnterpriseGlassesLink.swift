@@ -81,6 +81,8 @@ final class EnterpriseGlassesLink: PluginLink {
     private var navMapRasterInFlight = false
     private var navHeaderRasterInFlight = false
     private var lastNavSpineLeft: Data?
+    /// Page name in the header, reused by the text-only header.
+    private var lastSpineLabel = "JOAT"
     private var lastNavSpineRight: Data?
 
     // Reader / ScrollBox / Live QuickNote paging state (`HudPresenter.ts:413-432`)
@@ -386,6 +388,10 @@ final class EnterpriseGlassesLink: PluginLink {
             }
         }
 
+        self.session.scheduler.textOnlyHeaderProvider = { [weak self] in
+            guard let self else { return "JOAT" }
+            return "\(self.currentClockString())   \(self.lastSpineLabel)"
+        }
         self.session.onPairReady = { [weak self] _ in
             guard let self else { return }
             self.updateConnectedSnapshot(true)
@@ -1822,6 +1828,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private func makeSpine(label: String) -> (left: Data, right: Data) {
         let clock = currentClockString()
         lastRenderedSpineClock = clock
+        lastSpineLabel = label
         return G2HudRasterizer.shared.renderHeaderSpine(
             clock: clock,
             label: label,

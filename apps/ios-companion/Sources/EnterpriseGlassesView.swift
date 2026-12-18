@@ -285,6 +285,12 @@ struct EnterpriseGlassesSheet: View {
                     .foregroundStyle(.secondary)
             }
 
+            if session.textOnlyMode {
+                Text("Pictures kept failing to reach your glasses, so JOAT is showing text only. Tap Refresh Glasses Display to try pictures again.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
             if let primarySN = session.primaryKnownSerialNumber {
                 if session.isReady {
                     Button {
@@ -292,11 +298,13 @@ struct EnterpriseGlassesSheet: View {
                     } label: {
                         Label("Refresh Glasses Display", systemImage: "eyeglasses")
                     }
+                    .disabled(session.hasActiveOtaOperation)
                     Button {
                         session.forceReconnect(serialNumber: primarySN)
                     } label: {
                         Label("Reconnect \(EnterpriseLicenseStore.maskSerial(primarySN))", systemImage: "arrow.triangle.2.circlepath")
                     }
+                    .disabled(session.hasActiveOtaOperation)
                 } else {
                     Button {
                         session.forceReconnect(serialNumber: primarySN)
@@ -309,6 +317,7 @@ struct EnterpriseGlassesSheet: View {
                         )
                     }
                     .tint(JoatTheme.accent)
+                    .disabled(session.hasActiveOtaOperation)
                 }
             }
 
@@ -326,6 +335,7 @@ struct EnterpriseGlassesSheet: View {
                 Button("Disconnect Active G2", role: .destructive) {
                     session.disconnect()
                 }
+                .disabled(session.hasActiveOtaOperation)
             }
 
             ForEach(session.candidates) { c in
@@ -355,7 +365,7 @@ struct EnterpriseGlassesSheet: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(JoatTheme.accent)
-                    .disabled(!c.hasBothSides || !c.isLicensed)
+                    .disabled(!c.hasBothSides || !c.isLicensed || session.hasActiveOtaOperation)
                 }
             }
         }
@@ -383,6 +393,7 @@ struct EnterpriseGlassesSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(JoatTheme.accent)
+                        .disabled(session.hasActiveOtaOperation)
                     }
                     .swipeActions(edge: .trailing) {
                         Button("Forget", role: .destructive) {
@@ -439,7 +450,7 @@ struct EnterpriseGlassesSheet: View {
             } label: {
                 Label("Sync Glasses Clock Now", systemImage: "clock.arrow.circlepath")
             }
-            .disabled(!session.isReady)
+            .disabled(!session.isReady || session.hasActiveOtaOperation)
         } header: {
             Text("Glasses Clock & Session")
         } footer: {
@@ -450,7 +461,7 @@ struct EnterpriseGlassesSheet: View {
     private var otaSection: some View {
         Section("Advanced") {
             DisclosureGroup("Manual Firmware Update (.evenota)", isExpanded: $showAdvancedOta) {
-                Text("EvenDevicesSDK does not download firmware automatically. Only use this if Even Realities Enterprise Support sends you an official .evenota package for your G2 glasses.")
+                Text("Most people don't need this. To update your glasses, use the Even Realities app; Enterprise connections need firmware 2.5.0 or later. Only use this if Even Realities sends you an official .evenota file for your G2.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 4)
@@ -490,7 +501,7 @@ struct EnterpriseGlassesSheet: View {
                 } label: {
                     Label("Select Local .evenota File…", systemImage: "folder")
                 }
-                .disabled(!session.isReady)
+                .disabled(!session.isReady || session.hasActiveOtaOperation)
             }
         }
     }

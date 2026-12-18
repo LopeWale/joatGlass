@@ -277,6 +277,11 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
     var hasLiveNativeSession = false
     var enforceBusyOnActiveSession = false
     var failNextAudioEnableNotReadyCount = 0
+    /// Next N image sends retire the page exactly as `G2EvenHubSession.fail(page)` does.
+    var imageFailuresThatRetirePage = 0
+    var disconnectCalls = 0
+    var otaCounter: Int64 = 0
+    var otaFailsInsideStart = false
 
     /// Exact `G2BusinessFrame.requests` slice count (`G2BusinessWire.swift:44-65`).
     func exactSdkAttPacketCount(logicalPayloadBytes: Int) -> Int {
@@ -362,6 +367,7 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
         }
     }
     func disconnect() {
+        disconnectCalls += 1
         hasLiveNativeSession = false
         hasActivePage = false
         activeContainers.removeAll()
@@ -426,6 +432,20 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
             let err = failNextError
             commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(err), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
             deliver(.failure(err))
+            return
+        }
+        if name == "updateImage", imageFailuresThatRetirePage > 0 {
+            imageFailuresThatRetirePage -= 1
+            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(.transportFailed), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
+            hasActivePage = false
+            simulatedAudioStreaming = false
+            activeContainers.removeAll()
+            onEvenHubEvent?(EnterpriseHubEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678", endpointID: UUID(),
+                side: "right", sessionGeneration: 1, attemptGeneration: 1, operation: 1, phase: "failed", event: nil,
+                failure: "timedOut", heartbeatCount: 1, details: ["pageSessionId": 1]
+            ))
+            deliver(.failure(.transportFailed))
             return
         }
         if name == "updateImage", rejectCompressMode2, (parameters["compressMode"] as? Int) == 2 {
@@ -578,7 +598,18 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
         payload: Data,
         completion: @escaping (Result<Data, Error>) -> Void
     ) { completion(.success(Data())) }
-    func startOta(firmware: Data, targetVersion: String) throws -> Int64 { 1 }
+    func sendOta(_ phase: String, operation: Int64, failure: String? = nil) {
+        onOtaEvent?(EnterpriseOtaProgressEvent(
+            sn: "G2SN0012345678", generation: 1, operation: operation, endpoint: nil, session: 1, attempt: nil,
+            leftVersion: nil, rightVersion: nil, phase: phase, progress: 0, failure: failure
+        ))
+    }
+    func startOta(firmware: Data, targetVersion: String) throws -> Int64 {
+        otaCounter += 1
+        sendOta("started", operation: otaCounter)
+        if otaFailsInsideStart { sendOta("failed", operation: otaCounter, failure: "disconnected") }
+        return otaCounter
+    }
     func cancelOta(operationId: Int64) {}
 
     private static func extractContainers(from params: [String: Any]) -> [Int: (name: String, kind: String)] {
@@ -4492,6 +4523,132 @@ private func runAllFailureModeTests(repoRoot: String) async {
             check(!prematureCreate && drainedCreate,
                   "27f(ii): EvenHub page failure `timedOut` MUST wait >= 0.85s for CoreBluetooth ATT writeLedger drain before recovery createPage (prematureAt400ms=\(prematureCreate), createdAfterDrain=\(drainedCreate))")
         }
+
+    print("\n=== TEST 28: Text-only fallback, protected updates, missing Enterprise service ===")
+    do {
+        // 28a: images that keep retiring the page must end on a stable text page with the mic on.
+        let h = await makeHarness(micMode: "glasses", asyncDelayMs: 2)
+        defer { h.cleanup() }
+        h.sdk.commands.removeAll()
+        h.sdk.protocolViolations.removeAll()
+        h.sdk.imageFailuresThatRetirePage = 1_000
+        h.session.restoreWorkspaceOnGlasses()
+        for _ in 0..<80 where !(h.session.textOnlyMode && h.sdk.hasActivePage && h.sdk.simulatedAudioStreaming) { await waitAsync(0.1) }
+        let imageSends = h.sdk.commands.filter { $0.name == "updateImage" }.count
+        let page = h.sdk.commands.last { $0.name == "createPage" || $0.name == "rebuildPage" }?.parameters ?? [:]
+        let texts = page["textObjects"] as? [[String: Any]] ?? []
+        let z = (texts + (page["listObjects"] as? [[String: Any]] ?? [])).compactMap { $0["zOrderIndex"] as? Int }
+        check(h.session.textOnlyMode && imageSends == 2, "28a: two image failures MUST switch to text-only (mode=\(h.session.textOnlyMode), image sends=\(imageSends))")
+        check(h.sdk.hasActivePage && (page["imageObjects"] as? [[String: Any]] ?? []).isEmpty, "28a: recovery page MUST be active with no image containers")
+        check(texts.contains { ($0["containerName"] as? String) == "hdr-text" } && texts.count <= 8, "28a: text header MUST replace the header images within the 8-text limit (texts=\(texts.count))")
+        check(z.isEmpty || (z.count == texts.count + ((page["listObjects"] as? [[String: Any]])?.count ?? 0) && Set(z).count == z.count), "28a: zOrderIndex MUST stay all-or-nothing and unique (\(z))")
+        check(h.sdk.simulatedAudioStreaming, "28a: glasses microphone MUST be streaming again after the fallback")
+        let before = h.sdk.commands.filter { $0.name == "createPage" || $0.name == "updateImage" }.count
+        await waitAsync(1.5)
+        let after = h.sdk.commands.filter { $0.name == "createPage" || $0.name == "updateImage" }.count
+        check(before == after && h.sdk.hasActivePage, "28a: text-only page MUST stay up with no further page or image retries (\(before) -> \(after))")
+        check(h.sdk.protocolViolations.isEmpty, "28a: fallback MUST NOT break SDK rules (\(h.sdk.protocolViolations))")
+
+        // 28b: the user's Refresh button tries images again.
+        h.sdk.imageFailuresThatRetirePage = 0
+        h.session.restoreWorkspaceOnGlasses()
+        for _ in 0..<30 where h.sdk.commands.filter({ $0.name == "updateImage" }).count == imageSends { await waitAsync(0.05) }
+        check(!h.session.textOnlyMode && h.sdk.commands.filter { $0.name == "updateImage" }.count > imageSends, "28b: Refresh MUST leave text-only mode and send images again")
+    }
+    do {
+        // Negative control 28a-neg: one failure must not give up on images.
+        let h = await makeHarness(micMode: "on_demand", asyncDelayMs: 2)
+        defer { h.cleanup() }
+        h.sdk.commands.removeAll()
+        h.sdk.imageFailuresThatRetirePage = 1
+        h.session.restoreWorkspaceOnGlasses()
+        for _ in 0..<40 where !(h.sdk.hasActivePage && h.sdk.commands.filter({ $0.name == "updateImage" }).count >= 2) { await waitAsync(0.1) }
+        check(!h.session.textOnlyMode && h.sdk.commands.filter { $0.name == "updateImage" }.count >= 2, "Negative control 28a-neg: a single image failure MUST keep images on")
+    }
+    do {
+        // 28c: nothing except Cancel OTA may interrupt an update.
+        let h = await makeHarness(micMode: "on_demand")
+        defer { h.cleanup() }
+        let sn = "G2SN0012345678"
+        h.session.startFirmwareOTA(firmwareData: Data([1]), targetVersion: "2.5.0")
+        check(h.session.hasActiveOtaOperation, "28c precondition: update is running")
+        let calls = h.sdk.disconnectCalls, connects = h.sdk.connectAttempts.count
+        h.session.disconnect()
+        h.session.forceReconnect(serialNumber: sn)
+        h.session.connect(serialNumber: sn)
+        h.session.handleAppDidBecomeActive()
+        await waitAsync(0.6)
+        check(h.sdk.disconnectCalls == calls && h.sdk.connectAttempts.count == connects, "28c: disconnect, reconnect and foregrounding MUST NOT reach the SDK during an update")
+        h.sdk.commands.removeAll()
+        h.sdk.sendOta("failed", operation: h.sdk.otaCounter, failure: "otaResponseTimeout")
+        await waitAsync(0.4)
+        check(!h.session.hasActiveOtaOperation && h.sdk.hasActivePage, "28c: the display MUST come back after a failed update")
+        h.session.disconnect()
+        check(h.sdk.disconnectCalls == calls + 1, "28c: disconnect MUST work again once the update has ended")
+    }
+    do {
+        // 28d: a failure reported before `startOta` returns must not leave the lock on.
+        let h = await makeHarness(micMode: "on_demand")
+        defer { h.cleanup() }
+        h.sdk.otaFailsInsideStart = true
+        h.session.startFirmwareOTA(firmwareData: Data([1]), targetVersion: "2.5.0")
+        check(!h.session.hasActiveOtaOperation, "28d: an update that fails inside startOta MUST release the lock")
+    }
+    do {
+        // 28e: missing Enterprise service stops retrying and says what to do.
+        let suite = "joat.test.svcmissing.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suite)!
+        defer { defs.removePersistentDomain(forName: suite) }
+        let sn = "S200G2TEST0279"
+        func makeSession(saved: Bool) -> (EnterpriseG2SessionManager, HostileEvenHubMockSDK) {
+            let cfg = JOATSettings(defaults: defs)
+            cfg.enterprise.autoConnectSavedPair = true
+            cfg.enterprise.removeSavedPair(for: sn)
+            if saved {
+                cfg.enterprise.upsertSavedPair(SavedG2EndpointRecord(serialNumber: sn, leftUUID: UUID().uuidString, rightUUID: UUID().uuidString, lastConnectedAt: Date()))
+            }
+            let dir = fmTemp()
+            let store = EnterpriseLicenseStore(documentsDirectory: dir)
+            let sig = Data(repeating: 0x42, count: 64).base64EncodedString()
+            _ = try! store.saveImportedLicense(jsonData: Data("{\"format\":\"enterprise-sdk-license-v1\",\"app_id\":\"com.joat.brain\",\"licenses\":[{\"sn\":\"\(sn)\",\"signature\":\"\(sig)\"}]}".utf8))
+            let mock = HostileEvenHubMockSDK()
+            let mgr = EnterpriseG2SessionManager(licenseStore: store, settings: cfg, sdkFactory: { _, _, _, onEv, onBiz, onHub, onOta in
+                mock.onEvent = onEv; mock.onBusinessEvent = onBiz; mock.onEvenHubEvent = onHub; mock.onOtaEvent = onOta
+                return mock
+            }, initialBluetoothState: .poweredOn, foregroundActiveProvider: { true })
+            return (mgr, mock)
+        }
+        func fmTemp() -> URL {
+            let d = FileManager.default.temporaryDirectory.appendingPathComponent("svc_\(UUID().uuidString)")
+            try! FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+            return d
+        }
+        func fail(_ mock: HostileEvenHubMockSDK, _ gen: UInt64) {
+            mock.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: .left, endpointID: UUID(), sessionGeneration: gen, attemptGeneration: gen, phase: .failed, failure: "enterpriseServiceMissing"))
+            mock.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: gen, attemptGeneration: nil, phase: .disconnected, failure: nil))
+        }
+        let (fresh, freshSDK) = makeSession(saved: false)
+        fresh.connect(serialNumber: sn)
+        let first = freshSDK.connectAttempts.count
+        fail(freshSDK, 1)
+        await waitAsync(2.0)
+        check(first == 1 && freshSDK.connectAttempts.count == first, "28e: glasses that never connected MUST NOT be retried (\(freshSDK.connectAttempts.count))")
+        check(fresh.lastError?.contains("2.5.0") == true, "28e: the message MUST name firmware 2.5.0 (\(fresh.lastError ?? "nil"))")
+        fresh.disconnect()
+
+        let (known, knownSDK) = makeSession(saved: true)
+        known.connect(serialNumber: sn)
+        let base = knownSDK.connectAttempts.count
+        fail(knownSDK, 1)
+        for _ in 0..<40 where knownSDK.connectAttempts.count == base { await waitAsync(0.1) }
+        check(knownSDK.connectAttempts.count == base + 1, "28e: a pair that worked before MUST get another try (\(base) -> \(knownSDK.connectAttempts.count))")
+        fail(knownSDK, 2)
+        fail(knownSDK, 3)
+        let stopped = knownSDK.connectAttempts.count
+        await waitAsync(6.0)
+        check(knownSDK.connectAttempts.count == stopped, "28e: retries MUST stop after 3 missing-service failures (\(stopped) -> \(knownSDK.connectAttempts.count))")
+        known.disconnect()
+    }
 
     print("\n============================================================")
     print("FAILURE-MODE SUITE RESULT: \(passed) passed, \(failed) failed")

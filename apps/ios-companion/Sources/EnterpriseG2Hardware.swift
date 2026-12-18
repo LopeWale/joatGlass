@@ -996,6 +996,70 @@ final class G2CommandScheduler {
     private var closeWaiters: [() -> Void] = []
     private var pendingIntentionalCloseEvent = false
 
+    // MARK: Text-only fallback
+    //
+    // `G2EvenHubSession` retires the whole page (and the microphone) when one `updateImage`
+    // still fails after its native retry. Rebuilding the same page with the same images can
+    // then loop forever, so repeated image failures switch this launch to text-only pages.
+    static let imageFailureLimit = 2
+    static let imageFailureWindowSeconds: TimeInterval = 180
+    static let textHeaderContainerId = 90
+    static let textHeaderContainerName = "hdr-text"
+
+    private(set) var imagesSuspended = false
+    var onImagesSuspendedChanged: ((Bool) -> Void)?
+    /// Header line (clock and page name) shown in place of the `hdr-left`/`hdr-right` images.
+    var textOnlyHeaderProvider: (() -> String)?
+    private var imagePageFailures: [Date] = []
+    /// A `compressMode: 2` rejection is excluded: it already falls back to mode 0 on its own.
+    private var inFlightPlainImage = false
+    private var mountedTextHeader: String?
+
+    private func noteImageRetiredPage(now: Date = Date()) {
+        imagePageFailures = imagePageFailures.filter { now.timeIntervalSince($0) < Self.imageFailureWindowSeconds }
+        imagePageFailures.append(now)
+        guard !imagesSuspended, imagePageFailures.count >= Self.imageFailureLimit else { return }
+        imagesSuspended = true
+        onImagesSuspendedChanged?(true)
+    }
+
+    /// Lets images be tried again. Only an explicit user action calls this.
+    func resumeImages() {
+        imagePageFailures.removeAll()
+        guard imagesSuspended else { return }
+        imagesSuspended = false
+        mountedTextHeader = nil
+        onImagesSuspendedChanged?(false)
+    }
+
+    private func textOnlyParameters(_ parameters: [String: Any]) -> [String: Any] {
+        mountedTextHeader = nil
+        let images = parameters["imageObjects"] as? [[String: Any]] ?? []
+        guard !images.isEmpty else { return parameters }
+        var result = parameters
+        result["imageObjects"] = [[String: Any]]()
+        var texts = parameters["textObjects"] as? [[String: Any]] ?? []
+        let lists = parameters["listObjects"] as? [[String: Any]] ?? []
+        let hadHeader = images.contains { ($0["containerName"] as? String) == "hdr-left" }
+        // A page needs at least one container, and text containers are capped at 8.
+        guard hadHeader || (texts.isEmpty && lists.isEmpty),
+              texts.count < G2DisplayLimits.maxTextContainers else { return result }
+        let header = G2UTF8.fit(textOnlyHeaderProvider?() ?? "JOAT", maxBytes: 120)
+        var container: [String: Any] = [
+            "containerId": Self.textHeaderContainerId,
+            "containerName": Self.textHeaderContainerName,
+            "xPosition": 0, "yPosition": 0, "width": 576, "height": 30,
+            "content": header.isEmpty ? " " : header,
+        ]
+        // `zOrderIndex` is all-or-nothing and unique per page.
+        let zValues = (texts + lists).compactMap { $0["zOrderIndex"] as? Int }
+        if let top = zValues.max() { container["zOrderIndex"] = top + 1 }
+        texts.append(container)
+        result["textObjects"] = texts
+        mountedTextHeader = header
+        return result
+    }
+
     func consumeIntentionalCloseFlag() -> Bool {
         let wasIntentional = pendingIntentionalCloseEvent
         pendingIntentionalCloseEvent = false
@@ -1053,6 +1117,8 @@ final class G2CommandScheduler {
             isPageActive = false
             hasPageLease = false
             inFlight = false
+            inFlightPlainImage = false
+            mountedTextHeader = nil
             let wasAudioEnabled = audioEnabled
             audioEnabled = false
             let droppedText = pendingText
@@ -1097,6 +1163,10 @@ final class G2CommandScheduler {
                 hasPageLease = true
             }
         case "closed", "failed":
+            // The SDK emits `failed` before it completes the command that caused it.
+            if phase == "failed", inFlightPlainImage {
+                noteImageRetiredPage()
+            }
             isPageActive = false
             hasPageLease = false
             setAudioEnabledState(false)
@@ -1187,6 +1257,9 @@ final class G2CommandScheduler {
             mountedImageIdsForEpoch.removeAll()
             consecutiveTextDispatches = 0
             pendingLifecycle.removeAll { $0.name == "createPage" || $0.name == "rebuildPage" }
+            if imagesSuspended {
+                effectiveParams = textOnlyParameters(effectiveParams)
+            }
         }
         supersededText.values.forEach { $0.onResult?(.failure(.cancelled)) }
         supersededImages.values.forEach { $0.onResult?(.failure(.cancelled)) }
@@ -1250,6 +1323,21 @@ final class G2CommandScheduler {
     ) {
         guard failedPageEpoch != pageEpoch else {
             onResult?(.failure(.cancelled))
+            return
+        }
+        if imagesSuspended {
+            // Keep the clock in the text header current when the header image would have changed.
+            if containerName == "hdr-left", let shown = mountedTextHeader {
+                let header = G2UTF8.fit(textOnlyHeaderProvider?() ?? shown, maxBytes: 120)
+                if !header.isEmpty, header != shown {
+                    mountedTextHeader = header
+                    enqueueTextUpdate(
+                        containerId: Self.textHeaderContainerId,
+                        containerName: Self.textHeaderContainerName,
+                        content: header
+                    )
+                }
+            }
             return
         }
         let hash = bmp4Data.hashValue
@@ -1582,6 +1670,7 @@ final class G2CommandScheduler {
         onComplete: ((Result<[String: Any], EnterpriseCommandError>) -> Void)? = nil
     ) {
         inFlight = true
+        inFlightPlainImage = name == "updateImage" && (parameters["compressMode"] as? Int ?? 0) == 0
         let epochAtSend = pageEpoch
         let startedAt = Date()
         let audioAtSend = audioEnabled
@@ -1595,6 +1684,7 @@ final class G2CommandScheduler {
         executor(name, parameters) { [weak self] result in
             guard let self else { return }
             self.inFlight = false
+            self.inFlightPlainImage = false
             let finishedAt = Date()
             let durationMs = max(0, Int((finishedAt.timeIntervalSince(startedAt) * 1000.0).rounded()))
             switch result {
@@ -1777,6 +1867,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
     @Published private(set) var lastClockSyncAt: Date?
     @Published private(set) var clockDriftDetected = false
     @Published private(set) var otaEvent: EnterpriseOtaProgressEvent?
+    /// True once repeated image failures switched the glasses to text-only pages.
+    @Published private(set) var textOnlyMode = false
     @Published private(set) var lastImageMetric: G2ImageTransferMetric?
     @Published private(set) var imageUploadCount = 0
     @Published private(set) var imageFailureCount = 0
@@ -1828,6 +1920,12 @@ final class EnterpriseG2SessionManager: ObservableObject {
         "bluetoothUnavailable",
     ]
 
+    static let otaInProgressMessage = "A firmware update is running. Use Cancel OTA if you need to stop it."
+    static let serviceMissingMessage = "These glasses did not offer the Enterprise connection. Update them to firmware 2.5.0 or later in the Even Realities app, then tap Connect."
+    /// Failed service discovery reports the same error as old firmware, so a pair that has
+    /// worked before gets a few tries before reconnecting stops.
+    static let serviceMissingRetryLimit = 3
+
     static func autoReconnectBackoffDelay(attempt: Int) -> TimeInterval {
         let table: [TimeInterval] = [1.2, 2.5, 5.0, 10.0, 20.0]
         return table[min(max(0, attempt - 1), table.count - 1)]
@@ -1849,7 +1947,11 @@ final class EnterpriseG2SessionManager: ObservableObject {
     private var sideGenerations: [EnterpriseTempleSide: UInt64] = [:]
     private var readySessionGeneration: UInt64?
     private var readySyncInFlight = false
-    private var activeOtaOperationId: Int64?
+    /// Published so Settings can lock its connection buttons for the length of an update.
+    @Published private var activeOtaOperationId: Int64?
+    /// The glasses reconnected during an update; finish the ready steps once it ends.
+    private var readyDeferredForOta = false
+    private var serviceMissingFailureCount = 0
     private var autoConnectAttempted = false
     private var pendingAutoConnectSerial: String?
     private var desiredAutoReconnectSerial: String?
@@ -1999,8 +2101,13 @@ final class EnterpriseG2SessionManager: ObservableObject {
             self.lz4FallbackNotice = "\(failedMode.shortLabel) rejected by G2 firmware — fell back to safe BMP4 (mode 0)."
             Log.add("g2 img auto-fallback: \(failedMode.rawValue) rejected -> compressMode=0")
         }
+        self.scheduler.onImagesSuspendedChanged = { [weak self] suspended in
+            self?.textOnlyMode = suspended
+            Log.add("g2 text-only mode \(suspended ? "on: images kept closing the page" : "off")")
+        }
         self.scheduler.executor = { [weak self] name, params, completion in
-            guard let self, let sdk = self.sdk, self.isReady else {
+            // The SDK refuses page commands while it owns the link for an update.
+            guard let self, let sdk = self.sdk, self.isReady, self.activeOtaOperationId == nil else {
                 completion(.failure(.notReady))
                 return
             }
@@ -2071,6 +2178,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 // Keep the live `EvenDevicesG2SDK`'s `autoReconnect` aligned with the Settings toggle
                 // whenever idle so toggling OFF actually disables SDK-level autoReconnect.
                 if !self.isReady && !self.isConnectInProgressOrRetrying,
+                   self.activeOtaOperationId == nil,
                    self.sdk != nil,
                    let data = self.licenseStore.loadRawData() {
                     try? self.initializeSDK(with: data, autoReconnectOverride: enabled)
@@ -2130,7 +2238,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
 
     func handleAppDidBecomeActive() {
         checkClockDrift()
-        guard bluetoothState == .poweredOn, !hasAuthenticatedPair, !isReady else { return }
+        guard bluetoothState == .poweredOn, activeOtaOperationId == nil, !hasAuthenticatedPair, !isReady else { return }
         if sawBackgroundWaitingForForeground && overallPhase == .waitingForForeground {
             // `EvenDevicesG2SDK` drains `pendingConnection` synchronously on `didBecomeActiveNotification`
             // (`EvenDevicesG2SDK.swift:152-159`), immediately transitioning out of `.waitingForForeground`.
@@ -2286,6 +2394,10 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     func connect(serialNumber: String) {
+        guard activeOtaOperationId == nil else {
+            lastError = Self.otaInProgressMessage
+            return
+        }
         if readySerialNumber == serialNumber {
             pendingAutoConnectSerial = nil
             cancelReconnectTimers(cancelPreConnect: true)
@@ -2389,6 +2501,11 @@ final class EnterpriseG2SessionManager: ObservableObject {
     func forceReconnect(serialNumber: String) {
         let sn = serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sn.isEmpty else { return }
+        guard activeOtaOperationId == nil else {
+            lastError = Self.otaInProgressMessage
+            return
+        }
+        serviceMissingFailureCount = 0
         let hadActiveOrPendingSession = (readySerialNumber != nil)
             || isConnectInProgressOrRetrying
             || overallPhase == .connecting
@@ -2424,6 +2541,11 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     func disconnect() {
+        // `EvenDevicesG2SDK.disconnect()` cancels a running update.
+        guard activeOtaOperationId == nil else {
+            lastError = Self.otaInProgressMessage
+            return
+        }
         cancelReconnectTimers(cancelPreConnect: true)
         pendingAutoConnectSerial = nil
         desiredAutoReconnectSerial = nil
@@ -2445,7 +2567,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     func syncClockNow(completion: ((Result<Void, Error>) -> Void)? = nil) {
-        guard sdk != nil, isReady else {
+        guard sdk != nil, isReady, activeOtaOperationId == nil else {
             completion?(.failure(EnterpriseCommandError.notReady))
             return
         }
@@ -2495,6 +2617,10 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     func startFirmwareOTA(firmwareData: Data, targetVersion: String, completion: ((Result<Int64, Error>) -> Void)? = nil) {
+        guard activeOtaOperationId == nil else {
+            completion?(.failure(EnterpriseCommandError.busy))
+            return
+        }
         guard sdk != nil, isReady else {
             completion?(.failure(EnterpriseCommandError.notReady))
             return
@@ -2506,10 +2632,16 @@ final class EnterpriseG2SessionManager: ObservableObject {
             }
             do {
                 let opId = try sdk.startOta(firmware: firmwareData, targetVersion: targetVersion)
-                self.activeOtaOperationId = opId
+                // The SDK can report a terminal event before `startOta` returns its ID.
+                if let event = self.otaEvent, event.operation == opId, Self.isTerminalOtaPhase(event.phase) {
+                    self.resumeAfterOta()
+                } else {
+                    self.activeOtaOperationId = opId
+                }
                 completion?(.success(opId))
             } catch {
                 self.lastError = "OTA failed: \(error)"
+                self.onRestoreWorkspace?()
                 completion?(.failure(error))
             }
         }
@@ -2526,7 +2658,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     func restoreWorkspaceOnGlasses() {
-        guard isReady else { return }
+        guard isReady, activeOtaOperationId == nil else { return }
+        scheduler.resumeImages()
         onRestoreWorkspace?()
     }
 
@@ -2558,6 +2691,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
         imageProbeRunning = true
         imageProbeStatus = "Testing \(mode.shortLabel) on glasses…"
         scheduler.resetCompressionFallback()
+        // An explicit image test must reach the glasses, or its completion would never run.
+        scheduler.resumeImages()
         lz4FallbackNotice = nil
 
         let w = 240, h = 80
@@ -2905,9 +3040,12 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 pendingAutoConnectSerial = event.serialNumber.isEmpty ? preferredSavedPair()?.serialNumber : event.serialNumber
                 if overallPhase != .disconnected { overallPhase = .disconnected }
             } else {
-                let text = failure == "bluetoothUnavailable"
-                    ? bluetoothState.humanDescription
-                    : "G2 \(event.side?.rawValue ?? "pair"): \(failure)"
+                let text: String
+                switch failure {
+                case "bluetoothUnavailable": text = bluetoothState.humanDescription
+                case "enterpriseServiceMissing": text = Self.serviceMissingMessage
+                default: text = "G2 \(event.side?.rawValue ?? "pair"): \(failure)"
+                }
                 if lastError != text { lastError = text }
             }
         }
@@ -2915,6 +3053,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         if event.phase == .ready && event.side == nil {
             cancelReconnectTimers(cancelPreConnect: true)
             autoReconnectFailureCount = 0
+            serviceMissingFailureCount = 0
             sawBackgroundWaitingForForeground = false
             if scanning { stopScan() }
             if settings.enterprise.autoConnectSavedPair {
@@ -2996,7 +3135,13 @@ final class EnterpriseG2SessionManager: ObservableObject {
         // `EvenDevicesG2SDK.fail()` retires with `reconnect: false` after a single transient failure,
         // leaving `Connection State: failed` permanently unless the host schedules bounded backoff retries.
         if event.phase == .failed {
-            if let failure = event.failure, Self.nonRetryableFailures.contains(failure) {
+            var stopRetrying = event.failure.map { Self.nonRetryableFailures.contains($0) } ?? false
+            if event.failure == "enterpriseServiceMissing" {
+                serviceMissingFailureCount += 1
+                let hasWorkedBefore = settings.enterprise.savedPair(for: event.serialNumber) != nil
+                stopRetrying = !hasWorkedBefore || serviceMissingFailureCount >= Self.serviceMissingRetryLimit
+            }
+            if let failure = event.failure, stopRetrying {
                 if failure != "busy" && failure != "bluetoothUnavailable" {
                     cancelReconnectTimers(cancelPreConnect: false)
                     desiredAutoReconnectSerial = nil
@@ -3043,6 +3188,10 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     private func completeReadySequence(serialNumber: String, sessionGeneration: UInt64) {
+        if activeOtaOperationId != nil {
+            readyDeferredForOta = true
+            return
+        }
         if shouldAutoSyncClockOnReady(), let sdk {
             readySyncInFlight = true
             sdk.syncTime { [weak self] result in
@@ -3143,13 +3292,32 @@ final class EnterpriseG2SessionManager: ObservableObject {
 
     private func handleOtaEvent(_ event: EnterpriseOtaProgressEvent) {
         otaEvent = event
-        if event.phase == "succeeded" || event.phase == "failed" || event.phase == "cancelled" {
-            if activeOtaOperationId == event.operation {
-                activeOtaOperationId = nil
+        guard Self.isTerminalOtaPhase(event.phase) else { return }
+        if let failure = event.failure {
+            lastError = "OTA \(event.phase): \(failure)"
+        }
+        if activeOtaOperationId == event.operation {
+            activeOtaOperationId = nil
+            resumeAfterOta()
+        }
+    }
+
+    private static func isTerminalOtaPhase(_ phase: String) -> Bool {
+        phase == "succeeded" || phase == "failed" || phase == "cancelled"
+    }
+
+    /// Brings the display back after an update, or reconnects if the update dropped the link.
+    private func resumeAfterOta() {
+        let deferredReady = readyDeferredForOta
+        readyDeferredForOta = false
+        if let serial = readySerialNumber, let generation = readySessionGeneration {
+            if deferredReady {
+                completeReadySequence(serialNumber: serial, sessionGeneration: generation)
+            } else {
+                onRestoreWorkspace?()
             }
-            if let failure = event.failure {
-                lastError = "OTA \(event.phase): \(failure)"
-            }
+        } else if let serial = resolveReconnectTargetSerial(from: "") {
+            armDisconnectedDeadmanIfNeeded(serialNumber: serial)
         }
     }
 
