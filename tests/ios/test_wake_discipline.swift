@@ -186,11 +186,10 @@ private final class RecordingPluginLink: PluginLink {
 @MainActor
 private func makeTestBrain() -> (brain: Brain, link: RecordingPluginLink) {
     let link = RecordingPluginLink()
-    let server = LoopbackServer(port: 0)
     let stt = Transcriber(kind: .dictation(words: ["JOAT", "Hey JOAT"]), label: "test")
     let voice = Voice()
     voice.spokenReplies = false
-    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    let brain = Brain(stt: stt, shadow: nil, voice: voice, linkOverride: link)
     brain.capabilities.handle(kind: "hello", message: ["kind": "hello", "handoff": true])
     link.clear()
     return (brain, link)
@@ -787,7 +786,7 @@ private func testZeroGapTranscriberPromptFenceAndAppleOnDeviceAI(brain: Brain, l
     BleDiagnostics.shared.micMode = .glasses
     BleDiagnostics.shared.resumeChoice = .auto
     link.clear()
-    brain.server.onPluginConnected?()
+    brain.onGlassesConnected()
     try? await Task.sleep(nanoseconds: 20_000_000)
     let pushedPolicy = link.sent.last { ($0["kind"] as? String) == "policy.set" }
     expectEqual(pushedPolicy?["resume"] as? String, "auto", "onPluginConnected pushes policy.set with resume='auto'")

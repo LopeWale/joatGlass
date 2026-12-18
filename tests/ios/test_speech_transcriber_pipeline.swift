@@ -557,14 +557,13 @@ private func testBrainModeTaggedCutoverIsolation() async {
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
     let link = CutoverRecordingLink()
-    let server = LoopbackServer(port: 0)
     let stt = Transcriber(kind: .dictation(words: ["JOAT", "Hey JOAT"]), label: "cutover-test")
     stt.simulatedSessionHookForTesting = { _, _ in
         return {}
     }
     let voice = Voice()
     voice.spokenReplies = false
-    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    let brain = Brain(stt: stt, shadow: nil, voice: voice, linkOverride: link)
     brain.capabilities.handle(kind: "hello", message: ["kind": "hello", "handoff": true])
 
     _ = brain.quickNotes.handle("start a voice note called Lecture Cutover")

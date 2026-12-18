@@ -859,7 +859,6 @@ private func testGlassesTerminalThreeLevelsGesturesAndActivity() async {
     defer { cardDefaults.removePersistentDomain(forName: cardSuite) }
 
     let link = RecordingLink()
-    let server = LoopbackServer(port: 0)
     let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test")
     let voice = Voice()
     voice.spokenReplies = false
@@ -868,7 +867,6 @@ private func testGlassesTerminalThreeLevelsGesturesAndActivity() async {
         session: mockSession
     )
     let brain = Brain(
-        server: server,
         stt: stt,
         shadow: nil,
         voice: voice,
@@ -1661,12 +1659,11 @@ private func testReplyListeningSettleEarlyTapRetryAndThinkingState() async {
 
     // 4. Post-restart bogus `latencyMs` (e.g. 300_000 ms after Bluetooth HFP restart) is clamped in `Brain`,
     // AND `Brain` emits `state == "thinking"` when starting a conversation turn before first token!
-    let server = LoopbackServer(port: 0)
     let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test-clamp")
     let voice = Voice()
     voice.spokenReplies = false
     let brainLink = RecordingLink()
-    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, cardDefaults: cardDefaults, linkOverride: brainLink)
+    let brain = Brain(stt: stt, shadow: nil, voice: voice, cardDefaults: cardDefaults, linkOverride: brainLink)
     // Verify a post-restart 300_000 ms latency on `.final` does NOT discard fresh prompt speech:
     var clampedPromptAnswer: String? = "UNSET"
     brain.prompts.ask("What should I say?", ownerKind: "messages", ownerId: "draft-clamp-1", field: "recipient") { said in
@@ -1733,12 +1730,11 @@ private func testNotificationAndMessageReadSyncAcrossGlassesThreadsMailAndMac() 
         return .init(statusCode: 200, body: Data("{\"texts\":[],\"after\":700,\"more\":false}".utf8))
     }
 
-    let server = LoopbackServer(port: 0)
     let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test-readsync")
     let voice = Voice()
     voice.spokenReplies = false
     let link = RecordingLink()
-    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, cardDefaults: defaults, linkOverride: link)
+    let brain = Brain(stt: stt, shadow: nil, voice: voice, cardDefaults: defaults, linkOverride: link)
     let testMac = MacMessages(
         config: .init(url: "https://mac-mini.example.ts.net/messages", token: "tok-test"),
         session: mockSession
@@ -1871,12 +1867,11 @@ private func testNotificationAndMessageReadSyncAcrossGlassesThreadsMailAndMac() 
 
 @MainActor
 private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
-    let server = LoopbackServer(port: 0)
     let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test-qn-append")
     let voice = Voice()
     voice.spokenReplies = false
     let link = RecordingLink()
-    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    let brain = Brain(stt: stt, shadow: nil, voice: voice, linkOverride: link)
 
     // Clean isolated QuickNotes state for deterministic assertions
     for existing in brain.quickNotes.savedNotes {
@@ -2533,12 +2528,11 @@ private func testRemindersOverhaulSyncSnoozePagingRecurringUndatedAndTools() asy
                 "Strips inline 'with no due date'")
 
     // 8b. Wire `Brain` with `TestInMemoryReminderBackend`
-    let server = LoopbackServer(port: 0)
     let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test-reminders-overhaul")
     let voice = Voice()
     voice.spokenReplies = false
     let link = RecordingLink()
-    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    let brain = Brain(stt: stt, shadow: nil, voice: voice, linkOverride: link)
     let backend = TestInMemoryReminderBackend()
     brain.reminders.store.backend = backend
     brain.reminders.pluginConnected()
@@ -2787,12 +2781,11 @@ private func testGlassesRemindersNativeSpeedConfigSelectiveQuickNotePickerAndCon
     expectEqual(cal.component(.minute, from: tenThirtyDue.date), 30, "'at ten thirty' resolves to minute 30")
 
     // 9b. Pure native firmware REMINDERS list (no hybrid reminderCard PNG!), rich config rows, & instant delete/complete!
-    let server = LoopbackServer(port: 0)
     let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test-rem-native-fast")
     let voice = Voice()
     voice.spokenReplies = false
     let link = RecordingLink()
-    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    let brain = Brain(stt: stt, shadow: nil, voice: voice, linkOverride: link)
     let backend = TestInMemoryReminderBackend()
     brain.reminders.store.backend = backend
     brain.reminders.pluginConnected()
@@ -3146,7 +3139,6 @@ private func testMessagesGroupVsDirectIsolationAndAmbiguousContactPicker() async
         return .init(statusCode: 200, body: Data("{}".utf8))
     }
 
-    let server = LoopbackServer(port: 0)
     let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test-msg-group-direct")
     let voice = Voice()
     voice.spokenReplies = false
@@ -3155,7 +3147,7 @@ private func testMessagesGroupVsDirectIsolationAndAmbiguousContactPicker() async
         config: .init(url: "https://mac-mini.example.ts.net/messages", token: "tok-msg-bug1"),
         session: mockSession
     )
-    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    let brain = Brain(stt: stt, shadow: nil, voice: voice, linkOverride: link)
     brain.messages.mac = macMessages
 
     // 10a. Bug #1: Opening Messages MUST list BOTH the group thread AND the 1-1 thread!
@@ -3507,7 +3499,6 @@ private func testGlassesTerminalHybridHudGraceWindowAndMenuSwitch() async {
     defer { cardDefaults.removePersistentDomain(forName: cardSuite) }
 
     let link = RecordingLink()
-    let server = LoopbackServer(port: 0)
     let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test")
     let voice = Voice()
     voice.spokenReplies = false
@@ -3516,7 +3507,6 @@ private func testGlassesTerminalHybridHudGraceWindowAndMenuSwitch() async {
         session: mockSession
     )
     let brain = Brain(
-        server: server,
         stt: stt,
         shadow: nil,
         voice: voice,

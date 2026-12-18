@@ -5006,7 +5006,6 @@ final class EnterpriseGlassesLink: PluginLink {
             // when JOAT did not call `enqueueShutdown` MUST reclaim the EvenHub page so double-tapping
             // the R1 Ring wakes JOAT rather than stranding the glasses on G2's built-in Even OS display.
             let shouldReclaimStandalone = !wasIntentionalClose
-                && JOATSettings.shared.enterprise.transportChoice == .enterprise
                 && session.isReady
                 && !session.hasActiveOtaOperation
             if event.event == "abnormalExit" || shouldReclaimStandalone {
@@ -6275,98 +6274,6 @@ private final class PhoneMicEngineBox: @unchecked Sendable {
         if let current {
             current.inputNode.removeTap(onBus: 0)
             current.stop()
-        }
-    }
-}
-
-// MARK: - Dual-Mode Transport Multiplexer (Enterprise Direct BLE <-> Even Hub Loopback)
-
-@MainActor
-final class GlassesLinkMultiplexer: PluginLink {
-    private final class AtomicTransportChoice: @unchecked Sendable {
-        private let lock = NSLock()
-        private var storage: GlassesTransportChoice
-        init(_ initial: GlassesTransportChoice) { self.storage = initial }
-        var value: GlassesTransportChoice {
-            get { lock.lock(); defer { lock.unlock() }; return storage }
-            set { lock.lock(); storage = newValue; lock.unlock() }
-        }
-    }
-
-    let enterprise: EnterpriseGlassesLink
-    let loopback: LoopbackServer
-    private let settings: JOATSettings
-    private let transportChoiceCache: AtomicTransportChoice
-    private var transportCancellable: AnyCancellable?
-
-    var onUplink: ((String, [String: Any], String) -> Void)?
-    var onAudio: (([Int16]) -> Void)?
-    var onPluginConnected: (() -> Void)?
-
-    var usingEnterpriseTransport: Bool {
-        switch settings.enterprise.transportChoice {
-        case .enterprise:
-            return true
-        case .evenHub:
-            return false
-        case .auto:
-            return enterprise.isConnected
-        }
-    }
-
-    var isAnyGlassesConnected: Bool {
-        if usingEnterpriseTransport {
-            return enterprise.isConnected
-        }
-        return loopback.authenticated && loopback.clients > 0
-    }
-
-    init(
-        enterprise: EnterpriseGlassesLink,
-        loopback: LoopbackServer,
-        settings: JOATSettings = .shared
-    ) {
-        self.enterprise = enterprise
-        self.loopback = loopback
-        self.settings = settings
-        let cache = AtomicTransportChoice(settings.enterprise.transportChoice)
-        self.transportChoiceCache = cache
-        self.transportCancellable = settings.enterprise.$transportChoice.sink { next in
-            cache.value = next
-        }
-
-        self.enterprise.onUplink = { [weak self] kind, obj, raw in
-            guard let self, self.usingEnterpriseTransport else { return }
-            self.onUplink?(kind, obj, raw)
-        }
-        self.enterprise.onAudio = { [weak self, cache] samples in
-            guard cache.value != .evenHub else { return }
-            self?.onAudio?(samples)
-        }
-        self.enterprise.onPluginConnected = { [weak self] in
-            guard let self, self.usingEnterpriseTransport else { return }
-            self.onPluginConnected?()
-        }
-
-        self.loopback.onUplink = { [weak self] kind, obj, raw in
-            guard let self, !self.usingEnterpriseTransport else { return }
-            self.onUplink?(kind, obj, raw)
-        }
-        self.loopback.onAudio = { [weak self, cache] samples in
-            guard cache.value != .enterprise else { return }
-            self?.onAudio?(samples)
-        }
-        self.loopback.onPluginConnected = { [weak self] in
-            guard let self, !self.usingEnterpriseTransport else { return }
-            self.onPluginConnected?()
-        }
-    }
-
-    func send(_ object: [String: Any]) {
-        if usingEnterpriseTransport {
-            enterprise.send(object)
-        } else {
-            loopback.send(object)
         }
     }
 }

@@ -2,7 +2,7 @@ import Foundation
 import Combine
 
 /// The way back to the glasses: one downlink JSON object to every
-/// authenticated plugin. LoopbackServer implements it.
+/// authenticated plugin. EnterpriseGlassesLink implements it.
 protocol PluginLink: AnyObject {
     func send(_ object: [String: Any])
 }

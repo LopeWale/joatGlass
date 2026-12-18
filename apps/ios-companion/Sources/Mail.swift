@@ -205,7 +205,6 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
 
     private var isActivelyUsed: Bool {
         if UIApplication.shared.applicationState == .active { return true }
-        if let server = link as? LoopbackServer, server.clients > 0 { return true }
         if let ready = glassesReady, ready() { return true }
         return false
     }

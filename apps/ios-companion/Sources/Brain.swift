@@ -5,9 +5,10 @@ import EventKit
 /// deterministic commands or streaming on-phone/Mac assistant → the glasses'
 /// native conversation page + optional spoken reply in headphones.
 final class Brain {
-    let server: LoopbackServer
     private let link: PluginLink
     private weak var enterpriseLink: EnterpriseGlassesLink?
+    /// Runs when the glasses link comes up. Tests that pass their own link call it directly.
+    private(set) var onGlassesConnected: () -> Void = {}
     let stt: Transcriber
     /// Same audio, the other Apple engine: logged only, for the comparison.
     private let shadow: Transcriber?
@@ -103,18 +104,18 @@ final class Brain {
 
     @MainActor
     init(
-        server: LoopbackServer,
         stt: Transcriber,
         shadow: Transcriber?,
         voice: Voice,
         macTerminal: MacTerminal? = nil,
         cardDefaults: UserDefaults = .standard,
         linkOverride: PluginLink? = nil,
-        multiplexer: GlassesLinkMultiplexer? = nil
+        enterprise: EnterpriseGlassesLink? = nil
     ) {
-        let activeLink: PluginLink = linkOverride ?? multiplexer ?? server
+        guard let activeLink: PluginLink = linkOverride ?? enterprise else {
+            preconditionFailure("Brain needs a glasses link")
+        }
         let hasTestLink = linkOverride != nil
-        self.server = server
         self.link = activeLink
         let resolvedTerminal = macTerminal ?? MacTerminal()
         self.macTerminal = resolvedTerminal
@@ -175,11 +176,7 @@ final class Brain {
             }
         }
         router.register(prompts)
-        if let multiplexer {
-            multiplexer.onUplink = { [router] kind, obj, raw in router.route(kind: kind, message: obj, raw: raw) }
-        } else {
-            server.onUplink = { [router] kind, obj, raw in router.route(kind: kind, message: obj, raw: raw) }
-        }
+        enterprise?.onUplink = { [router] kind, obj, raw in router.route(kind: kind, message: obj, raw: raw) }
         panels.register(pomodoro)
         pomodoro.onChange = { [panels] in panels.publish("pomodoro") }
         pomodoro.onCard = { [cards] source, summary in cards.post(source: source, channel: "Pomodoro", summary: summary) }
@@ -192,10 +189,8 @@ final class Brain {
         router.register(navigation)
         commands.append(navigation)
         navigation.prompts = prompts
-        navigation.isPluginConnected = { [server, multiplexer] in
-            if hasTestLink { return true }
-            if let multiplexer { return multiplexer.isAnyGlassesConnected }
-            return server.clients > 0
+        navigation.isPluginConnected = { [weak enterprise] in
+            hasTestLink || enterprise?.isConnected == true
         }
         navigation.sayCue = { [voice] text in voice.sayNavigation(text) }
         navigation.onMenuChanged = { [capabilities] in capabilities.refreshNavigation() }
@@ -224,10 +219,8 @@ final class Brain {
         commands.append(PomodoroCommands(pomodoro: pomodoro, panels: panels))
         router.register(confirm)
         router.register(MicResume(link: activeLink))
-        router.register(MessageHold(channels: [messages, mail], connected: { [server, multiplexer] in
-            if hasTestLink { return true }
-            if let multiplexer { return multiplexer.isAnyGlassesConnected }
-            return server.clients > 0
+        router.register(MessageHold(channels: [messages, mail], connected: { [weak enterprise] in
+            hasTestLink || enterprise?.isConnected == true
         }))
         router.register(reminders)
         router.register(capabilities)
@@ -289,13 +282,9 @@ final class Brain {
                 DispatchQueue.main.async { quickNotes.audioFrame(samples) }
             }
         }
-        if let multiplexer {
-            multiplexer.onPluginConnected = handleConnect
-            multiplexer.onAudio = handleAudio
-        } else {
-            server.onPluginConnected = handleConnect
-            server.onAudio = handleAudio
-        }
+        onGlassesConnected = handleConnect
+        enterprise?.onPluginConnected = handleConnect
+        enterprise?.onAudio = handleAudio
         stt.onTaggedEvent = { [weak self] tagged in
             DispatchQueue.main.async { self?.handleTagged(tagged) }
         }
@@ -324,7 +313,7 @@ final class Brain {
                 self?.dismissActiveStreamingConversation()
             }
         )
-        if let enterprise = multiplexer?.enterprise {
+        if let enterprise {
             self.enterpriseLink = enterprise
             toolBelt.onToolLifecycle = { [weak enterprise] event in
                 enterprise?.handleToolLifecycle(event)

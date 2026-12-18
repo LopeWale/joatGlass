@@ -660,25 +660,6 @@ struct HomeView: View {
                 }
                 .padding(.vertical, 10)
 
-                if enterpriseSettings.transportChoice != .enterprise {
-                    Divider()
-
-                    HStack {
-                        Label("After Glasses Off/On", systemImage: "eyeglasses")
-                            .font(.subheadline)
-                        Spacer()
-                        Picker(
-                            "After Glasses Off/On",
-                            selection: $micSettings.resumePolicy
-                        ) {
-                            ForEach(MicResumeChoice.allCases) { choice in
-                                Text(choice.title).tag(choice)
-                            }
-                        }
-                        .labelsHidden()
-                    }
-                    .padding(.vertical, 10)
-                }
 
                 Divider()
 
@@ -3499,13 +3480,6 @@ struct DiagnosticsView: View {
                         Text(mode.title).tag(mode)
                     }
                 }
-                if enterpriseSettings.transportChoice != .enterprise {
-                    Picker("After Glasses Off/On", selection: $micSettings.resumePolicy) {
-                        ForEach(MicResumeChoice.allCases) { choice in
-                            Text(choice.title).tag(choice)
-                        }
-                    }
-                }
                 LabeledContent("Bluetooth", value: enterpriseSession.bluetoothState.humanDescription)
                 LabeledContent("G2 Connection", value: enterpriseSession.overallPhase.rawValue)
                 LabeledContent("Temples", value: "L: \(enterpriseSession.leftPhase.rawValue) · R: \(enterpriseSession.rightPhase.rawValue)")
@@ -3539,7 +3513,7 @@ struct DiagnosticsView: View {
             } header: {
                 Text("Enterprise G2 Direct BLE")
             } footer: {
-                Text("Direct BLE runs straight to your G2 temples without the Even Realities consumer app or loopback WebSocket. Switch Mic Mode to Hold to Talk or Phone Mic to reduce continuous BLE audio traffic.")
+                Text("Direct BLE runs straight to your G2 temples without the Even Realities app. Switch Mic Mode to Hold to Talk or Phone Mic to reduce continuous BLE audio traffic.")
             }
             Section("Speech") {
                 LabeledContent("Engine", value: stt.engine)

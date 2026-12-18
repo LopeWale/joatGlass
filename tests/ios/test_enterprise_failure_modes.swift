@@ -630,7 +630,6 @@ private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0) 
     sdk: HostileEvenHubMockSDK,
     session: EnterpriseG2SessionManager,
     link: EnterpriseGlassesLink,
-    mux: GlassesLinkMultiplexer,
     brain: Brain,
     leftID: UUID,
     cleanup: () -> Void
@@ -643,10 +642,8 @@ private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0) 
     let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
     _ = try? store.saveImportedLicense(jsonData: lic)
 
-    let prevChoice = JOATSettings.shared.enterprise.transportChoice
     let prevMic = JOATSettings.shared.mic.mode
     let prevComp = JOATSettings.shared.enterprise.imageCompressionMode
-    JOATSettings.shared.enterprise.transportChoice = .enterprise
     JOATSettings.shared.mic.mode = (micMode == "on_demand") ? .onDemand : .glasses
     JOATSettings.shared.enterprise.imageCompressionMode = .uncompressed
 
@@ -665,9 +662,7 @@ private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0) 
     )
     session.bootIfPossible()
     let link = EnterpriseGlassesLink(session: session)
-    let loopback = LoopbackServer(port: 0)
-    let mux = GlassesLinkMultiplexer(enterprise: link, loopback: loopback, settings: .shared)
-    let brain = Brain(server: loopback, stt: Transcriber(), shadow: nil, voice: Voice(), multiplexer: mux)
+    let brain = Brain(stt: Transcriber(), shadow: nil, voice: Voice(), enterprise: link)
 
     let leftID = UUID(), rightID = UUID()
     for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, leftID), (.right, rightID), (nil, nil)] {
@@ -685,13 +680,11 @@ private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0) 
 
     let cleanup = {
         session.disconnect()
-        loopback.stop()
-        JOATSettings.shared.enterprise.transportChoice = prevChoice
         JOATSettings.shared.mic.mode = prevMic
         JOATSettings.shared.enterprise.imageCompressionMode = prevComp
         try? FileManager.default.removeItem(at: tmpDir)
     }
-    return (sdk, session, link, mux, brain, leftID, cleanup)
+    return (sdk, session, link, brain, leftID, cleanup)
 }
 
 @MainActor
@@ -1350,21 +1343,28 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
     print("\n=== TEST 12: Cold-launch bluetoothUnavailable race & default Enterprise transport ===")
     do {
-        // 12a: Fresh settings MUST default to Direct Enterprise BLE, and legacy persisted "even_hub" MUST migrate once to .enterprise
+        // 12a: The app only speaks Direct Enterprise BLE. A saved plugin choice is erased and no plugin path is compiled in.
         let freshSuite = "test.enterprise.defaults.\(UUID().uuidString)"
         let freshDefaults = UserDefaults(suiteName: freshSuite)!
         defer { freshDefaults.removePersistentDomain(forName: freshSuite) }
         let freshSettings = JOATSettings(defaults: freshDefaults)
-        check(freshSettings.enterprise.transportChoice == .enterprise,
-              "Fresh JOATSettings MUST default transportChoice to .enterprise (got \(freshSettings.enterprise.transportChoice.rawValue))")
+        let sourceDir = "\(repoRoot)/apps/ios-companion/Sources"
+        let sourceNames = ((try? FileManager.default.contentsOfDirectory(atPath: sourceDir)) ?? []).filter { $0.hasSuffix(".swift") }
+        let pluginLeftovers = sourceNames.filter { name in
+            let text = (try? String(contentsOfFile: "\(sourceDir)/\(name)", encoding: .utf8)) ?? ""
+            return ["LoopbackServer", "GlassesLinkMultiplexer", "GlassesTransportChoice", "transportChoice"].contains { text.contains($0) }
+        }
+        check(sourceNames.count > 40 && pluginLeftovers.isEmpty,
+              "The app MUST contain no plugin transport or switch (files=\(sourceNames.count), leftovers=\(pluginLeftovers))")
 
         let legacySuite = "test.enterprise.legacy.\(UUID().uuidString)"
         let legacyDefaults = UserDefaults(suiteName: legacySuite)!
         defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
-        legacyDefaults.set("even_hub", forKey: JOATSettings.EnterpriseGlassesSettings.transportKey)
-        let migratedSettings = JOATSettings(defaults: legacyDefaults)
-        check(migratedSettings.enterprise.transportChoice == .enterprise,
-              "Legacy persisted even_hub transport MUST auto-migrate to .enterprise on upgrade (got \(migratedSettings.enterprise.transportChoice.rawValue))")
+        let retiredKeys = JOATSettings.EnterpriseGlassesSettings.retiredTransportKeys
+        retiredKeys.forEach { legacyDefaults.set("even_hub", forKey: $0) }
+        _ = JOATSettings(defaults: legacyDefaults)
+        check(retiredKeys.count == 2 && retiredKeys.allSatisfy { legacyDefaults.object(forKey: $0) == nil },
+              "A saved plugin choice MUST be erased on launch")
 
         // 12b: Cold launch with saved pair while CoreBluetooth is still .unknown MUST NOT call connectG2 immediately
         // and produce `G2 pair: bluetoothUnavailable` + `overallPhase == .failed`!
@@ -1662,12 +1662,9 @@ private func runAllFailureModeTests(repoRoot: String) async {
         let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
         _ = try? store.saveImportedLicense(jsonData: lic)
 
-        let prevChoice = JOATSettings.shared.enterprise.transportChoice
         let prevMic = JOATSettings.shared.mic.mode
-        JOATSettings.shared.enterprise.transportChoice = .enterprise
         JOATSettings.shared.mic.mode = .onDemand
         defer {
-            JOATSettings.shared.enterprise.transportChoice = prevChoice
             JOATSettings.shared.mic.mode = prevMic
         }
 
@@ -2605,7 +2602,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         let screensSrc = (try? String(contentsOfFile: "\(repoRoot)/apps/ios-companion/Sources/AppScreens.swift")) ?? ""
         check(!viewSrc.contains("_ = try? session.importLicenseJSON") && !viewSrc.contains("transportChoice.title"),
               "EnterpriseGlassesView MUST surface import errors and not display leftover transportChoice.title")
-        check(screensSrc.contains("if enterpriseSettings.transportChoice != .enterprise"),
+        check(!screensSrc.isEmpty && !screensSrc.contains("After Glasses Off/On"),
               "AppScreens MUST hide dead legacy 'After Glasses Off/On' wearing picker in Direct BLE mode")
 
         // 20j (Issue #17): News longPress -> caprefresh, MenuID.termBack -> terminal-home,
@@ -4264,9 +4261,6 @@ private func runAllFailureModeTests(repoRoot: String) async {
         //          (Even app deleted) MUST reclaim JOAT's EvenHub page lease so R1 Ring double-tap never strands in Even OS,
         //          while intentional `enqueueShutdown` still closes cleanly without unprompted reopen! ---
         do {
-            let prevChoice = JOATSettings.shared.enterprise.transportChoice
-            JOATSettings.shared.enterprise.transportChoice = .enterprise
-            defer { JOATSettings.shared.enterprise.transportChoice = prevChoice }
 
             let hExit = await makeHarness(micMode: "glasses")
             defer { hExit.cleanup() }

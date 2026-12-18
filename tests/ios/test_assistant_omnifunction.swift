@@ -325,11 +325,10 @@ private final class MockSSEURLProtocol: URLProtocol {
 @MainActor
 private func makeTestBrain() -> (brain: Brain, link: RecordingPluginLink) {
     let link = RecordingPluginLink()
-    let server = LoopbackServer(port: 0)
     let stt = Transcriber(kind: .dictation(words: ["JOAT", "Hey JOAT"]), label: "test")
     let voice = Voice()
     voice.spokenReplies = false
-    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    let brain = Brain(stt: stt, shadow: nil, voice: voice, linkOverride: link)
     // Simulate a connected Even Hub plugin that supports Mac handoff.
     brain.capabilities.handle(kind: "hello", message: ["kind": "hello", "handoff": true])
     link.clear()

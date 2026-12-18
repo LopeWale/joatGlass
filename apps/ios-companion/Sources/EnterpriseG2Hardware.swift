@@ -3257,6 +3257,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
             lastAudioEndpointPacketAt = .distantPast
         }
         onTransportWakeActivity?()
+        logDisplayOwnership(event)
 
         if event.heartbeatCount > heartbeatCount {
             heartbeatCount = event.heartbeatCount
@@ -3288,6 +3289,18 @@ final class EnterpriseG2SessionManager: ObservableObject {
             lastError = nil
         }
         onHubEvent?(event)
+    }
+
+    /// Records who owns the glasses display and why it changed. Names and IDs only: never
+    /// page text, list rows or audio.
+    private func logDisplayOwnership(_ event: EnterpriseHubEvent) {
+        guard event.phase != "heartbeat", event.event != "imuData" else { return }
+        let source = (event.details["source"] as? String) ?? "-"
+        let paged = event.details["pageSessionId"] != nil
+        let detail = ["exitReasonCode", "widgetId", "value"].compactMap { key in
+            event.details[key].map { " \(key)=\($0)" }
+        }.joined()
+        Log.add("g2 display phase=\(event.phase) event=\(event.event ?? "-") source=\(source) page=\(paged ? "yes" : "no") app=\(isForegroundActive ? "front" : "background") hb=\(event.heartbeatCount)\(event.failure.map { " failure=\($0)" } ?? "")\(detail)")
     }
 
     private func handleOtaEvent(_ event: EnterpriseOtaProgressEvent) {

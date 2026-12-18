@@ -24,12 +24,8 @@ struct JOATBrainApp: App {
 final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
     static let shared = JOATRuntime()
 
-    /// The plugin dials 8787. JOAT_LOOPBACK_PORT is for the Simulator only:
-    /// it shares the Mac's 127.0.0.1, where the Mac's JOAT holds 8787.
-    let server = LoopbackServer(port: UInt16(ProcessInfo.processInfo.environment["JOAT_LOOPBACK_PORT"] ?? "") ?? 8787)
     let enterpriseSession = EnterpriseG2SessionManager()
     lazy var enterpriseLink = EnterpriseGlassesLink(session: enterpriseSession)
-    lazy var linkMultiplexer = GlassesLinkMultiplexer(enterprise: enterpriseLink, loopback: server)
     let keepAlive = KeepAlive()
     /// Answers the wearer: Apple dictation, taught the assistant's wake names.
     let stt = Transcriber(kind: .dictation(words: WakeGate.sttContextualWords), label: "dictation")
@@ -42,32 +38,14 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
     let macTerminal = MacTerminal()
     /// Whether Claude is configured on this phone.
     var claudeConfigured: Bool { OnPhoneAI.shared.claudeConfigured }
-    let endurance: Endurance
+    let endurance = Endurance()
     private(set) var brain: Brain?
     var running: Bool { brain != nil }
     private static let bgRefreshTaskId = "com.joat.brain.refresh"
     private static var bgTaskRegistered = false
 
     private override init() {
-        endurance = Endurance(server: server)
         super.init()
-    }
-
-    /// Only runs the legacy `ws://127.0.0.1:8787` Even Hub WebView loopback server
-    /// when a legacy transport is explicitly chosen. Standalone Direct Enterprise BLE
-    /// connects directly to the G2 temples with zero loopback listener or 10 s watchdog.
-    func syncLegacyLoopbackLifecycle(reason: String, rebuildIfIdle: Bool = false) {
-        if JOATSettings.shared.enterprise.transportChoice == .enterprise {
-            if server.state != "stopped" {
-                server.stop()
-            }
-            return
-        }
-        if server.state == "stopped" {
-            server.start()
-        } else {
-            server.ensureListening(reason: reason, rebuildIfIdle: rebuildIfIdle)
-        }
     }
 
     func start(reason: String) {
@@ -82,7 +60,6 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
             keepAlive.check()
             stt.check()
             enterpriseSession.bootIfPossible()
-            syncLegacyLoopbackLifecycle(reason: reason, rebuildIfIdle: true)
             return
         }
         let hasAppBundle = Bundle.main.bundleIdentifier != nil
@@ -95,8 +72,8 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
             UNUserNotificationCenter.current().delegate = self
             registerBackgroundRefreshIfNeeded()
         }
-        BleDiagnostics.shared.activeLink = linkMultiplexer
-        BleDiagnostics.shared.isActiveLinkConnected = { [linkMultiplexer] in linkMultiplexer.isAnyGlassesConnected }
+        BleDiagnostics.shared.activeLink = enterpriseLink
+        BleDiagnostics.shared.isActiveLinkConnected = { [enterpriseLink] in enterpriseLink.isConnected }
         enterpriseSession.onTransportWakeActivity = { [keepAlive] in
             keepAlive.check()
         }
@@ -104,9 +81,8 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         enterpriseLink.onPhoneMicStateChanged = { [keepAlive] active in
             keepAlive.setPhoneMicActive(active)
         }
-        syncLegacyLoopbackLifecycle(reason: reason, rebuildIfIdle: false)
         keepAlive.start()
-        let b = Brain(server: server, stt: stt, shadow: nil, voice: voice, macTerminal: macTerminal, multiplexer: linkMultiplexer)
+        let b = Brain(stt: stt, shadow: nil, voice: voice, macTerminal: macTerminal, enterprise: enterpriseLink)
         brain = b
         let cues = Cues(claude: OnPhoneAI.shared.claude)
         cues.prep = prep
@@ -116,9 +92,6 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         b.start()
         // Any legacy notebook draft left open when JOAT Brain last stopped is saved.
         Notebook.recoverDraft(quickNotes: b.quickNotes)
-        if JOATSettings.shared.enterprise.transportChoice != .enterprise {
-            endurance.start()
-        }
         #if DEBUG
         DebugSeed.launched(b)
         #endif
@@ -377,7 +350,6 @@ struct ContentView: View {
     @ObservedObject private var notes = JOATRuntime.shared.notes
     @ObservedObject private var macTerminal = JOATRuntime.shared.macTerminal
     @ObservedObject private var keepAlive = JOATRuntime.shared.keepAlive
-    @ObservedObject private var server = JOATRuntime.shared.server
     @Environment(\.scenePhase) private var phase
 
     @State private var tab: String
@@ -457,7 +429,6 @@ struct ContentView: View {
                 keepAlive.check()
                 JOATRuntime.shared.stt.check()
                 JOATRuntime.shared.enterpriseSession.handleAppDidBecomeActive()
-                JOATRuntime.shared.syncLegacyLoopbackLifecycle(reason: "app opened", rebuildIfIdle: true)
                 notes.reload()
                 Task { await permissions.refresh() }
                 if tab == "agents" || macTerminal.state.login?.isActive == true {

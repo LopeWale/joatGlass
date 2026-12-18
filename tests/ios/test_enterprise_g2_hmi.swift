@@ -1,6 +1,6 @@
 // Comprehensive test suite for Enterprise G2 Direct BLE, License validation,
 // G2CommandScheduler, GlassWorkspacePresenter / GlassTemplates,
-// EnterpriseGlassesLink, GlassesLinkMultiplexer, and PhoneToolBelt containers.
+// EnterpriseGlassesLink, and PhoneToolBelt containers.
 //
 // Run directly via:
 //   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift \
@@ -533,30 +533,21 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     expectEqual(mockSDK.syncTimeCalls, 1, "Auto syncTime runs before page creation on dual-temple ready")
     expect(session.isReady, "Session becomes ready after syncTime completes")
 
-    // Wire EnterpriseGlassesLink + LoopbackServer via GlassesLinkMultiplexer into Brain
+    // Wire EnterpriseGlassesLink into Brain
     let enterpriseLink = EnterpriseGlassesLink(session: session)
-    let loopbackServer = LoopbackServer()
-    let multiplexer = GlassesLinkMultiplexer(
-        enterprise: enterpriseLink,
-        loopback: loopbackServer,
-        settings: .shared
-    )
 
-    let originalTransport = JOATSettings.shared.enterprise.transportChoice
-    defer { JOATSettings.shared.enterprise.transportChoice = originalTransport }
-    JOATSettings.shared.enterprise.transportChoice = .enterprise
 
     var connectedCallbackCount = 0
-    multiplexer.onPluginConnected = { connectedCallbackCount += 1 }
+    enterpriseLink.onPluginConnected = { connectedCallbackCount += 1 }
     var receivedAudioFrames: [[Int16]] = []
-    multiplexer.onAudio = { receivedAudioFrames.append($0) }
+    enterpriseLink.onAudio = { receivedAudioFrames.append($0) }
     var receivedUplinks: [(String, [String: Any], String)] = []
-    multiplexer.onUplink = { receivedUplinks.append(($0, $1, $2)) }
+    enterpriseLink.onUplink = { receivedUplinks.append(($0, $1, $2)) }
 
     func sendFrame(_ kind: String, _ payload: [String: Any] = [:]) {
         var frame = payload
         frame["kind"] = kind
-        multiplexer.send(frame)
+        enterpriseLink.send(frame)
     }
 
     // Home dashboard should route to EnterpriseGlassesLink -> mockSDK createPage
@@ -568,17 +559,7 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     ])
     await waitAsync(0.85)
     expect(mockSDK.sentHubCommands.contains { $0.name == "createPage" },
-           "Multiplexer routes home.state to Enterprise createPage (cmds=\(mockSDK.sentHubCommands.map(\.name)) ready=\(session.isReady) lease=\(session.scheduler.hasPageLease) transport=\(JOATSettings.shared.enterprise.transportChoice.rawValue))")
-    expect(multiplexer.usingEnterpriseTransport, "usingEnterpriseTransport == true in .enterprise mode")
-
-    // Switch to evenHub -> routes away from EnterpriseGlassesLink
-    JOATSettings.shared.enterprise.transportChoice = .evenHub
-    let countBeforeLoopback = mockSDK.sentHubCommands.count
-    sendFrame("hud.status", ["text": "Loopback test"])
-    await waitAsync(0.02)
-    expect(!multiplexer.usingEnterpriseTransport, "usingEnterpriseTransport == false in .evenHub mode")
-    expectEqual(mockSDK.sentHubCommands.count, countBeforeLoopback, "evenHub mode does not send to Enterprise SDK")
-    JOATSettings.shared.enterprise.transportChoice = .enterprise
+           "EnterpriseGlassesLink routes home.state to createPage (cmds=\(mockSDK.sentHubCommands.map(\.name)) ready=\(session.isReady) lease=\(session.scheduler.hasPageLease))")
 
     // Zero-hop PCM audio frame: warm all-zero frame skipped, real non-zero frame forwarded
     let zeroPCM = Data(count: 320)
@@ -717,11 +698,10 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
 
     // PhoneToolBelt tool #33 present_glass_container + onToolLifecycle
     let brain = Brain(
-        server: loopbackServer,
         stt: Transcriber(),
         shadow: nil,
         voice: Voice(),
-        multiplexer: multiplexer
+        enterprise: enterpriseLink
     )
     guard let belt = brain.toolBelt else {
         expect(false, "brain.toolBelt should be initialized")
@@ -789,8 +769,8 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     let lastCursor = (tabUpdates.last?.parameters["content"] as? String) ?? ""
     expectEqual(lastCursor, " \n \n>\n \n ", "5-tab swipe from Reminders moves 'tab-cursor' '>' to row 2 (News)")
 
-    let origBrainUplink = multiplexer.onUplink
-    multiplexer.onUplink = { kind, obj, raw in
+    let origBrainUplink = enterpriseLink.onUplink
+    enterpriseLink.onUplink = { kind, obj, raw in
         receivedUplinks.append((kind, obj, raw))
         origBrainUplink?(kind, obj, raw)
     }
@@ -845,11 +825,9 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     )
     session.bootIfPossible()
     let enterpriseLink = EnterpriseGlassesLink(session: session)
-    let loopback = LoopbackServer()
-    let multiplexer = GlassesLinkMultiplexer(enterprise: enterpriseLink, loopback: loopback, settings: .shared)
 
     var uplinks: [(String, [String: Any])] = []
-    multiplexer.onUplink = { kind, obj, _ in
+    enterpriseLink.onUplink = { kind, obj, _ in
         uplinks.append((kind, obj))
     }
 
@@ -946,8 +924,8 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expectEqual(enterpriseLink.lastGlassesSpeakerRole, "other", "speakerRole updates to 'other'")
 
     // 5. Real Prompts Stage 1 (prompt-commit + prompt.ack)
-    let prompts = Prompts(link: multiplexer)
-    multiplexer.onUplink = { kind, obj, raw in
+    let prompts = Prompts(link: enterpriseLink)
+    enterpriseLink.onUplink = { kind, obj, raw in
         uplinks.append((kind, obj))
         if kind == "input",
            let ev = obj["event"] as? [String: Any],
@@ -967,8 +945,8 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expect(uplinks.contains { $0.0 == "prompt.ack" && ($0.1["success"] as? Bool) == true }, "prompt-commit emits prompt.ack success=true")
 
     // 6. Real ConfirmGate Stage 2 (accepted, declined + message-cancel, message-retry)
-    let confirm = ConfirmGate(link: multiplexer)
-    multiplexer.onUplink = { kind, obj, raw in
+    let confirm = ConfirmGate(link: enterpriseLink)
+    enterpriseLink.onUplink = { kind, obj, raw in
         uplinks.append((kind, obj))
         if kind == "confirm" {
             confirm.handle(kind: kind, message: obj)
@@ -1029,8 +1007,8 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     await waitAsync(0.08)
 
     // 8. Real Reminders productivity.view (due + ack + complete)
-    let hud = Hud(link: multiplexer)
-    let reminders = Reminders(link: multiplexer, hud: hud, confirm: confirm)
+    let hud = Hud(link: enterpriseLink)
+    let reminders = Reminders(link: enterpriseLink, hud: hud, confirm: confirm)
     _ = reminders
     enterpriseLink.send([
         "kind": "productivity.view",
@@ -1061,7 +1039,7 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     ])
     enterpriseLink.send(["kind": "hud.rebuild"])
     await waitAsync(0.20)
-    let cards = Cards(link: multiplexer, defaults: .standard)
+    let cards = Cards(link: enterpriseLink, defaults: .standard)
     cards.post(source: "Slack", channel: "dm", summary: "Alice", body: "Ping", originId: "card-\(UUID().uuidString)")
     await waitAsync(0.08)
     let notifCmd = mockSDK.sentHubCommands.last { cmd in
@@ -1709,7 +1687,7 @@ func runEntry() {
         fputs("FAILED: \(failures) of \(assertions) enterprise G2 HMI assertions failed.\n", stderr)
         exit(1)
     }
-    print("PASS: all \(assertions) iOS enterprise G2 HMI, BMP4, scheduler, multiplexer, and container assertions succeeded.")
+    print("PASS: all \(assertions) iOS enterprise G2 HMI, BMP4, scheduler, and container assertions succeeded.")
 }
 #endif
 

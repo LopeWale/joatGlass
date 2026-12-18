@@ -29,6 +29,7 @@ import base64
 import io
 import json
 import os
+import signal
 from pathlib import Path
 import shutil
 import socket
@@ -233,6 +234,30 @@ async function boot() {
 
 void boot();
 """
+
+
+def stop_process_group(proc: subprocess.Popen) -> None:
+    """Stop a child started with start_new_session=True, including what it spawned.
+
+    `evenhub-simulator` is a wrapper: ending only the wrapper left its native window
+    holding SIM_PORT, so the next run photographed the previous run's window.
+    """
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            continue
+        time.sleep(0.5)
+
+
+def require_free_port(port: int) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if s.connect_ex(("127.0.0.1", port)) == 0:
+            raise RuntimeError(f"Port {port} is already in use; stop the old test simulator first")
 
 
 def wait_port(port: int, timeout_s: float = 20.0) -> None:
@@ -505,12 +530,15 @@ def run_simulator_replay(
             nm_dir = ROOT.parent / "apps/hub-plugin/node_modules"
         os.symlink(nm_dir, plugin_dir / "node_modules", target_is_directory=True)
 
+        require_free_port(PLUGIN_PORT)
+        require_free_port(SIM_PORT)
         vite_proc = subprocess.Popen(
             [str(nm_dir / ".bin/vite"), "--host", "127.0.0.1", "--port", str(PLUGIN_PORT), "--strictPort"],
             cwd=plugin_dir,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            start_new_session=True,
         )
         sim_proc = None
         png_map: dict[str, Image.Image] = {}
@@ -527,6 +555,7 @@ def run_simulator_replay(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                start_new_session=True,
             )
             wait_port(SIM_PORT, 20.0)
 
@@ -590,16 +619,8 @@ def run_simulator_replay(
                     print(f"  [HUB {idx + 1:02d}/{len(sim_payload):02d}] {base_name}: sim={sim_total_ms:.1f}ms lit={lit} ok={ok_token}", flush=True)
         finally:
             if sim_proc is not None:
-                sim_proc.terminate()
-                try:
-                    sim_proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    sim_proc.kill()
-            vite_proc.terminate()
-            try:
-                vite_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                vite_proc.kill()
+                stop_process_group(sim_proc)
+            stop_process_group(vite_proc)
 
     # Stitch crisp side-by-side comparison PNGs (LEFT = apps/hub-plugin | RIGHT = Enterprise BLE)
     compare_dir = out_dir / "side_by_side"
