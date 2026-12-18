@@ -589,7 +589,9 @@ final class Brain {
         }
 
         let now = Date()
-        let saneLatencyMs = (latency != nil && latency! >= 0) ? min(latency!, 60_000) : 0
+        // After an audio restart the engine can report minutes of delay. Treat that as unknown:
+        // shortening it would still date the words before the question and drop the answer.
+        let saneLatencyMs = latency.flatMap { (0...60_000).contains($0) ? $0 : nil } ?? 0
         let spokeUntil = now.addingTimeInterval(-Double(saneLatencyMs) / 1000)
 
         if prompts.active {

@@ -99,6 +99,52 @@ enum G2BMP4Encoder {
         return (sliceTop, sliceH, out)
     }
 
+    /// Smallest rectangle holding every lit pixel, measured from the top-left. `nil` when blank.
+    static func inkBounds(of bmp4Data: Data) -> (minX: Int, minY: Int, maxX: Int, maxY: Int)? {
+        guard let dim = dimensions(of: bmp4Data) else { return nil }
+        let bytes = [UInt8](bmp4Data)
+        let stride = rowStrideBytes(width: dim.width)
+        guard bytes.count >= headerByteCount + stride * dim.height else { return nil }
+        var minX = dim.width, minY = dim.height, maxX = -1, maxY = -1
+        for y in 0..<dim.height {
+            let row = headerByteCount + (dim.height - 1 - y) * stride
+            for x in 0..<dim.width {
+                let byte = bytes[row + x / 2]
+                guard (x.isMultiple(of: 2) ? byte >> 4 : byte & 0x0F) != 0 else { continue }
+                minX = min(minX, x); maxX = max(maxX, x)
+                minY = min(minY, y); maxY = max(maxY, y)
+            }
+        }
+        return maxX < 0 ? nil : (minX, minY, maxX, maxY)
+    }
+
+    /// Cuts a rectangle (top-left origin) out of a bottom-up BMP4 without touching its pixels.
+    /// `x` and `width` must be multiples of 8 so every row stays free of padding bytes.
+    static func crop(_ bmp4Data: Data, x: Int, y: Int, width: Int, height: Int) -> Data? {
+        guard let dim = dimensions(of: bmp4Data),
+              x >= 0, y >= 0, x.isMultiple(of: 8), width.isMultiple(of: 8),
+              (minWidth...maxWidth).contains(width), (minHeight...maxHeight).contains(height),
+              x + width <= dim.width, y + height <= dim.height else { return nil }
+        if width == dim.width && height == dim.height { return bmp4Data }
+        let bytes = [UInt8](bmp4Data)
+        let srcStride = rowStrideBytes(width: dim.width)
+        let dstStride = rowStrideBytes(width: width)
+        // A negative height marks a top-down file, which this encoder never writes.
+        guard bytes[25] & 0x80 == 0, bytes.count >= headerByteCount + srcStride * dim.height else { return nil }
+        let pixelBytes = dstStride * height
+        var out = Data(bytes[0..<headerByteCount])
+        out.reserveCapacity(headerByteCount + pixelBytes)
+        writeUInt32LE(UInt32(headerByteCount + pixelBytes), into: &out, at: 2)
+        writeInt32LE(Int32(width), into: &out, at: 18)
+        writeInt32LE(Int32(height), into: &out, at: 22)
+        writeUInt32LE(UInt32(pixelBytes), into: &out, at: 34)
+        for row in (y..<(y + height)).reversed() {
+            let start = headerByteCount + (dim.height - 1 - row) * srcStride + x / 2
+            out.append(contentsOf: bytes[start..<(start + dstStride)])
+        }
+        return out
+    }
+
     private static func writeUInt32LE(_ value: UInt32, into data: inout Data, at offset: Int) {
         let le = value.littleEndian
         data[offset] = UInt8(truncatingIfNeeded: le)

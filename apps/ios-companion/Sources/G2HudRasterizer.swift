@@ -619,9 +619,8 @@ final class G2HudRasterizer {
             }
         }
 
-        // Hardware-proven 1:1 `HeaderImage.ts:19-20, 44-45` full `288x24` halves (`rowStride = 144 B`,
-        // 1 chunk = `3,574 B` each in Mode 0 BMP4) at `(0, 0)` and `(288, 0)` — zero dynamic box resize
-        // across `:00` clock ticks or activity chips and 100% compatible with G2 firmware LVGL.
+        // Two full `288x24` halves, as in `HeaderImage.ts`. `GlassTemplates.spineImages` trims the
+        // blank edges before sending; its boxes never depend on the clock.
         let halfW = 288
         var leftPixels = [UInt8](repeating: 0, count: halfW * h)
         var rightPixels = [UInt8](repeating: 0, count: halfW * h)

@@ -211,6 +211,43 @@ struct G2ImageContainerSpec: Equatable {
     var height: Int
     var bmp4Data: Data
     var zOrderIndex: Int? = nil
+    /// The untrimmed picture and where its top-left corner sits on the page. Lets a mounted
+    /// page keep its box when the new picture would have been trimmed differently.
+    var source: Data? = nil
+    var sourceX = 0
+    var sourceY = 0
+
+    /// The Enterprise SDK sends pictures uncompressed, so blank edges cost Bluetooth time.
+    /// Sends only `box` (relative to the picture); falls back to the whole picture.
+    static func trimmed(
+        id: Int, name: String, source: Data, sourceX: Int, sourceY: Int,
+        fullWidth: Int, fullHeight: Int,
+        box: (x: Int, y: Int, width: Int, height: Int)?, zOrderIndex: Int? = nil
+    ) -> G2ImageContainerSpec {
+        let full = G2ImageContainerSpec(
+            id: id, name: name, x: sourceX, y: sourceY, width: fullWidth, height: fullHeight,
+            bmp4Data: source, zOrderIndex: zOrderIndex, source: source, sourceX: sourceX, sourceY: sourceY
+        )
+        guard let box else { return full }
+        return full.cut(x: sourceX + box.x, y: sourceY + box.y, width: box.width, height: box.height) ?? full
+    }
+
+    /// The same picture shown through another page box.
+    func cut(x: Int, y: Int, width: Int, height: Int) -> G2ImageContainerSpec? {
+        guard let source,
+              let data = G2BMP4Encoder.crop(source, x: x - sourceX, y: y - sourceY, width: width, height: height) else {
+            return nil
+        }
+        var copy = self
+        copy.x = x; copy.y = y; copy.width = width; copy.height = height
+        copy.bmp4Data = data
+        return copy
+    }
+
+    func covers(_ other: G2ImageContainerSpec) -> Bool {
+        x <= other.x && y <= other.y
+            && x + width >= other.x + other.width && y + height >= other.y + other.height
+    }
 
     var layoutSignature: String {
         "I:\(id):\(G2UTF8.sanitizeContainerName(name)):\(x):\(y):\(width):\(height):\(zOrderIndex ?? -1)"
@@ -513,7 +550,30 @@ final class GlassWorkspacePresenter {
         }
     }
 
-    private func commitToGlass(_ spec: G2PageSpec) {
+    /// Keeps the picture boxes already on the glasses when only their trimming changed. A new
+    /// box means a page rebuild, which flickers, resends every picture and loses the wearer's
+    /// place in a list or article.
+    private func keepingMountedImageBoxes(_ spec: G2PageSpec) -> G2PageSpec {
+        guard let current = activeSpec, scheduler.hasPageLease,
+              current.imageContainers.count == spec.imageContainers.count else { return spec }
+        let isHome = spec.imageContainers.contains { $0.name == "home-bot" }
+        var adjusted = spec
+        for (i, mounted) in current.imageContainers.enumerated() {
+            let next = spec.imageContainers[i]
+            guard next.id == mounted.id, next.layoutSignature != mounted.layoutSignature else { continue }
+            // Off Home, a chip that appears mid-page waits for the next page: the mounted box
+            // still shows the mic, and the chips lie wholly outside it.
+            guard mounted.covers(next) || (next.name == "hdr-right" && !isHome),
+                  let kept = next.cut(x: mounted.x, y: mounted.y, width: mounted.width, height: mounted.height) else {
+                return spec
+            }
+            adjusted.imageContainers[i] = kept
+        }
+        return adjusted.layoutSignature == current.layoutSignature ? adjusted : spec
+    }
+
+    private func commitToGlass(_ requested: G2PageSpec) {
+        let spec = keepingMountedImageBoxes(requested)
         if let current = activeSpec,
            scheduler.hasPageLease,
            current.layoutSignature == spec.layoutSignature {
@@ -1276,11 +1336,42 @@ enum G2FirmwareText {
 // MARK: - 6 Composable G2 Tool-Container Templates
 
 enum GlassTemplates {
-    private static func spineImages(left: Data, right: Data, startZ: Int? = nil) -> [G2ImageContainerSpec] {
+    /// The header as two pictures, trimmed to what is drawn. Boxes follow the page name and the
+    /// presence of chips, never the clock, so a minute tick cannot change the layout.
+    static func spineImages(left: Data, right: Data, startZ: Int? = nil) -> [G2ImageContainerSpec] {
         [
-            G2ImageContainerSpec(id: 17, name: "hdr-left", x: 0, y: 0, width: 288, height: 24, bmp4Data: left, zOrderIndex: startZ),
-            G2ImageContainerSpec(id: 18, name: "hdr-right", x: 288, y: 0, width: 288, height: 24, bmp4Data: right, zOrderIndex: startZ.map { $0 + 1 }),
+            .trimmed(
+                id: 17, name: "hdr-left", source: left, sourceX: 0, sourceY: 0, fullWidth: 288, fullHeight: 24,
+                box: headerLeftBox(left), zOrderIndex: startZ
+            ),
+            .trimmed(
+                id: 18, name: "hdr-right", source: right, sourceX: 288, sourceY: 0, fullWidth: 288, fullHeight: 24,
+                box: headerRightBox(right), zOrderIndex: startZ.map { $0 + 1 }
+            ),
         ]
+    }
+
+    /// Starts just left of the clock (x 30) and ends after the page name, in 16 px steps.
+    private static func headerLeftBox(_ bmp: Data) -> (x: Int, y: Int, width: Int, height: Int)? {
+        guard let ink = G2BMP4Encoder.inkBounds(of: bmp), ink.minX >= 24 else { return nil }
+        let width = max(64, (ink.maxX + 1 - 24 + 15) / 16 * 16)
+        return 24 + width <= 288 ? (24, 0, width, 24) : nil
+    }
+
+    /// The mic always sits in 192..<216. Chips end before it and widen the box in 32 px steps;
+    /// a battery after it keeps the full right side.
+    private static func headerRightBox(_ bmp: Data) -> (x: Int, y: Int, width: Int, height: Int)? {
+        guard let ink = G2BMP4Encoder.inkBounds(of: bmp) else { return nil }
+        let start = ink.minX >= 192 ? 192 : ink.minX / 32 * 32
+        let end = ink.maxX < 216 ? 216 : 288
+        return (start, 0, end - start, 24)
+    }
+
+    private static func homeTabsBox(_ bmp: Data) -> (x: Int, y: Int, width: Int, height: Int)? {
+        guard let dim = G2BMP4Encoder.dimensions(of: bmp), let ink = G2BMP4Encoder.inkBounds(of: bmp) else { return nil }
+        let height = max(G2BMP4Encoder.minHeight, ink.maxY - ink.minY + 1)
+        let top = min(ink.minY, dim.height - height)
+        return (0, top, min(dim.width, max(24, (ink.maxX + 8) / 8 * 8)), height)
     }
 
     /// 1. JOAT Home Overview (`OverviewText.ts` + `HomeImages.ts`), optimized for Direct BLE:
@@ -1345,10 +1436,11 @@ enum GlassTemplates {
                 ),
             ],
             imageContainers: spineImages(left: spineLeft, right: spineRight) + [
-                G2ImageContainerSpec(
-                    id: 20, name: "home-bot", x: G2HudRasterizer.homeBotX, y: G2HudRasterizer.homeBotY,
-                    width: G2HudRasterizer.homeBotWidth, height: G2HudRasterizer.homeBotHeight,
-                    bmp4Data: homeBot
+                .trimmed(
+                    id: 20, name: "home-bot", source: homeBot,
+                    sourceX: G2HudRasterizer.homeBotX, sourceY: G2HudRasterizer.homeBotY,
+                    fullWidth: G2HudRasterizer.homeBotWidth, fullHeight: G2HudRasterizer.homeBotHeight,
+                    box: homeTabsBox(homeBot)
                 ),
             ],
             menuItems: menuItems

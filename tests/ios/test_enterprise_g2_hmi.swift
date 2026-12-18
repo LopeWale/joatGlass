@@ -790,7 +790,7 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 4, event: "timeoutPageExit"))
     await waitAsync(0.02)
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 5, event: "menuStartup"))
-    await waitAsync(0.03)
+    for _ in 0..<100 where !(mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count > createsBeforeSleep) { await waitAsync(0.01) }
     let createsAfterWake = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
     expect(createsAfterWake > createsBeforeSleep, "menuStartup after timeoutPageExit re-creates JOAT Home page")
 
@@ -881,12 +881,12 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     await waitAsync(0.02)
     expect(!session.scheduler.hasPageLease, "timeoutPageExit retires page lease")
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 4, event: "menuStartup"))
-    await waitAsync(0.03)
+    for _ in 0..<100 where !(session.scheduler.hasPageLease) { await waitAsync(0.01) }
     expect(session.scheduler.hasPageLease, "menuStartup restores page lease")
 
     let createsBeforeFailed = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "failed", heartbeatCount: 5, event: nil))
-    await waitAsync(0.32)
+    for _ in 0..<150 where !(mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count > createsBeforeFailed) { await waitAsync(0.01) }
     let createsAfterFailed = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
     expect(createsAfterFailed > createsBeforeFailed, "phase == 'failed' auto-recreates active surface")
 

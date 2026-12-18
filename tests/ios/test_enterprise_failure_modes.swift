@@ -836,10 +836,10 @@ private func runAllFailureModeTests(repoRoot: String) async {
               "Left panel tabs (home-bot) must upload BEFORE header spine so tabs appear first (order=\(names))")
         check(homeBotBytes <= 8_192,
               "home-bot 120x134 BMP4 must be <= 8,192 B (2 BLE chunks, 8-px aligned), got \(homeBotBytes) B")
-        check(hdrLeftBytes == 3_574 && hdrRightBytes == 3_574,
-              "Hardware-proven HeaderImage.ts 288x24 spine halves must each fit in 1 BLE chunk (3,574 B, got hdr-left=\(hdrLeftBytes)B, hdr-right=\(hdrRightBytes)B)")
-        check(totalHomeImgBytes <= 15_500 && G2CommandScheduler.maxBusyRetries >= 6,
-              "Total Home boot images in safe compressMode=0 must be <= 15,500 B (down from 21,184 B via firmware-font 'info'!) with maxBusyRetries >= 6 (bytes=\(totalHomeImgBytes)B, retries=\(G2CommandScheduler.maxBusyRetries))")
+        check(hdrLeftBytes < 2_500 && hdrRightBytes < 1_000,
+              "Trimmed header halves must drop their blank edges (were 3,574 B each, got hdr-left=\(hdrLeftBytes)B, hdr-right=\(hdrRightBytes)B)")
+        check(totalHomeImgBytes <= 10_500 && G2CommandScheduler.maxBusyRetries >= 6,
+              "Total Home boot images in safe compressMode=0 must be <= 10,500 B (15,306 B before trimming) with maxBusyRetries >= 6 (bytes=\(totalHomeImgBytes)B, retries=\(G2CommandScheduler.maxBusyRetries))")
         print("  [INFO] Home image bytes (compressMode=0): home-bot=\(homeBotBytes)B, hdr-left=\(hdrLeftBytes)B, hdr-right=\(hdrRightBytes)B, total3=\(totalHomeImgBytes)B, order=\(names)")
     }
 
@@ -4146,10 +4146,13 @@ private func runAllFailureModeTests(repoRoot: String) async {
             let hdrL = homeImgs.first { $0.name == "hdr-left" }
             let hdrR = homeImgs.first { $0.name == "hdr-right" }
             let hBot = homeImgs.first { $0.name == "home-bot" }
-            check(hdrL?.width == 288 && hdrL?.height == 24 && hdrL?.x == 0 && hdrL?.y == 0
-                  && hdrR?.width == 288 && hdrR?.height == 24 && hdrR?.x == 288 && hdrR?.y == 0
-                  && hBot?.width == 120 && hBot?.height == 134,
-                  "26d(ii): Overview MUST use hardware-proven HeaderImage.ts 288x24 spine halves + 120x134 home-bot dimensions in Mode 0 (hdrL=\(hdrL?.width ?? -1)x\(hdrL?.height ?? -1), hdrR=\(hdrR?.width ?? -1)x\(hdrR?.height ?? -1), homeBot=\(hBot?.width ?? -1)x\(hBot?.height ?? -1))")
+            let boxes = [hdrL, hdrR, hBot].compactMap { $0 }
+            check(boxes.count == 3 && boxes.allSatisfy { img in
+                      let dim = G2BMP4Encoder.dimensions(of: img.bmp4Data)
+                      return img.width.isMultiple(of: 8) && dim?.width == img.width && dim?.height == img.height
+                          && (20...288).contains(img.width) && (20...144).contains(img.height)
+                  } && hdrL?.x == 24 && hdrL?.height == 24 && hdrR?.x == 480 && hdrR?.width == 24,
+                  "26d(ii): Overview pictures MUST be 8-px wide steps, match their containers and stay inside 20-288 x 20-144 (hdrL=\(hdrL?.width ?? -1)x\(hdrL?.height ?? -1), hdrR=\(hdrR?.width ?? -1)x\(hdrR?.height ?? -1), homeBot=\(hBot?.width ?? -1)x\(hBot?.height ?? -1))")
 
             // Switching compression mode in Settings picker MUST immediately re-upload active workspace images!
             await waitAsync(0.40)
@@ -4642,6 +4645,94 @@ private func runAllFailureModeTests(repoRoot: String) async {
         await waitAsync(6.0)
         check(knownSDK.connectAttempts.count == stopped, "28e: retries MUST stop after 3 missing-service failures (\(stopped) -> \(knownSDK.connectAttempts.count))")
         known.disconnect()
+    }
+
+    print("\n=== TEST 29: Trimmed pictures look identical and never move the page ===")
+    do {
+        func canvas(_ images: [G2ImageContainerSpec]) -> [UInt8] {
+            var page = [UInt8](repeating: 0, count: 576 * 288)
+            for img in images {
+                let bytes = [UInt8](img.bmp4Data), stride = G2BMP4Encoder.rowStrideBytes(width: img.width)
+                for y in 0..<img.height {
+                    for x in 0..<img.width {
+                        let b = bytes[118 + (img.height - 1 - y) * stride + x / 2]
+                        page[(img.y + y) * 576 + img.x + x] = x % 2 == 0 ? b >> 4 : b & 15
+                    }
+                }
+            }
+            return page
+        }
+        func untrimmed(_ img: G2ImageContainerSpec) -> G2ImageContainerSpec {
+            let d = G2BMP4Encoder.dimensions(of: img.source!)!
+            return G2ImageContainerSpec(id: img.id, name: img.name, x: img.sourceX, y: img.sourceY, width: d.width, height: d.height, bmp4Data: img.source!)
+        }
+        let labels = ["JOAT", "MESSAGES", "MAIL", "REMINDERS", "NAVIGATION", "QUICKNOTES", "AGENT TERMINAL", "POMODORO", "NEWS", "", String(repeating: "WIDE LABEL ", count: 6)]
+        var cases = 0, different: [String] = [], badBoxes: [String] = [], clockMoved: [String] = []
+        for label in labels {
+            for chips in [[], ["Focus 18m"], ["Focus 18m", "→ 0.4 mi"], ["Timer 1h 59m", "→ 12.4 mi", "Conversate"]] {
+                for mic in [true, false] {
+                    for battery in [nil, 12, 95] as [Int?] {
+                        var boxes: Set<String> = []
+                        for clock in ["1:11", "9:41", "12:59"] {
+                            let (l, r) = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: label, activities: chips, micOpen: mic, battery: battery)
+                            let cut = GlassTemplates.spineImages(left: l, right: r)
+                            cases += 1
+                            if canvas(cut) != canvas(cut.map(untrimmed)) { different.append("\(label)/\(chips.count)/\(clock)") }
+                            if !cut.allSatisfy({ $0.width.isMultiple(of: 8) && $0.width >= 20 && $0.x + $0.width <= 576 }) { badBoxes.append(label) }
+                            boxes.insert(cut.map(\.layoutSignature).joined())
+                        }
+                        if !label.isEmpty && boxes.count != 1 { clockMoved.append("\(label)/\(chips.count)") }
+                    }
+                }
+            }
+        }
+        check(cases == 792 && different.isEmpty, "29a: every trimmed header MUST be pixel-identical to the full one (\(cases) cases, different=\(different.prefix(4)))")
+        check(badBoxes.isEmpty, "29b: every header box MUST be 8-px aligned and on the page (\(badBoxes.prefix(4)))")
+        check(clockMoved.isEmpty, "29c: the clock MUST never change a header box (\(clockMoved.prefix(4)))")
+
+        let tabs = [("notifications", "Notifications"), ("planner", "Reminders"), ("news", "News"), ("pomodoro", "Pomodoro"), ("quicknotes", "QuickNotes")].map { (key: $0.0, label: $0.1) }
+        func home(_ clock: String, _ chips: [String] = []) -> G2PageSpec {
+            let (l, r) = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "JOAT", activities: chips, micOpen: true)
+            return GlassTemplates.joatHomeOverview(spineLeft: l, spineRight: r, homeBot: G2HudRasterizer.shared.renderHomeTabsTile(tabs: tabs), activeTabIndex: 0, paneLabels: ["5m"], paneValues: ["Row"], hint: "tap: open", menuItems: [])
+        }
+        let homeImages = home("9:41").imageContainers
+        check(homeImages.count == 3 && canvas(homeImages) == canvas(homeImages.map(untrimmed)), "29d: trimmed Home pictures MUST be pixel-identical")
+
+        // Blank-edge negative control: a box one step too narrow MUST be caught by the same comparison.
+        let l = homeImages[0]
+        let tooNarrow = l.cut(x: l.x, y: l.y, width: l.width - 32, height: l.height)!
+        check(canvas([tooNarrow]) != canvas([untrimmed(l)]), "Negative control 29d-neg: cutting into the artwork MUST be detected")
+
+        // 29e: ticks and chips on a mounted page.
+        let sdk = HostileEvenHubMockSDK()
+        let sched = G2CommandScheduler()
+        sched.executor = { n, p, done in sdk.executeEvenHubCommand(name: n, parameters: p, completion: done) }
+        sched.setReady(true)
+        let presenter = GlassWorkspacePresenter(scheduler: sched)
+        func pages() -> Int { sdk.commands.filter { $0.name == "createPage" || $0.name == "rebuildPage" }.count }
+        func reader(_ clock: String, _ chips: [String], mic: Bool = true) -> G2PageSpec {
+            let (l, r) = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "NEWS", activities: chips, micOpen: mic)
+            return G2PageSpec(textContainers: [G2TextContainerSpec(id: 1, name: "main", x: 0, y: 31, width: 576, height: 220, content: "Article", isEventCapture: true)], imageContainers: GlassTemplates.spineImages(left: l, right: r))
+        }
+        presenter.present(reader("9:59", []))
+        await waitAsync(0.5)
+        let mountedPages = pages(), sentBefore = sdk.commands.filter { $0.name == "updateImage" }.count
+        presenter.present(reader("10:00", []))
+        await waitAsync(0.3)
+        let afterTick = sdk.commands.filter { $0.name == "updateImage" }
+        check(mountedPages == 1 && pages() == 1 && afterTick.count == sentBefore + 1 && (afterTick.last?.parameters["containerName"] as? String) == "hdr-left",
+              "29e: a minute tick MUST resend only the clock picture, with no page rebuild (pages=\(pages()), pictures=\(afterTick.count - sentBefore))")
+        presenter.present(reader("10:00", ["Focus 18m"], mic: false))
+        await waitAsync(0.3)
+        check(pages() == 1 && (sdk.commands.last?.parameters["containerName"] as? String) == "hdr-right",
+              "29e: a chip appearing while reading MUST NOT rebuild the page, and the mic change MUST still show (pages=\(pages()))")
+        presenter.present(home("10:00"))
+        await waitAsync(0.5)
+        let homePages = pages()
+        presenter.present(home("10:00", ["Focus 18m"]))
+        await waitAsync(0.5)
+        check(pages() == homePages + 1, "29e: on Home a new chip MUST appear straight away (pages=\(pages() - homePages))")
+        check(sdk.protocolViolations.isEmpty, "29e: no SDK rule broken (\(sdk.protocolViolations))")
     }
 
     print("\n============================================================")
