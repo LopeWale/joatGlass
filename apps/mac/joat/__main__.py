@@ -72,6 +72,7 @@ from .agents.openclaw_terminal import (
 from .agents.claude_completer import ClaudeCompleter
 from .agents.subprocess_agent import find_claude_binary
 from .agents.cli_accounts import AccountRegistry
+from .agents.cli_env import drop_dead_proxy
 from .audio.router import AudioRouter
 from .audio.whisper_serve import WhisperServeEngine
 from .audio.whisperkit import WhisperKitEngine
@@ -327,6 +328,9 @@ def build_argument_parser() -> argparse.ArgumentParser:
 
 
 async def main() -> None:
+    dropped = drop_dead_proxy(os.environ)
+    if dropped:
+        log.warning("ignored a finished sandbox's proxy settings: %s", ", ".join(dropped))
     command_pipe = ChildCommandPipe.from_environment()
     # JOAT.app keeps the pairing key in its keychain and says so at launch;
     # a hand-run engine (or an older app) keeps using pairing.json.

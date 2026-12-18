@@ -14,6 +14,7 @@ environment it actually received, so each assertion is about the child.
 from __future__ import annotations
 
 import os
+import socket
 import stat
 from pathlib import Path
 
@@ -22,7 +23,7 @@ import pytest
 from joat.agents import subprocess_agent
 from joat.agents.claude_completer import ClaudeCompleter
 from joat.agents.cli_accounts import AccountRegistry
-from joat.agents.cli_env import STRIP_ENV, cli_env
+from joat.agents.cli_env import STRIP_ENV, cli_env, drop_dead_proxy
 from joat.agents.cli_signin import CliSignIn
 from joat.agents.subprocess_agent import SubprocessAgent, critic, proposer
 
@@ -132,3 +133,44 @@ async def test_the_sign_in_drops_the_list_and_any_inherited_login(
             assert name not in env, f"a sign-in must not be short-circuited by {name}"
         # The CLI opens nothing on the Mac: the phone's link is the only one.
         assert env.get("BROWSER") == "true"
+
+
+# ── a finished sandbox's proxy ──────────────────────────────────────────
+
+
+def _dead_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def test_dead_local_proxy_and_missing_certificates_are_dropped(tmp_path: Path) -> None:
+    dead = f"http://127.0.0.1:{_dead_port()}"
+    env = {"HTTPS_PROXY": dead, "http_proxy": dead, "SSL_CERT_FILE": str(tmp_path / "gone.pem"), "PATH": "/usr/bin"}
+    assert sorted(drop_dead_proxy(env)) == ["HTTPS_PROXY", "SSL_CERT_FILE", "http_proxy"]
+    assert env == {"PATH": "/usr/bin"}
+
+
+def test_a_working_or_remote_proxy_is_kept(tmp_path: Path) -> None:
+    bundle = tmp_path / "ca.pem"
+    bundle.write_text("x")
+    with socket.socket() as live:
+        live.bind(("127.0.0.1", 0))
+        live.listen()
+        env = {
+            "HTTPS_PROXY": f"http://127.0.0.1:{live.getsockname()[1]}",
+            "HTTP_PROXY": "http://proxy.example.com:3128",
+            "ALL_PROXY": "not a url",
+            "SSL_CERT_FILE": str(bundle),
+        }
+        before = dict(env)
+        assert drop_dead_proxy(env) == []
+        assert env == before
+
+
+async def test_the_cli_never_receives_a_dead_proxy(probe: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{_dead_port()}")
+    await drain(SubprocessAgent([str(probe)]))
+    env = received(probe)
+    assert "HTTPS_PROXY" not in env
+    assert_dropped(env)
