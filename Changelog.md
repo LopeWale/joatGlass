@@ -1,6 +1,6 @@
 # Changelog
 
-## 2026-12-18 — `JOAT Brain`: first-call wake, background link, ring display retake, readable navigation, Enterprise only
+## 2026-12-18 — `JOAT Brain` `202612181652` (TestFlight): first-call wake, background link, ring display retake, readable navigation, Enterprise only
 
 - **Calling JOAT works the first time** (`WakeGate.swift`, `Brain.swift`, `NameModel.swift`): the glasses label every voice "other" until they recognise the wearer, and calls heard as "Joe", "jot", "jolt" or "joke" were dropped on that label. The label is now used only after the wearer has been recognised, and a repeated call is always answered. More accented spellings match, repeated calls count as one, and a clear name is answered before dictation finishes.
 - **Ring** (`EnterpriseGlassesLink.swift`): when the glasses' own Dashboard takes the display, JOAT closes and reopens its page to take it back, at most 3 times a minute. Not yet confirmed on hardware.

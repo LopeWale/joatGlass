@@ -968,6 +968,10 @@ private func testGlassesTerminalThreeLevelsGesturesAndActivity() async {
     expectEqual(resumeReq?.body?["provider"] as? String, "claude", "resume_session sent provider=claude")
     expectEqual(resumeReq?.body?["sessionKey"] as? String, "sess_alpha", "resume_session sent sessionKey=sess_alpha")
 
+    // A "loading" page can come first; wait for the Mac's answer.
+    for _ in 0..<150 where link.sent.last(where: { $0.string("kind") == "agent_terminal.view" })?.object("terminal")?.string("state") != "ready" {
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
     let termFrame = link.sent.last { $0.string("kind") == "agent_terminal.view" }?.object("terminal")
     expectEqual(termFrame?.string("openingRequestId"), "req-term-1", "Bound openingRequestId")
     expectEqual(termFrame?.string("openingSelectionId"), "hud-sess-2", "Bound openingSelectionId to traceId")
