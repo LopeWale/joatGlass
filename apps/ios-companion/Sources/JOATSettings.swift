@@ -54,24 +54,6 @@ enum MicResumeChoice: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-/// Glasses transport selection (`joat.enterprise.transport`): direct CoreBluetooth
-/// via EvenDevicesSDK vs. legacy Even Hub WebView loopback.
-enum GlassesTransportChoice: String, CaseIterable, Identifiable, Codable {
-    case auto = "auto"
-    case enterprise = "enterprise"
-    case evenHub = "even_hub"
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .auto: return "Auto (Direct BLE when Connected, Even Hub Fallback)"
-        case .enterprise: return "Direct Enterprise BLE (No Even App)"
-        case .evenHub: return "Even Hub Plugin (Loopback)"
-        }
-    }
-}
-
 /// Persisted CoreBluetooth endpoint pair for fast Enterprise G2 reconnection.
 struct SavedG2EndpointRecord: Codable, Equatable, Identifiable {
     var serialNumber: String
@@ -109,11 +91,12 @@ final class JOATSettings: ObservableObject {
         "joat.notes.autoSummarizeOnSave",
         "joat.notes.defaultTemplate",
         "joat.pomodoro.checkpoint.v1",
-        "joat.enterprise.transport",
-        "joat.enterprise.transportMigratedToDirectV1",
         "joat.enterprise.autoConnect",
         "joat.enterprise.autoSyncTime",
         "joat.enterprise.imageCompression",
+        "joat.enterprise.imageCompressionMigratedToLZ4V1",
+        "joat.enterprise.imageCompressionRevertedToBMP4V2",
+        "joat.enterprise.imageCompressionCleanV3",
         "joat.enterprise.preferredSN",
         "joat.enterprise.savedPairs.v1",
     ]
@@ -659,22 +642,17 @@ final class JOATSettings: ObservableObject {
 
     @MainActor
     final class EnterpriseGlassesSettings: ObservableObject {
-        static let transportKey = "joat.enterprise.transport"
-        static let transportMigratedKey = "joat.enterprise.transportMigratedToDirectV1"
+        /// The retired plugin/direct switch. Erased on launch so an old choice cannot linger.
+        static let retiredTransportKeys = ["joat.enterprise.transport", "joat.enterprise.transportMigratedToDirectV1"]
         static let autoConnectKey = "joat.enterprise.autoConnect"
         static let autoSyncTimeKey = "joat.enterprise.autoSyncTime"
         static let imageCompressionKey = "joat.enterprise.imageCompression"
+        static let imageCompressionRevertedKey = "joat.enterprise.imageCompressionRevertedToBMP4V2"
+        static let imageCompressionCleanV3Key = "joat.enterprise.imageCompressionCleanV3"
         static let preferredSNKey = "joat.enterprise.preferredSN"
         static let savedPairsKey = "joat.enterprise.savedPairs.v1"
 
         private let coord: StoreCoordinator
-
-        @Published var transportChoice: GlassesTransportChoice {
-            didSet {
-                guard !coord.isSyncing, transportChoice != oldValue else { return }
-                coord.write { $0.set(transportChoice.rawValue, forKey: Self.transportKey) }
-            }
-        }
 
         @Published var autoConnectSavedPair: Bool {
             didSet {
@@ -715,18 +693,19 @@ final class JOATSettings: ObservableObject {
         fileprivate init(coord: StoreCoordinator) {
             self.coord = coord
             let d = coord.defaults
-            if !d.bool(forKey: Self.transportMigratedKey) {
-                self.transportChoice = .enterprise
-                d.set(GlassesTransportChoice.enterprise.rawValue, forKey: Self.transportKey)
-                d.set(true, forKey: Self.transportMigratedKey)
-            } else {
-                let rawTransport = d.string(forKey: Self.transportKey) ?? GlassesTransportChoice.enterprise.rawValue
-                self.transportChoice = GlassesTransportChoice(rawValue: rawTransport) ?? .enterprise
-            }
+            Self.retiredTransportKeys.forEach { d.removeObject(forKey: $0) }
             self.autoConnectSavedPair = d.object(forKey: Self.autoConnectKey) == nil ? true : d.bool(forKey: Self.autoConnectKey)
             self.autoSyncTimeOnConnect = d.object(forKey: Self.autoSyncTimeKey) == nil ? true : d.bool(forKey: Self.autoSyncTimeKey)
-            let rawComp = d.string(forKey: Self.imageCompressionKey) ?? EnterpriseImageCompressionMode.uncompressed.rawValue
-            self.imageCompressionMode = EnterpriseImageCompressionMode(rawValue: rawComp) ?? .uncompressed
+            // Always use the single official EvenDevicesSDK-verified BMP4 Mode 0 transfer format
+            // (`compressMode: 0`) so no stale experimental LZ4 preference ever breaks rendering.
+            self.imageCompressionMode = .uncompressed
+            if d.string(forKey: Self.imageCompressionKey) != EnterpriseImageCompressionMode.uncompressed.rawValue
+                || !d.bool(forKey: Self.imageCompressionRevertedKey)
+                || !d.bool(forKey: Self.imageCompressionCleanV3Key) {
+                d.set(EnterpriseImageCompressionMode.uncompressed.rawValue, forKey: Self.imageCompressionKey)
+                d.set(true, forKey: Self.imageCompressionRevertedKey)
+                d.set(true, forKey: Self.imageCompressionCleanV3Key)
+            }
             self.preferredSerialNumber = d.string(forKey: Self.preferredSNKey) ?? ""
             self.allSavedPairs = Self.decodeSavedPairs(from: d)
         }
@@ -764,19 +743,13 @@ final class JOATSettings: ObservableObject {
 
         fileprivate func reload() {
             let d = coord.defaults
-            let rawTransport = d.string(forKey: Self.transportKey) ?? GlassesTransportChoice.enterprise.rawValue
-            let nextTransport = GlassesTransportChoice(rawValue: rawTransport) ?? .enterprise
-            if transportChoice != nextTransport { transportChoice = nextTransport }
-
             let nextAutoConnect = d.object(forKey: Self.autoConnectKey) == nil ? true : d.bool(forKey: Self.autoConnectKey)
             if autoConnectSavedPair != nextAutoConnect { autoConnectSavedPair = nextAutoConnect }
 
             let nextAutoSync = d.object(forKey: Self.autoSyncTimeKey) == nil ? true : d.bool(forKey: Self.autoSyncTimeKey)
             if autoSyncTimeOnConnect != nextAutoSync { autoSyncTimeOnConnect = nextAutoSync }
 
-            let rawComp = d.string(forKey: Self.imageCompressionKey) ?? EnterpriseImageCompressionMode.uncompressed.rawValue
-            let nextComp = EnterpriseImageCompressionMode(rawValue: rawComp) ?? .uncompressed
-            if imageCompressionMode != nextComp { imageCompressionMode = nextComp }
+            if imageCompressionMode != .uncompressed { imageCompressionMode = .uncompressed }
 
             let nextSN = d.string(forKey: Self.preferredSNKey) ?? ""
             if preferredSerialNumber != nextSN { preferredSerialNumber = nextSN }
@@ -836,20 +809,14 @@ final class JOATSettings: ObservableObject {
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: nil,
-            queue: nil
+            queue: .main
         ) { [weak self] notification in
             if let sender = notification.object as AnyObject?,
                ObjectIdentifier(sender) != observedDefaultsId {
                 return
             }
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    self?.reloadFromDefaultsIfNeeded()
-                }
-            } else {
-                DispatchQueue.main.async { [weak self] in
-                    self?.reloadFromDefaultsIfNeeded()
-                }
+            MainActor.assumeIsolated {
+                self?.reloadFromDefaultsIfNeeded()
             }
         }
     }

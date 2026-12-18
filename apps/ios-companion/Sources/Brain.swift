@@ -5,10 +5,11 @@ import EventKit
 /// deterministic commands or streaming on-phone/Mac assistant → the glasses'
 /// native conversation page + optional spoken reply in headphones.
 final class Brain {
-    let server: LoopbackServer
     private let link: PluginLink
     private weak var enterpriseLink: EnterpriseGlassesLink?
-    private let stt: Transcriber
+    /// Runs when the glasses link comes up. Tests that pass their own link call it directly.
+    private(set) var onGlassesConnected: () -> Void = {}
+    let stt: Transcriber
     /// Same audio, the other Apple engine: logged only, for the comparison.
     private let shadow: Transcriber?
     let voice: Voice
@@ -30,6 +31,11 @@ final class Brain {
     private(set) var toolBelt: PhoneToolBelt!
     /// After the name alone ("JOAT" -> "Yes?"), the next utterance is the request.
     private var nameOnlyUntil = Date.distantPast
+    private var lastDoubtfulCallAt = Date.distantPast
+    /// Answers a clear "JOAT" once the words stop changing, instead of waiting for the final text.
+    private var earlyCallWork: DispatchWorkItem?
+    private var earlyCallAnsweredAt = Date.distantPast
+    static let earlyCallSettleSeconds: TimeInterval = 0.6
     private var nameOnlyLatchedUntil = Date.distantPast
     /// orchestrator.py ConversationWindow: after JOAT answers an addressed
     /// request, the next question needs no name for `joat.followUpSeconds`
@@ -93,6 +99,9 @@ final class Brain {
     private var pttReleaseWork: DispatchWorkItem?
     private var pttMaxHoldWork: DispatchWorkItem?
     private var dispatchingPtt = false
+    /// Monotonic utterance epoch fence rejecting late/stale `.ambientWakeAndPrompts`
+    /// results produced before the most recent prompt/cancel/retry/PTT/exit boundary.
+    private var minAcceptedAmbientEpoch = 0
     /// The request a command is answering, for the turn its question shows.
     private var currentRequest: String?
     /// The deterministic command chain, ahead of any model (commands.py).
@@ -100,18 +109,18 @@ final class Brain {
 
     @MainActor
     init(
-        server: LoopbackServer,
         stt: Transcriber,
         shadow: Transcriber?,
         voice: Voice,
         macTerminal: MacTerminal? = nil,
         cardDefaults: UserDefaults = .standard,
         linkOverride: PluginLink? = nil,
-        multiplexer: GlassesLinkMultiplexer? = nil
+        enterprise: EnterpriseGlassesLink? = nil
     ) {
-        let activeLink: PluginLink = linkOverride ?? multiplexer ?? server
+        guard let activeLink: PluginLink = linkOverride ?? enterprise else {
+            preconditionFailure("Brain needs a glasses link")
+        }
         let hasTestLink = linkOverride != nil
-        self.server = server
         self.link = activeLink
         let resolvedTerminal = macTerminal ?? MacTerminal()
         self.macTerminal = resolvedTerminal
@@ -172,11 +181,7 @@ final class Brain {
             }
         }
         router.register(prompts)
-        if let multiplexer {
-            multiplexer.onUplink = { [router] kind, obj, raw in router.route(kind: kind, message: obj, raw: raw) }
-        } else {
-            server.onUplink = { [router] kind, obj, raw in router.route(kind: kind, message: obj, raw: raw) }
-        }
+        enterprise?.onUplink = { [router] kind, obj, raw in router.route(kind: kind, message: obj, raw: raw) }
         panels.register(pomodoro)
         pomodoro.onChange = { [panels] in panels.publish("pomodoro") }
         pomodoro.onCard = { [cards] source, summary in cards.post(source: source, channel: "Pomodoro", summary: summary) }
@@ -189,10 +194,8 @@ final class Brain {
         router.register(navigation)
         commands.append(navigation)
         navigation.prompts = prompts
-        navigation.isPluginConnected = { [server, multiplexer] in
-            if hasTestLink { return true }
-            if let multiplexer { return multiplexer.isAnyGlassesConnected }
-            return server.clients > 0
+        navigation.isPluginConnected = { [weak enterprise] in
+            hasTestLink || enterprise?.isConnected == true
         }
         navigation.sayCue = { [voice] text in voice.sayNavigation(text) }
         navigation.onMenuChanged = { [capabilities] in capabilities.refreshNavigation() }
@@ -221,10 +224,8 @@ final class Brain {
         commands.append(PomodoroCommands(pomodoro: pomodoro, panels: panels))
         router.register(confirm)
         router.register(MicResume(link: activeLink))
-        router.register(MessageHold(channels: [messages, mail], connected: { [server, multiplexer] in
-            if hasTestLink { return true }
-            if let multiplexer { return multiplexer.isAnyGlassesConnected }
-            return server.clients > 0
+        router.register(MessageHold(channels: [messages, mail], connected: { [weak enterprise] in
+            hasTestLink || enterprise?.isConnected == true
         }))
         router.register(reminders)
         router.register(capabilities)
@@ -239,6 +240,13 @@ final class Brain {
         self.stt = stt
         self.shadow = shadow
         self.voice = voice
+        prompts.onResetUtterance = { [weak self, weak stt] reason in
+            let nextEpoch = stt?.resetAmbientUtterance(reason: reason) ?? 0
+            if let self, nextEpoch > self.minAcceptedAmbientEpoch {
+                self.minAcceptedAmbientEpoch = nextEpoch
+            }
+            return nextEpoch
+        }
         prompts.onPromptOpened = { [weak self, weak stt] in
             stt?.ensureRunningNow()
             guard let self else { return }
@@ -279,13 +287,9 @@ final class Brain {
                 DispatchQueue.main.async { quickNotes.audioFrame(samples) }
             }
         }
-        if let multiplexer {
-            multiplexer.onPluginConnected = handleConnect
-            multiplexer.onAudio = handleAudio
-        } else {
-            server.onPluginConnected = handleConnect
-            server.onAudio = handleAudio
-        }
+        onGlassesConnected = handleConnect
+        enterprise?.onPluginConnected = handleConnect
+        enterprise?.onAudio = handleAudio
         stt.onTaggedEvent = { [weak self] tagged in
             DispatchQueue.main.async { self?.handleTagged(tagged) }
         }
@@ -314,7 +318,7 @@ final class Brain {
                 self?.dismissActiveStreamingConversation()
             }
         )
-        if let enterprise = multiplexer?.enterprise {
+        if let enterprise {
             self.enterpriseLink = enterprise
             toolBelt.onToolLifecycle = { [weak enterprise] event in
                 enterprise?.handleToolLifecycle(event)
@@ -530,6 +534,11 @@ final class Brain {
         if !quickNotes.laneOpen, tagged.mode == .conversationalNote {
             return
         }
+        if tagged.mode == .ambientWakeAndPrompts,
+           tagged.utteranceEpoch > 0,
+           tagged.utteranceEpoch < minAcceptedAmbientEpoch {
+            return
+        }
         if tagged.mode == .conversationalNote {
             quickNotes.lastChunkUsedSpeechTranscriber = tagged.usedSpeechTranscriber
         }
@@ -538,7 +547,10 @@ final class Brain {
         switch event {
         case .volatile(let words):
             if prompts.active {
-                if WakeGate.stripPromptControl(words) == nil { prompts.hearing(words) }
+                guard !voice.wasSpeaking(at: Date()) else { return }
+                if WakeGate.stripPromptControl(words) == nil {
+                    prompts.hearing(words, utteranceEpoch: tagged.utteranceEpoch)
+                }
                 return
             }
             if pttHolding, !quickNotes.laneOpen {
@@ -565,6 +577,21 @@ final class Brain {
             // without ever mounting premature volatile `assistant.conversation` cards.
             guard !confirm.hasPending, !voice.wasSpeaking(at: now) else { return }
             guard !trimmed.isEmpty, !Self.isFiller(trimmed) else { return }
+            earlyCallWork?.cancel()
+            earlyCallWork = nil
+            if !inJoatWindow, !quickNotes.laneOpen, WakeGate.isClearNameAlone(trimmed) {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.earlyCallWork = nil
+                    self.handleTagged(Transcriber.TaggedEvent(
+                        event: .final(trimmed, latencyMs: nil), mode: tagged.mode,
+                        sessionGeneration: tagged.sessionGeneration, usedSpeechTranscriber: tagged.usedSpeechTranscriber,
+                        utteranceEpoch: tagged.utteranceEpoch))
+                    if Date() < self.nameOnlyUntil { self.earlyCallAnsweredAt = Date() }
+                }
+                earlyCallWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.earlyCallSettleSeconds, execute: work)
+            }
             if now < conversationUntil || now < speechLatchedUntil {
                 speechLatchedUntil = max(speechLatchedUntil, now.addingTimeInterval(12))
             }
@@ -579,10 +606,19 @@ final class Brain {
         case .final(let words, let ms):
             text = words
             latency = ms
+            earlyCallWork?.cancel()
+            earlyCallWork = nil
+            if Date().timeIntervalSince(earlyCallAnsweredAt) < 5, WakeGate.strip(words) == "" {
+                earlyCallAnsweredAt = .distantPast
+                Log.add("name already answered")
+                return
+            }
         }
 
         let now = Date()
-        let saneLatencyMs = (latency != nil && latency! >= 0 && latency! <= 5_000) ? latency! : 0
+        // After an audio restart the engine can report minutes of delay. Treat that as unknown:
+        // shortening it would still date the words before the question and drop the answer.
+        let saneLatencyMs = latency.flatMap { (0...60_000).contains($0) ? $0 : nil } ?? 0
         let spokeUntil = now.addingTimeInterval(-Double(saneLatencyMs) / 1000)
 
         if prompts.active {
@@ -590,7 +626,7 @@ final class Brain {
                 Log.add("own voice kept out of the answer: \(text.prefix(80))")
                 return
             }
-            if prompts.heard(text, spokeUntil: spokeUntil) { return }
+            if prompts.heard(text, spokeUntil: spokeUntil, utteranceEpoch: tagged.utteranceEpoch) { return }
         }
 
         if !dispatchingPtt, !quickNotes.laneOpen {
@@ -626,12 +662,9 @@ final class Brain {
                 return
             }
             let hwSpeaker: String? = {
-                guard let ent = enterpriseLink else { return nil }
-                return MainActor.assumeIsolated {
-                    guard ent.isConnected else { return nil }
-                    let summary = ent.dominantSpeakerRole(endingAt: spokeUntil)
-                    return summary.role == "unknown" ? nil : summary.role
-                }
+                guard let ent = enterpriseLink, ent.hasConnectedGlassesSnapshot else { return nil }
+                let summary = ent.dominantSpeakerRole(endingAt: spokeUntil)
+                return summary.role == "unknown" ? nil : summary.role
             }()
             Log.add("quicknote heard (\(text.count) chars\(hwSpeaker.map { ", speaker=\($0)" } ?? ""))")
             quickNotes.heard(text, audioEnd: spokeUntil, speakerRole: hwSpeaker)
@@ -705,16 +738,20 @@ final class Brain {
 
         var query = noteActive ? preAddressed : WakeGate.strip(text)
         if query != nil, !inNameOnly, !inFollowUp, !inAskedFollowUp,
-           WakeGate.stripExplicit(text) == nil,
-           let ent = enterpriseLink {
-            let hw: (role: String, selfFrames: Int, otherFrames: Int)? = MainActor.assumeIsolated {
-                guard ent.isConnected else { return nil }
-                return ent.dominantSpeakerRole(endingAt: spokeUntil)
-            }
-            if let hw, hw.role == "other" && hw.otherFrames >= 2 {
-                Log.add("bystander weak phonetic wake ignored (hardware speakerRole=other, self=\(hw.selfFrames), other=\(hw.otherFrames)): \(text.prefix(60))")
+           WakeGate.isDoubtfulCall(text),
+           let ent = enterpriseLink,
+           ent.hasConnectedGlassesSnapshot {
+            // The glasses call every voice "other" until they first recognise the wearer, so the
+            // label means nothing before that. A second call soon after is never ignored.
+            let hw = ent.dominantSpeakerRole(endingAt: spokeUntil)
+            let repeated = now.timeIntervalSince(lastDoubtfulCallAt) < 8
+            if hw.role == "other", ent.hasRecognisedWearerSinceMicOpened, !repeated {
+                lastDoubtfulCallAt = now
+                Log.add("wake ignored once: glasses heard someone else (other=\(hw.otherFrames)): \(text.prefix(60))")
                 return
             }
+            lastDoubtfulCallAt = .distantPast
+            Log.add("wake accepted (speaker=\(hw.role), wearer known=\(ent.hasRecognisedWearerSinceMicOpened), repeated=\(repeated))")
         }
         if query != nil, voice.wasSpeaking(at: spokeUntil) {
             Log.add("own voice ignored: \(text.prefix(80))")
@@ -1141,10 +1178,20 @@ final class Brain {
         pttPartial = ""
     }
 
+    @discardableResult
+    private func cutAmbientUtterance(_ reason: String) -> Int {
+        let nextEpoch = stt.resetAmbientUtterance(reason: reason)
+        if nextEpoch > minAcceptedAmbientEpoch {
+            minAcceptedAmbientEpoch = nextEpoch
+        }
+        return nextEpoch
+    }
+
     func conversationChoice(_ action: String) {
         if action == "ptt_start" {
             resetPttState()
             pttHolding = true
+            _ = cutAmbientUtterance("ptt started")
             stt.ensureRunningNow()
             let failsafe = DispatchWorkItem { [weak self] in
                 guard let self, self.pttHolding else { return }
@@ -1180,6 +1227,7 @@ final class Brain {
         if action == "ptt_cancel" {
             let hadHold = pttHolding || pttReleaseWork != nil || !pttSegments.isEmpty || !pttPartial.isEmpty
             resetPttState()
+            _ = cutAmbientUtterance("ptt cancelled")
             if hadHold {
                 Log.add("on-demand push-to-talk cancelled")
             }
@@ -1187,6 +1235,7 @@ final class Brain {
         }
         if action == "exit" {
             resetPttState()
+            _ = cutAmbientUtterance("conversation exit")
             clearFollowUp()
             streamEpoch += 1
             preDismissedEpoch = nil
@@ -1215,7 +1264,12 @@ final class Brain {
             .joined(separator: " ")
         pttSegments.removeAll()
         pttPartial = ""
-        guard !combined.isEmpty else { return }
+        guard !combined.isEmpty else {
+            if BleDiagnostics.currentMicModeRaw() == "on_demand", !quickNotes.laneOpen, !prompts.active {
+                link.send(["kind": "audio.control", "open": false])
+            }
+            return
+        }
         dispatchingPtt = true
         let tempDeadline = Date().addingTimeInterval(2)
         nameOnlyUntil = tempDeadline
@@ -1226,6 +1280,14 @@ final class Brain {
             if nameOnlyLatchedUntil == tempDeadline { nameOnlyLatchedUntil = .distantPast }
         }
         handle(.final(combined, latencyMs: 0))
+        if BleDiagnostics.currentMicModeRaw() == "on_demand",
+           !quickNotes.laneOpen,
+           !prompts.active,
+           !followUpWindowOpen,
+           Date() >= nameOnlyUntil,
+           followUp == nil {
+            link.send(["kind": "audio.control", "open": false])
+        }
     }
 
     /// Retires residual assistant listening windows (`"Yes?"`, follow-up, or Home PTT)

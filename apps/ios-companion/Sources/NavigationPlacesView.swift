@@ -330,7 +330,7 @@ struct NavigationPlacesView: View {
 
     @ObservedObject var navigation: Navigation
     @ObservedObject private var phoneLocation = PhoneLocation.shared
-    @ObservedObject private var server = JOATRuntime.shared.server
+    @ObservedObject private var glassesSession = JOATRuntime.shared.enterpriseSession
     @ObservedObject private var settings = JOATSettings.shared
     @ObservedObject private var navSettings = JOATSettings.shared.navigation
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -364,7 +364,7 @@ struct NavigationPlacesView: View {
     }
 
     private var glassesConnected: Bool {
-        server.authenticated && server.clients > 0
+        glassesSession.hasAuthenticatedPair
     }
 
     private var placesWithCoordinates: [SavedPlace] {

@@ -400,9 +400,10 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
     }
 
     /// Navigation took over the lens with `navigation.view` or `navigation.resume`:
-    /// retire the menu's list state so place/state updates do not send stale lists.
+    /// retire any open menu list state (not only `NAVIGATION`, e.g. `MESSAGES` or `MAIL`)
+    /// so delayed background thread refreshes cannot overwrite active Navigation.
     func leaveNavigationIfOpen() {
-        guard activeCapability == "NAVIGATION" else { return }
+        guard activeCapability != nil else { return }
         retire()
     }
 

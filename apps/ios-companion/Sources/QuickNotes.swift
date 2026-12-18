@@ -448,9 +448,8 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         autoCommittedPartial = (late, committedParagraph, Date())
     }
 
-    private var lastParagraphSpeaker: String?
-
     func heard(_ text: String, audioEnd: Date, speakerRole: String? = nil) {
+        _ = speakerRole
         guard let i = openIndex else { return }
         partial = ""
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -464,20 +463,15 @@ final class QuickNotes: VoiceCommand, PanelProvider {
                 return
             }
         }
-        let speakerTag: String? = {
-            switch speakerRole {
-            case "self": return "You"
-            case "other": return "Other"
-            default: return nil
-            }
-        }()
+        // Keep QuickNotes transcripts as clean natural paragraphs separated only by real
+        // silence pauses or explicit hold-to-talk turns — never inject synthetic "You:" /
+        // "Other:" chat labels or split sentences on heuristic 4-mic speaker-role flips.
         let target: Int
         if let hold = holdInput {
             target = hold.paragraph
         } else {
             let silence = (speechStartedAt ?? audioEnd).timeIntervalSince(lastFinalEnd ?? .distantPast)
-            let speakerChanged = (speakerTag != nil && lastParagraphSpeaker != nil && speakerTag != lastParagraphSpeaker)
-            if growing == nil || silence > Self.paragraphSilence || speakerChanged {
+            if growing == nil || silence > Self.paragraphSilence {
                 stored.voice[i].paragraphs.append("")
                 growing = stored.voice[i].paragraphs.count - 1
                 inputs.append(Input(paragraph: growing!, offset: 0))
@@ -485,12 +479,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             target = growing!
         }
         let p = stored.voice[i].paragraphs[target]
-        if let tag = speakerTag {
-            lastParagraphSpeaker = tag
-            stored.voice[i].paragraphs[target] = p.isEmpty ? "\(tag): \(words)" : p + " " + words
-        } else {
-            stored.voice[i].paragraphs[target] = p.isEmpty ? words : p + " " + words
-        }
+        stored.voice[i].paragraphs[target] = p.isEmpty ? words : p + " " + words
         stored.voice[i].updated = Date()
         persist()
         changed()
@@ -510,7 +499,6 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     }
 
     private func openLane(isHold: Bool = false) {
-        lastParagraphSpeaker = nil
         pauseGraceWork?.cancel()
         pauseGraceWork = nil
         holdSettleWork?.cancel()
@@ -523,9 +511,10 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         isDrainingLane = false
         laneDrainGeneration += 1
         let now = Date()
-        let prerollSince: Date? = isHold
-            ? max(laneClosedAt ?? .distantPast, now.addingTimeInterval(-1.2))
-            : nil
+        let prerollSince: Date? = max(
+            laneClosedAt ?? .distantPast,
+            now.addingTimeInterval(isHold ? -1.2 : -0.25)
+        )
         cues?.setHoldSuppression(isHold)
         let micMode = JOATSettings.currentMicModeRaw()
         let audioIsFresh = lastAudioAt.map { now.timeIntervalSince($0) < 1.0 } ?? false

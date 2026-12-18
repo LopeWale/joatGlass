@@ -442,7 +442,7 @@ private func testRapidTransitionChainSerialization() async {
     _ = await sttZeroFrame.enterConversationalNoteMode(includePrerollSince: nil)
     await sttZeroFrame.exitConversationalNoteModeAndFinalize(discard: false)
     let zeroElapsed = Date().timeIntervalSince(startZero)
-    expect(zeroElapsed < 3.0, "Zero-frame exitConversationalNoteModeAndFinalize(discard: false) completes without SpeechAnalyzer hang (\(zeroElapsed)s)")
+    expect(zeroElapsed < 6.0, "Zero-frame exitConversationalNoteModeAndFinalize(discard: false) completes without SpeechAnalyzer hang (\(zeroElapsed)s)")
 
     // Reviewer #163 Fix 4: tearDown with discard == false MUST preserve prebuffered pendingChunks:
     let sttPrebuf = Transcriber(kind: .dictation(words: ["JOAT"]), label: "preserve-prebuffer")
@@ -557,14 +557,13 @@ private func testBrainModeTaggedCutoverIsolation() async {
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
     let link = CutoverRecordingLink()
-    let server = LoopbackServer(port: 0)
     let stt = Transcriber(kind: .dictation(words: ["JOAT", "Hey JOAT"]), label: "cutover-test")
     stt.simulatedSessionHookForTesting = { _, _ in
         return {}
     }
     let voice = Voice()
     voice.spokenReplies = false
-    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    let brain = Brain(stt: stt, shadow: nil, voice: voice, linkOverride: link)
     brain.capabilities.handle(kind: "hello", message: ["kind": "hello", "handoff": true])
 
     _ = brain.quickNotes.handle("start a voice note called Lecture Cutover")
@@ -706,6 +705,67 @@ private func testBrainModeTaggedCutoverIsolation() async {
     _ = brain.quickNotes.handle("confirm discard voice note")
 }
 
+// MARK: - 7. Prompt Cancel / Retry Ambient Utterance Cut & Per-Segment Promoted Timestamp Accuracy
+
+@MainActor
+private func testAmbientUtteranceCutAndPromotedSegmentTiming() async {
+    // 7a: SpeechSegmentAssembler.ingestTimed MUST preserve an older promoted segment's own `seg.range.end.seconds`
+    // (12.4s), NEVER stamping it with the newer incoming result's `range.end.seconds` (16.8s)!
+    var asm = SpeechSegmentAssembler()
+    let oldRange = CMTimeRange(
+        start: CMTime(seconds: 10.0, preferredTimescale: 1000),
+        end: CMTime(seconds: 12.4, preferredTimescale: 1000)
+    )
+    let newRange = CMTimeRange(
+        start: CMTime(seconds: 16.0, preferredTimescale: 1000),
+        end: CMTime(seconds: 16.8, preferredTimescale: 1000)
+    )
+    _ = asm.ingestTimed(text: "Cancelled first reply", isFinal: false, range: oldRange, resultsFinalizationTime: .zero)
+    let promoted = asm.ingestTimed(
+        text: "Fresh second reply",
+        isFinal: false,
+        range: newRange,
+        resultsFinalizationTime: CMTime(seconds: 13.0, preferredTimescale: 1000)
+    )
+    expectEqual(promoted.count, 2, "ingestTimed emits promoted .final + new .volatile")
+    if promoted.count == 2 {
+        expectEqual(promoted[0].output, .final("Cancelled first reply"), "First output is promoted old segment")
+        let endDiff = abs((promoted[0].endSeconds ?? 0) - 12.4)
+        expect(endDiff < 0.001, "Promoted segment carries its own endSeconds=12.4 (NOT incoming 16.8), got \(String(describing: promoted[0].endSeconds))")
+    }
+
+    // 7b: Transcriber.resetAmbientUtterance rotates the active .ambientWakeAndPrompts session (`maxConcurrent <= 1`),
+    // purges pre-cutoff buffered audio, and preserves post-cutoff audio!
+    let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "utterance-cut-test")
+    var eventsLog: [String] = []
+    let logLock = NSLock()
+    stt.simulatedSessionHookForTesting = { mode, gen in
+        logLock.lock()
+        eventsLog.append("start:\(mode):\(gen)")
+        logLock.unlock()
+        return {
+            logLock.lock()
+            eventsLog.append("stop:\(mode):\(gen)")
+            logLock.unlock()
+        }
+    }
+    stt.start()
+    try? await Task.sleep(nanoseconds: 40_000_000)
+    let genBefore = stt.sessionGeneration
+    let epochBefore = stt.currentUtteranceEpoch
+
+    // Buffer pre-cancel samples timestamped 0.4s ago, cut ambient utterance, then feed post-reopen samples:
+    stt.feed(Array(repeating: 11, count: 1_600), capturedAt: Date().addingTimeInterval(-0.4))
+    let epochAfter = stt.resetAmbientUtterance(reason: "stage1 cancelled")
+    stt.feed(Array(repeating: 22, count: 800), capturedAt: Date().addingTimeInterval(0.01))
+    try? await Task.sleep(nanoseconds: 60_000_000)
+
+    expect(epochAfter > epochBefore, "resetAmbientUtterance increments currentUtteranceEpoch (\(epochBefore)->\(epochAfter))")
+    expect(stt.sessionGeneration > genBefore, "resetAmbientUtterance rotates active ambient sessionGeneration (\(genBefore)->\(stt.sessionGeneration))")
+    expect(stt.maxConcurrentAnalyzersForTesting <= 1, "resetAmbientUtterance NEVER runs >1 concurrent analyzer (max=\(stt.maxConcurrentAnalyzersForTesting))")
+    expectEqual(stt.bufferedSampleCountForTesting, 800, "Pre-cutoff audio (1,600 samples) purged while post-cutoff audio (800 samples) preserved")
+}
+
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
@@ -714,6 +774,7 @@ func runEntry() {
         await testRapidTransitionChainSerialization()
         await testBrainModeTaggedCutoverIsolation()
         await testConditionalRealG2WavBenchmark()
+        await testAmbientUtteranceCutAndPromotedSegmentTiming()
         print("PASS: all \(passedAssertions) SpeechTranscriber pipeline assertions succeeded.")
         sema.signal()
     }

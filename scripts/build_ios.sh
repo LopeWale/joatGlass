@@ -28,8 +28,15 @@ APP_DIR="$REPO_DIR/apps/ios-companion"
 DERIVED="$REPO_DIR/dist/ios-derived"
 APP="$DERIVED/Build/Products/Debug-iphoneos/JOATBrain.app"
 BUNDLE_ID="com.joat.brain"
-# Read only this one key from .env; never source it (it also holds API keys).
-TEAM_ID="${JOAT_TEAM_ID:-$(sed -n 's/^JOAT_TEAM_ID=//p' "$REPO_DIR/.env" 2>/dev/null | tail -n 1)}"
+# Read only named keys from .env when present; never source it (it also holds API keys).
+read_env_key() {
+  local key="$1"
+  local env_file="$REPO_DIR/.env"
+  [ -f "$env_file" ] || env_file="$REPO_DIR/../.env"
+  [ -f "$env_file" ] || return 0
+  sed -n "s/^${key}=//p" "$env_file" 2>/dev/null | tail -n 1 || true
+}
+TEAM_ID="${JOAT_TEAM_ID:-$(read_env_key JOAT_TEAM_ID)}"
 
 say() { printf '\033[1;32m[ios]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[ios]\033[0m %s\n' "$*" >&2; exit 1; }
@@ -170,7 +177,7 @@ fi
 
 # Claude, asked directly by the phone (the wearer's choice, 2026-10-23):
 # only ANTHROPIC_API_KEY is read from .env, never the whole file.
-CLAUDE_KEY="${ANTHROPIC_API_KEY:-$(sed -n 's/^ANTHROPIC_API_KEY=//p' "$REPO_DIR/.env" 2>/dev/null | tail -n 1)}"
+CLAUDE_KEY="${ANTHROPIC_API_KEY:-$(read_env_key ANTHROPIC_API_KEY)}"
 if [ -n "$CLAUDE_KEY" ]; then
   CLAUDE_KEY="$CLAUDE_KEY" OUT="$APP_DIR/Generated/claude.json" python3 -c 'import json, os; json.dump({"key": os.environ["CLAUDE_KEY"].strip().strip(chr(34) + chr(39))}, open(os.environ["OUT"], "w"))'
   say "claude: answers and note summaries go straight to Claude"
@@ -183,7 +190,7 @@ fi
 # seeded from GEMINI_API_KEY, ~/Library/Application Support/JOAT/gemini-api-key,
 # or GEMINI_API_KEY in .env when non-empty and mode-safe; never echoed.
 GEMINI_KEY_FILE="$HOME/Library/Application Support/JOAT/gemini-api-key"
-GEMINI_RAW_KEY="${GEMINI_API_KEY:-$(sed -n 's/^GEMINI_API_KEY=//p' "$REPO_DIR/.env" 2>/dev/null | tail -n 1)}"
+GEMINI_RAW_KEY="${GEMINI_API_KEY:-$(read_env_key GEMINI_API_KEY)}"
 if [ -n "$GEMINI_RAW_KEY" ] || [ -s "$GEMINI_KEY_FILE" ]; then
   if GEMINI_RAW_KEY="$GEMINI_RAW_KEY" GEMINI_KEY_FILE="$GEMINI_KEY_FILE" OUT="$APP_DIR/Generated/gemini.json" python3 - <<'PY_GEMINI'
 import json, os, stat, sys
@@ -219,8 +226,8 @@ say "regenerating the project from project.yml"
 (cd "$APP_DIR" && xcodegen generate >/dev/null)
 
 if [ "$WANT_TESTFLIGHT" = 1 ]; then
-  ASC_KEY_ID="${JOAT_ASC_KEY_ID:-$(sed -n 's/^JOAT_ASC_KEY_ID=//p' "$REPO_DIR/.env" 2>/dev/null | tail -n 1)}"
-  ASC_ISSUER="${JOAT_ASC_ISSUER_ID:-$(sed -n 's/^JOAT_ASC_ISSUER_ID=//p' "$REPO_DIR/.env" 2>/dev/null | tail -n 1)}"
+  ASC_KEY_ID="${JOAT_ASC_KEY_ID:-$(read_env_key JOAT_ASC_KEY_ID)}"
+  ASC_ISSUER="${JOAT_ASC_ISSUER_ID:-$(read_env_key JOAT_ASC_ISSUER_ID)}"
   ASC_KEY="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
   [ -n "$ASC_KEY_ID" ] || die "set JOAT_ASC_KEY_ID (environment or .env); JOAT_ASC_ISSUER_ID too for a team key"
   [ -n "$ASC_ISSUER" ] && { [ -f "$ASC_KEY" ] || die "no API key at $ASC_KEY"; }
@@ -247,6 +254,10 @@ if [ "$WANT_TESTFLIGHT" = 1 ]; then
     CURRENT_PROJECT_VERSION="$BUILD_NUMBER" archive \
     2>&1 | grep -E 'error:|BUILD|ARCHIVE (SUCCEEDED|FAILED)' || true
   [ -d "$ARCHIVE" ] || die "archive failed — run the xcodebuild line without the grep to see why"
+  say "verifying AppIntents metadata against ITMS-90626"
+  python3 "$REPO_DIR/scripts/check_appintents_itms.py" \
+    "$APP_DIR/Sources/Intents.swift" \
+    "$ARCHIVE" || die "ITMS-90626 AppIntents metadata check failed; aborting upload"
   cat > "$EXPORT/ExportOptions.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

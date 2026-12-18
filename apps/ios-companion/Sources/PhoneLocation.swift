@@ -28,6 +28,14 @@ final class PhoneLocation: NSObject, ObservableObject, CLLocationManagerDelegate
     private var oneShotWaiters: [UUID: CheckedContinuation<NavPoint?, Never>] = [:]
     private var navigationFixHandler: ((Fix) -> Void)?
     private(set) var isStreamingNavigation = false
+    private var streamWatchdog: Timer?
+    private var lastStreamActivityAt = Date()
+    /// iOS can go quiet while the phone is still. Restarting the stream makes it send a fresh position.
+    static let streamQuietSeconds: TimeInterval = 10
+
+    static func streamIsQuiet(lastActivity: Date, now: Date) -> Bool {
+        now.timeIntervalSince(lastActivity) >= streamQuietSeconds
+    }
 
     #if os(iOS)
     private var backgroundSession: CLBackgroundActivitySession?
@@ -162,10 +170,27 @@ final class PhoneLocation: NSObject, ObservableObject, CLLocationManagerDelegate
         }
         #endif
         manager.startUpdatingLocation()
-        Log.add("phone location navigation stream started (mode=\(mode))")
+        lastStreamActivityAt = Date()
+        streamWatchdog?.invalidate()
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.restartStreamIfQuiet() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        streamWatchdog = timer
+        Log.add("phone location navigation stream started (mode=\(mode), always=\(authorization == .authorizedAlways))")
+    }
+
+    private func restartStreamIfQuiet(now: Date = Date()) {
+        guard isStreamingNavigation, Self.streamIsQuiet(lastActivity: lastStreamActivityAt, now: now) else { return }
+        Log.add("phone location quiet for \(Int(now.timeIntervalSince(lastStreamActivityAt))) s; asking again")
+        lastStreamActivityAt = now
+        manager.stopUpdatingLocation()
+        manager.startUpdatingLocation()
     }
 
     func stopNavigationUpdates() {
+        streamWatchdog?.invalidate()
+        streamWatchdog = nil
         let wasStreaming = isStreamingNavigation
         isStreamingNavigation = false
         navigationFixHandler = nil
@@ -230,6 +255,7 @@ final class PhoneLocation: NSObject, ObservableObject, CLLocationManagerDelegate
                 for waiter in waiters { waiter.resume(returning: fix.point) }
             }
             if self.isStreamingNavigation, age <= 15 {
+                self.lastStreamActivityAt = Date()
                 self.navigationFixHandler?(fix)
             }
         }

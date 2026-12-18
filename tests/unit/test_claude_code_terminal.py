@@ -290,3 +290,18 @@ async def test_opening_the_lane_without_claude_code_says_how_to_fix_it() -> None
     assert not await roster.prepare_lane("claude", is_current=lambda: True)
     state, reason = roster.lane("claude").preparation_status
     assert state == "failed" and reason.startswith("Install Claude Code on this Mac")
+
+
+async def test_list_sessions_excludes_internal_joat_mind_and_door_sessions(tmp_path: Path) -> None:
+    sdk = FakeSdk()
+    joat_mind = str(Path.home() / "Library/Application Support/JOAT/mind")
+    joat_door = str(Path.home() / "Library/Application Support/JOAT/door")
+    sdk.sessions = [
+        SimpleNamespace(session_id="internal-1", custom_title="Old friend message Q&A", summary=None, first_prompt=None, cwd=joat_mind),
+        SimpleNamespace(session_id="internal-2", custom_title="Door worker task", summary=None, first_prompt=None, cwd=joat_door),
+        SimpleNamespace(session_id="real-1", custom_title="Refactor BLE scheduler", summary=None, first_prompt=None, cwd=str(tmp_path)),
+    ]
+    agent = lane(sdk, cwd=str(tmp_path))
+    listed = await agent.list_sessions(limit=10)
+    keys = [item["key"] for item in listed]
+    assert keys == ["real-1"], f"Expected only real coding session, got {listed}"

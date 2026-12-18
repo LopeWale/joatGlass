@@ -14,6 +14,11 @@ struct SpeechSegmentAssembler {
         case final(String)
     }
 
+    struct TimedOutput: Equatable {
+        let output: Output
+        let endSeconds: Double?
+    }
+
     private(set) var volatileSegments: [(range: CMTimeRange, text: String)] = []
 
     mutating func reset() {
@@ -58,7 +63,21 @@ struct SpeechSegmentAssembler {
         range: CMTimeRange,
         resultsFinalizationTime: CMTime
     ) -> [Output] {
-        var outputs: [Output] = []
+        ingestTimed(
+            text: rawText,
+            isFinal: isFinal,
+            range: range,
+            resultsFinalizationTime: resultsFinalizationTime
+        ).map(\.output)
+    }
+
+    mutating func ingestTimed(
+        text rawText: String,
+        isFinal: Bool,
+        range: CMTimeRange,
+        resultsFinalizationTime: CMTime
+    ) -> [TimedOutput] {
+        var outputs: [TimedOutput] = []
         let hasValidFinalization = resultsFinalizationTime.isValid
             && !resultsFinalizationTime.isIndefinite
             && CMTimeCompare(resultsFinalizationTime, .zero) > 0
@@ -74,7 +93,7 @@ struct SpeechSegmentAssembler {
                 if !overlappedByIncoming,
                    seg.range.end.isValid, !seg.range.end.isIndefinite,
                    CMTimeCompare(seg.range.end, resultsFinalizationTime) <= 0 {
-                    outputs.append(.final(seg.text))
+                    outputs.append(TimedOutput(output: .final(seg.text), endSeconds: seg.range.end.seconds))
                 } else {
                     remaining.append(seg)
                 }
@@ -89,7 +108,7 @@ struct SpeechSegmentAssembler {
             volatileSegments.removeAll { Self.rangesOverlap($0.range, range) }
             if !isFinal || volatileSegments.count != beforeCount {
                 let joined = volatileSegments.map(\.text).joined(separator: " ")
-                outputs.append(.volatile(joined))
+                outputs.append(TimedOutput(output: .volatile(joined), endSeconds: nil))
             }
             return outputs
         }
@@ -104,10 +123,11 @@ struct SpeechSegmentAssembler {
         volatileSegments.removeAll { Self.rangesOverlap($0.range, range) }
 
         if effectivelyFinal {
-            outputs.append(.final(trimmed))
+            let incomingEnd = (range.end.isValid && !range.end.isIndefinite) ? range.end.seconds : nil
+            outputs.append(TimedOutput(output: .final(trimmed), endSeconds: incomingEnd))
             if !volatileSegments.isEmpty {
                 let joined = volatileSegments.map(\.text).joined(separator: " ")
-                outputs.append(.volatile(joined))
+                outputs.append(TimedOutput(output: .volatile(joined), endSeconds: nil))
             }
         } else {
             let insertIdx = volatileSegments.firstIndex {
@@ -115,7 +135,7 @@ struct SpeechSegmentAssembler {
             } ?? volatileSegments.endIndex
             volatileSegments.insert((range: range, text: trimmed), at: insertIdx)
             let joined = volatileSegments.map(\.text).joined(separator: " ")
-            outputs.append(.volatile(joined))
+            outputs.append(TimedOutput(output: .volatile(joined), endSeconds: nil))
         }
         return outputs
     }
@@ -278,10 +298,26 @@ final class Transcriber: ObservableObject {
         let mode: Mode
         let sessionGeneration: Int
         let usedSpeechTranscriber: Bool
+        let utteranceEpoch: Int
+
+        init(
+            event: Event,
+            mode: Mode,
+            sessionGeneration: Int,
+            usedSpeechTranscriber: Bool,
+            utteranceEpoch: Int = 0
+        ) {
+            self.event = event
+            self.mode = mode
+            self.sessionGeneration = sessionGeneration
+            self.usedSpeechTranscriber = usedSpeechTranscriber
+            self.utteranceEpoch = utteranceEpoch
+        }
     }
 
     private final class SessionContext {
         let generation: Int
+        var utteranceEpoch: Int
         let mode: Mode
         let usedSpeechTranscriber: Bool
         let builder: AsyncStream<AnalyzerInput>.Continuation
@@ -289,6 +325,7 @@ final class Transcriber: ObservableObject {
         let targetRate: Double
         let converter: AVAudioConverter?
         var sessionFramesFed: Int64 = 0
+        var hasReceivedAudio = false
         var closed = false
         var intentionallyClosing = false
         var discarded = false
@@ -296,6 +333,7 @@ final class Transcriber: ObservableObject {
 
         init(
             generation: Int,
+            utteranceEpoch: Int,
             mode: Mode,
             usedSpeechTranscriber: Bool,
             builder: AsyncStream<AnalyzerInput>.Continuation,
@@ -304,6 +342,7 @@ final class Transcriber: ObservableObject {
             converter: AVAudioConverter?
         ) {
             self.generation = generation
+            self.utteranceEpoch = utteranceEpoch
             self.mode = mode
             self.usedSpeechTranscriber = usedSpeechTranscriber
             self.builder = builder
@@ -355,6 +394,9 @@ final class Transcriber: ObservableObject {
     private(set) var running = false
     private var retries = 0
     private var generation = 0
+    private var ambientUtteranceEpoch = 1
+    private var ambientRotationQueued = false
+    private var latestAmbientCutoff: Date = .distantPast
     private let kind: Kind
     let label: String
 
@@ -382,6 +424,89 @@ final class Transcriber: ObservableObject {
         return generation
     }
 
+    var currentUtteranceEpoch: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return ambientUtteranceEpoch
+    }
+
+    /// Cuts the active `.ambientWakeAndPrompts` dictation utterance at a prompt/cancel/retry/exit
+    /// boundary so unfinalized `DictationTranscriber` (`progressiveLongDictation`) hypotheses and
+    /// `SpeechSegmentAssembler.volatileSegments` from an aborted or prior attempt NEVER continue
+    /// onto a newly opened Stage 1 prompt, while keeping post-cutoff audio frames in FIFO order.
+    @discardableResult
+    func resetAmbientUtterance(reason: String) -> Int {
+        let cutoff = Date()
+        lock.lock()
+        ambientUtteranceEpoch += 1
+        let nextEpoch = ambientUtteranceEpoch
+        if cutoff > latestAmbientCutoff {
+            latestAmbientCutoff = cutoff
+        }
+        guard desiredMode == .ambientWakeAndPrompts, currentMode == .ambientWakeAndPrompts else {
+            lock.unlock()
+            return nextEpoch
+        }
+        pendingChunks.removeAll { $0.capturedAt < cutoff }
+        holdPrerollBuffer.removeAll { $0.capturedAt < cutoff }
+
+        var shouldScheduleRotate = false
+        if let active = activeSession, !active.closed, !active.discarded {
+            if active.hasReceivedAudio || !active.assembler.volatileSegments.isEmpty {
+                active.discarded = true
+                if running && !ambientRotationQueued {
+                    ambientRotationQueued = true
+                    shouldScheduleRotate = true
+                }
+            } else {
+                active.utteranceEpoch = nextEpoch
+            }
+        } else if simulatedSessionStop != nil, running, !ambientRotationQueued {
+            ambientRotationQueued = true
+            shouldScheduleRotate = true
+        }
+        lock.unlock()
+
+        if Thread.isMainThread {
+            lastVolatile = ""
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.lastVolatile = "" }
+        }
+
+        guard shouldScheduleRotate else { return nextEpoch }
+
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["JOAT_SKIP_SIM_PROMPTS"] == "1",
+           simulatedSessionHookForTesting == nil {
+            lock.lock()
+            ambientRotationQueued = false
+            lock.unlock()
+            return nextEpoch
+        }
+        #endif
+
+        Log.add("[\(label)] cutting ambient dictation utterance (\(reason), epoch=\(nextEpoch))")
+        scheduleTransition {
+            self.lock.lock()
+            let effectiveCutoff = self.latestAmbientCutoff
+            self.lock.unlock()
+            await self.tearDownActiveSessionInTransition(
+                finalize: false,
+                discard: true,
+                discardBefore: effectiveCutoff,
+                drainTimeout: 0
+            )
+            self.lock.lock()
+            self.ambientRotationQueued = false
+            let shouldBoot = self.running && self.desiredMode == .ambientWakeAndPrompts
+            self.lock.unlock()
+            if shouldBoot {
+                await self.bootSessionInTransition(mode: .ambientWakeAndPrompts)
+            }
+        }
+        return nextEpoch
+    }
+
     private func recordAnalyzerActivated() {
         lock.lock()
         activeAnalyzerCountStorage += 1
@@ -397,7 +522,7 @@ final class Transcriber: ObservableObject {
         lock.unlock()
     }
 
-    init(kind: Kind = .dictation(words: ["JOAT", "Hey JOAT"]), label: String = "dictation") {
+    init(kind: Kind = .dictation(words: WakeGate.sttContextualWords), label: String = "dictation") {
         self.kind = kind
         self.label = label
         if case .speech = kind {
@@ -532,6 +657,7 @@ final class Transcriber: ObservableObject {
     /// `QuickNotes.audioCheck` can write a 1:1 matching WAV.
     @MainActor
     func enterConversationalNoteMode(includePrerollSince: Date?) async -> [Int16] {
+        let transitionStartedAt = Date()
         let task = scheduleTransition {
             await MainActor.run {
                 self.retryWorkItem?.cancel()
@@ -540,19 +666,31 @@ final class Transcriber: ObservableObject {
             await self.tearDownActiveSessionInTransition(
                 finalize: false,
                 discard: true,
+                discardBefore: includePrerollSince ?? transitionStartedAt,
                 drainTimeout: 0
             )
 
             self.lock.lock()
+            self.ambientRotationQueued = false
             self.running = true
             self.desiredMode = .conversationalNote
             self.currentMode = .conversationalNote
-            let seeded = Self.slicePrerollChunks(
-                from: self.holdPrerollBuffer,
-                includePrerollSince: includePrerollSince,
-                maxSamples: Self.holdPrerollMaxSamples
-            )
-            self.pendingChunks = seeded
+            let seeded: [TimestampedChunk]
+            if let includePrerollSince {
+                seeded = Self.slicePrerollChunks(
+                    from: self.holdPrerollBuffer,
+                    includePrerollSince: includePrerollSince,
+                    maxSamples: Self.holdPrerollMaxSamples
+                )
+                self.pendingChunks = seeded
+            } else {
+                // Caller explicitly requested NO pre-call preroll: never replay audio from
+                // before `transitionStartedAt` (e.g. a prior paused QuickNote segment), while
+                // keeping any live chunks captured AT OR AFTER `transitionStartedAt` during
+                // teardown so words spoken after tapping record are not dropped.
+                seeded = []
+                self.pendingChunks.removeAll { $0.capturedAt < transitionStartedAt }
+            }
             self.lock.unlock()
 
             await self.bootSessionInTransition(mode: .conversationalNote)
@@ -589,6 +727,7 @@ final class Transcriber: ObservableObject {
             )
 
             self.lock.lock()
+            self.ambientRotationQueued = false
             self.desiredMode = .ambientWakeAndPrompts
             self.currentMode = .ambientWakeAndPrompts
             self.activeConversationalUsesSpeechTranscriber = false
@@ -603,6 +742,7 @@ final class Transcriber: ObservableObject {
     private func tearDownActiveSessionInTransition(
         finalize: Bool,
         discard: Bool,
+        discardBefore: Date? = nil,
         drainTimeout: TimeInterval
     ) async {
         // 1. Drain serial conversionQueue so every pre-close chunk is converted & yielded,
@@ -620,7 +760,11 @@ final class Transcriber: ObservableObject {
                     }
                 }
                 if discard {
-                    self.pendingChunks.removeAll(keepingCapacity: true)
+                    if let cutoff = discardBefore {
+                        self.pendingChunks.removeAll { $0.capturedAt < cutoff }
+                    } else {
+                        self.pendingChunks.removeAll(keepingCapacity: true)
+                    }
                 }
                 self.lock.unlock()
 
@@ -756,6 +900,7 @@ final class Transcriber: ObservableObject {
         lock.lock()
         generation += 1
         let g = generation
+        let initialEpoch = ambientUtteranceEpoch
         currentMode = mode
         lock.unlock()
 
@@ -818,11 +963,19 @@ final class Transcriber: ObservableObject {
             )
             module = t
             name = "DictationTranscriber (long, far-field)"
-            if !words.isEmpty {
+            let contactWords = Recipients.sttContextualContactNames()
+            var mergedWords: [String] = []
+            var seenLower = Set<String>()
+            for w in (words + contactWords) {
+                let trimmed = w.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, seenLower.insert(trimmed.lowercased()).inserted else { continue }
+                mergedWords.append(trimmed)
+            }
+            if !mergedWords.isEmpty {
                 let ctx = AnalysisContext()
-                ctx.contextualStrings[.general] = words
+                ctx.contextualStrings[.general] = mergedWords
                 context = ctx
-                name += " + custom words \(words)"
+                name += " + custom words \(words) (+\(contactWords.count) contacts)"
             }
             if hints.contains(where: { "\($0)".contains("customizedLanguage") }) {
                 name += " + pronunciation model"
@@ -851,6 +1004,25 @@ final class Transcriber: ObservableObject {
             }
 
         case .conversationalNote:
+            let noteWords: [String]
+            if case .dictation(let configuredWords) = kind {
+                noteWords = configuredWords
+            } else {
+                noteWords = ["JOAT"]
+            }
+            let noteContacts = Recipients.sttContextualContactNames()
+            var noteMergedWords: [String] = []
+            var noteSeenLower = Set<String>()
+            for w in (noteWords + noteContacts) {
+                let trimmed = w.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, noteSeenLower.insert(trimmed.lowercased()).inserted else { continue }
+                noteMergedWords.append(trimmed)
+            }
+            if !noteMergedWords.isEmpty {
+                let ctx = AnalysisContext()
+                ctx.contextualStrings[.general] = noteMergedWords
+                context = ctx
+            }
             if SpeechTranscriber.isAvailable,
                let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
                 let t = SpeechTranscriber(
@@ -859,7 +1031,7 @@ final class Transcriber: ObservableObject {
                 )
                 module = t
                 usesSpeechTranscriber = true
-                name = "SpeechTranscriber (conversational)"
+                name = "SpeechTranscriber (conversational)" + (noteContacts.isEmpty ? "" : " (+\(noteContacts.count) contacts)")
                 attachResultsReader = { [weak self] session in
                     Task { [weak self] in
                         do {
@@ -963,6 +1135,7 @@ final class Transcriber: ObservableObject {
 
             let session = SessionContext(
                 generation: g,
+                utteranceEpoch: initialEpoch,
                 mode: mode,
                 usedSpeechTranscriber: usesSpeechTranscriber,
                 builder: builder,
@@ -986,7 +1159,11 @@ final class Transcriber: ObservableObject {
             let flushedSampleCount: Int = await withCheckedContinuation { cont in
                 conversionQueue.async {
                     self.lock.lock()
+                    session.utteranceEpoch = self.ambientUtteranceEpoch
                     let queued = self.pendingChunks
+                    if queued.contains(where: { !$0.samples.isEmpty }) {
+                        session.hasReceivedAudio = true
+                    }
                     self.pendingChunks.removeAll(keepingCapacity: true)
                     self.arrivals.removeAll()
                     self.lastResultAt = Date()
@@ -1127,7 +1304,7 @@ final class Transcriber: ObservableObject {
         guard !samples.isEmpty else { return }
         lock.lock()
         appendToHoldPrerollLocked(samples, capturedAt: capturedAt)
-        guard let session = activeSession, !session.closed else {
+        guard let session = activeSession, !session.closed, !session.discarded else {
             appendToPrebufferLocked(samples, capturedAt: capturedAt)
             let needsWake = !running && retryWorkItem != nil
             lock.unlock()
@@ -1136,6 +1313,7 @@ final class Transcriber: ObservableObject {
             }
             return
         }
+        session.hasReceivedAudio = true
         lock.unlock()
 
         conversionQueue.async { [weak self] in
@@ -1148,7 +1326,7 @@ final class Transcriber: ObservableObject {
         capturedAt: Date,
         session: SessionContext
     ) {
-        guard !session.closed, !samples.isEmpty else { return }
+        guard !session.closed, !session.discarded, !samples.isEmpty else { return }
         let count = AVAudioFrameCount(samples.count)
         guard let buf = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: count) else { return }
         buf.frameLength = count
@@ -1159,11 +1337,11 @@ final class Transcriber: ObservableObject {
         var out: AVAudioPCMBuffer = buf
         if let converter = session.converter, let target = session.analyzerFormat {
             let ratio = target.sampleRate / inputFormat.sampleRate
-            let cap = AVAudioFrameCount(Double(count) * ratio) + 32
+            let cap = max(AVAudioFrameCount(ceil(Double(count) * ratio)) + 128, 1024)
             guard let converted = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: cap) else { return }
             var given = false
             var err: NSError?
-            converter.convert(to: converted, error: &err) { _, status in
+            let convertStatus = converter.convert(to: converted, error: &err) { _, status in
                 if given { status.pointee = .noDataNow; return nil }
                 given = true
                 status.pointee = .haveData
@@ -1173,9 +1351,13 @@ final class Transcriber: ObservableObject {
                 Log.add("convert error: \(err)")
                 return
             }
+            if convertStatus == .error {
+                Log.add("convert error: AVAudioConverter returned .error")
+                return
+            }
             out = converted
         }
-        guard out.frameLength > 0, !session.closed else { return }
+        guard out.frameLength > 0, !session.closed, !session.discarded else { return }
 
         let timescale = Int32(max(1, Int(session.targetRate.rounded())))
         let startTime = CMTime(value: session.sessionFramesFed, timescale: timescale)
@@ -1203,39 +1385,41 @@ final class Transcriber: ObservableObject {
         finalizationTime: CMTime,
         session: SessionContext
     ) {
-        var latency: Int?
-        let outputs: [SpeechSegmentAssembler.Output]
+        let resolvedOutputs: [(output: SpeechSegmentAssembler.Output, latency: Int?)]
         lock.lock()
         guard !session.discarded, session.generation == generation else {
             lock.unlock()
             return
         }
         lastResultAt = Date()
-        outputs = session.assembler.ingest(
+        let timedOutputs = session.assembler.ingestTimed(
             text: text,
             isFinal: isFinal,
             range: range,
             resultsFinalizationTime: finalizationTime
         )
-        if outputs.contains(where: {
-            if case .final = $0 { return true }
-            return false
-        }) {
-            if let arrivedAt = Self.lookupArrivalDate(
-                endSeconds: range.end.seconds,
-                targetRate: session.targetRate,
-                arrivals: arrivals
-            ) {
-                let rawLatency = Int(Date().timeIntervalSince(arrivedAt) * 1000)
-                if rawLatency >= 0 && rawLatency <= 5_000 {
-                    latency = rawLatency
+        let now = Date()
+        resolvedOutputs = timedOutputs.map { item in
+            var segLatency: Int?
+            if case .final = item.output {
+                let endSec = item.endSeconds ?? range.end.seconds
+                if let arrivedAt = Self.lookupArrivalDate(
+                    endSeconds: endSec,
+                    targetRate: session.targetRate,
+                    arrivals: arrivals
+                ) {
+                    let rawLatency = Int(now.timeIntervalSince(arrivedAt) * 1000)
+                    if rawLatency >= 0 && rawLatency <= 60_000 {
+                        segLatency = rawLatency
+                    }
                 }
             }
+            return (output: item.output, latency: segLatency)
         }
         lock.unlock()
 
-        for output in outputs {
-            emitOutput(output, latency: latency, session: session)
+        for entry in resolvedOutputs {
+            emitOutput(entry.output, latency: entry.latency, session: session)
         }
     }
 
@@ -1271,11 +1455,15 @@ final class Transcriber: ObservableObject {
             event = .volatile(trimmed)
         }
 
+        lock.lock()
+        let epochSnapshot = session.utteranceEpoch
+        lock.unlock()
         let tagged = TaggedEvent(
             event: event,
             mode: session.mode,
             sessionGeneration: session.generation,
-            usedSpeechTranscriber: session.usedSpeechTranscriber
+            usedSpeechTranscriber: session.usedSpeechTranscriber,
+            utteranceEpoch: epochSnapshot
         )
         onTaggedEvent?(tagged)
         onEvent?(event)

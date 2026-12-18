@@ -24,15 +24,11 @@ struct JOATBrainApp: App {
 final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
     static let shared = JOATRuntime()
 
-    /// The plugin dials 8787. JOAT_LOOPBACK_PORT is for the Simulator only:
-    /// it shares the Mac's 127.0.0.1, where the Mac's JOAT holds 8787.
-    let server = LoopbackServer(port: UInt16(ProcessInfo.processInfo.environment["JOAT_LOOPBACK_PORT"] ?? "") ?? 8787)
     let enterpriseSession = EnterpriseG2SessionManager()
     lazy var enterpriseLink = EnterpriseGlassesLink(session: enterpriseSession)
-    lazy var linkMultiplexer = GlassesLinkMultiplexer(enterprise: enterpriseLink, loopback: server)
     let keepAlive = KeepAlive()
-    /// Answers the wearer: Apple dictation, taught the assistant's name.
-    let stt = Transcriber(kind: .dictation(words: ["JOAT", "Hey JOAT"]), label: "dictation")
+    /// Answers the wearer: Apple dictation, taught the assistant's wake names.
+    let stt = Transcriber(kind: .dictation(words: WakeGate.sttContextualWords), label: "dictation")
     let voice = Voice()
     /// Prep notes for QuickNotes' AI cues (Prep.swift, Cues.swift).
     let prep = Prep(claude: OnPhoneAI.shared.claude)
@@ -42,32 +38,14 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
     let macTerminal = MacTerminal()
     /// Whether Claude is configured on this phone.
     var claudeConfigured: Bool { OnPhoneAI.shared.claudeConfigured }
-    let endurance: Endurance
+    let endurance = Endurance()
     private(set) var brain: Brain?
     var running: Bool { brain != nil }
     private static let bgRefreshTaskId = "com.joat.brain.refresh"
     private static var bgTaskRegistered = false
 
     private override init() {
-        endurance = Endurance(server: server)
         super.init()
-    }
-
-    /// Only runs the legacy `ws://127.0.0.1:8787` Even Hub WebView loopback server
-    /// when a legacy transport is explicitly chosen. Standalone Direct Enterprise BLE
-    /// connects directly to the G2 temples with zero loopback listener or 10 s watchdog.
-    func syncLegacyLoopbackLifecycle(reason: String, rebuildIfIdle: Bool = false) {
-        if JOATSettings.shared.enterprise.transportChoice == .enterprise {
-            if server.state != "stopped" {
-                server.stop()
-            }
-            return
-        }
-        if server.state == "stopped" {
-            server.start()
-        } else {
-            server.ensureListening(reason: reason, rebuildIfIdle: rebuildIfIdle)
-        }
     }
 
     func start(reason: String) {
@@ -82,7 +60,6 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
             keepAlive.check()
             stt.check()
             enterpriseSession.bootIfPossible()
-            syncLegacyLoopbackLifecycle(reason: reason, rebuildIfIdle: true)
             return
         }
         let hasAppBundle = Bundle.main.bundleIdentifier != nil
@@ -95,12 +72,21 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
             UNUserNotificationCenter.current().delegate = self
             registerBackgroundRefreshIfNeeded()
         }
-        BleDiagnostics.shared.activeLink = linkMultiplexer
-        BleDiagnostics.shared.isActiveLinkConnected = { [linkMultiplexer] in linkMultiplexer.isAnyGlassesConnected }
+        BleDiagnostics.shared.activeLink = enterpriseLink
+        BleDiagnostics.shared.isActiveLinkConnected = { [enterpriseLink] in enterpriseLink.isConnected }
+        enterpriseSession.onTransportWakeActivity = { [keepAlive] in
+            keepAlive.check()
+        }
+        keepAlive.onWatchdogTick = { [enterpriseSession] in
+            MainActor.assumeIsolated { _ = enterpriseSession.checkLink(reason: "15 s check") }
+        }
+        enterpriseSession.onNeedsForeground = { needed in Self.showReconnectNotice(needed) }
         enterpriseSession.bootIfPossible()
-        syncLegacyLoopbackLifecycle(reason: reason, rebuildIfIdle: false)
+        enterpriseLink.onPhoneMicStateChanged = { [keepAlive] active in
+            keepAlive.setPhoneMicActive(active)
+        }
         keepAlive.start()
-        let b = Brain(server: server, stt: stt, shadow: nil, voice: voice, macTerminal: macTerminal, multiplexer: linkMultiplexer)
+        let b = Brain(stt: stt, shadow: nil, voice: voice, macTerminal: macTerminal, enterprise: enterpriseLink)
         brain = b
         let cues = Cues(claude: OnPhoneAI.shared.claude)
         cues.prep = prep
@@ -110,9 +96,6 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
         b.start()
         // Any legacy notebook draft left open when JOAT Brain last stopped is saved.
         Notebook.recoverDraft(quickNotes: b.quickNotes)
-        if JOATSettings.shared.enterprise.transportChoice != .enterprise {
-            endurance.start()
-        }
         #if DEBUG
         DebugSeed.launched(b)
         #endif
@@ -126,15 +109,41 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
                 task.setTaskCompleted(success: true)
                 return
             }
-            Task { @MainActor in
-                self?.scheduleBackgroundRefresh()
-                // Per EvenDevicesSDK docs, explicit-pair CoreBluetooth retrieval requires
-                // foreground `.active`; check clock drift & audio keep-alive only in background.
-                self?.enterpriseSession.checkClockDrift()
-                self?.keepAlive.check()
-                refreshTask.setTaskCompleted(success: true)
+            let work = Task { @MainActor in
+                guard let self else {
+                    refreshTask.setTaskCompleted(success: false)
+                    return
+                }
+                self.scheduleBackgroundRefresh()
+                self.keepAlive.check()
+                var link = self.enterpriseSession.checkLink(reason: "background refresh")
+                // iOS gives about 30 s; hold it while the glasses reconnect.
+                let deadline = Date().addingTimeInterval(20)
+                while link == .reconnecting, Date() < deadline, !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    link = self.enterpriseSession.checkLink(reason: "background refresh")
+                }
+                Log.add("background refresh: glasses \(link.rawValue)")
+                refreshTask.setTaskCompleted(success: link == .connected || link == .idle)
             }
+            refreshTask.expirationHandler = { work.cancel() }
         }
+    }
+
+    private static let reconnectNoticeId = "joat.glasses.reconnect"
+
+    private static func showReconnectNotice(_ needed: Bool) {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let center = UNUserNotificationCenter.current()
+        guard needed else {
+            center.removeDeliveredNotifications(withIdentifiers: [reconnectNoticeId])
+            center.removePendingNotificationRequests(withIdentifiers: [reconnectNoticeId])
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = "Glasses disconnected"
+        content.body = "Open JOAT Brain to reconnect them."
+        center.add(UNNotificationRequest(identifier: reconnectNoticeId, content: content, trigger: nil))
     }
 
     func scheduleBackgroundRefresh() {
@@ -371,7 +380,6 @@ struct ContentView: View {
     @ObservedObject private var notes = JOATRuntime.shared.notes
     @ObservedObject private var macTerminal = JOATRuntime.shared.macTerminal
     @ObservedObject private var keepAlive = JOATRuntime.shared.keepAlive
-    @ObservedObject private var server = JOATRuntime.shared.server
     @Environment(\.scenePhase) private var phase
 
     @State private var tab: String
@@ -447,11 +455,11 @@ struct ContentView: View {
             Log.add("scene \(new)")
             if new == .background {
                 JOATRuntime.shared.scheduleBackgroundRefresh()
+                JOATRuntime.shared.enterpriseSession.checkLink(reason: "app closed or phone locked")
             } else if new == .active {
                 keepAlive.check()
                 JOATRuntime.shared.stt.check()
                 JOATRuntime.shared.enterpriseSession.handleAppDidBecomeActive()
-                JOATRuntime.shared.syncLegacyLoopbackLifecycle(reason: "app opened", rebuildIfIdle: true)
                 notes.reload()
                 Task { await permissions.refresh() }
                 if tab == "agents" || macTerminal.state.login?.isActive == true {

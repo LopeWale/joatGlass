@@ -146,14 +146,48 @@ final class PhoneToolBelt {
         }
     }
 
-    var claudeDefinitions: [[String: Any]] {
-        tools.map { tool in
-            [
-                "name": tool.name,
-                "description": tool.description,
-                "input_schema": Self.sanitizeClaudeSchema(tool.parameters),
-            ]
+    private static func isValidClaudeToolName(_ name: String) -> Bool {
+        guard !name.isEmpty, name.count <= 64 else { return false }
+        return name.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x5F
+                || v == 0x2D
         }
+    }
+
+    var claudeDefinitions: [[String: Any]] {
+        var seenNames = Set<String>()
+        var out: [[String: Any]] = []
+        for tool in tools {
+            guard Self.isValidClaudeToolName(tool.name),
+                  seenNames.insert(tool.name).inserted else { continue }
+            let desc = tool.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            out.append([
+                "name": tool.name,
+                "description": desc.isEmpty ? tool.name : desc,
+                "input_schema": Self.sanitizeClaudeToolRootSchema(tool.parameters),
+            ])
+        }
+        return out
+    }
+
+    var staticClaudeDefinitions: [[String: Any]] {
+        var seenNames = Set<String>()
+        var out: [[String: Any]] = []
+        for tool in staticTools {
+            guard Self.isValidClaudeToolName(tool.name),
+                  seenNames.insert(tool.name).inserted else { continue }
+            let desc = tool.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            out.append([
+                "name": tool.name,
+                "description": desc.isEmpty ? tool.name : desc,
+                "input_schema": Self.sanitizeClaudeToolRootSchema(tool.parameters),
+            ])
+        }
+        return out
     }
 
     private final class OutcomeOnce: @unchecked Sendable {
@@ -304,6 +338,24 @@ final class PhoneToolBelt {
         return out
     }
 
+    private static let claudeAllowedTypes: Set<String> = [
+        "object", "string", "integer", "number", "boolean", "array",
+    ]
+
+    /// Guarantees every top-level Claude tool `input_schema` is a valid JSON Schema
+    /// `object` with a `properties` dictionary (preventing HTTP 400 from untyped or
+    /// non-object external MCP tool schemas).
+    static func sanitizeClaudeToolRootSchema(_ inputRaw: [String: Any]) -> [String: Any] {
+        var sanitized = sanitizeClaudeSchema(inputRaw)
+        if (sanitized["type"] as? String) != "object" {
+            sanitized["type"] = "object"
+        }
+        if sanitized["properties"] == nil {
+            sanitized["properties"] = [String: Any]()
+        }
+        return sanitized
+    }
+
     static func sanitizeClaudeSchema(_ inputRaw: [String: Any]) -> [String: Any] {
         let raw = unwrapUnionSchema(inputRaw)
         var out: [String: Any] = [:]
@@ -320,15 +372,17 @@ final class PhoneToolBelt {
         } else {
             rawType = "string"
         }
-        out["type"] = rawType
+        let resolvedType = claudeAllowedTypes.contains(rawType) ? rawType : "string"
+        out["type"] = resolvedType
 
         if let desc = raw["description"] as? String, !desc.isEmpty {
             out["description"] = desc
         }
         if let enumVals = raw["enum"] as? [String], !enumVals.isEmpty {
             out["enum"] = enumVals
+            out["type"] = "string"
         }
-        if rawType == "object" {
+        if resolvedType == "object" {
             var cleanProps: [String: Any] = [:]
             if let props = raw["properties"] as? [String: Any] {
                 for (k, v) in props {
@@ -338,12 +392,17 @@ final class PhoneToolBelt {
                 }
             }
             out["properties"] = cleanProps
-            if let req = raw["required"] as? [String], !req.isEmpty {
-                out["required"] = req.filter { cleanProps[$0] != nil }
+            if let req = raw["required"] as? [String] {
+                let validReq = req.filter { cleanProps[$0] != nil }
+                if !validReq.isEmpty {
+                    out["required"] = validReq
+                }
             }
-        } else if rawType == "array" {
+        } else if resolvedType == "array" {
             if let items = raw["items"] as? [String: Any] {
                 out["items"] = sanitizeClaudeSchema(items)
+            } else {
+                out["items"] = ["type": "string"]
             }
         }
         return out

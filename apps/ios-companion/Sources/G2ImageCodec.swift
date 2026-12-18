@@ -19,6 +19,8 @@ enum EnterpriseImageCompressionMode: String, CaseIterable, Identifiable, Codable
     case lz4RawBlock = "lz4_raw_block"
     case lz4Lvgl = "lz4_lvgl"
 
+    static let userSelectableCases: [EnterpriseImageCompressionMode] = [.uncompressed, .lz4RawBlock]
+
     var id: String { rawValue }
 
     var wireCompressMode: Int {
@@ -30,11 +32,11 @@ enum EnterpriseImageCompressionMode: String, CaseIterable, Identifiable, Codable
 
     var title: String {
         switch self {
-        case .uncompressed: return "Uncompressed BMP4 (Safe · Mode 0)"
-        case .lz4Frame: return "LZ4 Frame (Even App · Mode 2)"
-        case .lz4SizePrefixed: return "LZ4 Size + Raw Block (Mode 2)"
-        case .lz4RawBlock: return "LZ4 Raw Block (Mode 2)"
-        case .lz4Lvgl: return "LZ4 LVGL Header (Mode 2)"
+        case .uncompressed: return "BMP4 Uncompressed (Default · Mode 0)"
+        case .lz4Frame: return "LZ4 Frame (Experimental · Mode 2)"
+        case .lz4SizePrefixed: return "LZ4 Size + Raw Block (Experimental · Mode 2)"
+        case .lz4RawBlock: return "LZ4 Raw Block (Experimental · Mode 2)"
+        case .lz4Lvgl: return "LZ4 LVGL Header (Experimental · Mode 2)"
         }
     }
 

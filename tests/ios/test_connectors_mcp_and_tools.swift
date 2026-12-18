@@ -574,11 +574,10 @@ private func testDynamicPhoneToolBeltConfirmGateAndOnDeviceSelection() async thr
     let client = MCPClient(session: URLSession(configuration: ephem))
 
     let link = RecordingTestLink()
-    let server = LoopbackServer(port: 0)
     let stt = Transcriber(kind: .dictation(words: ["JOAT"]), label: "test")
     let voice = Voice()
     voice.spokenReplies = false
-    let brain = Brain(server: server, stt: stt, shadow: nil, voice: voice, linkOverride: link)
+    let brain = Brain(stt: stt, shadow: nil, voice: voice, linkOverride: link)
     let belt = brain.toolBelt!
     belt.connectorsStore = store
     belt.mcpClient = client

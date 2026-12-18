@@ -8,12 +8,20 @@ import Foundation
 /// request-headed "Joe, can you…" / "Joe, what's…") while ignoring casual
 /// bystander speech such as "Joe said he'd be late" or "Joe, pass the salt".
 enum WakeGate {
-    /// Longest first, so "hey joat" strips before "joat" matches.
+    /// Single source of truth for Apple on-device STT contextual vocabulary bias
+    /// (`AnalysisContext.contextualStrings[.general]`) covering both "JOAT" and "Tolu".
+    /// Only the real names: listing "Jolt" or "Joke" here taught Apple to write those instead.
+    static let sttContextualWords: [String] = ["JOAT", "Hey JOAT", "Tolu", "Hey Tolu"]
+
+    /// Longest first, so "hey joat" / "hey tolu" strips before single tokens match.
     static let words: [[String]] = [
         "hey joat", "hey jote", "hey joats", "hey jotes", "hey jode", "hey joad", "hey choat",
         "hey joke", "hey jokes", "hey choke", "hey jot", "hey jolt",
+        "hey tolu", "hey tulu", "hey tolo",
         "yo joat", "yo jote", "yo joats", "yo jotes",
+        "yo tolu", "yo tulu", "yo tolo",
         "joat", "jote", "joats", "jotes", "jode", "joad", "choat",
+        "tolu", "tulu", "tolo",
     ].sorted { $0.count > $1.count }.map { $0.split(separator: " ").map(String.init) }
 
     /// Sentence-opening phonetic variants written by Apple's `DictationTranscriber`
@@ -26,6 +34,7 @@ enum WakeGate {
     /// alone (or when `progressiveShortDictation` finalizes the name before a brief pause).
     private static let standaloneCallTokens: Set<String> = [
         "joat", "jote", "joats", "jotes", "jode", "joad", "choat", "joe", "jo", "jot", "jolt", "joke", "jokes",
+        "tolu", "tulu", "tolo",
     ]
 
     /// Brief spoken hesitation or polite interjections that may precede a wake phrase.
@@ -49,6 +58,45 @@ enum WakeGate {
         "update", "change", "schedule", "weather", "time", "date",
     ]
 
+    private static let exactNames: Set<String> = [
+        "joat", "jote", "joats", "jotes", "jode", "joad", "choat", "tolu", "tulu", "tolo",
+    ]
+
+    /// Spellings dictation may invent for an accented "JOAT": a J, an O-like vowel, then a
+    /// hard stop ("joot", "jort", "jowt", "jought"). "John", "Josh", "joy" and "job" never match.
+    private static let nameSound = try! NSRegularExpression(
+        pattern: #"^d?j(?:o|oa|oe|oo|ou|ow|oh|au|aw|ough|augh)h?[lr]?(?:t|tt|d|dt|k|ck|p)e?s?$"#)
+    private static let realJWords: Set<String> = ["jock", "jocks"]
+
+    static func soundsLikeName(_ token: String) -> Bool {
+        nameSound.firstMatch(in: token, range: NSRange(token.startIndex..., in: token)) != nil
+    }
+
+    /// Ordinary sentences that begin with a word that is also a spelling of the name.
+    private static func isIdiom(_ t: ArraySlice<String>) -> Bool {
+        let w = Array(t.prefix(3))
+        guard w.count >= 2 else { return false }
+        switch w[0] {
+        case "jot": return w[1] == "down" || (w.count > 2 && w[2] == "down" && ["this", "that", "it", "these", "those"].contains(w[1]))
+        case "joke", "jokes": return ["aside", "on", "about"].contains(w[1]) || (w[1] == "s" && w.count > 2 && w[2] == "on")
+        case "jolt": return w[1] == "of"
+        default: return false
+        }
+    }
+
+    /// A call with no "hey", in a spelling that is also an ordinary word or a person's name.
+    static func isDoubtfulCall(_ text: String) -> Bool {
+        let t = tokens(text)
+        return !t.contains { exactNames.contains($0) } && !t.prefix(3).contains { $0 == "hey" || $0 == "yo" }
+    }
+
+    /// The name alone and not a word that often starts a sentence, so JOAT can answer at once
+    /// instead of waiting for dictation to finish.
+    static func isClearNameAlone(_ text: String) -> Bool {
+        guard strip(text) == "" else { return false }
+        return !isDoubtfulCall(text) || ["jot", "jolt"].contains(tokens(text).last ?? "")
+    }
+
     /// How deep into an utterance a leading wake phrase may start.
     static let plausibleLeadTokens = 2
 
@@ -56,14 +104,18 @@ enum WakeGate {
     /// (excludes ambiguous dictation words like "jot", "jolt", "joke", and bare "joe <verb>").
     private static let explicitRecordingWords: [[String]] = [
         "hey joat", "hey jote", "hey joats", "hey jotes", "hey jode", "hey joad", "hey choat",
+        "hey tolu", "hey tulu", "hey tolo",
         "yo joat", "yo jote", "yo joats", "yo jotes",
+        "yo tolu", "yo tulu", "yo tolo",
         "joat", "jote", "joats", "jotes", "jode", "joad", "choat",
+        "tolu", "tulu", "tolo",
     ].sorted { $0.count > $1.count }.map { $0.split(separator: " ").map(String.init) }
 
     private static let explicitRecordingAnchored: [[String]] = []
 
     private static let explicitRecordingStandalone: Set<String> = [
         "joat", "jote", "joats", "jotes", "jode", "joad", "choat",
+        "tolu", "tulu", "tolo",
     ]
 
     /// Strict wake check used while a QuickNote recording/hold lane is open so normal
@@ -150,12 +202,34 @@ enum WakeGate {
 
     /// nil = not addressed to JOAT; "" = the name alone; else the request.
     static func strip(_ text: String) -> String? {
-        strip(text, maxStart: nil)
+        strip(text, maxStart: nil).map(dropRepeatedCalls)
+    }
+
+    /// "JOAT… JOAT… what time is it" is one call, not a question that begins with "JOAT".
+    private static func dropRepeatedCalls(_ rest: String) -> String {
+        var query = rest
+        for _ in 0..<6 {
+            let t = tokens(query)
+            guard let head = t.first else { return query }
+            let isCall = { (w: String) in standaloneCallTokens.contains(w) || soundsLikeName(w) }
+            if t.contains(where: isCall), t.allSatisfy({ isCall($0) || hesitationTokens.contains($0) }) { return "" }
+            let count: Int
+            if (head == "hey" || head == "yo"), t.count > 1, isCall(t[1]) {
+                count = 2
+            } else if exactNames.contains(head)
+                        || (isCall(head) && head != "joe" && head != "jo" && t.count > 1 && joeRequestLeads.contains(t[1])) {
+                count = 1
+            } else {
+                return query
+            }
+            query = removeLeadingTokens(count: count, wake: Array(t.prefix(count)), from: query)
+        }
+        return query
     }
 
     /// `strip`, restricted to utterances where the wake word opens the sentence.
     static func stripLeading(_ text: String) -> String? {
-        strip(text, maxStart: plausibleLeadTokens)
+        strip(text, maxStart: plausibleLeadTokens).map(dropRepeatedCalls)
     }
 
     private static func strip(_ text: String, maxStart: Int?) -> String? {
@@ -171,9 +245,10 @@ enum WakeGate {
 
         // 1. Standalone call ("JOAT", "Joe.", "Jo?", "Joke?", "Okay, Joe.") -> "" ("Yes?"):
         let tailCount = tokens.count - leadOffset
-        if tailCount == 1, standaloneCallTokens.contains(tokens[leadOffset]) {
+        if tailCount == 1, standaloneCallTokens.contains(tokens[leadOffset]) || soundsLikeName(tokens[leadOffset]) {
             return ""
         }
+        if isIdiom(tokens[leadOffset...]) { return nil }
 
         // 2. Exact & anchored multi-token / unambiguous wake words:
         let candidates = words.map { ($0, false) } + anchored.map { ($0, true) }
@@ -188,6 +263,17 @@ enum WakeGate {
                     return removeLeadingTokens(count: i + n, wake: wake, from: text)
                 }
                 return removeWakeTokens(wake, from: text)
+            }
+        }
+
+        // Spellings not listed above: "Hey <sounds like JOAT> …", or an invented word before a request.
+        for idx in 0...leadOffset where idx + 1 < tokens.count {
+            let hey = tokens[idx] == "hey" || tokens[idx] == "yo"
+            if hey, soundsLikeName(tokens[idx + 1]) || tokens[idx + 1] == "job" {
+                return removeLeadingTokens(count: idx + 2, wake: Array(tokens[idx...(idx + 1)]), from: text)
+            }
+            if soundsLikeName(tokens[idx]), !realJWords.contains(tokens[idx]), joeRequestLeads.contains(tokens[idx + 1]) {
+                return removeLeadingTokens(count: idx + 1, wake: [tokens[idx]], from: text)
             }
         }
 

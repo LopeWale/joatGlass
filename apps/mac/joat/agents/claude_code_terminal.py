@@ -421,25 +421,55 @@ class ClaudeCodeTerminalAgent:
 
     # ── sessions ─────────────────────────────────────────────────────────
 
-    async def list_sessions(self, limit: int = 20) -> list[dict[str, str]]:
-        """Claude Code's saved sessions on this Mac, newest first.
+    @staticmethod
+    def _is_internal_joat_session_cwd(folder: str) -> bool:
+        """Exclude JOAT's own assistant/chore Claude CLI sessions (`Library/Application Support/JOAT/*`)
+        so private assistant Q&A transcripts (which can mention friends' messages) never pollute
+        the coding Agent Terminal session picker.
+        """
+        if not folder:
+            return False
+        try:
+            resolved = os.path.realpath(folder)
+        except OSError:
+            resolved = folder
+        norm = resolved.replace("\\", "/").lower().rstrip("/")
+        app_support_joat = os.path.realpath(
+            str(Path.home() / "Library/Application Support/JOAT")
+        ).replace("\\", "/").lower().rstrip("/")
+        if norm == app_support_joat or norm.startswith(app_support_joat + "/"):
+            return True
+        if "/library/application support/joat/" in (norm + "/"):
+            return True
+        return False
 
-        Every folder, not only this lane's: a session started in a Terminal
-        window elsewhere is resumable here, in the folder it ran in.
+    async def list_sessions(self, limit: int = 20) -> list[dict[str, str]]:
+        """Claude Code's saved coding sessions on this Mac, newest first.
+
+        Every user folder, not only this lane's: a session started in a Terminal
+        window elsewhere is resumable here, in the folder it ran in. Internal
+        JOAT assistant/worker sessions under `Library/Application Support/JOAT/`
+        are filtered out so they never appear in Agent Terminal.
         """
         sdk = self._module()
-        rows = await asyncio.to_thread(sdk.list_sessions, None, limit)
+        fetch_limit = max(limit * 4, 40)
+        rows = await asyncio.to_thread(sdk.list_sessions, None, fetch_limit)
         listed: list[dict[str, str]] = []
         self._listed = {}
         for row in rows:
+            raw_cwd = row.cwd if isinstance(row.cwd, str) and row.cwd else ""
+            if raw_cwd and self._is_internal_joat_session_cwd(raw_cwd):
+                continue
             title = row.custom_title or row.summary or row.first_prompt or row.session_id
-            folder = row.cwd if isinstance(row.cwd, str) and row.cwd else self.config.cwd
+            folder = raw_cwd or self.config.cwd
             label = " ".join(str(title).split())[:60]
             # Claude Code records the resolved path (/private/tmp, not /tmp).
             if os.path.realpath(folder) != os.path.realpath(self.config.cwd):
                 label = f"{label} ({Path(folder).name})"
             listed.append({"key": row.session_id, "label": label})
             self._listed[row.session_id] = folder
+            if len(listed) >= limit:
+                break
         return listed
 
     async def resume_session(self, session_key: str) -> None:

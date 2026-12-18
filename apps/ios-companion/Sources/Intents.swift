@@ -26,7 +26,8 @@ struct StartBrainIntent: AppIntent {
 /// these; now it is Find Conversations, this, and Mark as Unread).
 struct ShowTextIntent: AppIntent {
     static let title: LocalizedStringResource = "Show Text on Glasses"
-    static let description = IntentDescription("Shows an incoming text on the glasses. Use it in a Message automation: From is the sender (a number, an email or a name; JOAT Brain finds the name in Contacts), Group is the group chat's name for a group text.")
+    static let description = IntentDescription("Shows an incoming text on the glasses when direct message relay is not configured.")
+    static let isDiscoverable = false
     static let supportedModes: IntentModes = .background
     static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
@@ -45,6 +46,10 @@ struct ShowTextIntent: AppIntent {
     func perform() async throws -> some IntentResult {
         JOATRuntime.shared.start(reason: "Shortcuts: Show Text on Glasses")
         guard let messages = JOATRuntime.shared.brain?.messages else { return .result() }
+        if messages.mac?.configured == true {
+            Log.add("Shortcuts: ignored legacy ShowTextIntent because direct Mac Messages relay is configured")
+            return .result()
+        }
         // Returned before the spam check finished, iOS could suspend JOAT
         // Brain first: the text was neither saved nor shown (2026-11-09).
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -54,12 +59,11 @@ struct ShowTextIntent: AppIntent {
     }
 }
 
-/// "Add Group to Text": after Show Text on Glasses and Find Conversation, the
-/// group the text arrived in. Show Text on Glasses comes first so a text
-/// reaches the glasses even when Find Conversation fails (2026-11-14).
+/// "Add Group to Text": legacy phone-only Shortcuts fallback (retired when Mac Messages relay is active).
 struct TextGroupIntent: AppIntent {
     static let title: LocalizedStringResource = "Add Group to Text"
-    static let description = IntentDescription("Tells the glasses which group chat the text just shown arrived in. Put it after Show Text on Glasses and Find Conversation, with the conversation's Group Name.")
+    static let description = IntentDescription("Associates the latest text shown on the glasses with a group conversation.")
+    static let isDiscoverable = false
     static let supportedModes: IntentModes = .background
     static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
@@ -73,7 +77,9 @@ struct TextGroupIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult {
         JOATRuntime.shared.start(reason: "Shortcuts: Add Group to Text")
-        JOATRuntime.shared.brain?.messages.conversation(group: group)
+        guard let messages = JOATRuntime.shared.brain?.messages else { return .result() }
+        if messages.mac?.configured == true { return .result() }
+        messages.conversation(group: group)
         return .result()
     }
 }
@@ -120,7 +126,8 @@ enum MessagesIntentError: Error, CustomLocalizedStringResourceConvertible {
 /// the shortcut when there is none, so nothing empty is ever sent.
 struct NextTextIntent: AppIntent {
     static let title: LocalizedStringResource = "Get Text to Send"
-    static let description = IntentDescription("The text you confirmed on the glasses, for Send Message. Use it in a Notification automation for JOAT Brain.")
+    static let description = IntentDescription("Returns the next confirmed outgoing text waiting to be sent.")
+    static let isDiscoverable = false
     static let supportedModes: IntentModes = .background
     static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
@@ -145,7 +152,8 @@ struct NextTextIntent: AppIntent {
 /// "Text Sent on Glasses": after Send Message, the lens says it went.
 struct TextSentIntent: AppIntent {
     static let title: LocalizedStringResource = "Text Sent on Glasses"
-    static let description = IntentDescription("Tells the glasses the text went out. Put it after Send Message.")
+    static let description = IntentDescription("Marks the pending outgoing text as sent on the glasses.")
+    static let isDiscoverable = false
     static let supportedModes: IntentModes = .background
     static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 

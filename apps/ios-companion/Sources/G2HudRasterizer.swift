@@ -20,10 +20,10 @@ final class G2HudRasterizer {
     static let evenWordSpace: Double = 1.5
     static let headerHeight: Int = 24
     static let homeColumnWidth: Int = 150
-    /// Single Source of Truth for Overview left-column static tiles:
-    /// - `home-top` (144x80 = 5,878 B): trims 12px of empty black bottom rows & 6px unused right margin.
-    /// - `home-bot` (120x134 = 8,158 B <= 8,192 B): cuts an entire 4 KB BLE chunk (3 -> 2 chunks)
-    ///   while keeping all 5 tab icons + "Notifications" (74.6px inside 96px) unclipped at y=116.
+    /// Single Source of Truth for Overview left-column static tabs tile (`home-bot`):
+    /// - Top-left (`Date`, `Weather`, `Unread`) renders as 0-byte firmware font `info` (`id: 2`).
+    /// - `home-bot` (`120x134` = `8,158 B` <= `8,192 B` = 2 chunks, 8-px aligned = zero BMP4 scanline padding):
+    ///   hardware-proven Mode 0 dimensions at `x: 18, y: 116`, keeping all 5 tab icons + `"Notifications"` unclipped.
     static let homeTopWidth: Int = 144
     static let homeTopHeight: Int = 80
     static let homeBotX: Int = 18
@@ -44,23 +44,159 @@ final class G2HudRasterizer {
         let glyphs: [UInt32: (x: Int, y: Int, w: Int, adv: Int)]
     }
 
-    private lazy var atlas: Atlas? = Self.loadAtlas()
+    /// Dedicated background queue for file I/O (`even-font.png` atlas loading) and heavy
+    /// CoreGraphics + BMP4 rasterization per `enterprise-ios-sdk.md:482-483` ("All SDK methods
+    /// and callbacks use the main queue. Do file loading, heavy image preparation and PCM
+    /// consumers outside that queue, then submit results on it.").
+    static let renderQueue = DispatchQueue(label: "com.joat.g2.hud.raster", qos: .userInitiated)
+
+    private let cacheLock = NSLock()
+    private var atlasLoaded = false
+    private var _atlas: Atlas?
     private var tileCache: [String: Data] = [:]
     private var tileCacheOrder: [String] = []
     private let maxCachedTiles = 96
 
+    private var atlas: Atlas? {
+        cacheLock.lock()
+        if atlasLoaded {
+            let existing = _atlas
+            cacheLock.unlock()
+            return existing
+        }
+        cacheLock.unlock()
+        let loaded = Self.loadAtlas()
+        cacheLock.lock()
+        if !atlasLoaded {
+            _atlas = loaded
+            atlasLoaded = true
+        }
+        let result = _atlas
+        cacheLock.unlock()
+        return result
+    }
+
     private init() {}
 
-    private func cached(_ key: String, build: () -> Data?) -> Data {
-        if let hit = tileCache[key] { return hit }
-        let data = build() ?? Data()
-        if tileCache.count >= maxCachedTiles, let oldest = tileCacheOrder.first {
-            tileCacheOrder.removeFirst()
-            tileCache.removeValue(forKey: oldest)
+    /// Loads `even-font.json` + `even-font.png` off the main queue so cold HUD renders never block CoreBluetooth.
+    func prewarmInBackground() {
+        Self.renderQueue.async { [weak self] in
+            _ = self?.atlas
         }
-        tileCache[key] = data
-        tileCacheOrder.append(key)
-        return data
+    }
+
+    private func cachedValue(for key: String) -> Data? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return tileCache[key]
+    }
+
+    private func cached(_ key: String, build: () -> Data?) -> Data {
+        if let hit = cachedValue(for: key) { return hit }
+        let data = build() ?? Data()
+        cacheLock.lock()
+        if tileCache[key] == nil {
+            if tileCache.count >= maxCachedTiles, let oldest = tileCacheOrder.first {
+                tileCacheOrder.removeFirst()
+                tileCache.removeValue(forKey: oldest)
+            }
+            tileCache[key] = data
+            tileCacheOrder.append(key)
+        }
+        let stored = tileCache[key] ?? data
+        cacheLock.unlock()
+        return stored
+    }
+
+    func isHeaderSpineCached(
+        clock: String,
+        label: String,
+        activities: [String] = [],
+        micOpen: Bool,
+        battery: Int? = nil,
+        charging: Bool = false
+    ) -> Bool {
+        let actKey = activities.joined(separator: "·")
+        let key = "hdr288|\(clock)|\(label)|\(actKey)|\(micOpen)|\(battery ?? -1)|\(charging)"
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return tileCache[key + "|L"] != nil && tileCache[key + "|R"] != nil
+    }
+
+    func isHomeTabsTileCached(
+        tabs: [(key: String, label: String)],
+        clipTop: Int? = nil,
+        clipBottom: Int? = nil,
+        dim: Bool = false
+    ) -> Bool {
+        let tabSig = tabs.map { "\($0.key):\($0.label)" }.joined(separator: ",")
+        let botKey = "hbot120|\(tabSig)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
+        return cachedValue(for: botKey) != nil
+    }
+
+    func isHomeStaticTilesCached(
+        date: String,
+        weather: String,
+        unread: Int,
+        tabs: [(key: String, label: String)],
+        clipTop: Int? = nil,
+        clipBottom: Int? = nil,
+        dim: Bool = false
+    ) -> Bool {
+        let topKey = "htop80|\(date)|\(weather)|\(unread)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
+        let tabSig = tabs.map { "\($0.key):\($0.label)" }.joined(separator: ",")
+        let botKey = "hbot120|\(tabSig)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return tileCache[topKey] != nil && tileCache[botKey] != nil
+    }
+
+    func isReminderCardCached(
+        from raw: [String: Any]?,
+        clipTop: Int? = nil,
+        clipBottom: Int? = nil,
+        dim: Bool = false
+    ) -> Bool {
+        let late = (raw?["late"] as? Int) ?? 0
+        let today = (raw?["today"] as? Int) ?? 0
+        let tomorrow = (raw?["tomorrow"] as? Int) ?? 0
+        let later = (raw?["later"] as? Int) ?? 0
+        let undated = (raw?["undated"] as? Int) ?? 0
+        let title = (raw?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let dueMs = (raw?["dueUnixMs"] as? NSNumber)?.doubleValue
+        let allDay = (raw?["allDay"] as? Bool) ?? false
+        let key = "rem|\(late)|\(today)|\(tomorrow)|\(later)|\(undated)|\(title)|\(Int(dueMs ?? 0))|\(allDay)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
+        return cachedValue(for: key) != nil
+    }
+
+    func isNavigationTilesCached(
+        maneuver: String,
+        mode: String,
+        geometry: [(lat: Double, lon: Double)],
+        position: (lat: Double, lon: Double)?,
+        heading: Double?,
+        speedMps: Double?,
+        progressM: Double?,
+        maneuverAlongM: Double?,
+        maneuverLabel: String?,
+        clipTop: Int? = nil,
+        clipBottom: Int? = nil,
+        dim: Bool = false
+    ) -> Bool {
+        let badgeKey = "navb|\(maneuver)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
+        let q = Self.quantizeNavigationSchematic(
+            mode: mode,
+            geometry: geometry,
+            position: position,
+            heading: heading,
+            speedMps: speedMps,
+            progressM: progressM,
+            maneuverAlongM: maneuverAlongM
+        )
+        let mapKey = "navm|\(q.cacheKey)|\(maneuverLabel ?? "")|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return tileCache[badgeKey] != nil && tileCache[mapKey] != nil
     }
 
     private static func loadAtlas() -> Atlas? {
@@ -434,10 +570,10 @@ final class G2HudRasterizer {
         charging: Bool = false
     ) -> (left: Data, right: Data) {
         let actKey = activities.joined(separator: "·")
-        let key = "hdr|\(clock)|\(label)|\(actKey)|\(micOpen)|\(battery ?? -1)|\(charging)"
+        let key = "hdr288|\(clock)|\(label)|\(actKey)|\(micOpen)|\(battery ?? -1)|\(charging)"
         let leftKey = key + "|L"
         let rightKey = key + "|R"
-        if let l = tileCache[leftKey], let r = tileCache[rightKey] {
+        if let l = cachedValue(for: leftKey), let r = cachedValue(for: rightKey) {
             return (l, r)
         }
 
@@ -483,17 +619,19 @@ final class G2HudRasterizer {
             }
         }
 
-        let half = 288
-        var leftPixels = [UInt8](repeating: 0, count: half * h)
-        var rightPixels = [UInt8](repeating: 0, count: half * h)
+        // Two full `288x24` halves, as in `HeaderImage.ts`. `GlassTemplates.spineImages` trims the
+        // blank edges before sending; its boxes never depend on the clock.
+        let halfW = 288
+        var leftPixels = [UInt8](repeating: 0, count: halfW * h)
+        var rightPixels = [UInt8](repeating: 0, count: halfW * h)
         for row in 0..<h {
-            let srcStart = row * w
-            let dstStart = row * half
-            leftPixels[dstStart..<(dstStart + half)] = full[srcStart..<(srcStart + half)]
-            rightPixels[dstStart..<(dstStart + half)] = full[(srcStart + half)..<(srcStart + w)]
+            let srcRow = row * w
+            let dstRow = row * halfW
+            leftPixels[dstRow..<(dstRow + halfW)] = full[srcRow..<(srcRow + halfW)]
+            rightPixels[dstRow..<(dstRow + halfW)] = full[(srcRow + halfW)..<(srcRow + w)]
         }
-        let lData = cached(leftKey) { G2BMP4Encoder.encodeGray8Pixels(leftPixels, width: half, height: h) }
-        let rData = cached(rightKey) { G2BMP4Encoder.encodeGray8Pixels(rightPixels, width: half, height: h) }
+        let lData = cached(leftKey) { G2BMP4Encoder.encodeGray8Pixels(leftPixels, width: halfW, height: h) }
+        let rData = cached(rightKey) { G2BMP4Encoder.encodeGray8Pixels(rightPixels, width: halfW, height: h) }
         return (lData, rData)
     }
 
@@ -536,28 +674,19 @@ final class G2HudRasterizer {
     /// ZERO image bytes over BLE while preserving the exact Even-font + icon aesthetic.
     /// When `clipTop` / `clipBottom` / `dim` are set (beneath a NotificationCard or JOAT box),
     /// intersecting rows are omitted whole (never sliced mid-glyph) and dimmed to 0.45x.
-    func renderHomeStaticTiles(
-        date: String,
-        weather: String,
-        unread: Int,
+    /// Renders Home's 5-tab icon+label rail (`home-bot`, `104x132` at `x: 18, y: 116`) as the
+    /// sole left-column image tile while top-left (`Date`, `Weather`, `Unread`) uses firmware fonts.
+    func renderHomeTabsTile(
         tabs: [(key: String, label: String)],
         clipTop: Int? = nil,
         clipBottom: Int? = nil,
         dim: Bool = false
-    ) -> (top: Data, bottom: Data) {
-        let topData = renderHomeTop(
-            date: date,
-            weather: weather,
-            unread: unread,
-            clipTop: clipTop,
-            clipBottom: clipBottom,
-            dim: dim
-        )
+    ) -> Data {
         let w = Self.homeBotWidth
         let h = Self.homeBotHeight
         let tabSig = tabs.map { "\($0.key):\($0.label)" }.joined(separator: ",")
-        let botKey = "hbotS|\(tabSig)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
-        let botData = cached(botKey) {
+        let botKey = "hbot120|\(tabSig)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
+        return cached(botKey) {
             var buf = [UInt8](repeating: 0, count: w * h)
             let pageY = Self.homeBotY // 116 (pixel-aligned with tab-cursor)
             let lineH = evenLineHeight()
@@ -566,7 +695,7 @@ final class G2HudRasterizer {
             let level: UInt8 = dim
                 ? UInt8((Double(Self.bright) * Self.underCardAlpha).rounded())
                 : Self.bright
-            let rightMargin = Double(w - 4)
+            let rightMargin = Double(w - 2)
             for (idx, tab) in tabs.prefix(5).enumerated() {
                 let rowY = railTop + Double(idx) * pitch
                 let rowPageTop = Double(pageY) + rowY
@@ -588,6 +717,31 @@ final class G2HudRasterizer {
             }
             return G2BMP4Encoder.encodeGray8Pixels(buf, width: w, height: h)
         }
+    }
+
+    func renderHomeStaticTiles(
+        date: String,
+        weather: String,
+        unread: Int,
+        tabs: [(key: String, label: String)],
+        clipTop: Int? = nil,
+        clipBottom: Int? = nil,
+        dim: Bool = false
+    ) -> (top: Data, bottom: Data) {
+        let topData = renderHomeTop(
+            date: date,
+            weather: weather,
+            unread: unread,
+            clipTop: clipTop,
+            clipBottom: clipBottom,
+            dim: dim
+        )
+        let botData = renderHomeTabsTile(
+            tabs: tabs,
+            clipTop: clipTop,
+            clipBottom: clipBottom,
+            dim: dim
+        )
         return (topData, botData)
     }
 
@@ -741,11 +895,15 @@ final class G2HudRasterizer {
         let key = "rem|\(late)|\(today)|\(tomorrow)|\(later)|\(undated)|\(title)|\(Int(dueMs ?? 0))|\(allDay)|\(clipTop ?? -1)|\(clipBottom ?? -1)|\(dim)"
         return cached(key) {
             var buf = [UInt8](repeating: 0, count: w * h)
-            withTopDownContext(width: w, height: h, into: &buf) { ctx in
-                ctx.setStrokeColor(gray: CGFloat(Self.chrome) / 255.0, alpha: 1.0)
-                ctx.setLineWidth(2)
-                ctx.addPath(CGPath(roundedRect: CGRect(x: 5, y: 3, width: w - 10, height: h - 6), cornerWidth: 10, cornerHeight: 10, transform: nil))
-                ctx.strokePath()
+            // Exact `ReminderCard.ts:211-214`: under a floating card or overlay, omit the outline
+            // whole (`if (mark.frame) return false`) so it is never sliced into an open U-shape.
+            if clipTop == nil && clipBottom == nil {
+                withTopDownContext(width: w, height: h, into: &buf) { ctx in
+                    ctx.setStrokeColor(gray: CGFloat(Self.chrome) / 255.0, alpha: 1.0)
+                    ctx.setLineWidth(2)
+                    ctx.addPath(CGPath(roundedRect: CGRect(x: 5, y: 3, width: w - 10, height: h - 6), cornerWidth: 10, cornerHeight: 10, transform: nil))
+                    ctx.strokePath()
+                }
             }
 
             let innerW = Double(w - 32)

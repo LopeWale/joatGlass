@@ -61,9 +61,9 @@ struct EnterpriseGlassesCard: View {
             return "Connected to \(EnterpriseLicenseStore.maskSerial(sn)) · HB \(session.heartbeatCount) · Role \(session.lastSpeakerRole)"
         }
         if let summary = session.licenseSummary {
-            return "\(settings.enterprise.transportChoice.title) · \(summary.count) licensed G2 (\(summary.appID))"
+            return "Direct BLE · \(summary.count) licensed G2 (\(summary.appID))"
         }
-        return "Tap to import com.joat.brain.licenses.json or switch transport"
+        return "Tap to import com.joat.brain.licenses.json or pair G2"
     }
 }
 
@@ -93,7 +93,6 @@ struct EnterpriseGlassesSheet: View {
                 licenseSection
                 scannerSection
                 savedPairsSection
-                imageCompressionSection
                 clockAndSessionSection
                 otaSection
             }
@@ -109,11 +108,19 @@ struct EnterpriseGlassesSheet: View {
                 allowedContentTypes: [.json],
                 allowsMultipleSelection: false
             ) { result in
-                guard case .success(let urls) = result, let url = urls.first else { return }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
-                    _ = try? session.importLicenseJSON(data)
+                switch result {
+                case .failure(let err):
+                    session.reportUIError("License import failed: \(err.localizedDescription)")
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    do {
+                        let data = try Data(contentsOf: url)
+                        _ = try session.importLicenseJSON(data)
+                    } catch {
+                        session.reportUIError("License import failed: \(error.localizedDescription)")
+                    }
                 }
             }
             .fileImporter(
@@ -163,6 +170,7 @@ struct EnterpriseGlassesSheet: View {
                 }
             }
         }
+        .tint(JoatTheme.accent)
     }
 
     private var behaviorSection: some View {
@@ -251,9 +259,23 @@ struct EnterpriseGlassesSheet: View {
             HStack {
                 Text("Connection State")
                 Spacer()
-                Text(session.overallPhase.rawValue)
+                let displayedPhase: String = session.hasAuthenticatedPair
+                    ? (session.isReady ? EnterpriseConnectionPhase.ready.rawValue : "syncing clock…")
+                    : session.overallPhase.rawValue
+                let phaseColor: Color = {
+                    if session.hasAuthenticatedPair { return JoatTheme.accent }
+                    switch session.overallPhase {
+                    case .ready: return JoatTheme.accent
+                    case .failed: return .red
+                    case .connecting, .waitingForForeground, .enterpriseAuthorizing, .businessAuthenticating, .retrying:
+                        return .orange
+                    case .discovered, .disconnected:
+                        return .secondary
+                    }
+                }()
+                Text(displayedPhase)
                     .font(.caption.monospaced())
-                    .foregroundStyle(session.isReady ? JoatTheme.accent : .secondary)
+                    .foregroundStyle(phaseColor)
             }
             HStack {
                 Text("Temples")
@@ -261,6 +283,42 @@ struct EnterpriseGlassesSheet: View {
                 Text("L: \(session.leftPhase.rawValue) · R: \(session.rightPhase.rawValue)")
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
+            }
+
+            if session.textOnlyMode {
+                Text("Pictures kept failing to reach your glasses, so JOAT is showing text only. Tap Refresh Glasses Display to try pictures again.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if let primarySN = session.primaryKnownSerialNumber {
+                if session.isReady {
+                    Button {
+                        session.restoreWorkspaceOnGlasses()
+                    } label: {
+                        Label("Refresh Glasses Display", systemImage: "eyeglasses")
+                    }
+                    .disabled(session.hasActiveOtaOperation)
+                    Button {
+                        session.forceReconnect(serialNumber: primarySN)
+                    } label: {
+                        Label("Reconnect \(EnterpriseLicenseStore.maskSerial(primarySN))", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(session.hasActiveOtaOperation)
+                } else {
+                    Button {
+                        session.forceReconnect(serialNumber: primarySN)
+                    } label: {
+                        Label(
+                            session.isConnectInProgressOrRetrying
+                                ? "Retry Connect (\(EnterpriseLicenseStore.maskSerial(primarySN)))"
+                                : "Connect \(EnterpriseLicenseStore.maskSerial(primarySN))",
+                            systemImage: "bolt.horizontal.circle.fill"
+                        )
+                    }
+                    .tint(JoatTheme.accent)
+                    .disabled(session.hasActiveOtaOperation)
+                }
             }
 
             if session.scanning {
@@ -273,10 +331,11 @@ struct EnterpriseGlassesSheet: View {
                 }
             }
 
-            if session.isReady {
+            if session.hasAuthenticatedPair || session.isConnectInProgressOrRetrying {
                 Button("Disconnect Active G2", role: .destructive) {
                     session.disconnect()
                 }
+                .disabled(session.hasActiveOtaOperation)
             }
 
             ForEach(session.candidates) { c in
@@ -300,12 +359,13 @@ struct EnterpriseGlassesSheet: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Connect") {
-                        session.connect(serialNumber: c.serialNumber)
+                    let isActiveCandidate = (session.readySerialNumber == c.serialNumber)
+                    Button(isActiveCandidate ? "Reconnect" : "Connect") {
+                        session.forceReconnect(serialNumber: c.serialNumber)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(JoatTheme.accent)
-                    .disabled(!c.hasBothSides || !c.isLicensed)
+                    .disabled(!c.hasBothSides || !c.isLicensed || session.hasActiveOtaOperation)
                 }
             }
         }
@@ -329,9 +389,11 @@ struct EnterpriseGlassesSheet: View {
                         }
                         Spacer()
                         Button("Reconnect") {
-                            session.connectSavedPair(pair)
+                            session.forceReconnect(serialNumber: pair.serialNumber)
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.borderedProminent)
+                        .tint(JoatTheme.accent)
+                        .disabled(session.hasActiveOtaOperation)
                     }
                     .swipeActions(edge: .trailing) {
                         Button("Forget", role: .destructive) {
@@ -343,76 +405,28 @@ struct EnterpriseGlassesSheet: View {
         }
     }
 
-    private var imageCompressionSection: some View {
-        Section {
-            Picker("Image Compression", selection: Binding(
-                get: { enterpriseSettings.imageCompressionMode },
-                set: { session.applyImageCompressionMode($0) }
-            )) {
-                ForEach(EnterpriseImageCompressionMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-
-            Button {
-                session.testImageCompressionOnHardware(mode: enterpriseSettings.imageCompressionMode)
-            } label: {
-                Label(
-                    session.imageProbeRunning ? "Testing on Glasses…" : "Test Selected Mode on Glasses",
-                    systemImage: "photo.badge.checkmark"
-                )
-            }
-            .disabled(!session.isReady || session.imageProbeRunning)
-
-            if session.imageProbeStatus != nil {
-                Button {
-                    session.restoreWorkspaceOnGlasses()
-                } label: {
-                    Label("Restore Normal Glasses HUD", systemImage: "arrow.uturn.backward")
-                }
-                .disabled(!session.isReady)
-            }
-
-            if let metric = session.lastImageMetric {
-                LabeledContent("Last Tile") {
-                    Text("\(metric.containerName) · \(metric.mode.shortLabel)")
-                        .font(.caption.monospaced())
-                }
-                LabeledContent("Payload / Chunks") {
-                    Text("\(metric.rawBytes) B → \(metric.wireBytes) B (\(metric.chunks) ch)")
-                        .font(.caption.monospaced())
-                }
-                LabeledContent("BLE Transfer Time") {
-                    Text("\(metric.durationMs) ms\(metric.succeeded ? "" : " (\(metric.errorSummary ?? "err"))")")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(metric.succeeded ? JoatTheme.accent : .red)
-                }
-            }
-            LabeledContent("Uploads / Failures") {
-                Text("\(session.imageUploadCount) ok · \(session.imageFailureCount) failed")
-                    .font(.caption.monospaced())
-            }
-            if let notice = session.lz4FallbackNotice {
-                Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-            if let probe = session.imageProbeStatus {
-                Text(probe)
-                    .font(.caption)
-                    .foregroundStyle(probe.hasPrefix("ACK OK") ? JoatTheme.accent : .secondary)
-            }
-        } header: {
-            Text("Image Transfer & LZ4")
-        } footer: {
-            Text("EvenDevicesSDK sends images serially over BLE without built-in LZ4. Use 'Test Selected Mode on Glasses' to verify which LZ4 mode your G2 firmware renders (5-15x faster than raw BMP4); firmware rejections automatically fall back to safe BMP4.")
-        }
-    }
-
     private var clockAndSessionSection: some View {
         Section {
             LabeledContent("Heartbeats Confirmed", value: "\(session.heartbeatCount)")
             LabeledContent("4-Mic Speaker Role", value: session.lastSpeakerRole)
+            LabeledContent("BLE RTT (Page / Text / Img)") {
+                let p = session.lastPageRttMs.map { "\($0)ms" } ?? "—"
+                let t = session.avgTextRttMs.map { "\($0)ms" } ?? (session.lastTextRttMs.map { "\($0)ms" } ?? "—")
+                let i = session.avgImageRttMs.map { "\($0)ms" } ?? (session.lastImageMetric.map { "\($0.durationMs)ms" } ?? "—")
+                Text("\(p) / \(t) / \(i)")
+                    .font(.caption.monospaced())
+            }
+            if let gMs = session.lastGestureToAckMs {
+                LabeledContent("Gesture → Glass ACK") {
+                    Text("\(gMs) ms")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(gMs < 500 ? JoatTheme.accent : .orange)
+                }
+            }
+            LabeledContent("BLE Cmds / .busy Retries") {
+                Text("\(session.totalBleCommands) · \(session.busyCollisionCount) busy")
+                    .font(.caption.monospaced())
+            }
             LabeledContent("Last Clock Sync") {
                 if let syncedAt = session.lastClockSyncAt {
                     Text(syncedAt.formatted(date: .omitted, time: .shortened))
@@ -436,7 +450,7 @@ struct EnterpriseGlassesSheet: View {
             } label: {
                 Label("Sync Glasses Clock Now", systemImage: "clock.arrow.circlepath")
             }
-            .disabled(!session.isReady)
+            .disabled(!session.isReady || session.hasActiveOtaOperation)
         } header: {
             Text("Glasses Clock & Session")
         } footer: {
@@ -447,7 +461,7 @@ struct EnterpriseGlassesSheet: View {
     private var otaSection: some View {
         Section("Advanced") {
             DisclosureGroup("Manual Firmware Update (.evenota)", isExpanded: $showAdvancedOta) {
-                Text("EvenDevicesSDK does not download firmware automatically. Only use this if Even Realities Enterprise Support sends you an official .evenota package for your G2 glasses.")
+                Text("Most people don't need this. To update your glasses, use the Even Realities app; Enterprise connections need firmware 2.5.0 or later. Only use this if Even Realities sends you an official .evenota file for your G2.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 4)
@@ -487,7 +501,7 @@ struct EnterpriseGlassesSheet: View {
                 } label: {
                     Label("Select Local .evenota File…", systemImage: "folder")
                 }
-                .disabled(!session.isReady)
+                .disabled(!session.isReady || session.hasActiveOtaOperation)
             }
         }
     }

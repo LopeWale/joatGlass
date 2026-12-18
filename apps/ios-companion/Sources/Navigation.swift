@@ -70,7 +70,7 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
 
     /// Glasses speech-in-text prompt controller (`ownerKind: "capability"`).
     var prompts: Prompts?
-    /// Whether Even Hub is currently connected to LoopbackServer.
+    /// Whether the glasses are connected.
     var isPluginConnected: () -> Bool = { true }
     /// Speaks concise turn-by-turn cues into connected headphones (`Voice.sayNavigation`).
     var sayCue: ((String) -> Void)?

@@ -74,12 +74,12 @@ func runEntry() {
     env["JOAT_SKIP_SIM_PROMPTS"] = "1"
 
     // Pre-check: when JOATSettings.swift exists, verify it compiles standalone on macOS
-    // with ZERO UIKit / SwiftUI imports and ZERO cross-file dependencies.
+    // with ZERO UIKit / SwiftUI imports. Its one partner is the picture format enum in G2ImageCodec.swift.
     let settingsFile = sourcesDir.appendingPathComponent("JOATSettings.swift")
     if FileManager.default.fileExists(atPath: settingsFile.path) {
         let tc = Process()
         tc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        tc.arguments = ["swiftc", "-typecheck", settingsFile.path]
+        tc.arguments = ["swiftc", "-typecheck", settingsFile.path, sourcesDir.appendingPathComponent("G2ImageCodec.swift").path]
         tc.environment = env
         do {
             try tc.run()

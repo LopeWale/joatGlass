@@ -18,6 +18,7 @@ final class Prompts: BrainFeature {
         let id: String
         let field: String
         let askedAt: Date
+        let minUtteranceEpoch: Int
         let timeoutSeconds: Int
         var listeningSince: Date?
         let answer: (String?) -> Void
@@ -54,6 +55,12 @@ final class Prompts: BrainFeature {
     /// retry sleep and listens immediately with zero startup delay.
     var onPromptOpened: (() -> Void)?
 
+    /// Cuts `Transcriber`'s active `.ambientWakeAndPrompts` utterance whenever a prompt
+    /// opens or closes (commit, cancel, retry, timeout) and returns the new monotonic
+    /// `utteranceEpoch` so stale speech from a cancelled/earlier attempt can NEVER
+    /// continue onto a newly opened Stage 1 prompt.
+    var onResetUtterance: ((_ reason: String) -> Int)?
+
     var active: Bool { open != nil }
 
     init(link: PluginLink) { self.link = link }
@@ -76,6 +83,7 @@ final class Prompts: BrainFeature {
         let boundedSeconds = min(max(1, seconds), 45)
         let id = ConfirmGate.hex(16)
         let now = Date()
+        let minEpoch = onResetUtterance?("prompt opened (\(field))") ?? 0
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, let current = self.open, current.id == id else { return }
             self.finish(nil, notify: true, why: "no answer in \(boundedSeconds) s")
@@ -84,6 +92,7 @@ final class Prompts: BrainFeature {
             id: id,
             field: field,
             askedAt: now,
+            minUtteranceEpoch: minEpoch,
             timeoutSeconds: boundedSeconds,
             listeningSince: nil,
             answer: answer,
@@ -130,8 +139,12 @@ final class Prompts: BrainFeature {
     ///   across natural pauses without auto-committing until the wearer taps
     ///   `prompt-commit`.
     @discardableResult
-    func heard(_ text: String, spokeUntil: Date? = nil) -> Bool {
+    func heard(_ text: String, spokeUntil: Date? = nil, utteranceEpoch: Int = 0) -> Bool {
         guard var o = open else { return false }
+        if utteranceEpoch > 0, o.minUtteranceEpoch > 0, utteranceEpoch < o.minUtteranceEpoch {
+            Log.add("prompt dropped stale pre-open final speech (epoch \(utteranceEpoch) < \(o.minUtteranceEpoch)): \(text.prefix(60))")
+            return true
+        }
         // Cap the pre-prompt speech fence at `askedAt + 0.25s` so a slow BLE paint
         // (`prompt.ack` arriving 400–1,500ms after the wearer already saw/heard the
         // question and started speaking) never discards their dictated answer, and
@@ -206,8 +219,11 @@ final class Prompts: BrainFeature {
     /// Words so far, shown live under the question on Stage 1 (`You: …`).
     /// Never starts a silence cutoff timer while waiting for the wearer's tap;
     /// coalesces rapid volatile callbacks so BLE mic audio stays uncontended.
-    func hearing(_ text: String) {
+    func hearing(_ text: String, utteranceEpoch: Int = 0) {
         guard var o = open else { return }
+        if utteranceEpoch > 0, o.minUtteranceEpoch > 0, utteranceEpoch < o.minUtteranceEpoch {
+            return
+        }
         o.partial = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !o.partial.isEmpty {
             if o.listeningSince != nil {
@@ -430,6 +446,7 @@ final class Prompts: BrainFeature {
         o.timeout.cancel()
         o.settleWorkItem?.cancel()
         o.partialWorkItem?.cancel()
+        _ = onResetUtterance?("prompt finished (\(why))")
         let finalSaid: String?
         if let said, why == "tapped", (o.field == "body" || o.field == "instruction") {
             finalSaid = Self.cleanStoppedText(said)

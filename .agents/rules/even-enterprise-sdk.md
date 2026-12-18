@@ -8,8 +8,10 @@ Always consult this rule and the bundled skill `.agents/skills/even-enterprise-i
 
 ## 1. Scope & Transport Ownership (No Even Hub Consumer Leftovers)
 - **Standalone Direct BLE only:** JOAT Brain connects directly to authorized Even G2 left & right temples over BLE enterprise service `8450` (`8401` RX / `8402` TX / `8403` AUTH) and audio stream `6450` / `6402`. Never fall back to legacy `5450/5401/5402/5403`.
-- **No Even Realities consumer app or Even Hub WebView UX:** Do not show instructions telling the user to open the Even Realities app, launch Even Hub, or connect on loopback (`ws://127.0.0.1:8787`). Default `GlassesTransportChoice` is `.enterprise`; do not start `LoopbackServer` or legacy WebSocket endurance timers when running in `.enterprise` mode.
+- **No Even Realities consumer app or Even Hub WebView UX:** Do not show instructions telling the user to open the Even Realities app, launch Even Hub, or connect on loopback (`ws://127.0.0.1:8787`). The plugin path, its local WebSocket server and the transport switch were removed at the user's request (2026-12-18). Do not add them back. `apps/hub-plugin` stays only for the fonts the app bundles and as the visual reference for the display tests.
 - **R1 Ring is outside Enterprise SDK 0.1.0-beta.17 scope:** Do not show fake/dead "R1 Ring Events" or "R1 coexistence" clutter in Enterprise G2 settings or Diagnostics. (G2 system events with `source == "ring"` remain decoded silently when present.)
+
+- **Firmware requirement:** G2 glasses need firmware **2.5.0 or later, installed with the Even Realities app** (`https://hub.evenrealities.com/docs/enterprise/index`). There is no separate Enterprise firmware to find. A pair that reaches whole-pair READY already meets this. `enterpriseServiceMissing` usually means older firmware: stop retrying and tell the user to update.
 
 ## 2. CoreBluetooth & Session Lifecycle
 - **Gate `connectG2` on `.poweredOn` and active foreground:** `EvenDevicesG2SDK.init` creates a fresh `CBCentralManager` whose initial state is `.unknown`. Calling `connectG2` before `.poweredOn` immediately fails with `.bluetoothUnavailable`. Wait for Bluetooth `.poweredOn` and active foreground before auto-connecting a saved `G2EndpointPair`.
@@ -26,7 +28,10 @@ Always consult this rule and the bundled skill `.agents/skills/even-enterprise-i
   - Quantize dynamic graphics (e.g., `nav-map` schematic `12m/25m/50m` + `10°`) and invalidate presenter image cache on `.failure` so failed tiles always retry.
   - Support `compressMode: 2` LZ4 encoding via `G2ImageCodec` with `.deviceRejected` auto-fallback to `compressMode: 0` raw BMP4 and never double-compress on `.busy` retries.
 
+- **Never rebuild a failing image page forever:** One unrecovered `updateImage` retires the page and the microphone. After 2 such failures within 180 s, `G2CommandScheduler` switches to text-only pages (`imagesSuspended`) until the user taps Refresh Glasses Display. Every page must stay usable without its images.
+
 ## 4. Strict Mutual Exclusion: EvenHub Page vs `syncTime` & `startOta`
+- **Nothing may interrupt a running OTA except Cancel OTA:** `EvenDevicesG2SDK.disconnect()` cancels an update, so `connect`, `forceReconnect`, `disconnect` and SDK re-creation must all check for an active OTA first.
 - **Close page and wait for `closed` BEFORE `syncTime` or `startOta`:** `EvenDevicesG2SDK` rejects non-EvenHub business commands (`0x80` `deviceSettings`, `syncTime`, `startOta`) with `.busy` while `evenHub.hasPage == true`.
 - **Restore active workspace after `syncTime`:** Manual or drift-triggered `syncTime` must close the active page, wait for `!hasPageLease`, run `syncTime`, record sync time/offset, and restore the wearer's current surface (`onRestoreWorkspace`) rather than resetting the glasses to Home.
 - **OTA (`.evenota`) is manual enterprise package install only:** `EvenDevicesSDK` does not download firmware from the cloud. Keep OTA behind an explicit Advanced disclosure explaining that an official Even Realities Enterprise `.evenota` file is required, validate the `EVENOTA\0` header and `s200_<version>` tag locally before opening transport, and remember `transportCompleted` is NOT success — only verified dual-temple version readback (`phase == "succeeded"`) is.

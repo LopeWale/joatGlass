@@ -211,6 +211,43 @@ struct G2ImageContainerSpec: Equatable {
     var height: Int
     var bmp4Data: Data
     var zOrderIndex: Int? = nil
+    /// The untrimmed picture and where its top-left corner sits on the page. Lets a mounted
+    /// page keep its box when the new picture would have been trimmed differently.
+    var source: Data? = nil
+    var sourceX = 0
+    var sourceY = 0
+
+    /// The Enterprise SDK sends pictures uncompressed, so blank edges cost Bluetooth time.
+    /// Sends only `box` (relative to the picture); falls back to the whole picture.
+    static func trimmed(
+        id: Int, name: String, source: Data, sourceX: Int, sourceY: Int,
+        fullWidth: Int, fullHeight: Int,
+        box: (x: Int, y: Int, width: Int, height: Int)?, zOrderIndex: Int? = nil
+    ) -> G2ImageContainerSpec {
+        let full = G2ImageContainerSpec(
+            id: id, name: name, x: sourceX, y: sourceY, width: fullWidth, height: fullHeight,
+            bmp4Data: source, zOrderIndex: zOrderIndex, source: source, sourceX: sourceX, sourceY: sourceY
+        )
+        guard let box else { return full }
+        return full.cut(x: sourceX + box.x, y: sourceY + box.y, width: box.width, height: box.height) ?? full
+    }
+
+    /// The same picture shown through another page box.
+    func cut(x: Int, y: Int, width: Int, height: Int) -> G2ImageContainerSpec? {
+        guard let source,
+              let data = G2BMP4Encoder.crop(source, x: x - sourceX, y: y - sourceY, width: width, height: height) else {
+            return nil
+        }
+        var copy = self
+        copy.x = x; copy.y = y; copy.width = width; copy.height = height
+        copy.bmp4Data = data
+        return copy
+    }
+
+    func covers(_ other: G2ImageContainerSpec) -> Bool {
+        x <= other.x && y <= other.y
+            && x + width >= other.x + other.width && y + height >= other.y + other.height
+    }
 
     var layoutSignature: String {
         "I:\(id):\(G2UTF8.sanitizeContainerName(name)):\(x):\(y):\(width):\(height):\(zOrderIndex ?? -1)"
@@ -503,17 +540,40 @@ final class GlassWorkspacePresenter {
         commitToGlass(modalSpec)
     }
 
-    func popModal(fallbackSpec: G2PageSpec? = nil) {
+    func popModal(restore: Bool = true, fallbackSpec: G2PageSpec? = nil) {
         guard modalActive else { return }
         modalActive = false
-        let restore = savedWorkspaceSpec ?? fallbackSpec?.validated()
+        let saved = savedWorkspaceSpec ?? fallbackSpec?.validated()
         savedWorkspaceSpec = nil
-        if let restore {
-            commitToGlass(restore)
+        if restore, let saved {
+            commitToGlass(saved)
         }
     }
 
-    private func commitToGlass(_ spec: G2PageSpec) {
+    /// Keeps the picture boxes already on the glasses when only their trimming changed. A new
+    /// box means a page rebuild, which flickers, resends every picture and loses the wearer's
+    /// place in a list or article.
+    private func keepingMountedImageBoxes(_ spec: G2PageSpec) -> G2PageSpec {
+        guard let current = activeSpec, scheduler.hasPageLease,
+              current.imageContainers.count == spec.imageContainers.count else { return spec }
+        let isHome = spec.imageContainers.contains { $0.name == "home-bot" }
+        var adjusted = spec
+        for (i, mounted) in current.imageContainers.enumerated() {
+            let next = spec.imageContainers[i]
+            guard next.id == mounted.id, next.layoutSignature != mounted.layoutSignature else { continue }
+            // Off Home, a chip that appears mid-page waits for the next page: the mounted box
+            // still shows the mic, and the chips lie wholly outside it.
+            guard mounted.covers(next) || (next.name == "hdr-right" && !isHome),
+                  let kept = next.cut(x: mounted.x, y: mounted.y, width: mounted.width, height: mounted.height) else {
+                return spec
+            }
+            adjusted.imageContainers[i] = kept
+        }
+        return adjusted.layoutSignature == current.layoutSignature ? adjusted : spec
+    }
+
+    private func commitToGlass(_ requested: G2PageSpec) {
+        let spec = keepingMountedImageBoxes(requested)
         if let current = activeSpec,
            scheduler.hasPageLease,
            current.layoutSignature == spec.layoutSignature {
@@ -524,12 +584,22 @@ final class GlassWorkspacePresenter {
                 if prev != bounded || prevColor != t.textColor {
                     lastTextById[t.id] = bounded
                     lastColorById[t.id] = t.textColor
+                    let expectedText = bounded
+                    let expectedColor = t.textColor
                     scheduler.enqueueTextUpdate(
                         containerId: t.id,
                         containerName: t.name,
-                        content: bounded,
-                        textColor: t.textColor
-                    )
+                        content: expectedText,
+                        textColor: expectedColor
+                    ) { [weak self] result in
+                        guard let self, case .failure = result else { return }
+                        if self.lastTextById[t.id] == expectedText {
+                            self.lastTextById.removeValue(forKey: t.id)
+                        }
+                        if (self.lastColorById[t.id] ?? nil) == expectedColor {
+                            self.lastColorById.removeValue(forKey: t.id)
+                        }
+                    }
                 }
             }
             let orderedIncremental = spec.imageContainers
@@ -595,12 +665,22 @@ final class GlassWorkspacePresenter {
         for t in spec.textContainers where t.content.utf8.count > G2DisplayLimits.maxCreateTextBytes {
             let extended = G2UTF8.fitTail(t.content, maxBytes: G2DisplayLimits.maxUpdateTextBytes)
             lastTextById[t.id] = extended
+            let expectedText = extended
+            let expectedColor = t.textColor
             scheduler.enqueueTextUpdate(
                 containerId: t.id,
                 containerName: t.name,
-                content: extended,
-                textColor: t.textColor
-            )
+                content: expectedText,
+                textColor: expectedColor
+            ) { [weak self] result in
+                guard let self, case .failure = result else { return }
+                if self.lastTextById[t.id] == expectedText {
+                    self.lastTextById.removeValue(forKey: t.id)
+                }
+                if (self.lastColorById[t.id] ?? nil) == expectedColor {
+                    self.lastColorById.removeValue(forKey: t.id)
+                }
+            }
         }
 
         let orderedImages = spec.imageContainers
@@ -869,6 +949,40 @@ enum G2FirmwareText {
         return kept.joined(separator: "\n")
     }
 
+    /// Exact port of `FirmwareText.ts:100-116` (`fitLines`): preserves paragraph text unwrapped
+    /// so LVGL performs its own native word-wrapping (`diffPx == 0`), appending `"…"` only when
+    /// the paragraph exceeds `maxLines` firmware lines.
+    static func fitLinesUnwrapped(_ text: String, maxWidth: Int, maxLines: Int) -> String {
+        let cap = max(1, maxLines)
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .newlines)
+        guard !normalized.isEmpty else { return " " }
+        if wrapParagraphs(normalized, maxWidth: maxWidth).count <= cap {
+            return normalized
+        }
+        let words = normalized.split(whereSeparator: { $0 == " " }).map(String.init)
+        var lo = 0
+        var hi = words.count
+        while lo < hi {
+            let mid = (lo + hi + 1) >> 1
+            let candidate = words.prefix(mid).joined(separator: " ").trimmingCharacters(in: .newlines) + "…"
+            if wrapParagraphs(candidate, maxWidth: maxWidth).count <= cap {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        if lo > 0 {
+            return words.prefix(lo).joined(separator: " ").trimmingCharacters(in: .newlines) + "…"
+        }
+        return fitOneLine(normalized, maxWidth: maxWidth)
+    }
+
     /// Spaces required to advance just past `label` so bright/wrapped text aligns cleanly.
     static func labelPad(_ label: String) -> String {
         let space = 5
@@ -1125,6 +1239,10 @@ enum G2FirmwareText {
                     let trimmed = row.trimmingCharacters(in: .whitespaces)
                     if trimmed.isEmpty {
                         keptLines.append(" ")
+                    } else if width(row) <= innerW {
+                        // Preserve intentional leading indentation (e.g. hanging indents on
+                        // `MESSAGES · CONVERSATION` / `MAIL · MESSAGE` speaker continuation rows).
+                        keptLines.append(row)
                     } else {
                         let wrapped = wrapWords(trimmed, maxWidth: innerW)
                         for wLine in wrapped {
@@ -1148,12 +1266,21 @@ enum G2FirmwareText {
         return copy
     }
 
-    /// Cuts a list container to end ABOVE `limit` (`ConversationOverlay.ts:61-66`).
+    /// Cuts a list container to end ABOVE `limit` (`ConversationOverlay.ts:61-66`),
+    /// slicing `items` to the exact count of whole 40px rows that fit so LVGL never
+    /// renders a vertically half-sliced row right above the floating card's top border.
     static func cutListAbove(_ spec: G2ListContainerSpec, limit: Int) -> G2ListContainerSpec? {
         let room = min(spec.height, limit - spec.y)
-        guard room >= listRowHeight + 2 * spec.paddingLength else { return nil }
+        let pad = spec.paddingLength
+        let usable = room - 2 * pad
+        guard usable >= listRowHeight else { return nil }
+        let wholeRows = usable / listRowHeight
+        let visibleItems = Array(spec.sanitizedItems.prefix(wholeRows))
+        guard !visibleItems.isEmpty else { return nil }
+        let snappedHeight = min(room, visibleItems.count * listRowHeight + 2 * pad)
         var copy = spec
-        copy.height = room
+        copy.height = snappedHeight
+        copy.items = visibleItems
         copy.isEventCapture = false
         copy.isItemSelectBorderEnabled = false
         return copy
@@ -1209,22 +1336,54 @@ enum G2FirmwareText {
 // MARK: - 6 Composable G2 Tool-Container Templates
 
 enum GlassTemplates {
-    private static func spineImages(left: Data, right: Data, startZ: Int? = nil) -> [G2ImageContainerSpec] {
+    /// The header as two pictures, trimmed to what is drawn. Boxes follow the page name and the
+    /// presence of chips, never the clock, so a minute tick cannot change the layout.
+    static func spineImages(left: Data, right: Data, startZ: Int? = nil) -> [G2ImageContainerSpec] {
         [
-            G2ImageContainerSpec(id: 17, name: "hdr-left", x: 0, y: 0, width: 288, height: 24, bmp4Data: left, zOrderIndex: startZ),
-            G2ImageContainerSpec(id: 18, name: "hdr-right", x: 288, y: 0, width: 288, height: 24, bmp4Data: right, zOrderIndex: startZ.map { $0 + 1 }),
+            .trimmed(
+                id: 17, name: "hdr-left", source: left, sourceX: 0, sourceY: 0, fullWidth: 288, fullHeight: 24,
+                box: headerLeftBox(left), zOrderIndex: startZ
+            ),
+            .trimmed(
+                id: 18, name: "hdr-right", source: right, sourceX: 288, sourceY: 0, fullWidth: 288, fullHeight: 24,
+                box: headerRightBox(right), zOrderIndex: startZ.map { $0 + 1 }
+            ),
         ]
     }
 
-    /// 1. Exact 1:1 JOAT Home Overview (`HomeImages.ts` + `OverviewText.ts`), optimized for Direct BLE:
-    /// - `hdr-left` (288x24), `hdr-right` (288x24), `home-top` (150x92), and static `home-bot` (132x138)
-    ///   keep the exact 66% Even-font + icon left column and transmit ZERO image bytes on tab swipe.
-    /// - `tab-cursor` (18x139 firmware text `>`), `pane-l`, and `pane` update in-place via 3 tiny
-    ///   `updateText` calls (~120-200 ms per swipe, faster than Even Hub).
+    /// Starts just left of the clock (x 30) and ends after the page name, in 16 px steps.
+    private static func headerLeftBox(_ bmp: Data) -> (x: Int, y: Int, width: Int, height: Int)? {
+        guard let ink = G2BMP4Encoder.inkBounds(of: bmp), ink.minX >= 24 else { return nil }
+        let width = max(64, (ink.maxX + 1 - 24 + 15) / 16 * 16)
+        return 24 + width <= 288 ? (24, 0, width, 24) : nil
+    }
+
+    /// The mic always sits in 192..<216. Chips end before it and widen the box in 32 px steps;
+    /// a battery after it keeps the full right side.
+    private static func headerRightBox(_ bmp: Data) -> (x: Int, y: Int, width: Int, height: Int)? {
+        guard let ink = G2BMP4Encoder.inkBounds(of: bmp) else { return nil }
+        let start = ink.minX >= 192 ? 192 : ink.minX / 32 * 32
+        let end = ink.maxX < 216 ? 216 : 288
+        return (start, 0, end - start, 24)
+    }
+
+    private static func homeTabsBox(_ bmp: Data) -> (x: Int, y: Int, width: Int, height: Int)? {
+        guard let dim = G2BMP4Encoder.dimensions(of: bmp), let ink = G2BMP4Encoder.inkBounds(of: bmp) else { return nil }
+        let height = max(G2BMP4Encoder.minHeight, ink.maxY - ink.minY + 1)
+        let top = min(ink.minY, dim.height - height)
+        return (0, top, min(dim.width, max(24, (ink.maxX + 8) / 8 * 8)), height)
+    }
+
+    /// 1. JOAT Home Overview (`OverviewText.ts` + `HomeImages.ts`), optimized for Direct BLE:
+    /// - Top-left (`info`, `id: 2`) renders Date, Weather, and Notification unread count in firmware fonts
+    ///   (`0` image bytes, `0 ms` instant render inside `createPage`/`rebuildPage`, auto-clipped under cards).
+    /// - `home-bot` (`104x132` at `x: 18, y: 116`) is the sole left-column image container (the 5 tab icons + labels)
+    ///   and transmits ZERO image bytes on tab swipe.
+    /// - `tab-cursor` (`>`), `pane-l`, and `pane` update in-place via tiny `updateText` calls (~120-200 ms per swipe).
     static func joatHomeOverview(
         spineLeft: Data,
         spineRight: Data,
-        homeTop: Data,
+        infoLines: [String] = [],
         homeBot: Data,
         activeTabIndex: Int,
         paneLabels: [String],
@@ -1234,8 +1393,20 @@ enum GlassTemplates {
     ) -> G2PageSpec {
         let clampedIdx = max(0, min(4, activeTabIndex))
         let cursorRows = (0..<5).map { $0 == clampedIdx ? ">" : " " }.joined(separator: "\n")
+        let fittedInfo: String = {
+            let rows = infoLines
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .prefix(3)
+                .map { G2FirmwareText.fitOneLine($0, maxWidth: 132) }
+            return rows.isEmpty ? " " : rows.joined(separator: "\n")
+        }()
         return G2PageSpec(
             textContainers: [
+                G2TextContainerSpec(
+                    id: 2, name: "info", x: 10, y: 31, width: 140, height: 85,
+                    content: fittedInfo, textColor: 3, paddingLength: 2
+                ),
                 G2TextContainerSpec(
                     id: 3, name: "tab-cursor", x: 0, y: 116, width: 18, height: 139,
                     content: cursorRows, textColor: 4, paddingLength: 2
@@ -1248,14 +1419,14 @@ enum GlassTemplates {
                     id: 16, name: "pane-l", x: 158, y: 31, width: 96, height: 220,
                     content: paneLabels.isEmpty ? " " : paneLabels.prefix(8).map {
                         let s = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                        return s.isEmpty ? "" : G2FirmwareText.fitOneLine(s, maxWidth: 92)
+                        return s.isEmpty ? "" : G2FirmwareText.fitOneLine(s, maxWidth: 88)
                     }.joined(separator: "\n"), textColor: 2, paddingLength: 2
                 ),
                 G2TextContainerSpec(
                     id: 1, name: "pane", x: 254, y: 31, width: 322, height: 220,
                     content: paneValues.isEmpty ? " " : paneValues.prefix(8).map {
                         let s = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                        return s.isEmpty ? "" : G2FirmwareText.fitOneLine(s, maxWidth: 318)
+                        return s.isEmpty ? "" : G2FirmwareText.fitOneLine(s, maxWidth: 310)
                     }.joined(separator: "\n"), textColor: 4,
                     paddingLength: 2, isEventCapture: true
                 ),
@@ -1265,15 +1436,11 @@ enum GlassTemplates {
                 ),
             ],
             imageContainers: spineImages(left: spineLeft, right: spineRight) + [
-                G2ImageContainerSpec(
-                    id: 19, name: "home-top", x: 0, y: G2HudRasterizer.headerHeight,
-                    width: G2HudRasterizer.homeTopWidth, height: G2HudRasterizer.homeTopHeight,
-                    bmp4Data: homeTop
-                ),
-                G2ImageContainerSpec(
-                    id: 20, name: "home-bot", x: G2HudRasterizer.homeBotX, y: G2HudRasterizer.homeBotY,
-                    width: G2HudRasterizer.homeBotWidth, height: G2HudRasterizer.homeBotHeight,
-                    bmp4Data: homeBot
+                .trimmed(
+                    id: 20, name: "home-bot", source: homeBot,
+                    sourceX: G2HudRasterizer.homeBotX, sourceY: G2HudRasterizer.homeBotY,
+                    fullWidth: G2HudRasterizer.homeBotWidth, fullHeight: G2HudRasterizer.homeBotHeight,
+                    box: homeTabsBox(homeBot)
                 ),
             ],
             menuItems: menuItems
@@ -1294,7 +1461,8 @@ enum GlassTemplates {
         footerText: String? = nil,
         underlay: G2PageSpec? = nil,
         underlayImagesForClipBottom: ((Int) -> [G2ImageContainerSpec])? = nil,
-        menuItems: [G2MenuItemSpec] = []
+        menuItems: [G2MenuItemSpec] = [],
+        minLineCapacity: Int = 1
     ) -> G2PageSpec {
         let cardLeft = 36
         let cardWidth = 504
@@ -1386,7 +1554,7 @@ enum GlassTemplates {
         }
 
         let stages = [1, 2, 3, 5, 7]
-        let clampedNeeded = max(1, min(7, allLines.count))
+        let clampedNeeded = max(max(1, min(7, minLineCapacity)), min(7, allLines.count))
         let lineCapacity = stages.first { $0 >= clampedNeeded } ?? 7
         let maxScroll = max(0, allLines.count - lineCapacity)
         let scroll = max(0, min(maxScroll, scrollFromTail))
@@ -1513,7 +1681,8 @@ enum GlassTemplates {
     static func joatAssistantConversationMaxScroll(
         turns: [(role: String, text: String)],
         state: String = "ready",
-        showListeningGlyph: Bool = false
+        showListeningGlyph: Bool = false,
+        minLineCapacity: Int = 1
     ) -> Int {
         let transcriptWidth = 458
         func countWrappedLines(role: String, rawText: String) -> Int {
@@ -1560,7 +1729,7 @@ enum GlassTemplates {
         if state != "ready", effectiveTurns.last?.role == "user" { totalLines += 1 }
         if showListeningGlyph, effectiveTurns.last?.role == "assistant" { totalLines += 1 }
         let stages = [1, 2, 3, 5, 7]
-        let clampedNeeded = max(1, min(7, totalLines))
+        let clampedNeeded = max(max(1, min(7, minLineCapacity)), min(7, totalLines))
         let lineCapacity = stages.first { $0 >= clampedNeeded } ?? 7
         return max(0, totalLines - lineCapacity)
     }
@@ -1921,7 +2090,7 @@ enum GlassTemplates {
         menuItems: [G2MenuItemSpec] = []
     ) -> G2PageSpec {
         let fittedTitle = G2FirmwareText.fitOneLine(title, maxWidth: 568)
-        let fittedQuestion = G2FirmwareText.fitLines(
+        let fittedQuestion = G2FirmwareText.fitLinesUnwrapped(
             question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Confirm requested action." : question,
             maxWidth: 568,
             maxLines: 3
@@ -1950,37 +2119,26 @@ enum GlassTemplates {
         )
     }
 
-    /// 9. Hybrid Active Navigation HUD (`NavigationCard.ts` + `NavigationHud.ts`:
-    /// 56x56 turn badge + 3-line top maneuver + SPD/LEFT/ETA pod + 264x144 schematic).
+    /// The map's top edge lines up with the turn arrow, and the next direction sits under the
+    /// map on the same two text rows as ETA and the progress bar.
+    static let navMapBox = (x: 296, y: 38, width: 264, height: 144)
+    static let navNextBox = (x: 296, y: 192, width: 264, height: 54)
+
+    /// 9. Active Navigation: turn arrow, current direction, SPD/LEFT/ETA pod, route map, next direction.
     static func joatNavigationActive(
         spineLeft: Data,
         spineRight: Data,
         turnBadgeBMP4: Data,
         schematicBMP4: Data,
         maneuverText: String,
+        nextText: String,
         podLabels: String,
         podValues: String,
         hint: String,
         menuItems: [G2MenuItemSpec] = []
     ) -> G2PageSpec {
-        // Fit `main` strictly into <= 3 lines at innerWidth=196 (204 - 2*4), preserving
-        // `navigationTopManeuverBody`'s exact 3-row structure (`"{dist} · {primary}"`, street, `Then …`).
-        let fittedManeuver: String = {
-            let parts = maneuverText
-                .replacingOccurrences(of: "\r\n", with: "\n")
-                .components(separatedBy: "\n")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-            if parts.count >= 3 {
-                return parts.prefix(3).map { G2FirmwareText.fitOneLine($0, maxWidth: 196) }.joined(separator: "\n")
-            }
-            if parts.count == 2 {
-                let row1 = G2FirmwareText.fitOneLine(parts[0], maxWidth: 196)
-                let row2 = G2FirmwareText.fitLines(parts[1], maxWidth: 196, maxLines: 2)
-                return "\(row1)\n\(row2)"
-            }
-            return G2FirmwareText.fitLines(maneuverText, maxWidth: 196, maxLines: 3)
-        }()
+        let fittedManeuver = G2FirmwareText.fitLines(maneuverText, maxWidth: 196, maxLines: 3)
+        let fittedNext = G2FirmwareText.fitLines(nextText, maxWidth: navNextBox.width, maxLines: 2)
         let fittedPodLabels = podLabels
             .components(separatedBy: "\n")
             .prefix(3)
@@ -2014,10 +2172,14 @@ enum GlassTemplates {
                     id: 4, name: "hint", x: 12, y: 253, width: 552, height: 35,
                     content: G2FirmwareText.fitOneLine(formattedHint, maxWidth: 544), textColor: 1, paddingLength: 4, zOrderIndex: 5
                 ),
+                G2TextContainerSpec(
+                    id: 30, name: "nav-next", x: navNextBox.x, y: navNextBox.y, width: navNextBox.width, height: navNextBox.height,
+                    content: fittedNext, textColor: 3, zOrderIndex: 10
+                ),
             ],
             imageContainers: spineImages(left: spineLeft, right: spineRight, startZ: 6) + [
                 G2ImageContainerSpec(id: 25, name: "nav-turn", x: 16, y: 38, width: 56, height: 56, bmp4Data: turnBadgeBMP4, zOrderIndex: 8),
-                G2ImageContainerSpec(id: 20, name: "nav-map", x: 296, y: 56, width: 264, height: 144, bmp4Data: schematicBMP4, zOrderIndex: 9),
+                G2ImageContainerSpec(id: 20, name: "nav-map", x: navMapBox.x, y: navMapBox.y, width: navMapBox.width, height: navMapBox.height, bmp4Data: schematicBMP4, zOrderIndex: 9),
             ],
             menuItems: menuItems
         )
@@ -2708,9 +2870,62 @@ enum G2WireContractValidator {
                 errors.append("audioControl: expected exact {enabled: Bool}")
             }
 
+        case "imuControl":
+            let allowed: Set<String> = ["enabled", "reportFrequency"]
+            for key in parameters.keys where !allowed.contains(key) {
+                errors.append("imuControl: unknown key '\(key)'")
+            }
+            if !(parameters["enabled"] is Bool) {
+                errors.append("imuControl: enabled must be Bool")
+            }
+            if let rawFreq = parameters["reportFrequency"] {
+                if let freq = isStrictInt(rawFreq) {
+                    if !(100...1000).contains(freq) {
+                        errors.append("imuControl: reportFrequency \(freq) not in 100...1000")
+                    }
+                } else {
+                    errors.append("imuControl: reportFrequency must be Int")
+                }
+            }
+
+        case "menuSubitemResponse":
+            let allowed: Set<String> = ["parentItemId", "subItemId", "status"]
+            for key in parameters.keys where !allowed.contains(key) {
+                errors.append("menuSubitemResponse: unknown key '\(key)'")
+            }
+            if let pid = parameters["parentItemId"].flatMap(isStrictInt), pid >= 1 {} else {
+                errors.append("menuSubitemResponse: parentItemId must be Int >= 1")
+            }
+            if let sid = parameters["subItemId"].flatMap(isStrictInt), sid >= 1 {} else {
+                errors.append("menuSubitemResponse: subItemId must be Int >= 1")
+            }
+            if let rawStatus = parameters["status"], isStrictInt(rawStatus) == nil {
+                errors.append("menuSubitemResponse: status must be Int")
+            }
+
+        case "menuStartupFailed":
+            let allowed: Set<String> = ["errorCode", "errorString"]
+            for key in parameters.keys where !allowed.contains(key) {
+                errors.append("menuStartupFailed: unknown key '\(key)'")
+            }
+            if let code = parameters["errorCode"].flatMap(isStrictInt), code >= 0 {} else {
+                errors.append("menuStartupFailed: errorCode must be Int >= 0")
+            }
+            if let rawMsg = parameters["errorString"] {
+                if let msg = rawMsg as? String {
+                    if msg.utf8.count > 199 || msg.utf8.contains(0) {
+                        errors.append("menuStartupFailed: errorString exceeds 199B or contains NUL")
+                    }
+                } else {
+                    errors.append("menuStartupFailed: errorString must be String")
+                }
+            }
+
         case "shutdownPage":
-            if parameters["exitMode"].flatMap(isStrictInt) == nil || Set(parameters.keys) != Set(["exitMode"]) {
-                errors.append("shutdownPage: expected exact {exitMode: Int}")
+            if let mode = parameters["exitMode"].flatMap(isStrictInt),
+               (0...1).contains(mode),
+               Set(parameters.keys) == Set(["exitMode"]) {} else {
+                errors.append("shutdownPage: expected exact {exitMode: 0...1}")
             }
 
         default:

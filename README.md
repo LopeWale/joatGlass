@@ -187,9 +187,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swiftc apps/ios-c
 
 # 3. Mac Python unit suites & real evenhub-simulator E2E flows
 PYTHONPATH=.:apps/mac .venv/bin/pytest tests/unit
-PYTHONPATH=.:apps/mac .venv/bin/python -u scripts/simulator_wake_discipline_e2e.py
 PYTHONPATH=.:apps/mac .venv/bin/python -u scripts/simulator_nav_schematic_flow.py
-PYTHONPATH=.:apps/mac .venv/bin/python -u scripts/simulator_phone_first_e2e.py
 ```
 
 ---

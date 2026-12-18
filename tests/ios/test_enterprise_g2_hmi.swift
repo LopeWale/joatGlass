@@ -1,6 +1,6 @@
 // Comprehensive test suite for Enterprise G2 Direct BLE, License validation,
 // G2CommandScheduler, GlassWorkspacePresenter / GlassTemplates,
-// EnterpriseGlassesLink, GlassesLinkMultiplexer, and PhoneToolBelt containers.
+// EnterpriseGlassesLink, and PhoneToolBelt containers.
 //
 // Run directly via:
 //   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift \
@@ -346,7 +346,8 @@ private func testCommandSchedulerCoalescingDedupeAndBusyRetry() async {
     let retryContents = executed.filter { $0.name == "updateText" }.compactMap { $0.params["content"] as? String }
     expect(retryContents.filter { $0 == "retry-ok" }.count == 2, "Retries .busy once and succeeds")
 
-    // Test image hash dedupe and immediate ACK-serialized dispatch (0ms artificial gap, matching hub commit 7e17bfe)
+    // Test image hash dedupe and official 100ms image-path pacing floor (`https://hub.evenrealities.com/docs/build/display`:
+    // "Each updateImageRawData holds the image path for 100ms... Treat 100ms as a floor").
     let bmpA = G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 3, count: 200 * 100), width: 200, height: 100)!
     let bmpB = G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 9, count: 200 * 100), width: 200, height: 100)!
     let countBeforeImg = executed.count
@@ -355,10 +356,12 @@ private func testCommandSchedulerCoalescingDedupeAndBusyRetry() async {
     await waitAsync(0.01)
     expectEqual(executed.count - countBeforeImg, 1, "Deduplicates identical BMP4 image hash")
 
-    expectEqual(G2CommandScheduler.imageGapSeconds, 0.0, "Zero artificial image sleep gap after firmware ACK")
+    expect(G2CommandScheduler.imageGapSeconds >= 0.100, "Respects official >=100ms image-path pacing floor")
     scheduler.enqueueImageUpdate(containerId: 20, containerName: "navmap", bmp4Data: bmpB)
-    await waitAsync(0.01)
-    expectEqual(executed.count - countBeforeImg, 2, "Sends distinct image immediately after previous ACK with zero artificial stall")
+    await waitAsync(0.02)
+    expectEqual(executed.count - countBeforeImg, 1, "Holds burst second image inside 100ms pacing window")
+    await waitAsync(0.14)
+    expectEqual(executed.count - countBeforeImg, 2, "Flushes second distinct image cleanly once 110ms pacing floor elapses")
 
     scheduler.enqueueAudioControl(enabled: true)
     await waitAsync(0.03)
@@ -530,30 +533,21 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     expectEqual(mockSDK.syncTimeCalls, 1, "Auto syncTime runs before page creation on dual-temple ready")
     expect(session.isReady, "Session becomes ready after syncTime completes")
 
-    // Wire EnterpriseGlassesLink + LoopbackServer via GlassesLinkMultiplexer into Brain
+    // Wire EnterpriseGlassesLink into Brain
     let enterpriseLink = EnterpriseGlassesLink(session: session)
-    let loopbackServer = LoopbackServer()
-    let multiplexer = GlassesLinkMultiplexer(
-        enterprise: enterpriseLink,
-        loopback: loopbackServer,
-        settings: .shared
-    )
 
-    let originalTransport = JOATSettings.shared.enterprise.transportChoice
-    defer { JOATSettings.shared.enterprise.transportChoice = originalTransport }
-    JOATSettings.shared.enterprise.transportChoice = .enterprise
 
     var connectedCallbackCount = 0
-    multiplexer.onPluginConnected = { connectedCallbackCount += 1 }
+    enterpriseLink.onPluginConnected = { connectedCallbackCount += 1 }
     var receivedAudioFrames: [[Int16]] = []
-    multiplexer.onAudio = { receivedAudioFrames.append($0) }
+    enterpriseLink.onAudio = { receivedAudioFrames.append($0) }
     var receivedUplinks: [(String, [String: Any], String)] = []
-    multiplexer.onUplink = { receivedUplinks.append(($0, $1, $2)) }
+    enterpriseLink.onUplink = { receivedUplinks.append(($0, $1, $2)) }
 
     func sendFrame(_ kind: String, _ payload: [String: Any] = [:]) {
         var frame = payload
         frame["kind"] = kind
-        multiplexer.send(frame)
+        enterpriseLink.send(frame)
     }
 
     // Home dashboard should route to EnterpriseGlassesLink -> mockSDK createPage
@@ -563,18 +557,9 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
         "rows": ["Standup at 10am"],
         "activate": true,
     ])
-    await waitAsync(0.55)
-    expect(mockSDK.sentHubCommands.contains { $0.name == "createPage" }, "Multiplexer routes home.state to Enterprise createPage")
-    expect(multiplexer.usingEnterpriseTransport, "usingEnterpriseTransport == true in .enterprise mode")
-
-    // Switch to evenHub -> routes away from EnterpriseGlassesLink
-    JOATSettings.shared.enterprise.transportChoice = .evenHub
-    let countBeforeLoopback = mockSDK.sentHubCommands.count
-    sendFrame("hud.status", ["text": "Loopback test"])
-    await waitAsync(0.02)
-    expect(!multiplexer.usingEnterpriseTransport, "usingEnterpriseTransport == false in .evenHub mode")
-    expectEqual(mockSDK.sentHubCommands.count, countBeforeLoopback, "evenHub mode does not send to Enterprise SDK")
-    JOATSettings.shared.enterprise.transportChoice = .enterprise
+    await waitAsync(0.85)
+    expect(mockSDK.sentHubCommands.contains { $0.name == "createPage" },
+           "EnterpriseGlassesLink routes home.state to createPage (cmds=\(mockSDK.sentHubCommands.map(\.name)) ready=\(session.isReady) lease=\(session.scheduler.hasPageLease))")
 
     // Zero-hop PCM audio frame: warm all-zero frame skipped, real non-zero frame forwarded
     let zeroPCM = Data(count: 320)
@@ -713,11 +698,10 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
 
     // PhoneToolBelt tool #33 present_glass_container + onToolLifecycle
     let brain = Brain(
-        server: loopbackServer,
         stt: Transcriber(),
         shadow: nil,
         voice: Voice(),
-        multiplexer: multiplexer
+        enterprise: enterpriseLink
     )
     guard let belt = brain.toolBelt else {
         expect(false, "brain.toolBelt should be initialized")
@@ -773,7 +757,7 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     let createCountAtBoot = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
     expectEqual(createCountAtBoot, 1, "E2E boot emits exactly 1 createPage")
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 1, event: "doubleClick"))
-    await waitAsync(0.25)
+    await waitAsync(0.35)
     let imagesBeforeSwipe = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "scrollDown"))
     await waitAsync(0.15)
@@ -785,8 +769,8 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     let lastCursor = (tabUpdates.last?.parameters["content"] as? String) ?? ""
     expectEqual(lastCursor, " \n \n>\n \n ", "5-tab swipe from Reminders moves 'tab-cursor' '>' to row 2 (News)")
 
-    let origBrainUplink = multiplexer.onUplink
-    multiplexer.onUplink = { kind, obj, raw in
+    let origBrainUplink = enterpriseLink.onUplink
+    enterpriseLink.onUplink = { kind, obj, raw in
         receivedUplinks.append((kind, obj, raw))
         origBrainUplink?(kind, obj, raw)
     }
@@ -806,7 +790,7 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 4, event: "timeoutPageExit"))
     await waitAsync(0.02)
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 5, event: "menuStartup"))
-    await waitAsync(0.03)
+    for _ in 0..<100 where !(mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count > createsBeforeSleep) { await waitAsync(0.01) }
     let createsAfterWake = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
     expect(createsAfterWake > createsBeforeSleep, "menuStartup after timeoutPageExit re-creates JOAT Home page")
 
@@ -841,11 +825,9 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     )
     session.bootIfPossible()
     let enterpriseLink = EnterpriseGlassesLink(session: session)
-    let loopback = LoopbackServer()
-    let multiplexer = GlassesLinkMultiplexer(enterprise: enterpriseLink, loopback: loopback, settings: .shared)
 
     var uplinks: [(String, [String: Any])] = []
-    multiplexer.onUplink = { kind, obj, _ in
+    enterpriseLink.onUplink = { kind, obj, _ in
         uplinks.append((kind, obj))
     }
 
@@ -899,12 +881,12 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     await waitAsync(0.02)
     expect(!session.scheduler.hasPageLease, "timeoutPageExit retires page lease")
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 4, event: "menuStartup"))
-    await waitAsync(0.03)
+    for _ in 0..<100 where !(session.scheduler.hasPageLease) { await waitAsync(0.01) }
     expect(session.scheduler.hasPageLease, "menuStartup restores page lease")
 
     let createsBeforeFailed = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "failed", heartbeatCount: 5, event: nil))
-    await waitAsync(0.32)
+    for _ in 0..<150 where !(mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count > createsBeforeFailed) { await waitAsync(0.01) }
     let createsAfterFailed = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
     expect(createsAfterFailed > createsBeforeFailed, "phase == 'failed' auto-recreates active surface")
 
@@ -933,7 +915,14 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     audioLock.unlock()
     expectEqual(countAfterWarmup, 0, "0xFF warmup frame for 'other' is skipped")
     session.onAudioPCM?(Data([0xFE, 0xFF]), "other", nil)
-    await waitAsync(0.03)
+    // Audio is delivered from a background queue, which can take longer on a busy Mac.
+    for _ in 0..<200 {
+        audioLock.lock()
+        let arrived = !capturedSamples.isEmpty
+        audioLock.unlock()
+        if arrived { break }
+        await waitAsync(0.01)
+    }
     audioLock.lock()
     let capturedSnapshot = capturedSamples
     audioLock.unlock()
@@ -942,8 +931,8 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expectEqual(enterpriseLink.lastGlassesSpeakerRole, "other", "speakerRole updates to 'other'")
 
     // 5. Real Prompts Stage 1 (prompt-commit + prompt.ack)
-    let prompts = Prompts(link: multiplexer)
-    multiplexer.onUplink = { kind, obj, raw in
+    let prompts = Prompts(link: enterpriseLink)
+    enterpriseLink.onUplink = { kind, obj, raw in
         uplinks.append((kind, obj))
         if kind == "input",
            let ev = obj["event"] as? [String: Any],
@@ -963,8 +952,8 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expect(uplinks.contains { $0.0 == "prompt.ack" && ($0.1["success"] as? Bool) == true }, "prompt-commit emits prompt.ack success=true")
 
     // 6. Real ConfirmGate Stage 2 (accepted, declined + message-cancel, message-retry)
-    let confirm = ConfirmGate(link: multiplexer)
-    multiplexer.onUplink = { kind, obj, raw in
+    let confirm = ConfirmGate(link: enterpriseLink)
+    enterpriseLink.onUplink = { kind, obj, raw in
         uplinks.append((kind, obj))
         if kind == "confirm" {
             confirm.handle(kind: kind, message: obj)
@@ -1025,8 +1014,8 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     await waitAsync(0.08)
 
     // 8. Real Reminders productivity.view (due + ack + complete)
-    let hud = Hud(link: multiplexer)
-    let reminders = Reminders(link: multiplexer, hud: hud, confirm: confirm)
+    let hud = Hud(link: enterpriseLink)
+    let reminders = Reminders(link: enterpriseLink, hud: hud, confirm: confirm)
     _ = reminders
     enterpriseLink.send([
         "kind": "productivity.view",
@@ -1057,7 +1046,7 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     ])
     enterpriseLink.send(["kind": "hud.rebuild"])
     await waitAsync(0.20)
-    let cards = Cards(link: multiplexer, defaults: .standard)
+    let cards = Cards(link: enterpriseLink, defaults: .standard)
     cards.post(source: "Slack", channel: "dm", summary: "Alice", body: "Ping", originId: "card-\(UUID().uuidString)")
     await waitAsync(0.08)
     let notifCmd = mockSDK.sentHubCommands.last { cmd in
@@ -1074,7 +1063,7 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expect(noteFrameH < 120, "1-line NotificationCard hugs content height (~70px), got \(noteFrameH)")
     // Close notification popup and swipe to News -> must show ONLY News, zero notification bleed & zero image uploads!
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "doubleClick"))
-    await waitAsync(0.08)
+    await waitAsync(0.35)
     let imgsBeforeNews = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "scrollDown"))
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "scrollDown"))
@@ -1112,22 +1101,25 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expectEqual(convGen.trimmingCharacters(in: .whitespaces), "", "Normal JOAT conversation card has ZERO gesture footer")
     expect(convTexts.contains { ($0["containerName"] as? String) == "pane" }, "JOAT conversation preserves cut Home underlay above card")
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "doubleClick"))
-    await waitAsync(0.08)
+    await waitAsync(0.35)
 
     // Verify parseMessageDraft matches Stage 2 Messages/Mail reply draft contract
     let parsedDraft = EnterpriseGlassesLink.parseMessageDraft("Send to Alex Rivera? “On my way”")
     expectEqual(parsedDraft?.question, "What do you want to say to Alex Rivera?", "parseMessageDraft extracts recipient question")
     expectEqual(parsedDraft?.body, "On my way", "parseMessageDraft extracts reply body")
 
-    let topUpdatesBeforeAmbient = mockSDK.sentHubCommands.filter {
-        $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
+    let imgUpdatesBeforeAmbient = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
+    let infoUpdatesBeforeAmbient = mockSDK.sentHubCommands.filter {
+        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "info"
     }.count
     enterpriseLink.send(["kind": "hud.ambient", "temperature": "72°F", "condition": "Clear"])
     await waitAsync(0.12)
-    let topUpdatesAfterAmbient = mockSDK.sentHubCommands.filter {
-        $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
+    let imgUpdatesAfterAmbient = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
+    let infoUpdatesAfterAmbient = mockSDK.sentHubCommands.filter {
+        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "info"
     }.count
-    expect(topUpdatesAfterAmbient > topUpdatesBeforeAmbient, "hud.ambient updates 'home-top' 150x92 BMP4 weather tile")
+    expect(infoUpdatesAfterAmbient > infoUpdatesBeforeAmbient && imgUpdatesAfterAmbient == imgUpdatesBeforeAmbient,
+           "hud.ambient updates firmware-font 'info' in-place via updateText with ZERO updateImage BLE writes")
 
     // Verify Enterprise IMU control scheduling & QuickNotes speakerRole tagging
     enterpriseLink.send(["kind": "imu.control", "open": true, "paceMs": 100])
@@ -1306,9 +1298,11 @@ private func testSeededPropertyBasedAndStateMachineInvariants() async {
         ("notifications", "Notifications"), ("planner", "Reminders"),
         ("news", "News"), ("pomodoro", "Pomodoro"), ("quicknotes", "QuickNotes"),
     ]
-    let (hTop, hBot) = G2HudRasterizer.shared.renderHomeStaticTiles(date: "Sat, Dec 12", weather: "72° Clear", unread: 2, tabs: homeTabs)
+    let hBot = G2HudRasterizer.shared.renderHomeTabsTile(tabs: homeTabs)
     let baseHome = GlassTemplates.joatHomeOverview(
-        spineLeft: hdrL, spineRight: hdrR, homeTop: hTop, homeBot: hBot,
+        spineLeft: hdrL, spineRight: hdrR,
+        infoLines: ["Sat, Dec 12", "72° Clear", "2 unread"],
+        homeBot: hBot,
         activeTabIndex: 2, paneLabels: ["5m", "12m", "20m", "1h", "2h", "3h", "4h"],
         paneValues: (1...7).map { "Row \($0) headline summary" },
         hint: "tap: open · swipe: tabs", menuItems: []
@@ -1385,7 +1379,7 @@ private func testSeededPropertyBasedAndStateMachineInvariants() async {
         ])
     }
     link.send(["kind": "hud.rebuild"])
-    await waitAsync(0.06)
+    await waitAsync(0.35)
 
     var expectedTab = 0
     for step in 0..<60 {
@@ -1700,7 +1694,7 @@ func runEntry() {
         fputs("FAILED: \(failures) of \(assertions) enterprise G2 HMI assertions failed.\n", stderr)
         exit(1)
     }
-    print("PASS: all \(assertions) iOS enterprise G2 HMI, BMP4, scheduler, multiplexer, and container assertions succeeded.")
+    print("PASS: all \(assertions) iOS enterprise G2 HMI, BMP4, scheduler, and container assertions succeeded.")
 }
 #endif
 

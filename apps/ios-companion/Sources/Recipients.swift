@@ -643,7 +643,7 @@ enum Recipients {
                     return
                 }
             }
-            if spoken.count == 1, lower.count >= 2 {
+            if spoken.count == 1, lower.count >= 4 {
                 let byPrefix = all.filter { e in e.givenName.lowercased().hasPrefix(lower) }
                 let prefixMatches = dedupedMatches(byPrefix)
                 if prefixMatches.count == 1 {
@@ -657,24 +657,45 @@ enum Recipients {
                     return
                 }
             }
+            // Deterministic phonetic + close edit-distance matching for STT misspellings
+            // (e.g. "Oluwatoby" -> "Oluwatobi Adeyemi", "Sarah" -> "Sara") before calling any LLM.
+            let orderedSpoken = orderedNameTokens(lower)
+            if !orderedSpoken.isEmpty, orderedSpoken.allSatisfy({ $0.count >= 3 }), lower.filter(\.isLetter).count >= 4 {
+                let byPhonetic = all.filter { entryCloselyMatchesSpoken(entry: $0, spokenTokens: orderedSpoken) }
+                let phoneticMatches = dedupedMatches(byPhonetic)
+                if phoneticMatches.count == 1 {
+                    Log.add("recipient: phonetic/edit match")
+                    await once.fire(.exact(phoneticMatches[0]))
+                    return
+                }
+                if phoneticMatches.count > 1 {
+                    Log.add("recipient: ambiguous phonetic/edit match (\(phoneticMatches.count) matches)")
+                    await once.fire(.ambiguous(phoneticMatches))
+                    return
+                }
+            }
             guard !all.isEmpty else {
                 Log.add("recipient: no contacts to choose from (allowed: \(contactsAllowed))")
                 await once.fire(.notFound)
                 return
             }
-            // A model picks only when no deterministic match exists (e.g., a
-            // phonetic STT typo or an unremembered relationship/nickname).
-            let shortlist = Array(ranked(all, for: lower).prefix(300))
-            if let i = await within(4, { await onDevicePick(words, shortlist) }), shortlist.indices.contains(i) {
-                Log.add("recipient: on-device pick")
-                await once.fire(.exact(Match(label: shortlist[i].label, handle: shortlist[i].handle, detail: candidateDetail(for: shortlist[i]))))
+            // A model picks only from plausible candidates (or relationship cues).
+            // Never feed hundreds of score == 0 strangers into an LLM where it can guess a random person.
+            let candidates = plausibleLLMCandidates(from: all, for: lower, limit: 25)
+            guard !candidates.isEmpty else {
+                Log.add("recipient: no plausible candidate for \(words.count) chars")
+                await once.fire(.notFound)
                 return
             }
-            let wide = Array(ranked(all, for: lower).prefix(1500))
+            if let i = await within(4, { await onDevicePick(words, candidates) }), candidates.indices.contains(i) {
+                Log.add("recipient: on-device pick")
+                await once.fire(.exact(Match(label: candidates[i].label, handle: candidates[i].handle, detail: candidateDetail(for: candidates[i]))))
+                return
+            }
             if (OnPhoneAI.shared.anyConfigured || claude?.configured == true),
-               let i = await aiPick(words, wide, claude: claude), wide.indices.contains(i) {
+               let i = await aiPick(words, candidates, claude: claude), candidates.indices.contains(i) {
                 Log.add("recipient: AI pick (\(Int(Date().timeIntervalSince(started))) s)")
-                await once.fire(.exact(Match(label: wide[i].label, handle: wide[i].handle, detail: candidateDetail(for: wide[i]))))
+                await once.fire(.exact(Match(label: candidates[i].label, handle: candidates[i].handle, detail: candidateDetail(for: candidates[i]))))
                 return
             }
             Log.add("recipient: no match for \(words.count) chars")
@@ -727,34 +748,224 @@ enum Recipients {
         }
     }
 
-    /// Closest first: names sharing words or letters with what was said, so
-    /// a long contact list still fits the on-device model.
-    private static func ranked(_ all: [Entry], for said: String) -> [Entry] {
-        let saidWords = Set(said.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
-        func score(_ e: Entry) -> Int {
-            var best = 0
-            for name in e.names {
-                let n = name.lowercased()
-                var s = 0
-                for w in saidWords where w.count >= 3 {
-                    if n.contains(w) { s += 3 * w.count } else if n.contains(w.prefix(3)) { s += 2 }
-                }
-                best = max(best, s)
+    /// Closest first: only contacts with genuine phonetic/lexical overlap (or
+    /// relationship cues) are sent to an LLM so strangers with `score == 0`
+    /// can never be hallucinated.
+    private static let relationshipKeywords: Set<String> = [
+        "wife", "husband", "partner", "spouse", "girlfriend", "boyfriend", "fiance", "fiancee",
+        "mom", "mother", "mum", "dad", "father", "parents", "brother", "bro", "sister", "sis",
+        "son", "daughter", "uncle", "aunt", "cousin", "grandma", "grandpa",
+        "boss", "manager", "doctor", "dentist", "lawyer", "landlord", "roommate",
+        "babe", "baby", "honey", "love", "sweetheart",
+    ]
+
+    static func isRelationshipQuery(_ raw: String) -> Bool {
+        let norm = normalizeRelationship(raw)
+        if relationshipKeywords.contains(norm) { return true }
+        let lower = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if lower.hasPrefix("my ") || lower.hasPrefix("our ") { return true }
+        let tokens = orderedNameTokens(norm)
+        return tokens.contains { relationshipKeywords.contains($0) }
+    }
+
+    private static func orderedNameTokens(_ text: String) -> [String] {
+        text.lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+            .filter { $0.count >= 2 }
+    }
+
+    static func phoneticSkeleton(_ raw: String) -> String {
+        var s = raw.lowercased().filter { $0.isLetter || $0.isNumber }
+        guard !s.isEmpty else { return "" }
+        if s.hasPrefix("kn") { s = "n" + s.dropFirst(2) }
+        else if s.hasPrefix("wr") { s = "r" + s.dropFirst(2) }
+        s = s.replacingOccurrences(of: "ph", with: "f")
+            .replacingOccurrences(of: "ck", with: "k")
+            .replacingOccurrences(of: "gh", with: "g")
+            .replacingOccurrences(of: "qu", with: "kw")
+            .replacingOccurrences(of: "dt", with: "t")
+        let chars = Array(s)
+        var mapped: [Character] = []
+        mapped.reserveCapacity(chars.count)
+        for idx in chars.indices {
+            var ch = chars[idx]
+            if ch == "c" {
+                let next: Character? = (idx + 1 < chars.count) ? chars[idx + 1] : nil
+                ch = (next == "e" || next == "i" || next == "y") ? "s" : "k"
+            } else if ch == "y" {
+                ch = "i"
             }
-            return best
+            if mapped.last != ch {
+                mapped.append(ch)
+            }
+        }
+        if mapped.count >= 3, mapped.last == "h",
+           let prev = mapped.dropLast().last, "aeiou".contains(prev) {
+            mapped.removeLast()
+        }
+        return String(mapped)
+    }
+
+    static func levenshteinDistance(_ a: String, _ b: String) -> Int {
+        if a == b { return 0 }
+        let ac = Array(a)
+        let bc = Array(b)
+        if ac.isEmpty { return bc.count }
+        if bc.isEmpty { return ac.count }
+        var prev = Array(0...bc.count)
+        var curr = [Int](repeating: 0, count: bc.count + 1)
+        for i in 1...ac.count {
+            curr[0] = i
+            for j in 1...bc.count {
+                let cost = (ac[i - 1] == bc[j - 1]) ? 0 : 1
+                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            swap(&prev, &curr)
+        }
+        return prev[bc.count]
+    }
+
+    private static func wordCloselyMatches(_ saidWord: String, _ contactWord: String) -> Bool {
+        if saidWord == contactWord { return true }
+        guard saidWord.count >= 4, contactWord.count >= 4 else { return false }
+        let ps = phoneticSkeleton(saidWord)
+        let pc = phoneticSkeleton(contactWord)
+        guard !ps.isEmpty, !pc.isEmpty, ps.first == pc.first else { return false }
+        if ps == pc { return true }
+        guard abs(saidWord.count - contactWord.count) <= 2 else { return false }
+        let maxEdits = min(saidWord.count, contactWord.count) >= 7 ? 2 : 1
+        return levenshteinDistance(saidWord, contactWord) <= maxEdits
+    }
+
+    private static func entryCloselyMatchesSpoken(entry: Entry, spokenTokens: [String]) -> Bool {
+        guard !spokenTokens.isEmpty else { return false }
+        for rawName in entry.names {
+            let contactTokens = orderedNameTokens(rawName)
+            guard !contactTokens.isEmpty else { continue }
+            let allMatched = spokenTokens.allSatisfy { sw in
+                contactTokens.contains { cw in wordCloselyMatches(sw, cw) }
+            }
+            if allMatched { return true }
+        }
+        return false
+    }
+
+    private static func wordSimilarityScore(_ sw: String, _ cw: String) -> Int {
+        if sw == cw { return 24 }
+        let minLen = min(sw.count, cw.count)
+        guard minLen >= 3 else { return 0 }
+        if minLen >= 4 && (cw.hasPrefix(sw) || sw.hasPrefix(cw)) { return 16 }
+        let ps = phoneticSkeleton(sw)
+        let pc = phoneticSkeleton(cw)
+        guard !ps.isEmpty, !pc.isEmpty, ps.first == pc.first else { return 0 }
+        if ps == pc { return 18 }
+        if abs(sw.count - cw.count) <= 2 {
+            let dist = levenshteinDistance(sw, cw)
+            let allowed = minLen >= 6 ? 2 : 1
+            if dist <= allowed { return 10 - dist * 2 }
+        }
+        return 0
+    }
+
+    /// Positive score only when every spoken name word (`>= 3` chars) has a
+    /// plausible lexical or phonetic match in at least one of `names`.
+    static func nameSimilarityScore(names: [String], query: String) -> Int {
+        let spokenTokens = orderedNameTokens(query).filter { $0.count >= 3 }
+        guard !spokenTokens.isEmpty else { return 0 }
+        var bestTotal = 0
+        for rawName in names {
+            let cTokens = orderedNameTokens(rawName)
+            guard !cTokens.isEmpty else { continue }
+            var total = 0
+            var allWordsMatched = true
+            for sw in spokenTokens {
+                let bestWord = cTokens.map { wordSimilarityScore(sw, $0) }.max() ?? 0
+                if bestWord == 0 {
+                    allWordsMatched = false
+                    break
+                }
+                total += bestWord
+            }
+            if allWordsMatched {
+                bestTotal = max(bestTotal, total)
+            }
+        }
+        return bestTotal
+    }
+
+    private static func plausibleLLMCandidates(from all: [Entry], for lower: String, limit: Int = 25) -> [Entry] {
+        if isRelationshipQuery(lower) {
+            // Relationship queries ("my wife", "my doctor") may match nicknames or org/title labels.
+            return Array(all.prefix(min(limit, 40)))
         }
         return all.enumerated()
-            .map { (i: $0.offset, e: $0.element, s: score($0.element)) }
+            .compactMap { offset, entry -> (i: Int, e: Entry, s: Int)? in
+                let s = nameSimilarityScore(names: entry.names, query: lower)
+                return s > 0 ? (offset, entry, s) : nil
+            }
             .sorted { $0.s != $1.s ? $0.s > $1.s : $0.i < $1.i }
+            .prefix(limit)
             .map(\.e)
+    }
+
+    private static let sttCacheLock = NSLock()
+    private static var cachedSttNames: [String] = []
+    private static var cachedSttNamesAt: Date = .distantPast
+
+    /// Distinct saved contact names fed into `AnalysisContext.contextualStrings`
+    /// so Apple's on-device `DictationTranscriber` recognizes the wearer's real contacts.
+    static func sttContextualContactNames(maxCount: Int = 180) -> [String] {
+        if let override = testContactsOverride {
+            var seen = Set<String>()
+            var out: [String] = []
+            for c in override {
+                for raw in [c.givenName, c.label, c.nickname] {
+                    let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard t.count >= 3, t.count <= 40, seen.insert(t.lowercased()).inserted else { continue }
+                    out.append(t)
+                    if out.count >= maxCount { return out }
+                }
+            }
+            return out
+        }
+        guard contactsAllowed else { return [] }
+        let now = Date()
+        sttCacheLock.lock()
+        if !cachedSttNames.isEmpty, now.timeIntervalSince(cachedSttNamesAt) < 300 {
+            let copy = Array(cachedSttNames.prefix(maxCount))
+            sttCacheLock.unlock()
+            return copy
+        }
+        sttCacheLock.unlock()
+
+        let entries = everyone()
+        var seen = Set<String>()
+        var out: [String] = []
+        for e in entries {
+            for raw in ([e.givenName, e.label] + e.names) {
+                let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard t.count >= 3, t.count <= 40, !t.contains("@"),
+                      t.contains(where: \.isLetter),
+                      seen.insert(t.lowercased()).inserted else { continue }
+                out.append(t)
+                if out.count >= maxCount { break }
+            }
+            if out.count >= maxCount { break }
+        }
+        sttCacheLock.lock()
+        cachedSttNames = out
+        cachedSttNamesAt = now
+        sttCacheLock.unlock()
+        return out
     }
 
     private static let instructions = """
     You pick which saved contact a person means when they say who to text. \
     They may say a nickname, a misheard name, or how they know the person \
     (my partner, mom, my boss); contacts may also be saved under nicknames \
-    or terms of endearment. Reply with only the number of the one clear contact \
-    they mean, or 0 when none fits or when multiple contacts match equally.
+    or terms of endearment. Reply with ONLY the single integer number of the \
+    one clear contact they mean, or 0 when none fits or when multiple contacts match equally.
     """
 
     private static func prompt(_ said: String, _ list: [Entry]) -> String {
@@ -765,8 +976,34 @@ enum Recipients {
         return "They said: \"\(said)\"\n\nContacts:\n" + rows.joined(separator: "\n")
     }
 
-    private static func index(_ reply: String) -> Int? {
-        guard let n = reply.split(whereSeparator: { !$0.isNumber }).first.flatMap({ Int($0) }), n > 0 else { return nil }
+    /// Strict 1-based picker reply parser:
+    /// - Rejects `0` and any out-of-range index (`> candidateCount`).
+    /// - Rejects multi-number prose (`"None of the 300 contacts match, 0"`, `"Between 1 and 2, 0"`).
+    /// - Rejects single-number prose (`"None of the 25 contacts match."`) by requiring the
+    ///   first non-empty line to begin directly with `#?<digits>` (optionally followed by `. <label>`).
+    static func parsePickedIndex(_ reply: String, candidateCount: Int) -> Int? {
+        guard candidateCount > 0 else { return nil }
+        let firstLine = reply
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        guard !firstLine.isEmpty else { return nil }
+        let numericTokens = reply.split(whereSeparator: { !$0.isNumber })
+        guard numericTokens.count == 1 else { return nil }
+        var body = firstLine[...]
+        if body.first == "#" { body = body.dropFirst() }
+        let leadingDigits = body.prefix(while: \.isNumber)
+        guard !leadingDigits.isEmpty,
+              leadingDigits == numericTokens[0],
+              let n = Int(leadingDigits),
+              n >= 1,
+              n <= candidateCount else {
+            return nil
+        }
+        let rest = body.dropFirst(leadingDigits.count)
+        if let nextChar = rest.first, !".):- ".contains(nextChar) {
+            return nil
+        }
         return n - 1
     }
 
@@ -776,7 +1013,7 @@ enum Recipients {
         do {
             let session = LanguageModelSession(model: model, tools: [], instructions: instructions)
             let response = try await session.respond(to: prompt(said, list), options: GenerationOptions())
-            return index(response.content)
+            return parsePickedIndex(response.content, candidateCount: list.count)
         } catch {
             Log.add("recipient: on-device model failed: \(error)")
             return nil
@@ -784,16 +1021,17 @@ enum Recipients {
     }
 
     private static func aiPick(_ said: String, _ list: [Entry], claude: ClaudeLink?) async -> Int? {
-        await withCheckedContinuation { (cont: CheckedContinuation<Int?, Never>) in
+        let count = list.count
+        return await withCheckedContinuation { (cont: CheckedContinuation<Int?, Never>) in
             let resume = ResumeOnce(cont)
             let p = prompt(said, list)
             if OnPhoneAI.shared.anyConfigured {
                 OnPhoneAI.shared.complete(instructions: instructions, text: p) { result in
-                    resume.fire((try? result.get()).flatMap(index))
+                    resume.fire((try? result.get()).flatMap { parsePickedIndex($0, candidateCount: count) })
                 }
             } else if let claude, claude.configured {
                 claude.complete(instructions: instructions, text: p) { result in
-                    resume.fire((try? result.get()).flatMap(index))
+                    resume.fire((try? result.get()).flatMap { parsePickedIndex($0, candidateCount: count) })
                 }
             } else {
                 resume.fire(nil)

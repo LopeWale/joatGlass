@@ -128,52 +128,6 @@ final class EnterpriseG2HMITests: XCTestCase {
         #endif
     }
 
-    func testFeatureFlagDefaultsToEnterpriseAndAutoNeverBlackHolesWhenDisconnected() {
-        let suiteName = "joat.test.featureflag.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let freshSettings = JOATSettings(defaults: defaults)
-        XCTAssertEqual(freshSettings.enterprise.transportChoice, .enterprise)
-
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("joat_ff_\(UUID().uuidString)")
-        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let sig64 = Data(repeating: 0x11, count: 64).base64EncodedString()
-        let licenseJSON = """
-        {"format":"enterprise-sdk-license-v1","app_id":"com.joat.brain","licenses":[{"sn":"G2SN0012345678","signature":"\(sig64)"}]}
-        """.data(using: .utf8)!
-        let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
-        _ = try? store.saveImportedLicense(jsonData: licenseJSON)
-
-        let mockSDK = MockXCTestG2SDK()
-        let session = EnterpriseG2SessionManager(
-            licenseStore: store,
-            settings: .shared,
-            sdkFactory: { _, _, _, onEv, onBiz, onHub, onOta in
-                mockSDK.onEvent = onEv
-                mockSDK.onBusinessEvent = onBiz
-                mockSDK.onEvenHubEvent = onHub
-                mockSDK.onOtaEvent = onOta
-                return mockSDK
-            }
-        )
-        session.bootIfPossible()
-        let enterpriseLink = EnterpriseGlassesLink(session: session)
-        let loopback = LoopbackServer()
-        let mux = GlassesLinkMultiplexer(enterprise: enterpriseLink, loopback: loopback, settings: .shared)
-
-        let prevChoice = JOATSettings.shared.enterprise.transportChoice
-        defer { JOATSettings.shared.enterprise.transportChoice = prevChoice }
-
-        // Even with a valid license on disk, .auto must NOT route to Enterprise while BLE is disconnected.
-        JOATSettings.shared.enterprise.transportChoice = .auto
-        XCTAssertFalse(session.isReady)
-        XCTAssertFalse(mux.usingEnterpriseTransport)
-    }
-
     func testPropertyFuzzUTF8Bounds1000Cases() {
         var rng = SeededRNG(seed: 0x202612110001)
         for _ in 0..<1_000 {
@@ -513,25 +467,19 @@ final class EnterpriseG2HMITests: XCTestCase {
         )
         session.bootIfPossible()
         let enterpriseLink = EnterpriseGlassesLink(session: session)
-        let loopback = LoopbackServer()
-        let mux = GlassesLinkMultiplexer(enterprise: enterpriseLink, loopback: loopback, settings: .shared)
 
-        let prevChoice = JOATSettings.shared.enterprise.transportChoice
-        defer { JOATSettings.shared.enterprise.transportChoice = prevChoice }
-        JOATSettings.shared.enterprise.transportChoice = .enterprise
 
         let brain = Brain(
-            server: loopback,
             stt: Transcriber(),
             shadow: nil,
             voice: Voice(),
-            multiplexer: mux
+            enterprise: enterpriseLink
         )
         _ = brain
 
         var uplinks: [(String, [String: Any])] = []
-        let origUplink = mux.onUplink
-        mux.onUplink = { kind, obj, raw in
+        let origUplink = enterpriseLink.onUplink
+        enterpriseLink.onUplink = { kind, obj, raw in
             uplinks.append((kind, obj))
             origUplink?(kind, obj, raw)
         }
@@ -677,15 +625,10 @@ final class EnterpriseG2HMITests: XCTestCase {
         )
         session.bootIfPossible()
         let enterpriseLink = EnterpriseGlassesLink(session: session)
-        let loopback = LoopbackServer()
-        let mux = GlassesLinkMultiplexer(enterprise: enterpriseLink, loopback: loopback, settings: .shared)
 
-        let prevChoice = JOATSettings.shared.enterprise.transportChoice
-        defer { JOATSettings.shared.enterprise.transportChoice = prevChoice }
-        JOATSettings.shared.enterprise.transportChoice = .enterprise
 
         var uplinks: [(String, [String: Any])] = []
-        mux.onUplink = { kind, obj, _ in
+        enterpriseLink.onUplink = { kind, obj, _ in
             uplinks.append((kind, obj))
         }
 
@@ -784,8 +727,8 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertEqual(enterpriseLink.lastGlassesSpeakerRole, "other")
 
         // 5. Real Prompts Stage 1
-        let prompts = Prompts(link: mux)
-        mux.onUplink = { kind, obj, _ in
+        let prompts = Prompts(link: enterpriseLink)
+        enterpriseLink.onUplink = { kind, obj, _ in
             uplinks.append((kind, obj))
             if kind == "input",
                let ev = obj["event"] as? [String: Any],
@@ -805,8 +748,8 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertTrue(uplinks.contains { $0.0 == "prompt.ack" && ($0.1["success"] as? Bool) == true })
 
         // 6. Real ConfirmGate Stage 2 (accepted, declined, retry)
-        let confirm = ConfirmGate(link: mux)
-        mux.onUplink = { kind, obj, _ in
+        let confirm = ConfirmGate(link: enterpriseLink)
+        enterpriseLink.onUplink = { kind, obj, _ in
             uplinks.append((kind, obj))
             if kind == "confirm" {
                 confirm.handle(kind: kind, message: obj)
@@ -867,7 +810,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         ])
         enterpriseLink.send(["kind": "hud.rebuild"])
         try? await Task.sleep(nanoseconds: 200_000_000)
-        let cards = Cards(link: mux, defaults: .standard)
+        let cards = Cards(link: enterpriseLink, defaults: .standard)
         cards.post(source: "Slack", channel: "dm", summary: "Bob", body: "Ping", originId: "card-\(UUID().uuidString)")
         try? await Task.sleep(nanoseconds: 80_000_000)
         let notifCmd = mockSDK.sentCommands.last { cmd in
@@ -990,9 +933,9 @@ final class EnterpriseG2HMITests: XCTestCase {
             ("notifications", "Notifications"), ("planner", "Reminders"),
             ("news", "News"), ("pomodoro", "Pomodoro"), ("quicknotes", "QuickNotes"),
         ]
-        let (hTop, hBot) = G2HudRasterizer.shared.renderHomeStaticTiles(date: "Sat, Dec 12", weather: "72° Clear", unread: 2, tabs: homeTabs)
+        let (_, hBot) = G2HudRasterizer.shared.renderHomeStaticTiles(date: "Sat, Dec 12", weather: "72° Clear", unread: 2, tabs: homeTabs)
         let baseHome = GlassTemplates.joatHomeOverview(
-            spineLeft: hdrL, spineRight: hdrR, homeTop: hTop, homeBot: hBot,
+            spineLeft: hdrL, spineRight: hdrR, homeBot: hBot,
             activeTabIndex: 2, paneLabels: ["5m", "12m", "20m", "1h", "2h", "3h", "4h"],
             paneValues: (1...7).map { "Row \($0) headline summary" },
             hint: "tap: open · swipe: tabs", menuItems: []
@@ -1421,12 +1364,9 @@ final class EnterpriseG2HMITests: XCTestCase {
         let lic = "{\"format\":\"enterprise-sdk-license-v1\",\"app_id\":\"com.joat.brain\",\"licenses\":[{\"sn\":\"G2SN0012345678\",\"signature\":\"\(sig64)\"}]}".data(using: .utf8)!
         let store = EnterpriseLicenseStore(documentsDirectory: tmpDir, bundle: .main)
         _ = try? store.saveImportedLicense(jsonData: lic)
-        let prevChoice = JOATSettings.shared.enterprise.transportChoice
         let prevMic = JOATSettings.shared.mic.mode
-        JOATSettings.shared.enterprise.transportChoice = .enterprise
         JOATSettings.shared.mic.mode = .glasses
         defer {
-            JOATSettings.shared.enterprise.transportChoice = prevChoice
             JOATSettings.shared.mic.mode = prevMic
         }
 
@@ -1443,9 +1383,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         )
         session.bootIfPossible()
         let link = EnterpriseGlassesLink(session: session)
-        let loopback = LoopbackServer(port: 0)
-        let mux = GlassesLinkMultiplexer(enterprise: link, loopback: loopback, settings: .shared)
-        let brain = Brain(server: loopback, stt: Transcriber(), shadow: nil, voice: Voice(), multiplexer: mux)
+        let brain = Brain(stt: Transcriber(), shadow: nil, voice: Voice(), enterprise: link)
 
         let leftID = UUID(), rightID = UUID()
         for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, leftID), (.right, rightID), (nil, nil)] {
@@ -1652,7 +1590,6 @@ final class EnterpriseG2HMITests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = JOATSettings(defaults: defaults)
-        XCTAssertEqual(settings.enterprise.transportChoice, .enterprise)
 
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("joat_sdk_\(UUID().uuidString)")
@@ -1671,13 +1608,14 @@ final class EnterpriseG2HMITests: XCTestCase {
             lastConnectedAt: Date()
         ))
 
-        // Verify legacy "even_hub" persisted by pre-Enterprise builds migrates automatically to .enterprise
+        // A saved plugin choice from older builds is erased on launch
         let legacySuite = "joat.test.legacy.migrate.\(UUID().uuidString)"
         let legacyDefaults = UserDefaults(suiteName: legacySuite)!
         defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
-        legacyDefaults.set("even_hub", forKey: JOATSettings.EnterpriseGlassesSettings.transportKey)
-        let migratedSettings = JOATSettings(defaults: legacyDefaults)
-        XCTAssertEqual(migratedSettings.enterprise.transportChoice, .enterprise, "Upgrading from legacy even_hub must migrate cleanly to Direct Enterprise BLE")
+        let retiredKeys = JOATSettings.EnterpriseGlassesSettings.retiredTransportKeys
+        retiredKeys.forEach { legacyDefaults.set("even_hub", forKey: $0) }
+        _ = JOATSettings(defaults: legacyDefaults)
+        XCTAssertTrue(retiredKeys.allSatisfy { legacyDefaults.object(forKey: $0) == nil }, "A saved plugin choice must be erased on launch")
 
         let mock = MockXCTestG2SDK()
         var connectCount = 0
