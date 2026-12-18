@@ -1955,7 +1955,9 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
         canvas.isScrollEnabled = false
-        canvas.drawingPolicy = .anyInput
+        // `.default` natively respects the PencilKit `PKToolPicker` "Draw with Finger" toggle
+        // and `UIPencilInteraction.prefersPencilOnlyDrawing` (`.anyInput` ignores it!).
+        canvas.drawingPolicy = .default
         canvas.delegate = self
         settingDrawing = true
         canvas.drawing = controller.drawing
@@ -1981,6 +1983,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         canvas.drawingGestureRecognizer.require(toFail: imagePanGesture)
         scrollView.panGestureRecognizer.require(toFail: imagePanGesture)
 
+        toolPicker.showsDrawingPolicyControls = true
         toolPicker.addObserver(canvas)
         toolPicker.addObserver(self)
         toolPicker.setVisible(true, forFirstResponder: canvas)
@@ -2287,7 +2290,9 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
     private func updateZoomDrawingPolicy() {
         guard fitScale > 0 else { return }
         let zoomedOut = scrollView.zoomScale < (fitScale * 0.75)
-        let desiredPolicy: PKCanvasViewDrawingPolicy = zoomedOut ? .pencilOnly : .anyInput
+        // When zoomed out, force `.pencilOnly` to prevent accidental finger marks; otherwise use
+        // `.default` so turning OFF "Draw with Finger" in `PKToolPicker` is strictly honored.
+        let desiredPolicy: PKCanvasViewDrawingPolicy = zoomedOut ? .pencilOnly : .default
         if canvas.drawingPolicy != desiredPolicy {
             canvas.drawingPolicy = desiredPolicy
             onZoomOutPencilOnlyChange?(zoomedOut)

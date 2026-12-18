@@ -77,6 +77,11 @@ final class EnterpriseGlassesLink: PluginLink {
     private var homeCoalesceWork: DispatchWorkItem?
     private var navCoalesceWork: DispatchWorkItem?
     private var offMainRasterGeneration: UInt64 = 0
+    private var navMapRasterGeneration: UInt64 = 0
+    private var navMapRasterInFlight = false
+    private var navHeaderRasterInFlight = false
+    private var lastNavSpineLeft: Data?
+    private var lastNavSpineRight: Data?
 
     // Reader / ScrollBox / Live QuickNote paging state (`HudPresenter.ts:413-432`)
     private var activeReaderLines: [String] = []
@@ -1267,6 +1272,9 @@ final class EnterpriseGlassesLink: PluginLink {
         case "navigation.stop":
             navCoalesceWork?.cancel()
             navCoalesceWork = nil
+            navMapRasterGeneration &+= 1
+            navMapRasterInFlight = false
+            navHeaderRasterInFlight = false
             navMapTask?.cancel()
             navMapTask = nil
             navRouteId = nil
@@ -3142,50 +3150,20 @@ final class EnterpriseGlassesLink: PluginLink {
             let clock = currentClockString()
             let acts = activeActivityChips()
             let mic = micIsCurrentlyOpen
+            let speedArg: Double? = navHasSpeed ? navSpeedMps : nil
+            let labelArg: String? = streetForMap.isEmpty ? nil : streetForMap
+
             let turnBMP: Data
             let mapBMP: Data
+
             if reuseCachedMap, let cachedTurn = navLastTurnBadgeBMP4, let cachedMap = navLastSchematicBMP4 {
-                if !G2HudRasterizer.shared.isHeaderSpineCached(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic) {
-                    offMainRasterGeneration &+= 1
-                    let gen = offMainRasterGeneration
-                    G2HudRasterizer.renderQueue.async { [weak self] in
-                        _ = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic)
-                        DispatchQueue.main.async {
-                            guard let self, self.offMainRasterGeneration == gen, case .navigation = self.surfaceMode else { return }
-                            self.renderNavigation()
-                        }
-                    }
-                    return
-                }
                 turnBMP = cachedTurn
                 mapBMP = cachedMap
-            } else {
-                let speedArg: Double? = navHasSpeed ? navSpeedMps : nil
-                let labelArg: String? = streetForMap.isEmpty ? nil : streetForMap
-                if !G2HudRasterizer.shared.isNavigationTilesCached(
-                    maneuver: navManeuver, mode: navMode, geometry: geomPairs, position: fixPair,
-                    heading: navHeading, speedMps: speedArg, progressM: navProgressM,
-                    maneuverAlongM: navManeuverAlongM, maneuverLabel: labelArg
-                ) || !G2HudRasterizer.shared.isHeaderSpineCached(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic) {
-                    offMainRasterGeneration &+= 1
-                    let gen = offMainRasterGeneration
-                    let man = navManeuver, mode = navMode, hdg = navHeading
-                    let prog = navProgressM, along = navManeuverAlongM
-                    G2HudRasterizer.renderQueue.async { [weak self] in
-                        _ = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic)
-                        _ = G2HudRasterizer.shared.renderNavigationTiles(
-                            maneuver: man, mode: mode, geometry: geomPairs, position: fixPair,
-                            heading: hdg, speedMps: speedArg, progressM: prog,
-                            maneuverAlongM: along, maneuverLabel: labelArg
-                        )
-                        DispatchQueue.main.async {
-                            guard let self, self.offMainRasterGeneration == gen, case .navigation = self.surfaceMode else { return }
-                            self.renderNavigation()
-                        }
-                    }
-                    return
-                }
-                offMainRasterGeneration &+= 1
+            } else if G2HudRasterizer.shared.isNavigationTilesCached(
+                maneuver: navManeuver, mode: navMode, geometry: geomPairs, position: fixPair,
+                heading: navHeading, speedMps: speedArg, progressM: navProgressM,
+                maneuverAlongM: navManeuverAlongM, maneuverLabel: labelArg
+            ) {
                 let rendered = G2HudRasterizer.shared.renderNavigationTiles(
                     maneuver: navManeuver,
                     mode: navMode,
@@ -3204,8 +3182,107 @@ final class EnterpriseGlassesLink: PluginLink {
                 navLastSchematicPoint = navLastFixPoint
                 navLastSchematicUpdatedAt = now
                 navLastSchematicManeuver = navManeuver
+            } else if let cachedTurn = navLastTurnBadgeBMP4, let cachedMap = navLastSchematicBMP4 {
+                // CRITICAL: NEVER stall or drop fast left-panel firmware text (`main` maneuver +
+                // `nav-val` SPD/LEFT/ETA/bar) while refreshing the right-panel `nav-map` bitmap.
+                // Present updated left-panel text IMMEDIATELY with the last schematic tile, and
+                // refresh `nav-map` on a dedicated non-cancelling background raster job.
+                turnBMP = cachedTurn
+                mapBMP = cachedMap
+                if !navMapRasterInFlight {
+                    navMapRasterInFlight = true
+                    let gen = navMapRasterGeneration
+                    let man = navManeuver, mode = navMode, hdg = navHeading
+                    let prog = navProgressM, along = navManeuverAlongM
+                    let fixSnapshot = navLastFixPoint
+                    G2HudRasterizer.renderQueue.async { [weak self] in
+                        let rendered = G2HudRasterizer.shared.renderNavigationTiles(
+                            maneuver: man, mode: mode, geometry: geomPairs, position: fixPair,
+                            heading: hdg, speedMps: speedArg, progressM: prog,
+                            maneuverAlongM: along, maneuverLabel: labelArg
+                        )
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.navMapRasterInFlight = false
+                            guard self.navMapRasterGeneration == gen, case .navigation = self.surfaceMode else { return }
+                            self.navLastTurnBadgeBMP4 = rendered.turnBadge
+                            self.navLastSchematicBMP4 = rendered.schematic
+                            self.navLastSchematicPoint = fixSnapshot
+                            self.navLastSchematicUpdatedAt = Date()
+                            self.navLastSchematicManeuver = man
+                            self.renderNavigation()
+                        }
+                    }
+                }
+            } else {
+                // Initial guidance frame before any schematic exists yet: start one background
+                // raster if not already in flight, never cancelling an active initial raster on
+                // subsequent 1 Hz GPS fixes.
+                if !navMapRasterInFlight {
+                    navMapRasterInFlight = true
+                    let gen = navMapRasterGeneration
+                    let man = navManeuver, mode = navMode, hdg = navHeading
+                    let prog = navProgressM, along = navManeuverAlongM
+                    let fixSnapshot = navLastFixPoint
+                    G2HudRasterizer.renderQueue.async { [weak self] in
+                        let (hl, hr) = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic)
+                        let rendered = G2HudRasterizer.shared.renderNavigationTiles(
+                            maneuver: man, mode: mode, geometry: geomPairs, position: fixPair,
+                            heading: hdg, speedMps: speedArg, progressM: prog,
+                            maneuverAlongM: along, maneuverLabel: labelArg
+                        )
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.navMapRasterInFlight = false
+                            guard self.navMapRasterGeneration == gen, case .navigation = self.surfaceMode else { return }
+                            self.lastNavSpineLeft = hl
+                            self.lastNavSpineRight = hr
+                            self.navLastTurnBadgeBMP4 = rendered.turnBadge
+                            self.navLastSchematicBMP4 = rendered.schematic
+                            self.navLastSchematicPoint = fixSnapshot
+                            self.navLastSchematicUpdatedAt = Date()
+                            self.navLastSchematicManeuver = man
+                            self.renderNavigation()
+                        }
+                    }
+                }
+                return
             }
-            let (sl, sr) = makeSpine(label: "NAVIGATION")
+
+            let sl: Data
+            let sr: Data
+            if G2HudRasterizer.shared.isHeaderSpineCached(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic) {
+                let spine = makeSpine(label: "NAVIGATION")
+                sl = spine.0
+                sr = spine.1
+                lastNavSpineLeft = sl
+                lastNavSpineRight = sr
+            } else if let prevL = lastNavSpineLeft, let prevR = lastNavSpineRight {
+                // Keep presenting fast left-panel firmware text immediately while refreshing the clock spine off-main.
+                sl = prevL
+                sr = prevR
+                if !navHeaderRasterInFlight {
+                    navHeaderRasterInFlight = true
+                    let gen = navMapRasterGeneration
+                    G2HudRasterizer.renderQueue.async { [weak self] in
+                        let (hl, hr) = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic)
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.navHeaderRasterInFlight = false
+                            guard self.navMapRasterGeneration == gen, case .navigation = self.surfaceMode else { return }
+                            self.lastNavSpineLeft = hl
+                            self.lastNavSpineRight = hr
+                            self.renderNavigation()
+                        }
+                    }
+                }
+            } else {
+                let spine = makeSpine(label: "NAVIGATION")
+                sl = spine.0
+                sr = spine.1
+                lastNavSpineLeft = sl
+                lastNavSpineRight = sr
+            }
 
             let modeWord = navMode == "driving" ? "Driving" : (navMode == "cycling" ? "Cycling" : "Walking")
             let speedStr = (navHasSpeed && navSpeedMps >= 0.35)
@@ -4098,6 +4175,9 @@ final class EnterpriseGlassesLink: PluginLink {
         }
         navCoalesceWork?.cancel()
         navCoalesceWork = nil
+        navMapRasterGeneration &+= 1
+        navMapRasterInFlight = false
+        navHeaderRasterInFlight = false
         navLastTurnBadgeBMP4 = nil
         navLastSchematicBMP4 = nil
         navLastSchematicPoint = nil

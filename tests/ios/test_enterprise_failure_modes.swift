@@ -826,16 +826,16 @@ private func runAllFailureModeTests(repoRoot: String) async {
         var hb: UInt32 = 1
         let startIdx = h.sdk.commands.count
         sendHub(h.sdk, leftID: h.leftID, phase: "failed", event: nil, hb: &hb)
-        await waitAsync(0.55)
+        await waitAsync(0.95)
         let createsAfter1 = h.sdk.commands[startIdx...].filter { $0.name == "createPage" }.count
         sendHub(h.sdk, leftID: h.leftID, phase: "failed", event: nil, hb: &hb)
         // Negative control: background `hud.panel` / `ambient` arriving DURING failed-page backoff MUST NOT bypass backoff!
         h.link.send(["kind": "hud.panel", "tab": "notifications", "rev": 99, "rows": ["Background update during backoff"]])
         await waitAsync(0.55)
         let createsAfter2At550ms = h.sdk.commands[startIdx...].filter { $0.name == "createPage" }.count
-        check(createsAfter1 == 1, "First failure should recover once within 550ms (got \(createsAfter1))")
+        check(createsAfter1 == 1, "First failure should recover once after >=0.85s ATT drain grace (got \(createsAfter1))")
         check(createsAfter2At550ms == createsAfter1,
-              "Second consecutive failure must back off > 550ms instead of crash-looping every 250ms even when background hud.panel arrives (got \(createsAfter2At550ms - createsAfter1) immediate retries)")
+              "Second consecutive failure must back off > 550ms (0.90s backoff) instead of crash-looping even when background hud.panel arrives (got \(createsAfter2At550ms - createsAfter1) immediate retries)")
     }
 
     print("\n=== TEST 6: Tapping JOAT away (click OR doubleClick) MUST permanently dismiss it & cancel Brain follow-up/timer ===")
@@ -2474,7 +2474,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
             heartbeatCount: 4,
             details: [:]
         ))
-        await waitAsync(0.35)
+        await waitAsync(0.95)
         let recreatedHasConfirmCard = hPtt.link.presenter.modalActive
             && (hPtt.link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "generation" && $0.content.contains("confirm") }) ?? false)
         check(recreatedHasConfirmCard,

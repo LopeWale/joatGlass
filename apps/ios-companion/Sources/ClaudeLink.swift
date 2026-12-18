@@ -152,7 +152,9 @@ final class ClaudeLink: @unchecked Sendable {
             "messages": messages,
             "stream": true,
         ]
-        if !thinking { body["thinking"] = Self.noThinking(model) }
+        if !thinking, let nt = Self.noThinking(model, hasTools: false) {
+            body["thinking"] = nt
+        }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         let started = Date()
@@ -169,15 +171,11 @@ final class ClaudeLink: @unchecked Sendable {
                 let kind = ((doc?["error"] as? [String: Any])?["type"] as? String) ?? "?"
                 let said = ((doc?["error"] as? [String: Any])?["message"] as? String) ?? ""
                 let ms = Int(Date().timeIntervalSince(started) * 1000)
-                Log.add("claude stream refused: HTTP \(status) \(kind) after \(ms) ms: \(said.prefix(160))")
-                if status == 400, !thinking, said.lowercased().contains("thinking") {
+                Log.add("claude stream refused: HTTP \(status) \(kind) after \(ms) ms: \(said.prefix(200))")
+                if status == 400, !thinking, Self.isThinkingRejection(said) {
                     return await streamOnce(turns: turns, system: system, thinking: true, onDelta: onDelta)
                 }
-                switch status {
-                case 401, 403: return .failure(.claude("Claude refused this phone's key."))
-                case 429, 529: return .failure(.claude("Claude is busy right now. Try again in a moment."))
-                default: return .failure(.claude("Claude could not answer (error \(status))."))
-                }
+                return .failure(.claude(Self.userFacingHTTPError(status: status, kind: kind, message: said)))
             }
 
             var accumulated = ""
@@ -244,6 +242,7 @@ final class ClaudeLink: @unchecked Sendable {
             var partialJSON: String = ""
             var thinking: String = ""
             var signature: String = ""
+            var redactedData: String = ""
         }
 
         private var blocksByIndex: [Int: BlockState] = [:]
@@ -295,6 +294,8 @@ final class ClaudeLink: @unchecked Sendable {
                 } else if bType == "thinking" {
                     state.thinking = (block["thinking"] as? String) ?? ""
                     state.signature = (block["signature"] as? String) ?? ""
+                } else if bType == "redacted_thinking" {
+                    state.redactedData = (block["data"] as? String) ?? ""
                 }
                 blocksByIndex[index] = state
                 return nil
@@ -375,6 +376,10 @@ final class ClaudeLink: @unchecked Sendable {
                         if !b.signature.isEmpty { d["signature"] = b.signature }
                         out.append(d)
                     }
+                case "redacted_thinking":
+                    if !b.redactedData.isEmpty {
+                        out.append(["type": "redacted_thinking", "data": b.redactedData])
+                    }
                 case "text":
                     if !b.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         out.append(["type": "text", "text": b.text])
@@ -421,50 +426,85 @@ final class ClaudeLink: @unchecked Sendable {
         var runningMessages = Self.messages(turns)
         guard !runningMessages.isEmpty else { return .failure(.empty) }
         let model = config.chatModel ?? Self.chatModel
-        let toolDefs = await MainActor.run { toolBelt.claudeDefinitions }
+        let fullToolDefs = await MainActor.run { toolBelt.claudeDefinitions }
+        let staticToolDefs = await MainActor.run { toolBelt.staticClaudeDefinitions }
+        var activeToolDefs = fullToolDefs
         var allowThinkingFallback = false
 
         for round in 0...maxToolRounds {
-            let roundResult = await performToolStreamRound(
+            var roundResult = await performToolStreamRound(
                 config: config,
                 model: model,
                 system: system,
                 messages: runningMessages,
-                toolDefs: toolDefs,
+                toolDefs: activeToolDefs,
                 forceNoTools: round == maxToolRounds,
                 thinking: allowThinkingFallback,
                 onDelta: onDelta
             )
+
+            if case .retryWithThinking = roundResult {
+                allowThinkingFallback = true
+                roundResult = await performToolStreamRound(
+                    config: config,
+                    model: model,
+                    system: system,
+                    messages: runningMessages,
+                    toolDefs: activeToolDefs,
+                    forceNoTools: round == maxToolRounds,
+                    thinking: true,
+                    onDelta: onDelta
+                )
+            }
+
+            if case .retryWithoutConnectorTools = roundResult, round == 0 {
+                // An external MCP/REST connector tool schema triggered HTTP 400: drop connector
+                // tools and retry with built-in static tools (or plain streaming if already static).
+                if activeToolDefs.count > staticToolDefs.count {
+                    Log.add("claude: retrying round 0 with built-in tools only after connector schema 400")
+                    activeToolDefs = staticToolDefs
+                    roundResult = await performToolStreamRound(
+                        config: config,
+                        model: model,
+                        system: system,
+                        messages: runningMessages,
+                        toolDefs: activeToolDefs,
+                        forceNoTools: false,
+                        thinking: allowThinkingFallback,
+                        onDelta: onDelta
+                    )
+                    if case .retryWithThinking = roundResult {
+                        allowThinkingFallback = true
+                        roundResult = await performToolStreamRound(
+                            config: config,
+                            model: model,
+                            system: system,
+                            messages: runningMessages,
+                            toolDefs: activeToolDefs,
+                            forceNoTools: false,
+                            thinking: true,
+                            onDelta: onDelta
+                        )
+                    }
+                }
+                if case .retryWithoutConnectorTools = roundResult {
+                    Log.add("claude: falling back to plain stream after tool schema 400")
+                    let plain = await streamOnce(turns: turns, system: system, thinking: allowThinkingFallback, onDelta: onDelta)
+                    return plain.map { .answer($0) }
+                }
+            }
 
             let turn: SSETurnAccumulator
             let lastEmitted: String
             let ms: Int
 
             switch roundResult {
-            case .retryWithThinking:
-                allowThinkingFallback = true
-                let retried = await performToolStreamRound(
-                    config: config,
-                    model: model,
-                    system: system,
-                    messages: runningMessages,
-                    toolDefs: toolDefs,
-                    forceNoTools: round == maxToolRounds,
-                    thinking: true,
-                    onDelta: onDelta
-                )
-                switch retried {
-                case .completed(let t, let le, let elapsed):
-                    turn = t; lastEmitted = le; ms = elapsed
-                case .failed(let f):
-                    return .failure(f)
-                case .retryWithThinking:
-                    return .failure(.claude("Claude could not answer."))
-                }
             case .completed(let t, let le, let elapsed):
                 turn = t; lastEmitted = le; ms = elapsed
             case .failed(let f):
                 return .failure(f)
+            case .retryWithThinking, .retryWithoutConnectorTools:
+                return .failure(.claude("Claude could not answer."))
             }
 
             let calls = turn.toolUses
@@ -500,6 +540,7 @@ final class ClaudeLink: @unchecked Sendable {
     private enum ToolRoundOutcome {
         case completed(SSETurnAccumulator, String, Int)
         case retryWithThinking
+        case retryWithoutConnectorTools
         case failed(MacLink.Failure)
     }
 
@@ -533,8 +574,8 @@ final class ClaudeLink: @unchecked Sendable {
                 body["tool_choice"] = ["type": "none"]
             }
         }
-        if !thinking {
-            body["thinking"] = Self.noThinking(model)
+        if !thinking, let nt = Self.noThinking(model, hasTools: !toolDefs.isEmpty && !forceNoTools) {
+            body["thinking"] = nt
         }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
@@ -552,15 +593,14 @@ final class ClaudeLink: @unchecked Sendable {
                 let kind = ((doc?["error"] as? [String: Any])?["type"] as? String) ?? "?"
                 let said = ((doc?["error"] as? [String: Any])?["message"] as? String) ?? ""
                 let ms = Int(Date().timeIntervalSince(started) * 1000)
-                Log.add("claude tool stream refused: HTTP \(status) \(kind) after \(ms) ms: \(said.prefix(160))")
-                if status == 400, !thinking, said.lowercased().contains("thinking") {
+                Log.add("claude tool stream refused: HTTP \(status) \(kind) after \(ms) ms: \(said.prefix(200))")
+                if status == 400, !thinking, Self.isThinkingRejection(said) {
                     return .retryWithThinking
                 }
-                switch status {
-                case 401, 403: return .failed(.claude("Claude refused this phone's key."))
-                case 429, 529: return .failed(.claude("Claude is busy right now. Try again in a moment."))
-                default: return .failed(.claude("Claude could not answer (error \(status))."))
+                if status == 400, !toolDefs.isEmpty, Self.isToolSchemaRejection(said) {
+                    return .retryWithoutConnectorTools
                 }
+                return .failed(.claude(Self.userFacingHTTPError(status: status, kind: kind, message: said)))
             }
 
             var turn = SSETurnAccumulator()
@@ -715,8 +755,11 @@ final class ClaudeLink: @unchecked Sendable {
         request.setValue(config.key, forHTTPHeaderField: "x-api-key")
         request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         var body: [String: Any] = ["model": model, "max_tokens": maxTokens, "system": system, "messages": messages]
-        if let tools { body["tools"] = tools }
-        if !thinking { body["thinking"] = Self.noThinking(model) }
+        let hasActiveTools = (tools?.isEmpty == false)
+        if let tools, !tools.isEmpty { body["tools"] = tools }
+        if !thinking, let nt = Self.noThinking(model, hasTools: hasActiveTools) {
+            body["thinking"] = nt
+        }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         let started = Date()
         session.dataTask(with: request) { data, response, error in
@@ -732,19 +775,15 @@ final class ClaudeLink: @unchecked Sendable {
                 guard status == 200, let doc else {
                     let kind = ((doc?["error"] as? [String: Any])?["type"] as? String) ?? "?"
                     let said = ((doc?["error"] as? [String: Any])?["message"] as? String) ?? ""
-                    Log.add("claude refused: HTTP \(status) \(kind) after \(ms) ms: \(said.prefix(160))")
+                    Log.add("claude refused: HTTP \(status) \(kind) after \(ms) ms: \(said.prefix(200))")
                     // A model that takes another way of saying "don't think":
                     // ask once more with its default rather than fail.
-                    if status == 400, !thinking, said.lowercased().contains("thinking") {
+                    if status == 400, !thinking, Self.isThinkingRejection(said) {
                         self.send(model: model, system: system, messages: messages, maxTokens: maxTokens,
                                   tools: tools, thinking: true, attempt: attempt, completion: completion)
                         return
                     }
-                    switch status {
-                    case 401, 403: completion(.failure(.claude("Claude refused this phone's key.")))
-                    case 429, 529: completion(.failure(.claude("Claude is busy right now. Try again in a moment.")))
-                    default: completion(.failure(.claude("Claude could not answer (error \(status)).")))
-                    }
+                    completion(.failure(.claude(Self.userFacingHTTPError(status: status, kind: kind, message: said))))
                     return
                 }
                 let content = doc["content"] as? [[String: Any]] ?? []
@@ -771,11 +810,55 @@ final class ClaudeLink: @unchecked Sendable {
         }.resume()
     }
 
-    /// How each model is told to answer without thinking first (API,
-    /// 2026-10-30): Haiku 5.5 takes "disabled" and refuses "between_tools";
-    /// Sonnet 5.5 refuses "disabled" and takes "between_tools".
-    static func noThinking(_ model: String) -> [String: Any] {
-        model.lowercased().contains("haiku") ? ["type": "disabled"] : ["type": "between_tools"]
+    /// How each model is told to answer without up-front thinking:
+    /// - Haiku 5.5 accepts `{"type": "disabled"}`.
+    /// - Sonnet 5.5 refuses `"disabled"` with HTTP 400 and only accepts `"between_tools"` when
+    ///   tools are active; without tools (e.g. `complete`, `readHandwriting`, `stream`), omit
+    ///   `thinking` so Sonnet uses its valid default adaptive mode cleanly.
+    static func noThinking(_ model: String, hasTools: Bool = true) -> [String: Any]? {
+        if model.lowercased().contains("haiku") {
+            return ["type": "disabled"]
+        }
+        return hasTools ? ["type": "between_tools"] : nil
+    }
+
+    static func isThinkingRejection(_ message: String) -> Bool {
+        let low = message.lowercased()
+        return low.contains("thinking")
+            || low.contains("between_tools")
+            || low.contains("effort")
+            || low.contains("output_config")
+    }
+
+    static func isToolSchemaRejection(_ message: String) -> Bool {
+        let low = message.lowercased()
+        return low.contains("tools.")
+            || low.contains("input_schema")
+            || low.contains("tool_choice")
+            || low.contains("duplicate tool")
+            || low.contains("tool name")
+    }
+
+    static func userFacingHTTPError(status: Int, kind: String, message: String) -> String {
+        switch status {
+        case 401, 403:
+            return "Claude refused this phone's key."
+        case 429, 529:
+            return "Claude is busy right now. Try again in a moment."
+        default:
+            let clean = message
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let low = clean.lowercased()
+            if status == 400 && (low.contains("credit balance") || low.contains("billing")) {
+                return "Claude API credits are too low (400). Add credits at platform.claude.com."
+            }
+            if !clean.isEmpty {
+                let short = clean.count > 120 ? (String(clean.prefix(117)) + "…") : clean
+                return "Claude error \(status): \(short)"
+            }
+            return "Claude could not answer (error \(status))."
+        }
     }
 
     /// agent_endpoint.lens_text: markdown gone, whitespace collapsed, cut at

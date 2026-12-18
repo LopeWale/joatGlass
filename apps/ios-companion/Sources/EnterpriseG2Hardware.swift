@@ -1000,7 +1000,7 @@ final class G2CommandScheduler {
         let wasIntentional = pendingIntentionalCloseEvent
         pendingIntentionalCloseEvent = false
         return wasIntentional
-    } []
+    }
 
     static func backoffDelay(attempt: Int, jitterFactor: Double = Double.random(in: 0.80...1.25)) -> TimeInterval {
         let base = min(0.75, 0.055 * pow(2.0, Double(max(0, attempt - 1))))
@@ -1436,21 +1436,29 @@ final class G2CommandScheduler {
             let pb = Self.imageUploadPriority(containerId: b)
             return pa != pb ? pa < pb : a < b
         }
+        if prioritizedImageIds.isEmpty {
+            consecutiveTextDispatches = 0
+        }
         let hasUnmountedInitialImage = prioritizedImageIds.contains { !mountedImageIdsForEpoch.contains($0) }
         let hasUnmountedPrimaryImage = prioritizedImageIds.contains {
             !mountedImageIdsForEpoch.contains($0) && Self.imageUploadPriority(containerId: $0) <= 1
         }
 
-        // Anti-starvation: NEVER let continuous 1 Hz `updateText` streams (Navigation GPS,
-        // Pomodoro, Terminal) starve any unmounted initial image (`nav-turn`, `nav-map`,
-        // `home-bot`, `rem-card`, `hdr-left`, `hdr-right`) or any pending image waiting past 2 text sends.
-        // While the 110ms image-path floor (`imageGapSeconds`) is cooling down, allow up to 2 immediate
-        // `updateText` updates (e.g. `tab-cursor` + `pane` on a Home swipe) with 0 stall, then hold the
-        // link quiet for the next image so runaway text floods cannot crowd out initial image mounts.
+        // Anti-starvation: NEVER let continuous 1 Hz `updateText` streams starve an UNMOUNTED
+        // initial image (`nav-turn`, `nav-map`, `home-bot`, `rem-card`, `hdr-left`, `hdr-right`),
+        // AND NEVER let an ALREADY-MOUNTED periodic image refresh (such as 19 KB `nav-map`
+        // updates during turn-by-turn navigation) preempt fast left-panel firmware text (`main`,
+        // `hint`, `nav-val`) before those text updates flush (~200 ms vs 3-4 s for `nav-map`).
         let imagePathReady = Date().timeIntervalSince(lastImageStartedAt) >= Self.imageGapSeconds
-        let imageShouldPreemptText = !prioritizedImageIds.isEmpty && (
-            consecutiveTextDispatches >= 2 || (imagePathReady && (hasUnmountedPrimaryImage || hasUnmountedInitialImage))
-        )
+        let imageShouldPreemptText: Bool = {
+            guard !prioritizedImageIds.isEmpty else { return false }
+            if hasUnmountedInitialImage {
+                return consecutiveTextDispatches >= 2 || (imagePathReady && (hasUnmountedPrimaryImage || hasUnmountedInitialImage))
+            }
+            // All queued images are already mounted on the current page: let up to 4 fast
+            // firmware-text updates (e.g. Navigation `main` + `hint` + `nav-val`) drain first.
+            return consecutiveTextDispatches >= 4
+        }()
 
         if !imageShouldPreemptText,
            let nextTextId = pendingText.keys.sorted().first,
@@ -2363,6 +2371,58 @@ final class EnterpriseG2SessionManager: ObservableObject {
         connect(serialNumber: record.serialNumber)
     }
 
+    /// The best known licensed G2 serial number for one-tap Connect / Reconnect UI actions.
+    var primaryKnownSerialNumber: String? {
+        if let active = readySerialNumber, !active.isEmpty { return active }
+        if !settings.enterprise.preferredSerialNumber.isEmpty {
+            return settings.enterprise.preferredSerialNumber
+        }
+        if let saved = settings.enterprise.allSavedPairs.first?.serialNumber, !saved.isEmpty {
+            return saved
+        }
+        return licenseSummary?.serialNumbers.first
+    }
+
+    /// Always-actionable manual reconnect: clears stuck handshakes/backoff timers, tears down any
+    /// stale or degraded session cleanly (allowing CoreBluetooth's `!canceling.isEmpty` drain to
+    /// finish so `connectG2` never bounces with `.busy`), and initiates a fresh connection.
+    func forceReconnect(serialNumber: String) {
+        let sn = serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sn.isEmpty else { return }
+        let hadActiveOrPendingSession = (readySerialNumber != nil)
+            || isConnectInProgressOrRetrying
+            || overallPhase == .connecting
+            || overallPhase == .enterpriseAuthorizing
+            || overallPhase == .businessAuthenticating
+            || overallPhase == .retrying
+            || overallPhase == .waitingForForeground
+        cancelReconnectTimers(cancelPreConnect: true)
+        lastError = nil
+        autoReconnectFailureCount = 0
+        if hadActiveOrPendingSession {
+            disconnect()
+            if settings.enterprise.autoConnectSavedPair {
+                desiredAutoReconnectSerial = sn
+            }
+            overallPhase = .connecting
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.autoReconnectWork = nil
+                // Clear optimistic `.connecting` before re-entering `connect(serialNumber:)`
+                // so the duplicate-connect guard does not mistake this scheduled reconnect
+                // for an already-dispatched SDK handshake!
+                if self.overallPhase == .connecting {
+                    self.overallPhase = .disconnected
+                }
+                self.connect(serialNumber: sn)
+            }
+            autoReconnectWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+            return
+        }
+        connect(serialNumber: sn)
+    }
+
     func disconnect() {
         cancelReconnectTimers(cancelPreConnect: true)
         pendingAutoConnectSerial = nil
@@ -2866,6 +2926,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 return
             }
             if overallPhase != .ready { overallPhase = .ready }
+            if leftPhase != .ready { leftPhase = .ready }
+            if rightPhase != .ready { rightPhase = .ready }
             readySerialNumber = event.serialNumber
             readySessionGeneration = event.sessionGeneration
             pendingAutoConnectSerial = nil

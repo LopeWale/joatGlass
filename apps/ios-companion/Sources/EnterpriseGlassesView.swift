@@ -93,7 +93,6 @@ struct EnterpriseGlassesSheet: View {
                 licenseSection
                 scannerSection
                 savedPairsSection
-                imageCompressionSection
                 clockAndSessionSection
                 otaSection
             }
@@ -171,6 +170,7 @@ struct EnterpriseGlassesSheet: View {
                 }
             }
         }
+        .tint(JoatTheme.accent)
     }
 
     private var behaviorSection: some View {
@@ -285,6 +285,33 @@ struct EnterpriseGlassesSheet: View {
                     .foregroundStyle(.secondary)
             }
 
+            if let primarySN = session.primaryKnownSerialNumber {
+                if session.isReady {
+                    Button {
+                        session.restoreWorkspaceOnGlasses()
+                    } label: {
+                        Label("Refresh Glasses Display", systemImage: "eyeglasses")
+                    }
+                    Button {
+                        session.forceReconnect(serialNumber: primarySN)
+                    } label: {
+                        Label("Reconnect \(EnterpriseLicenseStore.maskSerial(primarySN))", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                } else {
+                    Button {
+                        session.forceReconnect(serialNumber: primarySN)
+                    } label: {
+                        Label(
+                            session.isConnectInProgressOrRetrying
+                                ? "Retry Connect (\(EnterpriseLicenseStore.maskSerial(primarySN)))"
+                                : "Connect \(EnterpriseLicenseStore.maskSerial(primarySN))",
+                            systemImage: "bolt.horizontal.circle.fill"
+                        )
+                    }
+                    .tint(JoatTheme.accent)
+                }
+            }
+
             if session.scanning {
                 Button("Stop Scanning") { session.stopScan() }
             } else {
@@ -295,7 +322,7 @@ struct EnterpriseGlassesSheet: View {
                 }
             }
 
-            if session.hasAuthenticatedPair {
+            if session.hasAuthenticatedPair || session.isConnectInProgressOrRetrying {
                 Button("Disconnect Active G2", role: .destructive) {
                     session.disconnect()
                 }
@@ -323,12 +350,12 @@ struct EnterpriseGlassesSheet: View {
                     }
                     Spacer()
                     let isActiveCandidate = (session.readySerialNumber == c.serialNumber)
-                    Button(isActiveCandidate ? "Connected" : "Connect") {
-                        session.connect(serialNumber: c.serialNumber)
+                    Button(isActiveCandidate ? "Reconnect" : "Connect") {
+                        session.forceReconnect(serialNumber: c.serialNumber)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(JoatTheme.accent)
-                    .disabled(isActiveCandidate || session.isConnectInProgressOrRetrying || !c.hasBothSides || !c.isLicensed)
+                    .disabled(!c.hasBothSides || !c.isLicensed)
                 }
             }
         }
@@ -351,12 +378,11 @@ struct EnterpriseGlassesSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        let isActiveSaved = (session.readySerialNumber == pair.serialNumber)
-                        Button(isActiveSaved ? "Connected" : "Reconnect") {
-                            session.connectSavedPair(pair)
+                        Button("Reconnect") {
+                            session.forceReconnect(serialNumber: pair.serialNumber)
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(isActiveSaved || session.isConnectInProgressOrRetrying)
+                        .buttonStyle(.borderedProminent)
+                        .tint(JoatTheme.accent)
                     }
                     .swipeActions(edge: .trailing) {
                         Button("Forget", role: .destructive) {
@@ -365,72 +391,6 @@ struct EnterpriseGlassesSheet: View {
                     }
                 }
             }
-        }
-    }
-
-    private var imageCompressionSection: some View {
-        Section {
-            Picker("Image Compression", selection: Binding(
-                get: { enterpriseSettings.imageCompressionMode },
-                set: { session.applyImageCompressionMode($0) }
-            )) {
-                ForEach(EnterpriseImageCompressionMode.userSelectableCases) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-
-            Button {
-                session.testImageCompressionOnHardware(mode: enterpriseSettings.imageCompressionMode)
-            } label: {
-                Label(
-                    session.imageProbeRunning ? "Testing on Glasses…" : "Test Selected Mode on Glasses",
-                    systemImage: "photo.badge.checkmark"
-                )
-            }
-            .disabled(!session.isReady || session.imageProbeRunning)
-
-            if session.imageProbeStatus != nil {
-                Button {
-                    session.restoreWorkspaceOnGlasses()
-                } label: {
-                    Label("Restore Normal Glasses HUD", systemImage: "arrow.uturn.backward")
-                }
-                .disabled(!session.isReady)
-            }
-
-            if let metric = session.lastImageMetric {
-                LabeledContent("Last Tile") {
-                    Text("\(metric.containerName) · \(metric.mode.shortLabel)")
-                        .font(.caption.monospaced())
-                }
-                LabeledContent("Payload / Chunks") {
-                    Text("\(metric.rawBytes) B → \(metric.wireBytes) B (\(metric.chunks) ch)")
-                        .font(.caption.monospaced())
-                }
-                LabeledContent("BLE Transfer Time") {
-                    Text("\(metric.durationMs) ms\(metric.succeeded ? "" : " (\(metric.errorSummary ?? "err"))")")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(metric.succeeded ? JoatTheme.accent : .red)
-                }
-            }
-            LabeledContent("Uploads / Failures") {
-                Text("\(session.imageUploadCount) ok · \(session.imageFailureCount) failed")
-                    .font(.caption.monospaced())
-            }
-            if let notice = session.lz4FallbackNotice {
-                Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-            if let probe = session.imageProbeStatus {
-                Text(probe)
-                    .font(.caption)
-                    .foregroundStyle(probe.hasPrefix("ACK OK") ? JoatTheme.accent : .secondary)
-            }
-        } header: {
-            Text("Image Transfer & LZ4")
-        } footer: {
-            Text("EvenDevicesSDK sends images serially over BLE without built-in LZ4. Use 'Test Selected Mode on Glasses' to verify which LZ4 mode your G2 firmware renders (5-15x faster than raw BMP4); firmware rejections automatically fall back to safe BMP4.")
         }
     }
 

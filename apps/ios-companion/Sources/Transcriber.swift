@@ -657,6 +657,7 @@ final class Transcriber: ObservableObject {
     /// `QuickNotes.audioCheck` can write a 1:1 matching WAV.
     @MainActor
     func enterConversationalNoteMode(includePrerollSince: Date?) async -> [Int16] {
+        let transitionStartedAt = Date()
         let task = scheduleTransition {
             await MainActor.run {
                 self.retryWorkItem?.cancel()
@@ -665,6 +666,7 @@ final class Transcriber: ObservableObject {
             await self.tearDownActiveSessionInTransition(
                 finalize: false,
                 discard: true,
+                discardBefore: includePrerollSince ?? transitionStartedAt,
                 drainTimeout: 0
             )
 
@@ -673,12 +675,22 @@ final class Transcriber: ObservableObject {
             self.running = true
             self.desiredMode = .conversationalNote
             self.currentMode = .conversationalNote
-            let seeded = Self.slicePrerollChunks(
-                from: self.holdPrerollBuffer,
-                includePrerollSince: includePrerollSince,
-                maxSamples: Self.holdPrerollMaxSamples
-            )
-            self.pendingChunks = seeded
+            let seeded: [TimestampedChunk]
+            if let includePrerollSince {
+                seeded = Self.slicePrerollChunks(
+                    from: self.holdPrerollBuffer,
+                    includePrerollSince: includePrerollSince,
+                    maxSamples: Self.holdPrerollMaxSamples
+                )
+                self.pendingChunks = seeded
+            } else {
+                // Caller explicitly requested NO pre-call preroll: never replay audio from
+                // before `transitionStartedAt` (e.g. a prior paused QuickNote segment), while
+                // keeping any live chunks captured AT OR AFTER `transitionStartedAt` during
+                // teardown so words spoken after tapping record are not dropped.
+                seeded = []
+                self.pendingChunks.removeAll { $0.capturedAt < transitionStartedAt }
+            }
             self.lock.unlock()
 
             await self.bootSessionInTransition(mode: .conversationalNote)
@@ -992,6 +1004,25 @@ final class Transcriber: ObservableObject {
             }
 
         case .conversationalNote:
+            let noteWords: [String]
+            if case .dictation(let configuredWords) = kind {
+                noteWords = configuredWords
+            } else {
+                noteWords = ["JOAT"]
+            }
+            let noteContacts = Recipients.sttContextualContactNames()
+            var noteMergedWords: [String] = []
+            var noteSeenLower = Set<String>()
+            for w in (noteWords + noteContacts) {
+                let trimmed = w.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, noteSeenLower.insert(trimmed.lowercased()).inserted else { continue }
+                noteMergedWords.append(trimmed)
+            }
+            if !noteMergedWords.isEmpty {
+                let ctx = AnalysisContext()
+                ctx.contextualStrings[.general] = noteMergedWords
+                context = ctx
+            }
             if SpeechTranscriber.isAvailable,
                let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
                 let t = SpeechTranscriber(
@@ -1000,7 +1031,7 @@ final class Transcriber: ObservableObject {
                 )
                 module = t
                 usesSpeechTranscriber = true
-                name = "SpeechTranscriber (conversational)"
+                name = "SpeechTranscriber (conversational)" + (noteContacts.isEmpty ? "" : " (+\(noteContacts.count) contacts)")
                 attachResultsReader = { [weak self] session in
                     Task { [weak self] in
                         do {
@@ -1306,11 +1337,11 @@ final class Transcriber: ObservableObject {
         var out: AVAudioPCMBuffer = buf
         if let converter = session.converter, let target = session.analyzerFormat {
             let ratio = target.sampleRate / inputFormat.sampleRate
-            let cap = AVAudioFrameCount(Double(count) * ratio) + 32
+            let cap = max(AVAudioFrameCount(ceil(Double(count) * ratio)) + 128, 1024)
             guard let converted = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: cap) else { return }
             var given = false
             var err: NSError?
-            converter.convert(to: converted, error: &err) { _, status in
+            let convertStatus = converter.convert(to: converted, error: &err) { _, status in
                 if given { status.pointee = .noDataNow; return nil }
                 given = true
                 status.pointee = .haveData
@@ -1318,6 +1349,10 @@ final class Transcriber: ObservableObject {
             }
             if let err {
                 Log.add("convert error: \(err)")
+                return
+            }
+            if convertStatus == .error {
+                Log.add("convert error: AVAudioConverter returned .error")
                 return
             }
             out = converted

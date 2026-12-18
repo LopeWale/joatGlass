@@ -730,16 +730,15 @@ final class JOATSettings: ObservableObject {
             }
             self.autoConnectSavedPair = d.object(forKey: Self.autoConnectKey) == nil ? true : d.bool(forKey: Self.autoConnectKey)
             self.autoSyncTimeOnConnect = d.object(forKey: Self.autoSyncTimeKey) == nil ? true : d.bool(forKey: Self.autoSyncTimeKey)
-            if !d.bool(forKey: Self.imageCompressionRevertedKey) || !d.bool(forKey: Self.imageCompressionCleanV3Key) {
-                // Reset any install carrying a leftover experimental LZ4 mode (`lz4_lvgl`, `lz4_frame`,
-                // `lz4_size_prefixed`, `lz4_raw_block`) from hardware probing back to verified BMP4 Mode 0.
-                self.imageCompressionMode = .uncompressed
+            // Always use the single official EvenDevicesSDK-verified BMP4 Mode 0 transfer format
+            // (`compressMode: 0`) so no stale experimental LZ4 preference ever breaks rendering.
+            self.imageCompressionMode = .uncompressed
+            if d.string(forKey: Self.imageCompressionKey) != EnterpriseImageCompressionMode.uncompressed.rawValue
+                || !d.bool(forKey: Self.imageCompressionRevertedKey)
+                || !d.bool(forKey: Self.imageCompressionCleanV3Key) {
                 d.set(EnterpriseImageCompressionMode.uncompressed.rawValue, forKey: Self.imageCompressionKey)
                 d.set(true, forKey: Self.imageCompressionRevertedKey)
                 d.set(true, forKey: Self.imageCompressionCleanV3Key)
-            } else {
-                let rawComp = d.string(forKey: Self.imageCompressionKey) ?? EnterpriseImageCompressionMode.uncompressed.rawValue
-                self.imageCompressionMode = EnterpriseImageCompressionMode(rawValue: rawComp) ?? .uncompressed
             }
             self.preferredSerialNumber = d.string(forKey: Self.preferredSNKey) ?? ""
             self.allSavedPairs = Self.decodeSavedPairs(from: d)
@@ -788,9 +787,7 @@ final class JOATSettings: ObservableObject {
             let nextAutoSync = d.object(forKey: Self.autoSyncTimeKey) == nil ? true : d.bool(forKey: Self.autoSyncTimeKey)
             if autoSyncTimeOnConnect != nextAutoSync { autoSyncTimeOnConnect = nextAutoSync }
 
-            let rawComp = d.string(forKey: Self.imageCompressionKey) ?? EnterpriseImageCompressionMode.uncompressed.rawValue
-            let nextComp = EnterpriseImageCompressionMode(rawValue: rawComp) ?? .uncompressed
-            if imageCompressionMode != nextComp { imageCompressionMode = nextComp }
+            if imageCompressionMode != .uncompressed { imageCompressionMode = .uncompressed }
 
             let nextSN = d.string(forKey: Self.preferredSNKey) ?? ""
             if preferredSerialNumber != nextSN { preferredSerialNumber = nextSN }

@@ -570,7 +570,8 @@ private func testEmptyDrawingPreservationRotationUndoAndZoomOutGuard() {
     expectEqual(controller.drawing.strokes.count, 1, "Undo after portrait -> landscape rotation restores erased PKStroke")
     expectEqual(page.canvas.drawing.strokes.count, 1, "PKCanvasView reflects restored stroke after rotation undo")
 
-    // Zoom-out finger-erase guard: < 0.75 * fitWidthScale -> .pencilOnly; >= fitWidthScale -> .anyInput
+    // Zoom-out finger-erase guard: < 0.75 * fitWidthScale -> .pencilOnly; >= fitWidthScale -> .default
+    // (NOT .anyInput, which ignores PencilKit's "Draw with Finger" toggle / prefersPencilOnlyDrawing!)
     let fit = page.fitWidthScale
     expect(fit > 0, "fitWidthScale computed > 0")
     page.setZoomScale(fit * 0.5)
@@ -584,8 +585,12 @@ private func testEmptyDrawingPreservationRotationUndoAndZoomOutGuard() {
     page.setZoomScale(fit * 1.5)
     expectEqual(
         page.canvas.drawingPolicy,
-        .anyInput,
-        "Zooming back in >= 0.75x fitWidthScale restores .anyInput drawingPolicy"
+        .default,
+        "Zooming back in >= 0.75x fitWidthScale restores .default drawingPolicy (honoring PKToolPicker Draw with Finger toggle)"
+    )
+    expect(
+        page.canvas.drawingPolicy != .anyInput,
+        "NEGATIVE: Notebook canvas must never force .anyInput (which bypasses Draw with Finger OFF)"
     )
     expect(page.scrollView.contentInset.left >= 16.0, "Zoomed-in centering inset never goes negative (>= 16 pt)")
 
