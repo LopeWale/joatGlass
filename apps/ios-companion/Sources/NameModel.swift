@@ -23,7 +23,8 @@ enum NameModel {
     /// in /t/, so "Joe" and "joke" stay what they are.
     /// (Run 1 also tried the textbook spellings "oU", "@U", "o:", which are
     /// not in Apple's inventory and were dropped.)
-    static let pronunciations = [#"dZ "o t"#, #"dZ "O t"#, "dZ o t", "dZ O t"]
+    /// "A" (lot) and "U" (foot) cover accents that shorten or round the vowel.
+    static let pronunciations = [#"dZ "o t"#, #"dZ "O t"#, "dZ o t", "dZ O t", #"dZ "A t"#, #"dZ "U t"#]
 
     /// Phrases the wearer actually says, weighted toward the name.
     static let phrases: [(String, Int)] = [
@@ -54,7 +55,7 @@ enum NameModel {
         }
         Log.add("name model: JOAT pronunciations used \(usable), dropped \(pronunciations.filter { !usable.contains($0) })")
 
-        let data = SFCustomLanguageModelData(locale: locale, identifier: "com.joat.brain.name", version: "4")
+        let data = SFCustomLanguageModelData(locale: locale, identifier: "com.joat.brain.name", version: "5")
         if !usable.isEmpty {
             data.insert(term: SFCustomLanguageModelData.CustomPronunciation(grapheme: "JOAT", phonemes: usable))
         }
@@ -63,7 +64,7 @@ enum NameModel {
         }
 
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("joat-name-model-v4", isDirectory: true)
+            .appendingPathComponent("joat-name-model-v5", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let dataURL = dir.appendingPathComponent("training.bin")
         let lmURL = dir.appendingPathComponent("model.lm")

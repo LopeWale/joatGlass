@@ -52,6 +52,11 @@ PLUGIN_PORT = 5297
 REDESIGNED_AREAS = {
     "11_navigation_active": ((288, 36, 576, 250), (80, 93, 284, 124)),
     "12_notif_over_navigation": ((288, 36, 576, 250), (80, 93, 284, 124)),
+    # Agent Terminal shows each status once; the transcript rows still match.
+    "27c_terminal_compact_ready": ((0, 0, 576, 61), (0, 256, 576, 288)),
+    "27_terminal_working": ((0, 0, 576, 61), (0, 125, 576, 288)),
+    "28_terminal_approval": ((0, 0, 576, 149), (0, 256, 576, 288)),
+    "28b_terminal_inline_prompt": ((0, 0, 576, 149), (0, 256, 576, 288)),
 }
 
 

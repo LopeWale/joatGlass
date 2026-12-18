@@ -1731,6 +1731,14 @@ final class OnPhoneAI: ObservableObject {
                 completion(.failure(.claude("No Gemini API key is set on this phone. Add one in JOAT Brain › Home.")))
                 return
             }
+            if choice == .claude, !self.claudeConfigured, macLink.macConfigured {
+                // No key on this phone: ask the Claude that is signed in on the Mac.
+                Log.add("on-phone ai: no Claude key here; asking the Mac's Claude")
+                macLink.stream(turns, onDelta: onDelta) { res in
+                    completion(res.map { .answer($0) })
+                }
+                return
+            }
             if choice == .claude, !self.claudeConfigured {
                 completion(.failure(.claude("No Claude API key is set on this phone. Add one in JOAT Brain › Home.")))
                 return

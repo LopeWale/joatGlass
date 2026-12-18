@@ -544,7 +544,7 @@ private func testSplitCallAndBleIsolation(brain: Brain, link: RecordingPluginLin
     expect(brain.quickNotes.wantsSpeech(audioEnd: Date()), "voice note is actively recording")
     brain.handle(.final("First line of the note", latencyMs: 10))
     brain.handle(.final("Hey JOAT, pause voice note", latencyMs: 10))
-    for _ in 0..<60 where brain.quickNotes.laneOpen {
+    for _ in 0..<200 where brain.quickNotes.laneOpen || brain.quickNotes.wantsSpeech(audioEnd: Date()) {
         try? await Task.sleep(nanoseconds: 25_000_000)
     }
     expect(!brain.quickNotes.wantsSpeech(audioEnd: Date()),

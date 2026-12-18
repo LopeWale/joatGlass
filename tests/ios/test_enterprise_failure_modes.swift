@@ -949,15 +949,17 @@ private func runAllFailureModeTests(repoRoot: String) async {
         check(!poppedFromHudText, "Stray hud.text containerId=1 MUST NOT mount JOAT conversation card unprompted")
 
         // 7c: Bystander (hardware speakerRole='other', even 2-3 frames!) saying 'Joke.' or 'Joe, what is that?' MUST NOT wake JOAT!
+        // (The glasses must have recognised the wearer first: until then they call everyone "other".)
         let nonZeroFrame = Data(repeating: 0x01, count: 640)
+        h.session.onAudioPCM?(Data(repeating: 0x11, count: 640), "self", 0)
+        await waitAsync(1.9)
         for _ in 0..<3 {
             h.session.onAudioPCM?(nonZeroFrame, "other", 120)
         }
         h.brain.handle(.final("Joke.", latencyMs: 100))
-        h.brain.handle(.final("Joe, is that true?", latencyMs: 100))
         await waitAsync(0.12)
         let poppedFromBystander = h.link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "conversation" }) == true
-        check(!poppedFromBystander, "Bystander (speakerRole='other') saying 'Joke.'/'Joe, is that true?' MUST NOT pop JOAT unprompted")
+        check(!poppedFromBystander, "Bystander (speakerRole='other') saying 'Joke.' MUST NOT pop JOAT unprompted")
 
         // Control: Wearer themselves (speakerRole='self') saying 'JOAT, what time is it?' MUST STILL WORK!
         for _ in 0..<4 {
@@ -2471,8 +2473,8 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
         // 20c (Issue #9): "Tolu" taught to Apple STT contextualStrings via Single Source of Truth
         check(WakeGate.sttContextualWords.contains("Tolu") && WakeGate.sttContextualWords.contains("Hey Tolu")
-              && WakeGate.sttContextualWords.contains("JOAT") && WakeGate.sttContextualWords.contains("Jolt"),
-              "WakeGate.sttContextualWords MUST include Tolu, Hey Tolu, JOAT, and Jolt")
+              && WakeGate.sttContextualWords.contains("JOAT"),
+              "WakeGate.sttContextualWords MUST include Tolu, Hey Tolu and JOAT")
 
         // 20d (Issue #10): recreateCurrentSurface() restores active Confirmation modal instead of hiding it!
         hPtt.link.send([
@@ -3011,9 +3013,17 @@ private func runAllFailureModeTests(repoRoot: String) async {
         await waitAsync(0.18)
 
         var hb: UInt32 = 80
+        // Each step waits for the screen it needs, so a slow moment on the Mac cannot lose a tap.
+        func until(_ limit: TimeInterval = 4, _ ready: () -> Bool) async {
+            let end = Date().addingTimeInterval(limit)
+            while !ready() && Date() < end { await waitAsync(0.01) }
+        }
+        func mainText() -> String { hLive.link.presenter.activeSpec?.textContainers.first { $0.name == "main" }?.content ?? "" }
+        func shows(_ words: String) -> Bool { hLive.link.presenter.activeSpec?.textContainers.contains { $0.content.contains(words) } == true }
+        let prompts = hLive.brain.prompts, confirm = hLive.brain.confirm
         // Open Messages -> tap Row 1 ("Tunde Bakare") -> wait for macHistory[chat-tunde] to populate!
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "menuItemClick", details: ["itemId": 101, "pageSessionId": 1], hb: &hb)
-        await waitAsync(0.12)
+        await until { hLive.link.presenter.activeSpec?.listContainers.first?.items.contains { $0.contains("Tunde Bakare") } == true }
         hLive.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
             endpointID: hLive.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
@@ -3021,22 +3031,24 @@ private func runAllFailureModeTests(repoRoot: String) async {
             details: ["selectedItemIndex": UInt64(1), "pageSessionId": 1]
         ))
         hb += 1
-        await waitAsync(0.18) // macHistory["chat-tunde"] is now NON-EMPTY!
+        await until { mainText().contains("Are you free at 4?") } // macHistory["chat-tunde"] is now NON-EMPTY!
+        await waitAsync(0.10)
 
         // Reply -> speak -> tap commit -> tap Confirm (while POST /v1/send is delayed 220 ms!)
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "click", hb: &hb)
-        await waitAsync(0.08)
-        hLive.brain.prompts.hearing("Yes see you at 4")
-        await waitAsync(0.05)
+        await until { prompts.active }
+        prompts.hearing("Yes see you at 4")
+        await until { shows("Yes see you at 4") }
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "click", hb: &hb) // Stage 1 -> Stage 2
-        await waitAsync(0.08)
+        await until { confirm.hasPending }
+        await waitAsync(0.05)
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "click", hb: &hb) // Stage 2 Confirm -> send in-flight!
-        await waitAsync(0.06) // Mid-flight BEFORE 220 ms HTTP response!
+        await until(0.20) { mainText().contains("▷") } // Mid-flight BEFORE 220 ms HTTP response!
         let inFlightConvBody = hLive.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? ""
         check(inFlightConvBody.contains("You: Yes see you at 4 ▷"),
               "While MacMessages.send is in flight, MESSAGES · CONVERSATION MUST immediately display 'You: Yes see you at 4 ▷' even with non-empty macHistory (got '\(inFlightConvBody.prefix(120))')")
 
-        await waitAsync(0.30) // After HTTP 200 OK (while chat.db /v1/threads/.../messages is STILL stale!)
+        await until { mainText().contains("▶") } // After HTTP 200 OK (while chat.db /v1/threads/.../messages is STILL stale!)
         let sentConvBody = hLive.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? ""
         check(sentConvBody.contains("You: Yes see you at 4 ▶") && !sentConvBody.contains("▷"),
               "When MacMessages.send succeeds ahead of chat.db indexing, MESSAGES · CONVERSATION MUST show 'You: Yes see you at 4 ▶' (got '\(sentConvBody.prefix(120))')")
@@ -3044,13 +3056,14 @@ private func runAllFailureModeTests(repoRoot: String) async {
         // Negative control on failed unsent reply: `failNextSend = true` MUST remove provisional `▷` row and show failure receipt!
         stub.failNextSend = true
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "click", hb: &hb)
-        await waitAsync(0.08)
-        hLive.brain.prompts.hearing("This reply will fail")
-        await waitAsync(0.05)
+        await until { prompts.active }
+        prompts.hearing("This reply will fail")
+        await until { shows("This reply will fail") }
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "click", hb: &hb) // Stage 1 -> Stage 2
-        await waitAsync(0.08)
+        await until { confirm.hasPending }
+        await waitAsync(0.05)
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "click", hb: &hb) // Stage 2 Confirm -> fails 502!
-        await waitAsync(0.35)
+        await until { mainText().contains("did not accept") }
         let failOverlayText = hLive.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? ""
         check(failOverlayText.contains("did not accept"),
               "Failed Mac send MUST display failure receipt on glasses (got '\(failOverlayText.prefix(80))')")
@@ -3075,21 +3088,22 @@ private func runAllFailureModeTests(repoRoot: String) async {
             details: ["selectedItemIndex": UInt64(0), "pageSessionId": 1]
         ))
         hb += 1
-        await waitAsync(0.08)
-        hLive.brain.prompts.hearing("+15550199999")
-        await waitAsync(0.05)
+        await until { prompts.active }
+        prompts.hearing("+15550199999")
+        await until { shows("+15550199999") }
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "click", hb: &hb) // recipient -> body
-        await waitAsync(0.10)
-        hLive.brain.prompts.hearing("On my way")
-        await waitAsync(0.05)
+        await until { prompts.active && shows("What should I say") }
+        prompts.hearing("On my way")
+        await until { shows("On my way") }
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "click", hb: &hb) // Stage 1 -> Stage 2
-        await waitAsync(0.08)
+        await until { confirm.hasPending }
+        await waitAsync(0.05)
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "click", hb: &hb) // Stage 2 Confirm!
-        await waitAsync(0.06) // Mid-flight!
+        await until(0.20) { mainText().contains("Sending to") } // Mid-flight!
         let midSendNewText = hLive.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? ""
         check(midSendNewText.contains("Sending to +15550199999"),
               "Send New MUST immediately display 'Sending to +15550199999…' receipt while Mac send is in flight (got '\(midSendNewText.prefix(80))')")
-        await waitAsync(0.30)
+        await until { mainText().contains("Sent to") }
         let doneSendNewText = hLive.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? ""
         check(doneSendNewText.contains("Sent to +15550199999"),
               "Send New MUST transition receipt to 'Sent to +15550199999.' when Mac send completes (got '\(doneSendNewText.prefix(80))')")
@@ -4926,6 +4940,259 @@ private func runAllFailureModeTests(repoRoot: String) async {
         let app = (try? String(contentsOfFile: "\(repoRoot)/apps/ios-companion/Sources/JOATBrainApp.swift", encoding: .utf8)) ?? ""
         check(app.contains("checkLink(reason: \"background refresh\")") && app.contains("keepAlive.onWatchdogTick") && app.contains("refreshTask.expirationHandler"),
               "30g: the background refresh and the 15 s timer MUST check the glasses link")
+    }
+
+    print("\n=== TEST 31: Calling JOAT — every spelling answers, ordinary speech does not ===")
+    do {
+        // 31a: calls, in the spellings dictation writes for an accented "JOAT".
+        let alone = ["JOAT", "Joat?", "Jot.", "jolt", "Joke?", "Joe.", "Joot", "Jort.", "Jowt?", "Jought", "Hey Jot", "hey jock", "Hey job",
+                     "Um, Jot.", "JOAT. JOAT. JOAT.", "Jot. Jot.", "Hey Joe, hey Joe", "Jolt, joat, joke"]
+        for said in alone { check(WakeGate.strip(said) == "", "31a: '\(said)' MUST be a call with nothing after it (got \(String(describing: WakeGate.strip(said))))") }
+        for name in ["JOAT", "Hey JOAT", "Jot", "Jolt", "Joke", "Joe", "Joot", "Jort", "Hey jowt", "Jot, Jot", "JOAT, hey JOAT"] {
+            check(WakeGate.strip("\(name), what time is it?") == "what time is it?",
+                  "31a: '\(name), what time is it?' MUST ask the question (got \(String(describing: WakeGate.strip("\(name), what time is it?"))))")
+        }
+        // 31b: ordinary speech. Any answer here means JOAT interrupts people.
+        let notCalls = ["John, what time is it?", "Hey John", "Josh can you help", "Joy is here", "Job is done", "Job.", "Good job", "I got a new job",
+                        "Joe said he'd be late", "That's a joke", "Jokes aside, we ship Monday", "Joke's on you", "Jot down the list", "Jot that down please",
+                        "A jolt of coffee", "Jolt of energy", "Jacket is there", "Just do it", "Join us", "Jet lag", "The goat is here", "Hey Jordan", "Hey Josh",
+                        "Journal entry", "Jogging is fun", "Yo", "Hey", "Okay", "", "   ", "What time is it?", "Joke about it", "She told the joke"]
+        for said in notCalls { check(WakeGate.strip(said) == nil, "31b: '\(said)' MUST NOT wake JOAT (got \(String(describing: WakeGate.strip(said))))") }
+        for keep in [("JOAT, text Joe I'm late", "text Joe I'm late"), ("JOAT, tell me a joke", "tell me a joke"), ("JOAT, jot down milk", "jot down milk"), ("Hey JOAT, Joe is calling", "Joe is calling")] {
+            check(WakeGate.strip(keep.0) == keep.1, "31b: '\(keep.0)' MUST keep every word of the request (got \(String(describing: WakeGate.strip(keep.0))))")
+        }
+        check(!WakeGate.sttContextualWords.contains { ["jolt", "joke"].contains($0.lowercased()) }, "31b: dictation MUST NOT be taught 'Jolt' or 'Joke'")
+
+        func pcm(_ role: String) -> Data {
+            var d = Data()
+            for k in 0..<160 {
+                let s = Int16(k % 2 == 0 ? 4000 : -4000), b = UInt16(bitPattern: role == "other" ? ~s : s)
+                d.append(UInt8(b & 0xFF)); d.append(UInt8(b >> 8))
+            }
+            return d
+        }
+        func fresh() async -> (h: (sdk: HostileEvenHubMockSDK, session: EnterpriseG2SessionManager, link: EnterpriseGlassesLink, brain: Brain, leftID: UUID, cleanup: () -> Void), voice: (String, Int) async -> Void, open: () async -> Bool) {
+            let h = await makeHarness()
+            return (h, { role, n in
+                for _ in 0..<n { h.session.onAudioPCM?(pcm(role), role, 0) }
+                _ = h.link.dominantSpeakerRole()
+            }, {
+                let end = Date().addingTimeInterval(0.5)
+                while Date() < end {
+                    if h.link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "conversation" }) == true { return true }
+                    await waitAsync(0.02)
+                }
+                return false
+            })
+        }
+        // 31c: the reported fault. The glasses label the first voice "other" until they recognise the wearer.
+        for said in ["Jot.", "Joke.", "Joe, what time is it?", "Jolt"] {
+            let a = await fresh()
+            await a.voice("other", 6)
+            a.h.brain.handle(.final(said, latencyMs: 50))
+            let opened = await a.open()
+            check(opened, "31c: the FIRST '\(said)' after the microphone opens MUST be answered")
+            a.h.cleanup()
+        }
+        // 31d: once the wearer is known, a bystander is ignored once, and a repeat is answered.
+        let b = await fresh()
+        await b.voice("self", 3)
+        await waitAsync(1.9)
+        await b.voice("other", 6)
+        b.h.brain.handle(.final("Joe, is that true?", latencyMs: 50))
+        let bystander = await b.open()
+        check(!bystander, "31d: someone else saying 'Joe, is that true?' MUST NOT open JOAT")
+        b.h.brain.handle(.final("Joe, is that true?", latencyMs: 50))
+        let second = await b.open()
+        check(second, "31d: calling again MUST be answered even if the label is wrong")
+        b.h.cleanup()
+        let c = await fresh()
+        await c.voice("self", 3)
+        await waitAsync(1.9)
+        await c.voice("other", 6)
+        c.h.brain.handle(.final("Hey Jot, what time is it?", latencyMs: 50))
+        let hey = await c.open()
+        check(hey, "31d: 'Hey Jot' MUST be answered whatever the label says")
+        c.h.cleanup()
+
+        // 31e: a clear name is answered before dictation finishes, once, and never too early.
+        let d = await fresh()
+        var yes = 0
+        let count = { d.h.link.presenter.activeSpec?.textContainers.contains { $0.content.contains("Yes?") } == true }
+        d.h.brain.handle(.volatile("Joe"))
+        await waitAsync(0.9)
+        check(!count(), "Negative control 31e: a paused 'Joe…' MUST NOT be answered early")
+        d.h.brain.handle(.volatile("Hey JOAT"))
+        await waitAsync(0.3)
+        check(!count(), "Negative control 31e: JOAT MUST wait while words may still follow")
+        d.h.brain.handle(.volatile("Hey JOAT what"))
+        await waitAsync(0.8)
+        check(!count(), "Negative control 31e: a question in progress MUST NOT get 'Yes?'")
+        d.h.brain.handle(.volatile("Hey JOAT"))
+        for _ in 0..<60 where !count() { await waitAsync(0.02) }
+        check(count(), "31e: a clear 'Hey JOAT' MUST be answered without waiting for the final text")
+        let before = d.h.sdk.commands.count
+        d.h.brain.handle(.final("Hey JOAT.", latencyMs: 50))
+        await waitAsync(0.3)
+        yes = d.h.sdk.commands[before...].filter { "\($0.parameters)".contains("Yes?") }.count
+        check(yes == 0, "31e: the late final text MUST NOT answer the same call twice (\(yes))")
+        d.h.cleanup()
+    }
+
+    print("\n=== TEST 32: Agent Terminal says each thing once ===")
+    do {
+        let h = await makeHarness()
+        defer { h.cleanup() }
+        func show(_ extra: [String: Any]) async -> [String: String] {
+            var t: [String: Any] = ["conversationId": "c32", "focus": "Claude", "workspace": "/tmp/joatGlass", "state": "ready", "activity": "Ready", "approvals": 0,
+                "supportsSessionMenu": true,
+                "lanesDetail": [["key": "claude", "label": "Claude", "state": "ready", "approvals": 0], ["key": "codex", "label": "Codex", "state": "ready", "approvals": 0]],
+                "messages": [["id": "m1", "role": "user", "text": "Run the checks"], ["id": "m2", "role": "assistant", "text": "Starting now.\n⏺ Bash(swift test)"]]]
+            extra.forEach { t[$0] = $1 }
+            h.link.send(["kind": "agent_terminal.view", "terminal": t])
+            await waitAsync(0.2)
+            return Dictionary((h.link.presenter.activeSpec?.textContainers ?? []).map { ($0.name, $0.content) }, uniquingKeysWith: { a, _ in a })
+        }
+        func audit(_ name: String, _ page: [String: String], status: String, words: [String]) {
+            let roster = page["terminal-roster"] ?? "", foot = page["terminal-foot"] ?? ""
+            let pod = (page["terminal-pod-br"] ?? "") + " " + (page["terminal-pod-dm"] ?? ""), all = [roster, pod, foot].joined(separator: "\n").lowercased()
+            check(pod.contains(status), "32 \(name): the status card MUST show '\(status)' (\(pod))")
+            for w in words {
+                let n = all.components(separatedBy: w).count - 1
+                check(n == 1, "32 \(name): '\(w)' MUST appear exactly once (got \(n): \(all))")
+            }
+            check(all.components(separatedBy: "claude").count - 1 == 1, "32 \(name): the agent's name MUST appear once (\(all))")
+            check(foot.contains("2x:"), "32 \(name): the bottom row MUST still say how to leave (\(foot))")
+        }
+        audit("ready", await show([:]), status: "READY", words: ["ready", "tap: speak"])
+        let working = await show(["state": "running", "activity": "⏺ Bash(swift test)", "toolCount": 1,
+            "lanesDetail": [["key": "claude", "label": "Claude", "state": "running", "approvals": 0], ["key": "codex", "label": "Codex", "state": "running", "approvals": 0]]])
+        check((working["terminal-pod-br"] ?? "").contains("WORKING") && !(working["terminal-foot"] ?? "").lowercased().contains("working"),
+              "32 working: only the status card MUST say it is working (\(working))")
+        check((working["terminal-roster"] ?? "").contains("Codex · work") && !(working["terminal-roster"] ?? "").contains("CLAUDE ·"),
+              "32 working: another agent's state MUST still show, the open agent's MUST NOT repeat (\(working["terminal-roster"] ?? ""))")
+        check((working["terminal-pod-dm"] ?? "").contains("Bash") && !(working["terminal-dim"] ?? "").contains("Bash"),
+              "32 working: the running step MUST NOT also be the last transcript row (\(working["terminal-dim"] ?? ""))")
+        audit("approval", await show(["approvals": 1, "activity": "[approval] Bash: git push",
+            "lanesDetail": [["key": "claude", "label": "Claude", "state": "approval", "approvals": 1]]]), status: "APPROVE TOOL", words: ["approve", "tap: allow", "swipe: deny"])
+        audit("failed", await show(["state": "failed", "activity": "", "terminalReason": "Out of usage credits"]), status: "Out of usage credits", words: ["failed", "credits", "tap: speak"])
+        audit("blocked", await show(["state": "unavailable", "activity": "", "terminalReason": "The Mac is asleep"]), status: "The Mac is asleep", words: ["connection needed", "asleep", "tap: retry"])
+        check(h.sdk.protocolViolations.isEmpty, "32: no SDK rule broken (\(h.sdk.protocolViolations))")
+    }
+
+    print("\n=== TEST 33: Even's screen takes the display — JOAT takes it back, with limits ===")
+    do {
+        func pages(_ h: HostileEvenHubMockSDK) -> Int { h.commands.filter { $0.name == "createPage" }.count }
+        func closes(_ h: HostileEvenHubMockSDK) -> Int { h.commands.filter { $0.name == "shutdownPage" }.count }
+        let delay = EnterpriseGlassesLink.displayReclaimDelay
+        let h = await makeHarness()
+        defer { h.cleanup() }
+        var hb: UInt32 = 1
+        let p0 = pages(h.sdk)
+        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundExit", details: ["kind": "system", "source": "ring", "pageSessionId": 1], hb: &hb)
+        for _ in 0..<150 where pages(h.sdk) == p0 { await waitAsync(0.02) }
+        await waitAsync(0.3)
+        check(closes(h.sdk) == 1 && pages(h.sdk) == p0 + 1 && h.session.scheduler.hasPageLease, "33a: JOAT MUST close and reopen its page (closed=\(closes(h.sdk)), opened=\(pages(h.sdk) - p0))")
+        check(h.link.presenter.activeSpec?.textContainers.contains { $0.name == "tab-cursor" } == true, "33a: JOAT's Home MUST be back")
+        // 33b: Even's screen closes by itself first.
+        let p1 = pages(h.sdk), c1 = closes(h.sdk)
+        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundExit", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
+        await waitAsync(delay / 3)
+        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundEnter", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
+        await waitAsync(delay + 0.5)
+        check(closes(h.sdk) == c1 && pages(h.sdk) == p1, "Negative control 33b: JOAT MUST NOT close its page when the display already came back")
+        // 33c: JOAT's own long-press menu is not Even's screen.
+        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "longPress", details: ["pageSessionId": 1], hb: &hb)
+        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundEnter", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
+        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundExit", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
+        await waitAsync(delay + 0.5)
+        check(closes(h.sdk) == c1, "Negative control 33c: closing JOAT's own menu MUST NOT close the page")
+        // 33d: the display going to sleep must stay asleep.
+        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "timeoutPageEnter", details: ["value": 0, "pageSessionId": 1], hb: &hb)
+        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundExit", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
+        await waitAsync(delay + 0.5)
+        check(closes(h.sdk) == c1 && h.link.isDisplayInTimeoutSleep, "Negative control 33d: JOAT MUST NOT wake a sleeping display")
+        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "timeoutPageExit", details: ["value": 0, "pageSessionId": 1], hb: &hb)
+        await waitAsync(0.4)
+        // 33e: Even's screen keeps coming back: at most 3 tries a minute in total.
+        for _ in 0..<5 {
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundExit", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
+            await waitAsync(delay + 0.5)
+        }
+        check(closes(h.sdk) == EnterpriseGlassesLink.displayReclaimLimit, "33e: JOAT MUST stop after \(EnterpriseGlassesLink.displayReclaimLimit) tries in a minute (got \(closes(h.sdk)))")
+        check(h.sdk.protocolViolations.isEmpty, "33: no SDK rule broken (\(h.sdk.protocolViolations))")
+        // 33f: the link drops before the retake.
+        let g = await makeHarness()
+        defer { g.cleanup() }
+        sendHub(g.sdk, leftID: g.leftID, phase: "input", event: "foregroundExit", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
+        g.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678", side: nil, endpointID: nil, sessionGeneration: 1, attemptGeneration: nil, phase: .disconnected, failure: nil))
+        let sent = g.sdk.commands.count
+        await waitAsync(delay + 0.5)
+        check(g.sdk.commands.count == sent, "Negative control 33f: nothing MUST be sent to disconnected glasses (\(g.sdk.commands.count - sent))")
+    }
+
+    print("\n=== TEST 34: Random Bluetooth trouble always ends with a working page ===")
+    do {
+        let sn = "G2SN0012345678"
+        let prevAuto = JOATSettings.shared.enterprise.autoConnectSavedPair
+        JOATSettings.shared.enterprise.autoConnectSavedPair = true
+        defer { JOATSettings.shared.enterprise.autoConnectSavedPair = prevAuto }
+        for seed in 1...12 {
+            var rng = UInt64(seed) &* 0x9E37_79B9_7F4A_7C15
+            func roll(_ n: Int) -> Int { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return Int(rng % UInt64(n)) }
+            var front = true
+            let h = await makeHarness(foreground: { front })
+            let right = UUID()
+            var gen: UInt64 = 1, hb: UInt32 = 1, steps: [String] = [], connectedWhileReady = 0, settled = h.sdk.connectAttempts.count
+            func conn(_ side: EnterpriseTempleSide?, _ phase: EnterpriseConnectionPhase, _ failure: String? = nil) {
+                if phase != .ready && phase != .discovered { h.sdk.hasActivePage = false; h.sdk.activeContainers = [:] }
+                // An event for the whole pair ends whatever connect attempt was in progress.
+                if side == nil { settled = h.sdk.connectAttempts.count }
+                h.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: side,
+                    endpointID: side.map { $0 == .left ? h.leftID : right }, sessionGeneration: gen, attemptGeneration: nil, phase: phase, failure: failure))
+            }
+            func up() { gen += 1; conn(.left, .ready); conn(.right, .ready); conn(nil, .ready) }
+            h.session.notifyBluetoothState(.poweredOn)
+            for _ in 0..<30 {
+                let tries = h.sdk.connectAttempts.count, wasReady = h.session.isReady
+                switch roll(12) {
+                case 0: steps.append("drop"); conn(nil, .disconnected)
+                case 1: steps.append("left only"); gen += 1; conn(.left, .ready); conn(.right, .failed, "connectionFailed"); conn(nil, .disconnected)
+                case 2: steps.append("connect fails"); gen += 1; conn(.left, .failed, "connectionFailed"); conn(nil, .disconnected)
+                case 3: steps.append("bt off"); h.session.notifyBluetoothState(.poweredOff); conn(nil, .disconnected)
+                case 4: steps.append("bt on"); h.session.notifyBluetoothState(.poweredOn)
+                case 5: steps.append("lock/unlock"); front.toggle(); if front { h.session.handleAppDidBecomeActive() } else { h.session.checkLink(reason: "test") }
+                case 6: steps.append("needs phone"); conn(nil, .waitingForForeground)
+                case 7: steps.append("seen"); conn(.left, .discovered); conn(.right, .discovered)
+                case 8 where h.session.isReady: steps.append("page fails"); sendHub(h.sdk, leftID: h.leftID, phase: "failed", event: nil, hb: &hb)
+                case 9 where h.session.isReady: steps.append("closed by glasses"); sendHub(h.sdk, leftID: h.leftID, phase: "closed", event: "abnormalExit", hb: &hb)
+                case 10 where h.session.isReady: steps.append("even screen"); sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundExit", details: ["pageSessionId": 1], hb: &hb)
+                default: steps.append("check"); h.session.checkLink(reason: "test")
+                }
+                if wasReady && h.session.isReady && h.sdk.connectAttempts.count > tries { connectedWhileReady += 1 }
+                await waitAsync(Double(roll(5)) * 0.02)
+            }
+            // The trouble ends: Bluetooth on, phone opened, glasses answer every connect.
+            front = true
+            h.session.notifyBluetoothState(.poweredOn)
+            h.session.handleAppDidBecomeActive()
+            let end = Date().addingTimeInterval(9)
+            while Date() < end, !(h.session.isReady && h.session.scheduler.hasPageLease && h.link.presenter.activeSpec != nil) {
+                // Only a real attempt is answered: "connecting" with no attempt behind it stays stuck and fails here.
+                if h.sdk.connectAttempts.count > settled { await waitAsync(0.05); up() }
+                await waitAsync(0.05)
+            }
+            let ok = h.session.isReady && h.session.scheduler.hasPageLease && h.link.presenter.activeSpec != nil
+            check(ok, "34 seed \(seed): the glasses MUST come back with a page (ready=\(h.session.isReady), page=\(h.session.scheduler.hasPageLease), phase=\(h.session.overallPhase), tries=\(h.sdk.connectAttempts.count), last steps=\(steps.suffix(8)))")
+            check(connectedWhileReady == 0, "34 seed \(seed): a working link MUST NOT be reconnected (\(connectedWhileReady))")
+            check(h.sdk.protocolViolations.isEmpty, "34 seed \(seed): no SDK rule broken (\(h.sdk.protocolViolations.prefix(3)))")
+            h.cleanup()
+            let after = h.sdk.connectAttempts.count
+            conn(nil, .disconnected)
+            h.session.checkLink(reason: "test")
+            await waitAsync(0.1)
+            check(h.sdk.connectAttempts.count == after, "34 seed \(seed): after Disconnect nothing MUST reconnect")
+        }
     }
 
     print("\n============================================================")

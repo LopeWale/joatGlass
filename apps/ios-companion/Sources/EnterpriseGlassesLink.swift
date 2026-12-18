@@ -119,6 +119,11 @@ final class EnterpriseGlassesLink: PluginLink {
     private var imuTraceEnabled = false
     private(set) var isDisplayInTimeoutSleep = false
     private var wasBackgroundedByEvenOS = false
+    private var displayReclaimWork: DispatchWorkItem?
+    private var displayReclaimTimes: [Date] = []
+    static let displayReclaimDelay: TimeInterval = 0.8
+    /// Lets the wearer keep Even's screen by opening it again, and stops a tug of war.
+    static let displayReclaimLimit = 3
     private var lastRenderedSpineClock = ""
     var clockNowProviderForTesting: (() -> Date)?
 
@@ -138,6 +143,7 @@ final class EnterpriseGlassesLink: PluginLink {
     }
     private let speakerLock = NSLock()
     private nonisolated(unsafe) var recentSpeakerSamples: [SpeakerSample] = []
+    private nonisolated(unsafe) var wearerRecognised = false
     private nonisolated(unsafe) var pendingAudioIngestFrames = 0
     private nonisolated(unsafe) var connectedSnapshotLocked = false
 
@@ -383,6 +389,7 @@ final class EnterpriseGlassesLink: PluginLink {
 
         self.session.scheduler.onAudioStateChanged = { [weak self] enabled in
             guard let self else { return }
+            self.clearSpeakerSamples()
             guard self.activeMicSource == "glasses" else { return }
             let changed = (self.micIsCurrentlyOpen != enabled)
             self.micIsCurrentlyOpen = enabled
@@ -2526,8 +2533,17 @@ final class EnterpriseGlassesLink: PluginLink {
         return ("unknown", 0, otherCount)
     }
 
+    /// The SDK starts every microphone session on "other" and switches to "self" only after a
+    /// strong enough signal, so its label can be trusted only once it has said "self".
+    nonisolated var hasRecognisedWearerSinceMicOpened: Bool {
+        speakerLock.lock()
+        defer { speakerLock.unlock() }
+        return wearerRecognised
+    }
+
     private func clearSpeakerSamples() {
         speakerLock.lock()
+        wearerRecognised = false
         recentSpeakerSamples.removeAll()
         speakerLock.unlock()
     }
@@ -3483,8 +3499,7 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private static func terminalHeadTitle(_ focus: String) -> String {
-        let t = terminalAgentTitle(focus)
-        return t == "Agent" ? "AGENT TERMINAL" : t.uppercased()
+        "AGENT TERMINAL" // The agent's name is on the row below.
     }
 
     private static func cleanTerminalMarkdown(_ value: String) -> String {
@@ -3638,11 +3653,8 @@ final class EnterpriseGlassesLink: PluginLink {
                 let appr = isFocused ? max(lane.approvals, terminalApprovals) : lane.approvals
                 let busy = isFocused ? (terminalState == "running" || lane.state == "running") : (lane.state == "running")
                 if isFocused {
-                    let upper = shortTitle.uppercased()
-                    if promptActive { return "● \(upper) · mic" }
-                    if appr > 0 { return "◆ \(upper) · \(appr) appr" }
-                    if busy { return "● \(upper) · work" }
-                    return "● \(upper) · ready"
+                    // Its state is on the status line right below.
+                    return "● \(shortTitle.uppercased())"
                 }
                 if appr > 0 { return "◆ \(shortTitle) · \(appr) appr" }
                 if busy { return "◆ \(shortTitle) · work" }
@@ -3842,7 +3854,11 @@ final class EnterpriseGlassesLink: PluginLink {
         }
         let podMaxWidth = min(536, 552 - 2 * podInset - 4)
 
-        let allRows = buildTerminalLayeredRows(bodyWidth: 532)
+        var allRows = buildTerminalLayeredRows(bodyWidth: 532)
+        if podTier == "working", let last = allRows.last, last.layer == "dim", last.text.hasPrefix(">> "),
+           extractWorkingStepLine(maxWidth: 532).dropFirst(2) == last.text.dropFirst(3) {
+            allRows.removeLast() // The running step is already on the status card.
+        }
         let maxScroll = max(0, allRows.count - bodyCap)
         terminalScrollFromTail = max(0, min(maxScroll, terminalScrollFromTail))
         let endIdx = max(0, allRows.count - terminalScrollFromTail)
@@ -3877,8 +3893,8 @@ final class EnterpriseGlassesLink: PluginLink {
         if podTier == "expanded" {
             if let prompt {
                 let header = prompt.transcribing
-                    ? G2FirmwareText.fitOneLine("■ ■ □ TRANSCRIBING… · 2x: cancel", maxWidth: podMaxWidth)
-                    : G2FirmwareText.fitOneLine("● LISTENING · tap: send · 2x: cancel", maxWidth: podMaxWidth)
+                    ? "■ ■ □ TRANSCRIBING…"
+                    : "● LISTENING"
                 let partial = prompt.partial.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
                 if partial.isEmpty {
                     let placeholder = G2FirmwareText.fitOneLine("> Speak instruction for \(agentTitle)…", maxWidth: podMaxWidth)
@@ -3896,8 +3912,8 @@ final class EnterpriseGlassesLink: PluginLink {
                 }
             } else if approvals > 0 {
                 let title = approvals > 1
-                    ? "◆ APPROVE TOOL (1/\(approvals)) · ▶ TAP: ALLOW · SWIPE: DENY"
-                    : "◆ APPROVE TOOL · ▶ TAP: ALLOW · SWIPE: DENY"
+                    ? "◆ APPROVE TOOL (1/\(approvals))"
+                    : "◆ APPROVE TOOL"
                 let line1 = G2FirmwareText.fitOneLine(title, maxWidth: podMaxWidth)
                 let summary = Self.cleanTerminalMarkdown(approvalSummaryText())
                 let wrapped = G2FirmwareText.wrapWords(summary, maxWidth: podMaxWidth)
@@ -3907,7 +3923,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 terminalPodBright = [line1, line2, " "].joined(separator: "\n")
                 terminalPodDim = [" ", " ", line3].joined(separator: "\n")
             } else {
-                let line1 = G2FirmwareText.fitOneLine("◆ CONNECTION NEEDED · tap: retry", maxWidth: podMaxWidth)
+                let line1 = G2FirmwareText.fitOneLine("◆ CONNECTION NEEDED", maxWidth: podMaxWidth)
                 let rawReason = Self.stripTerminalModelIds(terminalReason)
                 let rawAct = Self.stripTerminalModelIds(terminalActivity)
                 let reason = Self.cleanTerminalMarkdown(!rawReason.isEmpty ? rawReason : (!rawAct.isEmpty ? rawAct : "Check JOAT Brain connection."))
@@ -3937,7 +3953,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 : (older > 0 ? "▲ \(older) older · at bottom" : "")
             if terminalState == "failed" {
                 let reason = Self.stripTerminalModelIds(terminalReason)
-                let left = reason.isEmpty ? "◆ RUN FAILED · tap: speak" : "◆ RUN FAILED · \(reason)"
+                let left = reason.isEmpty ? "◆ RUN FAILED" : "◆ RUN FAILED · \(reason)"
                 terminalPodBright = Self.justifySingleLayerLine(left: left, right: scrollStatus, maxWidth: podMaxWidth)
                 terminalPodDim = " "
             } else if let doneSec = terminalLastDoneSeconds {
@@ -3958,26 +3974,19 @@ final class EnterpriseGlassesLink: PluginLink {
         // Exact `NativeTerminalSurface.nativeTerminalFooter` (`NativeTerminalSurface.ts:665-733`)
         terminalFooter = {
             if let prompt {
-                return G2FirmwareText.fitOneLine(
-                    prompt.transcribing ? "■ ■ □ Transcribing… · 2x: cancel" : "● Listening · tap: done · 2x: cancel",
-                    maxWidth: 548
-                )
+                return prompt.transcribing ? "2x: cancel" : "tap: send · 2x: cancel"
             }
             if approvals > 0 {
                 let switchHint = terminalSupportsSessionMenu ? " · menu: agent" : ""
-                return G2FirmwareText.fitOneLine("tap: approve · swipe: deny\(switchHint) · 2x: sessions", maxWidth: 548)
+                return G2FirmwareText.fitOneLine("tap: allow · swipe: deny\(switchHint) · 2x: sessions", maxWidth: 548)
             }
             if terminalState == "running" {
-                let pulse = Self.terminalWorkingPulses[abs(terminalSpinnerIndex) % Self.terminalWorkingPulses.count]
-                let elapsed = (elapsedSec ?? 0) >= 1 ? " · \(elapsedSec!)s" : ""
-                let scrollCue = newer > 0 ? " · ▼ \(newer)" : (older > 0 ? " · swipe: scroll" : "")
-                let cand = "\(pulse) Working\(elapsed)\(scrollCue) · hold: stop · 2x: sessions"
-                if G2FirmwareText.width(cand) <= 548 { return cand }
-                return G2FirmwareText.fitOneLine("\(pulse) Working\(elapsed) · hold: stop · 2x: sessions", maxWidth: 548)
+                let scrollCue = newer > 0 ? "▼ \(newer) newer · " : (older > 0 ? "swipe: scroll · " : "")
+                return G2FirmwareText.fitOneLine("\(scrollCue)hold: stop · 2x: sessions", maxWidth: 548)
             }
             let primary = isBlocked ? "tap: retry" : "tap: speak"
             var parts: [String] = []
-            if newer > 0 { parts.append("▼ \(newer) newer") }
+            if newer > 0 && podTier != "compact" { parts.append("▼ \(newer) newer") }
             parts.append(primary)
             if older > 0 || newer > 0 { parts.append("swipe: scroll") }
             if terminalSupportsSessionMenu { parts.append("menu: agent") }
@@ -4841,6 +4850,35 @@ final class EnterpriseGlassesLink: PluginLink {
         }
     }
 
+    /// The glasses' own Dashboard (a double-tap on the ring) took the display. Closing and
+    /// reopening the page is the only way the SDK offers to get it back.
+    private func scheduleDisplayReclaim() {
+        displayReclaimWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.displayReclaimWork = nil
+            guard self.wasBackgroundedByEvenOS, self.session.isReady, !self.isDisplayInTimeoutSleep,
+                  !self.session.hasActiveOtaOperation, !self.session.imageProbeRunning else { return }
+            let now = Date()
+            self.displayReclaimTimes.removeAll { now.timeIntervalSince($0) > 60 }
+            guard self.displayReclaimTimes.count < Self.displayReclaimLimit else {
+                Log.add("g2 display: left to Even's screen after \(Self.displayReclaimLimit) tries in a minute")
+                return
+            }
+            self.displayReclaimTimes.append(now)
+            Log.add("g2 display: taking it back from Even's screen (try \(self.displayReclaimTimes.count))")
+            self.session.scheduler.enqueueShutdown { [weak self] in
+                // After the close event has reset the page state.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    guard let self, self.session.isReady, !self.session.scheduler.hasPageLease else { return }
+                    self.recreateCurrentSurface()
+                }
+            }
+        }
+        displayReclaimWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.displayReclaimDelay, execute: work)
+    }
+
     private func recreateCurrentSurface() {
         presenter.reset()
         restoreCurrentBaseSurface()
@@ -5137,10 +5175,12 @@ final class EnterpriseGlassesLink: PluginLink {
             }
             return
         }
-        if isDisplayInTimeoutSleep && ev != "imuData" && ev != "audioEvent" {
+        if isDisplayInTimeoutSleep && ev != "imuData" && ev != "audioEvent" && ev != "foregroundExit" {
             isDisplayInTimeoutSleep = false
         }
         if ev == "foregroundEnter" {
+            displayReclaimWork?.cancel()
+            displayReclaimWork = nil
             // Exact `EventRouter.ts:706-722`: `tap, then long-press` opens the OS contextual menu
             // overlay and emits `foregroundEnter` shortly after `longPress`. Cancel any live
             // QuickNotes hold OR on-demand PTT hold so opening the menu never leaves recording stuck.
@@ -5182,8 +5222,15 @@ final class EnterpriseGlassesLink: PluginLink {
                 contextualMenuOpenedAt = nil
             } else {
                 wasBackgroundedByEvenOS = true
+                let openingMenu = pendingLongPressStartedAt.map { Date().timeIntervalSince($0) <= 2.5 } ?? false
+                if !openingMenu && !isDisplayInTimeoutSleep { scheduleDisplayReclaim() }
             }
             return
+        }
+        // Anything else on our page means JOAT still has the display.
+        if ev != "imuData" {
+            displayReclaimWork?.cancel()
+            displayReclaimWork = nil
         }
         if ev == "menuStartup" {
             let requestedWidget = Self.intValue(event.details["widgetId"])
@@ -6159,6 +6206,7 @@ final class EnterpriseGlassesLink: PluginLink {
             if let self {
                 self.speakerLock.lock()
                 if rms >= threshold {
+                    if speakerRole == "self" { self.wearerRecognised = true }
                     self.recentSpeakerSamples.append(SpeakerSample(at: now, role: speakerRole, direction: direction))
                     if self.recentSpeakerSamples.count > 48 {
                         self.recentSpeakerSamples.removeFirst(self.recentSpeakerSamples.count - 48)

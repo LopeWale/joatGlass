@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-18 — `JOAT Brain`: first-call wake, background link, ring display retake, readable navigation, Enterprise only
+
+- **Calling JOAT works the first time** (`WakeGate.swift`, `Brain.swift`, `NameModel.swift`): the glasses label every voice "other" until they recognise the wearer, and calls heard as "Joe", "jot", "jolt" or "joke" were dropped on that label. The label is now used only after the wearer has been recognised, and a repeated call is always answered. More accented spellings match, repeated calls count as one, and a clear name is answered before dictation finishes.
+- **Ring** (`EnterpriseGlassesLink.swift`): when the glasses' own Dashboard takes the display, JOAT closes and reopens its page to take it back, at most 3 times a minute. Not yet confirmed on hardware.
+- **Bluetooth** (`EnterpriseG2Hardware.swift`, `KeepAlive.swift`, `JOATBrainApp.swift`): the link is checked every 15 s, on lock and in the background refresh, and reconnects. One notification asks for the app when iOS blocks a locked reconnect.
+- **Navigation**: directions wrap instead of being cut off, the next step sits under the map, and a lost GPS signal is shown instead of an old speed.
+- **Agent Terminal**: the agent's name, its status and each control appear once.
+- **Pictures**: two failed pictures switch the page to text instead of looping; blank edges are no longer sent.
+- **Enterprise only**: the Even Hub plugin transport is removed from the iPhone app.
+- **Claude without a phone key** uses the Claude signed in on the Mac.
+
 ## 2026-12-12 — Build JOAT 0.1.175 (`JOAT Brain` `202612121215`): hub-plugin golden + `@evenrealities/pretext` + live-seam `evenhub-simulator` & property-based verification suite, fixing 13 surfaced G2 HMI bugs
 
 - **Single-Source-of-Truth Verification Suite** (`tests/ios/hub_plugin_golden.mjs`, `tests/ios/run_enterprise_live_seam.swift`, `tests/ios/verify_enterprise_golden_and_sim.py`, `tests/ios/test_enterprise_g2_hmi.swift`, `apps/ios-companion/Tests/EnterpriseG2HMITests.swift`):

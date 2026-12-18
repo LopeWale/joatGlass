@@ -1032,10 +1032,10 @@ function verifyTrace(trace, golden, hub) {
     checkBoxMatch(tpName, findByName(p, 'list', 'list'), golden.terminalPicker.list, ['x', 'y', 'width', 'height']);
   }
   const termTiers = [
-    { cp: '27c_terminal_compact_ready', podH: 31, podBw: 1, podBc: 5, cardY: 95, bodyH: 135, expectRoster: '● CLAUDE · ready', expectPodDim: '● READY' },
-    { cp: '27_terminal_working', podH: 58, podBw: 1, podBc: 12, cardY: 122, bodyH: 108, expectRoster: '● CLAUDE · work', expectPodBright: 'WORKING ·' },
-    { cp: '28_terminal_approval', podH: 87, podBw: 2, podBc: 15, cardY: 150, bodyH: 81, expectRoster: '◆ CLAUDE · 1 appr', expectPodBright: '◆ APPROVE TOOL' },
-    { cp: '28b_terminal_inline_prompt', podH: 85, podBw: 1, podBc: 12, cardY: 150, bodyH: 81, expectRoster: '● CLAUDE · mic', expectPodBright: '● LISTENING' },
+    { cp: '27c_terminal_compact_ready', podH: 31, podBw: 1, podBc: 5, cardY: 95, bodyH: 135, expectRoster: '● CLAUDE ○ Codex', expectPodDim: '● READY' },
+    { cp: '27_terminal_working', podH: 58, podBw: 1, podBc: 12, cardY: 122, bodyH: 108, expectRoster: '● CLAUDE ○ Codex', expectPodBright: 'WORKING ·' },
+    { cp: '28_terminal_approval', podH: 87, podBw: 2, podBc: 15, cardY: 150, bodyH: 81, expectRoster: '● CLAUDE ○ Codex', expectPodBright: '◆ APPROVE TOOL' },
+    { cp: '28b_terminal_inline_prompt', podH: 85, podBw: 1, podBc: 12, cardY: 150, bodyH: 81, expectRoster: '● CLAUDE ○ Codex', expectPodBright: '● LISTENING' },
   ];
   for (const t of termTiers) {
     const p = pageAt(t.cp);

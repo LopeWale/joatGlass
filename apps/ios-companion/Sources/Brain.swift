@@ -31,6 +31,11 @@ final class Brain {
     private(set) var toolBelt: PhoneToolBelt!
     /// After the name alone ("JOAT" -> "Yes?"), the next utterance is the request.
     private var nameOnlyUntil = Date.distantPast
+    private var lastDoubtfulCallAt = Date.distantPast
+    /// Answers a clear "JOAT" once the words stop changing, instead of waiting for the final text.
+    private var earlyCallWork: DispatchWorkItem?
+    private var earlyCallAnsweredAt = Date.distantPast
+    static let earlyCallSettleSeconds: TimeInterval = 0.6
     private var nameOnlyLatchedUntil = Date.distantPast
     /// orchestrator.py ConversationWindow: after JOAT answers an addressed
     /// request, the next question needs no name for `joat.followUpSeconds`
@@ -572,6 +577,21 @@ final class Brain {
             // without ever mounting premature volatile `assistant.conversation` cards.
             guard !confirm.hasPending, !voice.wasSpeaking(at: now) else { return }
             guard !trimmed.isEmpty, !Self.isFiller(trimmed) else { return }
+            earlyCallWork?.cancel()
+            earlyCallWork = nil
+            if !inJoatWindow, !quickNotes.laneOpen, WakeGate.isClearNameAlone(trimmed) {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.earlyCallWork = nil
+                    self.handleTagged(Transcriber.TaggedEvent(
+                        event: .final(trimmed, latencyMs: nil), mode: tagged.mode,
+                        sessionGeneration: tagged.sessionGeneration, usedSpeechTranscriber: tagged.usedSpeechTranscriber,
+                        utteranceEpoch: tagged.utteranceEpoch))
+                    if Date() < self.nameOnlyUntil { self.earlyCallAnsweredAt = Date() }
+                }
+                earlyCallWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.earlyCallSettleSeconds, execute: work)
+            }
             if now < conversationUntil || now < speechLatchedUntil {
                 speechLatchedUntil = max(speechLatchedUntil, now.addingTimeInterval(12))
             }
@@ -586,6 +606,13 @@ final class Brain {
         case .final(let words, let ms):
             text = words
             latency = ms
+            earlyCallWork?.cancel()
+            earlyCallWork = nil
+            if Date().timeIntervalSince(earlyCallAnsweredAt) < 5, WakeGate.strip(words) == "" {
+                earlyCallAnsweredAt = .distantPast
+                Log.add("name already answered")
+                return
+            }
         }
 
         let now = Date()
@@ -711,14 +738,20 @@ final class Brain {
 
         var query = noteActive ? preAddressed : WakeGate.strip(text)
         if query != nil, !inNameOnly, !inFollowUp, !inAskedFollowUp,
-           WakeGate.stripExplicit(text) == nil,
+           WakeGate.isDoubtfulCall(text),
            let ent = enterpriseLink,
            ent.hasConnectedGlassesSnapshot {
+            // The glasses call every voice "other" until they first recognise the wearer, so the
+            // label means nothing before that. A second call soon after is never ignored.
             let hw = ent.dominantSpeakerRole(endingAt: spokeUntil)
-            if hw.role == "other" && hw.selfFrames == 0 && hw.otherFrames >= 3 {
-                Log.add("bystander weak phonetic wake ignored (hardware speakerRole=other, self=\(hw.selfFrames), other=\(hw.otherFrames)): \(text.prefix(60))")
+            let repeated = now.timeIntervalSince(lastDoubtfulCallAt) < 8
+            if hw.role == "other", ent.hasRecognisedWearerSinceMicOpened, !repeated {
+                lastDoubtfulCallAt = now
+                Log.add("wake ignored once: glasses heard someone else (other=\(hw.otherFrames)): \(text.prefix(60))")
                 return
             }
+            lastDoubtfulCallAt = .distantPast
+            Log.add("wake accepted (speaker=\(hw.role), wearer known=\(ent.hasRecognisedWearerSinceMicOpened), repeated=\(repeated))")
         }
         if query != nil, voice.wasSpeaking(at: spokeUntil) {
             Log.add("own voice ignored: \(text.prefix(80))")

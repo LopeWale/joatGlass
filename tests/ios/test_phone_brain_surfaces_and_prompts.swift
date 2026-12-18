@@ -959,6 +959,10 @@ private func testGlassesTerminalThreeLevelsGesturesAndActivity() async {
     for _ in 0..<30 where !link.sent.contains(where: { $0.string("kind") == "agent_terminal.view" }) {
         try? await Task.sleep(nanoseconds: 20_000_000)
     }
+    // The page shows at once; the request is recorded on the network queue.
+    for _ in 0..<150 where !MockRelayURLProtocol.recordedRequests().contains(where: { $0.url.hasSuffix("/v1/config") }) {
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
     let resumeReq = MockRelayURLProtocol.recordedRequests().first { $0.url.hasSuffix("/v1/config") }
     expectEqual(resumeReq?.body?["action"] as? String, "resume_session", "Tapped saved session POSTed resume_session")
     expectEqual(resumeReq?.body?["provider"] as? String, "claude", "resume_session sent provider=claude")
@@ -2332,7 +2336,9 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
             ],
         ]
     )
-    try? await Task.sleep(nanoseconds: 3_300_000_000)
+    for _ in 0..<400 where brain.quickNotes.openVoiceNoteSnapshot?.paragraphs.first != "First raw clause while I'm still speaking" {
+        try? await Task.sleep(nanoseconds: 25_000_000)
+    }
     expectEqual(
         brain.quickNotes.openVoiceNoteSnapshot?.paragraphs.first,
         "First raw clause while I'm still speaking",
