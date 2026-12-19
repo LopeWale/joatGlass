@@ -17,3 +17,5 @@ Xcode archived and uploaded version 1.0 builds 202612191722 and 202612191740. Pr
 Local checks verified strict code signing, shared app group, matching extension version, permission keys, Bluetooth background mode, native dynamic framework linkage, App Intents metadata, assets and font atlas. The scan for known local service credentials, private key signatures and sensitive configuration resources found no matches. This is a targeted check. Xcode emitted warnings including Swift concurrency diagnostics in Swift 5 mode. Both exports warned about the missing EvenDevicesSDK.framework dSYM. The app and extension dSYMs are present. A matching binary symbol file from the SDK publisher would improve crash symbolication.
 
 No public submission, tester changes or firmware operations were made.
+
+App Store Connect subsequently confirmed build 202612191740 as VALID, unexpired and IN_BETA_TESTING internally. External state was READY_FOR_BETA_SUBMISSION. No external review was submitted.
