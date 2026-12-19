@@ -136,6 +136,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
                     self.isSyncingDirectOnly = false
                 }
                 JOATSettings.shared.mail.$directOnly
+                    .removeDuplicates()
                     .dropFirst()
                     .sink { [weak self] next in
                         guard let self else { return }
@@ -144,7 +145,9 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
                             self.directOnlyOnGlasses = next
                             self.isSyncingDirectOnly = false
                         }
-                        self.rebuildThreads(notify: true)
+                        // pageList filters the existing threads. Rebuilding here compares
+                        // both snapshots with the new filter and loses the change.
+                        self.onChange?()
                     }
                     .store(in: &self.cancellables)
             }

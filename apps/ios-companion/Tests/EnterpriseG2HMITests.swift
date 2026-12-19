@@ -440,7 +440,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertEqual(mockSDK.syncTimeCalls, 1)
     }
 
-    func testRealBrainCapabilityMenuAndWakeRecovery() async {
+    func testRealBrainCapabilityMenuAndWakeRecovery() async throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("joat-e2e-brain-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -528,6 +528,13 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
 
         // Verify 5-tab swipe cycle updates firmware text 'tab-cursor' next to static 'home-bot' with ZERO image uploads!
+        // Establish the initial three uploads before attributing any to the gesture.
+        for _ in 0..<150 where mockSDK.sentCommands.filter({ $0.name == "updateImage" }).count < 3 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(mockSDK.sentCommands.filter { $0.name == "updateImage" }.compactMap {
+            $0.parameters["containerName"] as? String
+        }, ["home-bot", "hdr-left", "hdr-right"])
         let imagesBeforeSwipe = mockSDK.sentCommands.filter { $0.name == "updateImage" }.count
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "scrollDown"))
         try? await Task.sleep(nanoseconds: 100_000_000)
@@ -587,15 +594,18 @@ final class EnterpriseG2HMITests: XCTestCase {
             kind == "navigation.action" && (obj["action"] as? String) == "cancel"
         })
 
-        // Sleep (closed / timeoutPageExit) -> Wake (menuStartup) re-issues createPage
+        // Native terminal exit retires the page. A subsequent unpaged menu
+        // launch is input, never an "active" event announcing an existing page.
         let createsBeforeSleep = mockSDK.sentCommands.filter { $0.name == "createPage" }.count
-        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 5, event: "timeoutPageExit"))
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 5, event: "exit", details: ["pageSessionId": 1]))
         XCTAssertFalse(session.scheduler.hasPageLease)
-        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 6, event: "menuStartup"))
-        try? await Task.sleep(nanoseconds: 30_000_000)
-        let createsAfterWake = mockSDK.sentCommands.filter { $0.name == "createPage" }.count
-        XCTAssertGreaterThan(createsAfterWake, createsBeforeSleep, "Waking from sleep must re-create JOAT Home page")
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "input", heartbeatCount: 0, event: "menuStartup", details: ["widgetId": UInt64(11417)]))
+        for _ in 0..<100 where !session.scheduler.isPageActive {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(session.scheduler.isPageActive)
+        XCTAssertEqual(mockSDK.sentCommands.filter { $0.name == "createPage" }.count, createsBeforeSleep + 1,
+                       "An unpaged launch after exit must create exactly one new page")
     }
 
     func testFullSDKAndBrainFeatureContractsEndToEnd() async {
@@ -676,22 +686,37 @@ final class EnterpriseG2HMITests: XCTestCase {
             )
         }
 
-        // 2. timeoutPageEnter preserves lease; timeoutPageExit retires lease; failed recovers
-        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "timeoutPageEnter", details: ["pageSessionId": "sess-12"]))
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        // beta.17 G2EvenHubEvents decodes both timeout notifications as nonterminal
+        // input. Exercise a separate real close before the unpaged menu startup.
+        func waitForDisplay(_ condition: () -> Bool) async {
+            for _ in 0..<300 {
+                if condition() { return }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTFail("Display did not reach expected state, in flight = \(session.scheduler.inFlightCommand ?? "none")")
+        }
+        let pageDetails: [String: Any] = ["pageSessionId": UInt64(12), "value": 1]
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "input", heartbeatCount: 2, event: "timeoutPageEnter", details: pageDetails))
+        await waitForDisplay { enterpriseLink.isDisplayInTimeoutSleep }
         XCTAssertTrue(session.scheduler.hasPageLease)
-        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 3, event: "timeoutPageExit"))
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "input", heartbeatCount: 3, event: "timeoutPageExit", details: pageDetails))
+        await waitForDisplay { !enterpriseLink.isDisplayInTimeoutSleep && !session.scheduler.hasPendingWork }
+        XCTAssertTrue(session.scheduler.hasPageLease)
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 3, event: "exit"))
+        await waitForDisplay { !session.scheduler.hasPageLease }
         XCTAssertFalse(session.scheduler.hasPageLease)
-        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 4, event: "menuStartup"))
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        let beforeMenu = mockSDK.sentCommands.count
+        mockSDK.onEvenHubEvent?(makeHubEvent(phase: "input", heartbeatCount: 0, event: "menuStartup", details: ["widgetId": 1]))
+        await waitForDisplay { session.scheduler.isPageActive && !session.scheduler.hasPendingWork }
         XCTAssertTrue(session.scheduler.hasPageLease)
+        XCTAssertEqual(mockSDK.sentCommands.dropFirst(beforeMenu).filter { $0.name == "createPage" }.count, 1)
 
         let createsBeforeFailed = mockSDK.sentCommands.filter { $0.name == "createPage" }.count
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "failed", heartbeatCount: 5, event: nil))
-        try? await Task.sleep(nanoseconds: 320_000_000)
+        await waitForDisplay { !session.scheduler.hasPageLease }
+        await waitForDisplay { session.scheduler.isPageActive && !session.scheduler.hasPendingWork }
         let createsAfterFailed = mockSDK.sentCommands.filter { $0.name == "createPage" }.count
-        XCTAssertGreaterThan(createsAfterFailed, createsBeforeFailed)
+        XCTAssertEqual(createsAfterFailed, createsBeforeFailed + 1)
 
         // 3. menuSubitemResponse serialized with .busy retry
         mockSDK.busyTriggerOnceForCommand = "menuSubitemResponse"
@@ -828,10 +853,18 @@ final class EnterpriseG2HMITests: XCTestCase {
         // Dismiss popup with doubleClick, then swipe Notifications -> Reminders -> News (ZERO image uploads!)
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 9, event: "doubleClick"))
         try? await Task.sleep(nanoseconds: 80_000_000)
+        // Restoration reuploads artwork. Only count transfers attributable to swipes.
+        await waitForDisplay {
+            enterpriseLink.presenter.activeSpec?.textContainers.contains { $0.name == "note-frame" } == false
+                && !session.scheduler.hasPendingWork
+        }
+        let newsEpoch = session.scheduler.pageEpoch
         let imagesBeforeNewsSwipe = mockSDK.sentCommands.filter { $0.name == "updateImage" }.count
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 9, event: "scrollDown"))
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 9, event: "scrollDown"))
         try? await Task.sleep(nanoseconds: 120_000_000)
+        await waitForDisplay { !session.scheduler.hasPendingWork }
+        XCTAssertEqual(session.scheduler.pageEpoch, newsEpoch)
         let imagesAfterNewsSwipe = mockSDK.sentCommands.filter { $0.name == "updateImage" }.count
         XCTAssertEqual(imagesAfterNewsSwipe, imagesBeforeNewsSwipe, "Swiping to News with static home-bot must send ZERO image uploads")
         let lastPaneOnNews = (mockSDK.sentCommands.last {
@@ -873,15 +906,19 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertEqual(parsedSms?.question, "What do you want to say to Alex Rivera?")
         XCTAssertEqual(parsedSms?.body, "On my way")
 
-        let topBefore = mockSDK.sentCommands.filter {
-            $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
-        }.count
+        // GlassTemplates.joatHomeOverview uses firmware text for weather.
+        await waitForDisplay { !session.scheduler.hasPendingWork }
+        let ambientStart = mockSDK.sentCommands.count
+        let ambientEpoch = session.scheduler.pageEpoch
         enterpriseLink.send(["kind": "hud.ambient", "temperature": "70°F", "condition": "Sunny"])
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        let topAfter = mockSDK.sentCommands.filter {
-            $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-top"
-        }.count
-        XCTAssertGreaterThan(topAfter, topBefore)
+        await waitForDisplay {
+            mockSDK.sentCommands.dropFirst(ambientStart).contains {
+                $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "info"
+                    && ($0.parameters["content"] as? String)?.contains("70°F Sunny") == true
+            } && !session.scheduler.hasPendingWork
+        }
+        XCTAssertEqual(session.scheduler.pageEpoch, ambientEpoch)
+        XCTAssertFalse(mockSDK.sentCommands.dropFirst(ambientStart).contains { $0.name == "updateImage" })
 
         // IMU control command scheduling
         enterpriseLink.send(["kind": "imu.control", "open": true, "paceMs": 100])
@@ -1195,7 +1232,15 @@ final class EnterpriseG2HMITests: XCTestCase {
             "kind": "navigation.fix", "sessionId": "nav-xc-p1",
             "latitude": 41.92490, "longitude": -87.64620, "accuracy": 8.0, "heading": 0.0, "speed": 1.34,
         ])
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        // Cold map rendering is asynchronous. Do not inspect the previous page.
+        func waitForSurfaceText(_ name: String) async {
+            for _ in 0..<300 {
+                if link.presenter.activeSpec?.textContainers.contains(where: { $0.name == name }) == true { return }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTFail("Timed out waiting for \(name)")
+        }
+        await waitForSurfaceText("nav-val")
         let navVal = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "nav-val" })?.content ?? ""
         let navHint = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "hint" })
         XCTAssertTrue(navVal.contains("3 mph · Walking"))
@@ -1251,8 +1296,9 @@ final class EnterpriseG2HMITests: XCTestCase {
             "items": ["● Claude · Ready", "○ Codex · Ready"], "hint": "tap: sessions · left x2: home",
             "terminalCard": ["mode": "fleet", "bright": "MAC FLEET · 2 LIVE\n \n \n \n \n ", "dim": " \n● 0 Working · ○ 2 Ready\n \n \n \n "],
         ])
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        await waitForSurfaceText("tp-frame")
         XCTAssertTrue(link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "tp-frame" }) == true)
+        XCTAssertTrue(link.presenter.activeSpec?.textContainers.first { $0.name == "tp-bright" }?.content.contains("MAC FLEET") == true)
         link.send([
             "kind": "hud.list", "title": "AGENT TERMINAL · CLAUDE", "requestId": "ts-xc",
             "items": ["+ New session", "Active · audit"], "hint": "tap: open · left x2: agents",
@@ -1394,9 +1440,15 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
         try? await Task.sleep(nanoseconds: 250_000_000)
 
+        for _ in 0..<100 where mockSDK.sentCommands.filter({ $0.name == "updateImage" }).count < 3 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
         let bootImgs = mockSDK.sentCommands.filter { $0.name == "updateImage" }
         let bootNames = bootImgs.compactMap { $0.parameters["containerName"] as? String }
-        XCTAssertEqual(bootNames.prefix(2).map { $0 }, ["home-top", "home-bot"], "Left panel must upload before header spine")
+        XCTAssertEqual(bootNames, ["home-bot", "hdr-left", "hdr-right"], "Tabs precede static title and microphone")
+        let bootTexts = mockSDK.sentCommands.first { $0.name == "createPage" }?.parameters["textObjects"] as? [[String: Any]]
+        let liveFields = Set(bootTexts?.compactMap { $0["containerName"] as? String } ?? [])
+        XCTAssertTrue(liveFields.isSuperset(of: ["info", "tab-cursor", "hdr-clock", "hdr-activity"]))
         let homeBotBytes = (bootImgs.first { ($0.parameters["containerName"] as? String) == "home-bot" }?.parameters["data"] as? Data)?.count ?? 999_999
         XCTAssertLessThanOrEqual(homeBotBytes, 8_192, "home-bot BMP4 must fit in <= 2 BLE 4KB chunks")
 
@@ -1428,7 +1480,15 @@ final class EnterpriseG2HMITests: XCTestCase {
         hub("longPressRelease")
         link.send(["kind": "hud.text", "containerId": 1, "text": "tap touchpad to confirm"])
         let pcm = Data(repeating: 0x01, count: 640)
+        XCTAssertFalse(link.presenter.activeSpec?.textContainers.contains { $0.name == "conversation" } == true)
+        // Until the first wearer sample the decoder can classify everyone as
+        // other. Establish recognition, then let the 1.6s speech window expire.
+        session.onAudioPCM?(Data(repeating: 0x11, count: 640), "self", 0)
+        XCTAssertEqual(link.dominantSpeakerRole().role, "self", "Drain asynchronous audio ingest before inspecting recognition")
+        XCTAssertTrue(link.hasRecognisedWearerSinceMicOpened)
+        try? await Task.sleep(nanoseconds: 1_900_000_000)
         for _ in 0..<3 { session.onAudioPCM?(pcm, "other", 120) }
+        XCTAssertEqual(link.dominantSpeakerRole().role, "other")
         brain.handle(.final("Joke.", latencyMs: 80))
         try? await Task.sleep(nanoseconds: 120_000_000)
         XCTAssertFalse(link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "conversation" }) == true,
@@ -1686,13 +1746,26 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertNotNil(session.lastClockSyncAt)
 
         // Verify .evenota package inspector extracts s200_ version and rejects non-OTA files
-        var validOta = Data(repeating: 0, count: 64 + 16 + 16 + 128)
+        var validOta = Data(repeating: 0, count: 64 + 16 + 16 + 128 + 9)
         validOta.replaceSubrange(0..<8, with: "EVENOTA\0".utf8)
         validOta[8] = 1
         validOta.replaceSubrange(48..<(48 + "s200_2.5.1".utf8.count), with: "s200_2.5.1".utf8)
         validOta.replaceSubrange(80..<88, with: "evenota\0".utf8)
+        validOta[64] = 1
+        validOta[68] = 96
+        validOta[72] = 137
+        validOta[104] = 9
+        // Known CRC of the nine fixture bytes, MSB-first Castagnoli starting at zero.
+        for offset in [76, 108] {
+            validOta.replaceSubrange(offset..<(offset + 4), with: [UInt8(0xc8), 0xa8, 0x52, 0xc0])
+        }
+        validOta.replaceSubrange(116..<120, with: "EVEN".utf8)
+        validOta.replaceSubrange(224..<233, with: "123456789".utf8)
         let meta = try G2OtaPackageInspector.inspect(validOta)
         XCTAssertEqual(meta.targetVersion, "2.5.1")
+        XCTAssertEqual(meta.componentCount, 1)
+        validOta[232] ^= 1
+        XCTAssertThrowsError(try G2OtaPackageInspector.inspect(validOta))
         XCTAssertThrowsError(try G2OtaPackageInspector.inspect(Data("random".utf8)))
     }
 
@@ -1766,7 +1839,8 @@ final class EnterpriseG2HMITests: XCTestCase {
             mock.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
                 endpointID: UUID(), side: "left", sessionGeneration: 1, attemptGeneration: 1,
-                operation: 1, phase: "active", event: ev, failure: nil, heartbeatCount: 1, details: details
+                operation: 1, phase: "input", event: ev, failure: nil, heartbeatCount: 1,
+                details: details.merging(["pageSessionId": UInt32(1)]) { existing, _ in existing }
             ))
         }
 
@@ -1776,10 +1850,13 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertFalse(homeMenu.contains { $0["position"] != nil }, "Menu items must omit position so G2 firmware never drops item 0")
 
         // 2. Open QuickNotes -> tap "+ Create new note" -> tap "Skip & start" -> starts NEW QuickNote!
-        let qnMenuId = homeMenu.first { ($0["itemName"] as? String) == "QuickNotes" }?["itemId"] as? Int ?? 106
+        let qnMenuId = try XCTUnwrap(homeMenu.first { ($0["itemName"] as? String) == "QuickNotes" }?["itemId"] as? Int)
         send("menuItemClick", ["itemId": qnMenuId])
-        try await Task.sleep(nanoseconds: 80_000_000)
+        for _ in 0..<100 where latestListItems().isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         XCTAssertEqual(latestListItems().first, "+ Create new note")
+        XCTAssertEqual(latestListItems().count, 2)
 
         send("click", ["selectedItemIndex": 0, "containerName": "list"])
         try await Task.sleep(nanoseconds: 80_000_000)

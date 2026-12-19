@@ -118,13 +118,6 @@ final class EnterpriseGlassesLink: PluginLink {
     private(set) var micIsCurrentlyOpen = false
     private var imuTraceEnabled = false
     private(set) var isDisplayInTimeoutSleep = false
-    private var wasBackgroundedByEvenOS = false
-    private var displayReclaimWork: DispatchWorkItem?
-    private var displayReclaimTimes: [Date] = []
-    static let displayReclaimDelay: TimeInterval = 0.8
-    /// Lets the wearer keep Even's screen by opening it again, and stops a tug of war.
-    static let displayReclaimLimit = 3
-    private var lastRenderedSpineClock = ""
     var clockNowProviderForTesting: (() -> Date)?
 
     private static let homeDateFormatter: DateFormatter = {
@@ -415,12 +408,10 @@ final class EnterpriseGlassesLink: PluginLink {
             self.consecutiveFailedRecoveries = 0
             self.warmZeroFrameSkipped = false
             self.isDisplayInTimeoutSleep = false
-            self.wasBackgroundedByEvenOS = false
-            self.lastRenderedSpineClock = ""
             self.surfaceMode = .home
             let micMode = JOATSettings.currentMicModeRaw()
             if micMode == "phone" {
-                self.micIsCurrentlyOpen = true
+                self.micIsCurrentlyOpen = false
                 self.activeMicSource = "phone"
             } else {
                 // Per official `https://hub.evenrealities.com/docs/enterprise/native`:
@@ -500,8 +491,6 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.pendingLongPressStartedAt = nil
             self?.micIsCurrentlyOpen = false
             self?.isDisplayInTimeoutSleep = false
-            self?.wasBackgroundedByEvenOS = false
-            self?.lastRenderedSpineClock = ""
             self?.clearSpeakerSamples()
             self?.stopPhoneMic()
             self?.presenter.reset()
@@ -562,7 +551,12 @@ final class EnterpriseGlassesLink: PluginLink {
             return
         }
         if activeConfirm == nil && activePrompt == nil && !activeConversationOverlay && activeNotificationPopup == nil && activeAssistantOverlay == nil {
-            presenter.present(spec)
+            // Keep the original underlay for overlays, which draw their own header.
+            // In fallback mode the scheduler provides the single text-only header.
+            let visible = session.textOnlyMode ? spec : GlassTemplates.withLiveHeader(
+                spec, clock: currentClockString(), activities: activeActivityChips()
+            )
+            presenter.present(visible)
         }
     }
 
@@ -1721,23 +1715,30 @@ final class EnterpriseGlassesLink: PluginLink {
 
     func runSpineClockMinuteTick() {
         guard session.isReady else { return }
-        // Never wake CoreGraphics or transmit 7-packet `hdr-left` BMP4 images over BLE while
-        // the G2 waveguide optical engine is asleep in `timeoutPageEnter` — eliminates idle
-        // background CPU/battery wakeups and ATT `.withResponse` traffic in the pocket!
-        guard !isDisplayInTimeoutSleep else { return }
-        prewarmCommonHudTilesOffMain()
-        // Avoid colliding with active BLE image transfers, live Navigation maps,
-        // or active QuickNotes audio capture: defer the spine clock image
-        // until the link is idle (`EvenDevicesSDK` 3 s chunk timeout / 5 s heartbeat).
-        if session.scheduler.inFlight
-            || !session.scheduler.hasPageLease
-            || presenter.activeSpec == nil
-            || failedPageRecoveryWork != nil
-            || session.imageProbeRunning {
+        guard !isDisplayInTimeoutSleep, session.scheduler.hasPageLease,
+              var page = presenter.activeSpec, failedPageRecoveryWork == nil,
+              !session.imageProbeRunning else { return }
+
+        // Queue text even during a long image transfer. There is no need to
+        // regenerate the map or reader artwork just to advance the minute.
+        if !session.textOnlyMode, !presenter.modalActive,
+           let clock = page.textContainers.firstIndex(where: { $0.name == "hdr-clock" }),
+           let status = page.textContainers.firstIndex(where: { $0.name == "hdr-activity" }) {
+            if case .home = surfaceMode {
+                renderHome(force: false) // Also refresh the date and countdown in the pane.
+            } else {
+                page.textContainers[clock].content = currentClockString()
+                page.textContainers[status].content = GlassTemplates.activityText(activeActivityChips())
+                presenter.present(page)
+            }
             return
         }
+
+        // Keep the legacy image header out of an ongoing transfer or capture.
+        guard !session.scheduler.inFlight else { return }
         if case .navigation = surfaceMode, navViewKind == "guidance", !navFixIsStale { return }
         if case .liveVoiceAndNotes = surfaceMode, lastQuickNotesMode, micIsCurrentlyOpen { return }
+        prewarmCommonHudTilesOffMain()
         refreshVisibleSurfaceForSpineTick()
     }
 
@@ -1746,16 +1747,18 @@ final class EnterpriseGlassesLink: PluginLink {
         let needHomeTabs = !G2HudRasterizer.shared.isHomeTabsTileCached(tabs: tabs)
         let clock = currentClockString()
         let acts = activeActivityChips()
-        let mic = micIsCurrentlyOpen
+        let homeClock = session.textOnlyMode ? clock : " "
         var labels: [String] = ["JOAT"]
         let activeLbl = currentUnderlayTitle()
         if !labels.contains(activeLbl) { labels.append(activeLbl) }
         for extra in extraLabels where !labels.contains(extra) { labels.append(extra) }
         let uncachedPairs: [(String, Bool)] = labels.flatMap { lbl in
             [false, true].compactMap { mState in
-                G2HudRasterizer.shared.isHeaderSpineCached(clock: clock, label: lbl, activities: acts, micOpen: mState)
-                    ? nil
-                    : (lbl, mState)
+                let cached = G2HudRasterizer.shared.isHeaderSpineCached(
+                    clock: lbl == "JOAT" ? homeClock : clock, label: lbl,
+                    activities: lbl == "JOAT" ? [] : acts, micOpen: mState
+                )
+                return cached ? nil : (lbl, mState)
             }
         }
         guard needHomeTabs || !uncachedPairs.isEmpty else { return }
@@ -1764,7 +1767,10 @@ final class EnterpriseGlassesLink: PluginLink {
                 _ = G2HudRasterizer.shared.renderHomeTabsTile(tabs: tabs)
             }
             for (lbl, mState) in uncachedPairs {
-                _ = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: lbl, activities: acts, micOpen: mState)
+                _ = G2HudRasterizer.shared.renderHeaderSpine(
+                    clock: lbl == "JOAT" ? homeClock : clock, label: lbl,
+                    activities: lbl == "JOAT" ? [] : acts, micOpen: mState
+                )
             }
         }
     }
@@ -1846,7 +1852,6 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private func makeSpine(label: String) -> (left: Data, right: Data) {
         let clock = currentClockString()
-        lastRenderedSpineClock = clock
         lastSpineLabel = label
         return G2HudRasterizer.shared.renderHeaderSpine(
             clock: clock,
@@ -2739,8 +2744,7 @@ final class EnterpriseGlassesLink: PluginLink {
         homeCoalesceWork = nil
         customDetailActions = []
         // Never call `presenter.reset()` here while a page lease is active: doing so
-        // clears `activeSpec` and `lastImageById`, triggering a duplicate `rebuildPage`
-        // + 8-image BLE flood when Brain's `hud.rebuild` echoes right after doubleClick.
+        // clears the mounted layout and resends every image when Brain's `hud.rebuild` echoes right after doubleClick.
         // True disconnect/failed/closed recovery resets inside `recreateCurrentSurface()`.
         _ = force
         let activeKey = homeTabOrder[safe: activeHomeTabIndex] ?? "notifications"
@@ -2750,8 +2754,9 @@ final class EnterpriseGlassesLink: PluginLink {
         let weatherStr = "\(ambientTemp) \(ambientCond)".trimmingCharacters(in: .whitespaces)
         let unreadCount = max(ambientUnread, homeNotificationsCount)
         let tabs = homeTabSpecs()
-        let clock = currentClockString()
-        let acts = activeActivityChips()
+        // Do not send clock or activity changes through the raster cache.
+        // The text-only fallback uses a changing left image to refresh its header.
+        let clock = session.textOnlyMode ? currentClockString() : " "
         let mic = micIsCurrentlyOpen
 
         // Per `enterprise-ios-sdk.md:482-483`: offload cold CoreGraphics + BMP4 rasterization
@@ -2759,11 +2764,11 @@ final class EnterpriseGlassesLink: PluginLink {
         // Date, Weather, and Notification unread count render instantly via firmware-font `info`,
         // so ONLY `home-bot` (the 5 tab icons + labels) and the cropped header spine need rasterization.
         if !G2HudRasterizer.shared.isHomeTabsTileCached(tabs: tabs)
-            || !G2HudRasterizer.shared.isHeaderSpineCached(clock: clock, label: "JOAT", activities: acts, micOpen: mic) {
+            || !G2HudRasterizer.shared.isHeaderSpineCached(clock: clock, label: "JOAT", activities: [], micOpen: mic) {
             offMainRasterGeneration &+= 1
             let gen = offMainRasterGeneration
             G2HudRasterizer.renderQueue.async { [weak self] in
-                _ = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "JOAT", activities: acts, micOpen: mic)
+                _ = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "JOAT", activities: [], micOpen: mic)
                 _ = G2HudRasterizer.shared.renderHomeTabsTile(tabs: tabs)
                 DispatchQueue.main.async {
                     guard let self, self.offMainRasterGeneration == gen, case .home = self.surfaceMode else { return }
@@ -2774,7 +2779,10 @@ final class EnterpriseGlassesLink: PluginLink {
         }
         offMainRasterGeneration &+= 1
 
-        let (spineL, spineR) = makeSpine(label: "JOAT")
+        lastSpineLabel = "JOAT"
+        let (spineL, spineR) = G2HudRasterizer.shared.renderHeaderSpine(
+            clock: clock, label: "JOAT", activities: [], micOpen: mic
+        )
         let homeBot = G2HudRasterizer.shared.renderHomeTabsTile(tabs: tabs)
         let infoLines: [String] = [
             dateStr,
@@ -4754,9 +4762,9 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private static func intValue(_ any: Any?) -> Int? {
         if let v = any as? Int { return v }
-        if let v = any as? UInt64 { return Int(v) }
+        if let v = any as? UInt64 { return Int(exactly: v) }
         if let v = any as? Int64 { return Int(v) }
-        if let v = any as? UInt { return Int(v) }
+        if let v = any as? UInt { return Int(exactly: v) }
         if let v = any as? UInt32 { return Int(v) }
         if let v = any as? NSNumber { return v.intValue }
         return nil
@@ -4848,35 +4856,6 @@ final class EnterpriseGlassesLink: PluginLink {
                 menuItems: modalMenu
             ))
         }
-    }
-
-    /// The glasses' own Dashboard (a double-tap on the ring) took the display. Closing and
-    /// reopening the page is the only way the SDK offers to get it back.
-    private func scheduleDisplayReclaim() {
-        displayReclaimWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.displayReclaimWork = nil
-            guard self.wasBackgroundedByEvenOS, self.session.isReady, !self.isDisplayInTimeoutSleep,
-                  !self.session.hasActiveOtaOperation, !self.session.imageProbeRunning else { return }
-            let now = Date()
-            self.displayReclaimTimes.removeAll { now.timeIntervalSince($0) > 60 }
-            guard self.displayReclaimTimes.count < Self.displayReclaimLimit else {
-                Log.add("g2 display: left to Even's screen after \(Self.displayReclaimLimit) tries in a minute")
-                return
-            }
-            self.displayReclaimTimes.append(now)
-            Log.add("g2 display: taking it back from Even's screen (try \(self.displayReclaimTimes.count))")
-            self.session.scheduler.enqueueShutdown { [weak self] in
-                // After the close event has reset the page state.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    guard let self, self.session.isReady, !self.session.scheduler.hasPageLease else { return }
-                    self.recreateCurrentSurface()
-                }
-            }
-        }
-        displayReclaimWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.displayReclaimDelay, execute: work)
     }
 
     private func recreateCurrentSurface() {
@@ -5061,16 +5040,16 @@ final class EnterpriseGlassesLink: PluginLink {
         guard !session.imageProbeRunning else { return }
         failedPageRecoveryWork?.cancel()
         consecutiveFailedRecoveries += 1
-        // Exponential backoff (0.25s, 0.90s, 3.24s, max 5.0s), with a mandatory >= 0.85s
-        // CoreBluetooth ATT write-ledger drain grace whenever `G2EvenHubSession` failed with
-        // `busy`, `timedOut`, or `transportFailed` (`EvenDevicesG2SDK.swift:235, 268` + `G2EvenHubSession.swift:265`).
+        // Existing JOAT retry policy. These intervals are not SDK requirements.
         let baseDelay = min(5.0, 0.25 * pow(3.6, Double(max(0, consecutiveFailedRecoveries - 1))))
         let needsAttLedgerDrain = (failureReason == "busy" || failureReason == "timedOut" || failureReason == "transportFailed")
         let delay = needsAttLedgerDrain ? max(0.85, baseDelay) : baseDelay
+        Log.recordMetric("g2 display recovery scheduled reason=\(failureReason ?? "closed") attempt=\(consecutiveFailedRecoveries) delayMs=\(Int(delay * 1000))")
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.failedPageRecoveryWork = nil
             if self.session.isReady && !self.session.scheduler.hasPageLease && !self.session.imageProbeRunning {
+                Log.recordMetric("g2 display recovery starting")
                 self.recreateCurrentSurface()
             }
         }
@@ -5115,7 +5094,6 @@ final class EnterpriseGlassesLink: PluginLink {
         } else if event.phase == "closed" {
             let wasIntentionalClose = session.scheduler.consumeIntentionalCloseFlag()
             isDisplayInTimeoutSleep = false
-            wasBackgroundedByEvenOS = false
             failedPageRecoveryWork?.cancel()
             failedPageRecoveryWork = nil
             presenter.reset()
@@ -5143,7 +5121,6 @@ final class EnterpriseGlassesLink: PluginLink {
         } else if event.phase == "failed" {
             let _ = session.scheduler.consumeIntentionalCloseFlag()
             isDisplayInTimeoutSleep = false
-            wasBackgroundedByEvenOS = false
             presenter.reset()
             pendingPttHold = false
             if micIsCurrentlyOpen && activeMicSource == "glasses" {
@@ -5165,11 +5142,7 @@ final class EnterpriseGlassesLink: PluginLink {
         }
         if ev == "timeoutPageExit" {
             isDisplayInTimeoutSleep = false
-            wasBackgroundedByEvenOS = false
-            // Always re-assert JOAT's EvenHub page (`rebuildPage` / `createPage` + HUD tiles) when
-            // waking from G2 firmware display-off (`timeoutPage`), because `G2EvenHubSession.emit`
-            // (`G2EvenHubSession.swift:433`) attaches `pageSessionId` even while G2's built-in Even OS
-            // wake screen took display focus on R1 Ring double-tap.
+            // Preserve the existing explicit wake path, including unpaged timeout events.
             if !session.imageProbeRunning {
                 recreateCurrentSurface()
             }
@@ -5179,11 +5152,8 @@ final class EnterpriseGlassesLink: PluginLink {
             isDisplayInTimeoutSleep = false
         }
         if ev == "foregroundEnter" {
-            displayReclaimWork?.cancel()
-            displayReclaimWork = nil
-            // Exact `EventRouter.ts:706-722`: `tap, then long-press` opens the OS contextual menu
-            // overlay and emits `foregroundEnter` shortly after `longPress`. Cancel any live
-            // QuickNotes hold OR on-demand PTT hold so opening the menu never leaves recording stuck.
+            // JOAT treats a recent hold followed by foregroundEnter as a possible
+            // menu interruption. The native SDK does not guarantee this sequence.
             if let started = pendingLongPressStartedAt, Date().timeIntervalSince(started) <= 2.5 {
                 pendingLongPressStartedAt = nil
                 if pendingQuickNotesHold {
@@ -5207,9 +5177,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 return
             }
             pendingLongPressStartedAt = nil
-            let returningFromEvenOS = wasBackgroundedByEvenOS
-            wasBackgroundedByEvenOS = false
-            if returningFromEvenOS || !session.scheduler.hasPageLease || event.details["pageSessionId"] == nil || presenter.activeSpec == nil {
+            if !session.scheduler.hasPageLease || presenter.activeSpec == nil {
                 if !session.imageProbeRunning {
                     recreateCurrentSurface()
                 }
@@ -5220,17 +5188,10 @@ final class EnterpriseGlassesLink: PluginLink {
             if contextualMenuOverlayOpen {
                 contextualMenuOverlayOpen = false
                 contextualMenuOpenedAt = nil
-            } else {
-                wasBackgroundedByEvenOS = true
-                let openingMenu = pendingLongPressStartedAt.map { Date().timeIntervalSince($0) <= 2.5 } ?? false
-                if !openingMenu && !isDisplayInTimeoutSleep { scheduleDisplayReclaim() }
             }
+            // Enterprise beta.17 decodes foregroundExit as nonterminal input.
+            // Only closed/failed revoke the page. Keep its audio and image state.
             return
-        }
-        // Anything else on our page means JOAT still has the display.
-        if ev != "imuData" {
-            displayReclaimWork?.cancel()
-            displayReclaimWork = nil
         }
         if ev == "menuStartup" {
             let requestedWidget = Self.intValue(event.details["widgetId"])
@@ -5631,10 +5592,10 @@ final class EnterpriseGlassesLink: PluginLink {
                 }
             } else if case .list(let title, let selectable, _, _) = surfaceMode {
                 guard selectable, !activeListItems.isEmpty else { return }
-                let rawIdx = Self.intValue(event.details["selectedItemIndex"])
-                    ?? Self.intValue(event.details["selectedIndex"])
-                    ?? activeListSelection
-                let idx = max(0, min(activeListItems.count - 1, rawIdx))
+                // Ring clicks can omit the row. An explicit stale row must never
+                // execute a different action on the newly visible list.
+                let rawIndex = event.details["selectedItemIndex"] ?? event.details["selectedIndex"] ?? activeListSelection
+                guard let idx = Self.intValue(rawIndex), activeListItems.indices.contains(idx) else { return }
                 activeListSelection = idx
                 if !customDetailActions.isEmpty, let action = customDetailActions[safe: idx] {
                     onExecuteContainerAction?(action)
@@ -6105,8 +6066,10 @@ final class EnterpriseGlassesLink: PluginLink {
         activeMicSource = resolvedSource
 
         if open && resolvedSource == "phone" {
-            let changed = (micIsCurrentlyOpen != true) || sourceChanged
-            micIsCurrentlyOpen = true
+            // KeepAlive yields its engine before capture starts. Only an installed,
+            // running phone engine can publish an open microphone.
+            let changed = sourceChanged || (!phoneMicWanted && micIsCurrentlyOpen)
+            if sourceChanged || !phoneMicWanted { micIsCurrentlyOpen = false }
             if refreshSpine && changed && session.isReady {
                 refreshVisibleSurfaceForSpineTick()
             }
@@ -6114,7 +6077,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 "deviceRole": "glasses",
                 "connect": isConnected ? "connected" : "disconnected",
                 "micSource": activeMicSource,
-                "micOpen": true,
+                "micOpen": micIsCurrentlyOpen,
             ])
             session.scheduler.enqueueAudioControl(enabled: false, force: force)
             startPhoneMic()
@@ -6220,6 +6183,20 @@ final class EnterpriseGlassesLink: PluginLink {
         }
     }
 
+    private func phoneMicDidStart(generation: UInt64) {
+        guard phoneMicGeneration == generation, phoneMicWanted, activeMicSource == "phone" else { return }
+        micIsCurrentlyOpen = true
+        emitUplink("device", [
+            "deviceRole": "glasses",
+            "connect": isConnected ? "connected" : "disconnected",
+            "micSource": activeMicSource,
+            "micOpen": true,
+        ])
+        if session.isReady && !isDisplayInTimeoutSleep && !session.imageProbeRunning {
+            refreshVisibleSurfaceForSpineTick()
+        }
+    }
+
     private func startPhoneMic() {
         guard !phoneMicWanted else { return }
         phoneMicWanted = true
@@ -6231,7 +6208,9 @@ final class EnterpriseGlassesLink: PluginLink {
         onPhoneMicStateChanged?(true)
 
         if let overrideStarter = phoneMicStarterOverrideForTesting {
-            if !overrideStarter() {
+            if overrideStarter() {
+                phoneMicDidStart(generation: gen)
+            } else {
                 phoneMicWanted = false
                 if activeMicSource == "phone" {
                     micIsCurrentlyOpen = false
@@ -6326,7 +6305,9 @@ final class EnterpriseGlassesLink: PluginLink {
                 rollbackOnMain("enterprise phone mic start failed: \(error)")
                 return
             }
-            if !box.installIfCurrent(engine, generation: gen) {
+            if box.installIfCurrent(engine, generation: gen) {
+                DispatchQueue.main.async { [weak self] in self?.phoneMicDidStart(generation: gen) }
+            } else {
                 input.removeTap(onBus: 0)
                 engine.stop()
             }

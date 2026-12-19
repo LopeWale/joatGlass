@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Single-Source-of-Truth Golden Contract Extractor & Live-Seam Wire Verifier.
+ * Visual regression fixtures for the native Enterprise layout.
  *
- * Loads the canonical `apps/hub-plugin/src/*.ts` layout builders AND the official
+ * Loads the legacy `apps/hub-plugin/src/*.ts` layout builders AND the official
  * `@evenrealities/pretext` LVGL font measurement engine to verify the ACTUAL
  * BLE wire commands emitted by Swift's `EnterpriseGlassesLink`.
  *
@@ -1175,7 +1175,7 @@ function sdkPageToWirePage(sdkPage) {
 }
 
 /**
- * Generates REAL authoritative `apps/hub-plugin` reference pages keyed by checkpoint name
+ * Generates legacy `apps/hub-plugin` layout reference pages keyed by checkpoint name
  * so `verify_enterprise_golden_and_sim.py` renders side-by-side optical PNG comparisons
  * (LEFT = apps/hub-plugin | RIGHT = EnterpriseGlassesLink) in real `evenhub-simulator`.
  */
@@ -1185,8 +1185,7 @@ async function buildHubPluginReferencePages(hub, trace) {
   const cpMap = new Map((trace.checkpoints ?? []).map((c) => [c.name, c.page]));
 
   // Use apps/hub-plugin's REAL `HeaderImage.withImageHeader` (unique zOrderIndex guaranteed!),
-  // then copy only the raster BMP4 payloads onto matching image container slots so the simulator
-  // displays the exact hub-plugin container tree side-by-side with Enterprise BLE.
+  // then populate matching raster slots and add the native live fields below.
   function finalizeHubPage(sdkPage, cpName) {
     const ent = cpMap.get(cpName);
     const hasHdr = (ent?.imageObjects ?? []).some((im) => im.containerName === 'hdr-left');
@@ -1202,6 +1201,26 @@ async function buildHubPluginReferencePages(hub, trace) {
         if (typeof src.yPosition === 'number') im.yPosition = src.yPosition;
         if (typeof src.width === 'number') im.width = src.width;
         if (typeof src.height === 'number') im.height = src.height;
+      }
+    }
+    // The legacy layout fixture has no firmware clock or activity fields.
+    // Reconstruct their expected geometry independently, using only the
+    // dynamic strings from the native page. Keep the full pixel comparison.
+    const texts = ent.textObjects ?? [];
+    if (texts.some(t => t.containerName === 'hdr-clock')) {
+      const all = [...wirePage.textObjects, ...wirePage.listObjects, ...wirePage.imageObjects];
+      let z = Math.max(0, ...all.map(c => c.zOrderIndex ?? 0));
+      for (const [id, name, x, width] of [[91, 'hdr-clock', 24, 64], [92, 'hdr-activity', 296, 180]]) {
+        const field = texts.find(t => t.containerName === name);
+        if (!field || field.containerId !== id || field.isEventCapture ||
+            field.xPosition !== x || field.yPosition !== 0 || field.width !== width || field.height !== 27) {
+          throw new Error(`Invalid live header geometry on ${cpName} for ${name}`);
+        }
+        wirePage.textObjects.push({
+          containerId: id, containerName: name, content: field.content,
+          xPosition: x, yPosition: 0, width, height: 27, textColor: 3,
+          isEventCapture: false, paddingLength: 0, zOrderIndex: ++z,
+        });
       }
     }
     return wirePage;
@@ -1470,14 +1489,14 @@ try {
   const golden = buildGoldenContracts(hub);
   if (emitIdx !== -1 && args[emitIdx + 1]) {
     fs.writeFileSync(args[emitIdx + 1], JSON.stringify(golden, null, 2));
-    console.log(`Wrote canonical hub-plugin golden contracts to ${args[emitIdx + 1]}`);
+    console.log(`Wrote legacy layout golden contracts to ${args[emitIdx + 1]}`);
   }
   if (verifyIdx !== -1 && args[verifyIdx + 1]) {
     const trace = JSON.parse(fs.readFileSync(args[verifyIdx + 1], 'utf8'));
     if (emitHubIdx !== -1 && args[emitHubIdx + 1]) {
       const hubPages = await buildHubPluginReferencePages(hub, trace);
       fs.writeFileSync(args[emitHubIdx + 1], JSON.stringify(hubPages));
-      console.log(`Wrote ${Object.keys(hubPages).length} canonical hub-plugin simulator reference pages to ${args[emitHubIdx + 1]}`);
+      console.log(`Wrote ${Object.keys(hubPages).length} legacy layout simulator reference pages to ${args[emitHubIdx + 1]}`);
     }
     const result = verifyTrace(trace, golden, hub);
     const totalChecks = Object.values(result.counts).reduce((a, b) => a + b, 0);

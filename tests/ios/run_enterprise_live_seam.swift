@@ -100,6 +100,17 @@ func runEntry() {
     let mainSwift = tempDir.appendingPathComponent("main.swift")
     let outBinary = tempDir.appendingPathComponent("live_seam_runner")
     try? FileManager.default.copyItem(at: harnessFile, to: mainSwift)
+    // Match the app's bundled assets. A simulator process reading the checkout
+    // under Documents directly can block in loadAtlas during the first render.
+    for asset in ["even-font.json", "even-font.png"] {
+        let source = repoRoot.appendingPathComponent("apps/hub-plugin/src/assets/\(asset)")
+        do {
+            try FileManager.default.copyItem(at: source, to: tempDir.appendingPathComponent(asset))
+        } catch {
+            fputs("Failed to stage \(asset): \(error)\n", stderr)
+            exit(1)
+        }
+    }
 
     let compile = Process()
     compile.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")

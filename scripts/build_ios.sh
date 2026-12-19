@@ -6,10 +6,10 @@
 #
 # --testflight archives a Release build and uploads it to App Store Connect
 # (app "JOAT Brain Lab", com.joat.brain) for TestFlight, so the phone can
-# update away from this Mac. It signs in with the App Store Connect API key
-# in ~/.appstoreconnect/private_keys: JOAT_ASC_KEY_ID and JOAT_ASC_ISSUER_ID
-# come from the environment or the repo's ignored .env (only those two
-# lines are read). The build number is the upload time.
+# update away from this Mac. By default xcodebuild uses the account signed
+# in to Xcode. For a team API key, set JOAT_ASC_KEY_ID and JOAT_ASC_ISSUER_ID
+# in the environment or .env and keep the key in ~/.appstoreconnect/private_keys.
+# The build number is the upload time.
 #
 # Same shape as build_app.sh: xcodegen regenerates the project from the
 # committed spec, xcodebuild builds a Debug app signed with the builder's
@@ -64,7 +64,7 @@ export JOAT_TEAM_ID="$TEAM_ID"   # project.yml reads it as \${JOAT_TEAM_ID}
 # (the phone keeps its own copy once it has one: Documents/news.json).
 mkdir -p "$APP_DIR/Generated"
 NEWS_CONFIG="$HOME/Library/Application Support/JOAT/news.json"
-if [ -f "$NEWS_CONFIG" ]; then cp "$NEWS_CONFIG" "$APP_DIR/Generated/news-config.json"; fi
+if [ "$WANT_TESTFLIGHT" = 0 ] && [ -f "$NEWS_CONFIG" ]; then cp "$NEWS_CONFIG" "$APP_DIR/Generated/news-config.json"; fi
 
 # Even Realities Enterprise SDK license bundle (com.joat.brain), copied into
 # Generated/enterprise-licenses.json when present; never prints signatures.
@@ -92,7 +92,7 @@ for cand in "${ENTERPRISE_LICENSE_CANDIDATES[@]}"; do
   fi
 done
 if [ -n "$BUNDLED_ENTERPRISE_LICENSE" ]; then
-  if LIC_IN="$BUNDLED_ENTERPRISE_LICENSE" LIC_OUT="$APP_DIR/Generated/enterprise-licenses.json" python3 - <<'PY_LIC'
+  if LIC_META="$(LIC_IN="$BUNDLED_ENTERPRISE_LICENSE" LIC_OUT="$APP_DIR/Generated/enterprise-licenses.json" python3 - <<'PY_LIC'
 import json, os, sys
 src = os.environ["LIC_IN"]
 dst = os.environ["LIC_OUT"]
@@ -105,10 +105,9 @@ count = len(doc.get("licenses", doc.get("proofs", [])))
 fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "wb") as out:
     out.write(raw)
-print(f"{doc['app_id']}|{count}")
+print(f"{count} licensed device(s) for app_id={doc['app_id']}")
 PY_LIC
-  then
-    LIC_META="$(LIC_OUT="$APP_DIR/Generated/enterprise-licenses.json" python3 -c 'import json,os; d=json.load(open(os.environ["LIC_OUT"])); print(f"{len(d.get(\"licenses\", d.get(\"proofs\", [])))} licensed device(s) for app_id={d.get(\"app_id\",\"\")}")')"
+  )"; then
     say "enterprise license: bundled ($LIC_META)"
   else
     rm -f "$APP_DIR/Generated/enterprise-licenses.json"
@@ -118,6 +117,7 @@ else
   rm -f "$APP_DIR/Generated/enterprise-licenses.json"
   say "no enterprise license file in repo (can be imported in JOAT Brain > Glasses)"
 fi
+if [ "$WANT_TESTFLIGHT" = 0 ]; then
 # The link to this Mac's assistant: its tailnet address (Tailscale Serve
 # carries /agent to the agent endpoint) and the endpoint's bearer token.
 AGENT_TOKEN_FILE="$HOME/Library/Application Support/JOAT/agent-token"
@@ -222,38 +222,43 @@ else
   say "no GEMINI_API_KEY: on-phone Gemini not bundled (can be added in JOAT Brain › Home)"
 fi
 
+fi
+
 say "regenerating the project from project.yml"
 (cd "$APP_DIR" && xcodegen generate >/dev/null)
 
 if [ "$WANT_TESTFLIGHT" = 1 ]; then
-  ASC_KEY_ID="${JOAT_ASC_KEY_ID:-$(read_env_key JOAT_ASC_KEY_ID)}"
+  AUTH=()
   ASC_ISSUER="${JOAT_ASC_ISSUER_ID:-$(read_env_key JOAT_ASC_ISSUER_ID)}"
-  ASC_KEY="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
-  [ -n "$ASC_KEY_ID" ] || die "set JOAT_ASC_KEY_ID (environment or .env); JOAT_ASC_ISSUER_ID too for a team key"
-  [ -n "$ASC_ISSUER" ] && { [ -f "$ASC_KEY" ] || die "no API key at $ASC_KEY"; }
-  AUTH=(-authenticationKeyPath "$ASC_KEY" -authenticationKeyID "$ASC_KEY_ID")
-  # A team key has an issuer ID; an individual key has none (Apple:
-  # "Individual keys don't use the Issuer ID").
   if [ -n "$ASC_ISSUER" ]; then
-    AUTH+=(-authenticationKeyIssuerID "$ASC_ISSUER")
+    ASC_KEY_ID="${JOAT_ASC_KEY_ID:-$(read_env_key JOAT_ASC_KEY_ID)}"
+    [ -n "$ASC_KEY_ID" ] || die "set JOAT_ASC_KEY_ID for the configured team issuer"
+    ASC_KEY="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+    [ -f "$ASC_KEY" ] || die "missing App Store Connect team key in ~/.appstoreconnect/private_keys"
+    AUTH=(-authenticationKeyPath "$ASC_KEY" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER")
   else
-    # xcodebuild insists on -authenticationKeyIssuerID with a key, so an
-    # individual key cannot drive it; the Apple account signed in to Xcode
-    # (Settings > Accounts) signs and uploads instead.
-    say "no JOAT_ASC_ISSUER_ID: using the Apple account signed in to Xcode"
-    AUTH=()
+    say "using the Apple account signed in to Xcode"
   fi
   BUILD_NUMBER="$(date +%Y%m%d%H%M)"
   ARCHIVE="$REPO_DIR/dist/ios-archive/JOATBrain-$BUILD_NUMBER.xcarchive"
   EXPORT="$REPO_DIR/dist/ios-export/$BUILD_NUMBER"
   mkdir -p "$EXPORT"
+  [ ! -e "$ARCHIVE" ] || die "archive already exists for this minute"
   say "archiving Release build $BUILD_NUMBER"
   xcodebuild -project "$APP_DIR/JOATBrain.xcodeproj" -scheme JOATBrain \
     -configuration Release -destination "generic/platform=iOS" \
     -archivePath "$ARCHIVE" -allowProvisioningUpdates ${AUTH[@]+"${AUTH[@]}"} \
     CURRENT_PROJECT_VERSION="$BUILD_NUMBER" archive \
-    2>&1 | grep -E 'error:|BUILD|ARCHIVE (SUCCEEDED|FAILED)' || true
+     > "$EXPORT/archive.log" 2>&1 || {
+      grep 'error:' "$EXPORT/archive.log" || true
+      die "archive failed (see $EXPORT/archive.log)"
+    }
   [ -d "$ARCHIVE" ] || die "archive failed — run the xcodebuild line without the grep to see why"
+  RELEASE_APP="$ARCHIVE/Products/Applications/JOATBrain.app"
+  codesign --verify --deep --strict "$RELEASE_APP" || die "archive signature failed"
+  if find "$RELEASE_APP" \( -name 'mac-*.json' -o -name gemini.json -o -name claude.json -o -name news-config.json -o -name '*.p8' -o -name '.env*' \) -print | grep .; then
+    die "private resource in release"
+  fi
   say "verifying AppIntents metadata against ITMS-90626"
   python3 "$REPO_DIR/scripts/check_appintents_itms.py" \
     "$APP_DIR/Sources/Intents.swift" \
@@ -273,7 +278,7 @@ PLIST
   say "uploading to App Store Connect"
   xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$EXPORT" \
     -exportOptionsPlist "$EXPORT/ExportOptions.plist" -allowProvisioningUpdates ${AUTH[@]+"${AUTH[@]}"} \
-    > "$EXPORT/export.log" 2>&1 || true
+    > "$EXPORT/export.log" 2>&1 || die "upload failed (see $EXPORT/export.log)"
   grep -E '^error|Uploaded|EXPORT (SUCCEEDED|FAILED)' "$EXPORT/export.log" || true
   grep -q 'EXPORT SUCCEEDED' "$EXPORT/export.log" || die "upload failed (see $EXPORT/export.log)"
   say "uploaded build $BUILD_NUMBER; TestFlight lists it once Apple finishes processing (usually 5-15 minutes)"

@@ -664,16 +664,14 @@ final class Messages: VoiceCommand, HoldableChannel {
             Task { @MainActor in completion(.notFound) }
             return
         }
-        if let exactThread = fallbackMatchForKnownThread(trimmed),
-           exactThread.label.caseInsensitiveCompare(trimmed) == .orderedSame {
-            Task { @MainActor in completion(.exact(exactThread)) }
-            return
-        }
         Recipients.resolveAll(rawName, seconds: seconds) { [weak self] result in
             guard let self else {
                 completion(result)
                 return
             }
+            // A cached conversation labelled "Alex" cannot disambiguate a new
+            // message between several contacts named Alex. Explicit replies
+            // already have their own selected thread and bypass this lookup.
             switch result {
             case .exact, .ambiguous:
                 completion(result)
@@ -688,11 +686,6 @@ final class Messages: VoiceCommand, HoldableChannel {
                 }
             }
         }
-    }
-
-    private func fallbackMatchForKnownThread(_ rawName: String) -> Recipients.Match? {
-        let matches = fallbackMatchesForKnownThreads(rawName)
-        return matches.count == 1 ? matches[0] : nil
     }
 
     private func fallbackMatchesForKnownThreads(_ rawName: String) -> [Recipients.Match] {

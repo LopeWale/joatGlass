@@ -1,0 +1,23 @@
+# Native glasses interaction map
+
+[Enterprise iOS beta.17 input events](https://github.com/even-realities/enterprise_sdk/blob/0.1.0-beta.17/docs/enterprise/enterprise-ios-sdk.md#L391) name events. The table describes JOAT's handlers in EnterpriseGlassesLink.handleHubEvent, handleMenuItemClick and handleMenuSubitemSwitch. These are app actions on receipt. Which left temple, right temple or R1 motion produces an event in each firmware state remains unverified. There is no separate left/right navigation policy in this handler. A swipe here means a reported scroll. The app cannot guarantee interception of a gesture Even OS consumes.
+
+| Surface | Click | Scroll | Double click |
+|---|---|---|---|
+| Home | Browse notifications, expand News or clock, otherwise open selected capability | Wrap tabs | No local action |
+| Notification popup | tapNotificationCard, including note cue when applicable | Browse stored cards or hide transient popup | Dismiss all cards |
+| Confirmation | Accept | Decline when retry unavailable | Retry when offered, otherwise decline |
+| Dictation prompt | Commit prompt | No selection | Cancel and restore |
+| Assistant conversation | Continue when offered, otherwise dismiss | Read prior turns | Dismiss |
+| Messages and Mail | New on first inbox row, open thread or select recipient, reply in reader | Move cursor or page text | Return to list then Home |
+| Reminders | Select row through Reminders.selectPageRow | Move or read | planning-back on detail, Home from root |
+| QuickNotes | Select, change archive page, or invoke row zero on live note | Select row or read pages | Back within notes, finish live note or exit root |
+| News | Open article via panel revision | Select or read | Leave reader or list |
+| Timekeeping | Panel action through Pomodoro.open | Select action | Leave list |
+| Navigation | Choose saved place, confirm destination, select repair or mode, start preview, retry error or finish arrival | Change selection, retry destination, change preview destination or cancel error | Cancel and return Home |
+| Agent Terminal | Choose agent/session, approve, retry or start input according to lane state | Browse output, scroll down denies pending approval | Deck to sessions to agents to Home |
+| Custom list | Execute bound action | Move selection | Exit list |
+
+Modal handling precedes normal page clicks. Native contextual menu events are dispatched independently. Home menu entries open Messages, Mail, Reminders, Navigation, Agent Terminal, QuickNotes and Pomodoro. Clock entries select Pomodoro, Timer or Stopwatch. Notes offer editing, prep and cue actions by state. Navigation offers reroute and end. Terminal offers agent, session, prompt and exit actions. Confirmation menu offers accept, retry or cancel according to state.
+
+Hold begins note capture in live notes, cancels a running terminal lane, refreshes News or starts on-demand push-to-talk elsewhere. Release ends capture. Foreground and menu transitions can cancel holds. Test a hold followed by a menu event and release, especially during a screen transition. Never test approval against a real pending action. PanelPublisher.select checks panel revisions and CapabilityMenu.handle checks request IDs, but a raw event without an originating generation cannot prove which page the user saw. Test stale selection during page replacement on hardware.

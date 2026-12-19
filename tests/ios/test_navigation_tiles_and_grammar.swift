@@ -52,6 +52,7 @@ func runEntry() {
         "PhoneLocation.swift",
         "NavigationMaps.swift",
         "G2BMP4Encoder.swift",
+        "G2ImageCodec.swift",
         "NavigationMapTiles.swift",
         "Navigation.swift",
     ].map { sourcesDir.appendingPathComponent($0).path }
@@ -72,7 +73,7 @@ func runEntry() {
 
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-    proc.arguments = ["swiftc", "-suppress-warnings", "-DJOAT_COMPILED_WITH_SOURCES"] + sourceFiles + [mainSwift.path, "-o", outBinary.path]
+    proc.arguments = ["--sdk", "iphonesimulator", "swiftc", "-target", "arm64-apple-ios26.0-simulator", "-j", "4", "-suppress-warnings", "-DJOAT_COMPILED_WITH_SOURCES"] + sourceFiles + [mainSwift.path, "-o", outBinary.path]
     proc.environment = ProcessInfo.processInfo.environment
     do {
         try proc.run()
@@ -86,7 +87,8 @@ func runEntry() {
     }
 
     let runProc = Process()
-    runProc.executableURL = outBinary
+    runProc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    runProc.arguments = ["simctl", "spawn", "booted", outBinary.path]
     runProc.environment = ProcessInfo.processInfo.environment
     do {
         try runProc.run()
@@ -553,7 +555,7 @@ private func testPlaceMigrationMenuAndSessionLifecycle() {
 
     nav.isPluginConnected = { false }
     let disconnectedErr = nav.startFromPhone(destination: "Work", mode: "driving")
-    expectEqual(disconnectedErr, "Connect Even G2 in Even Hub first.", "Disconnected startFromPhone returns helpful error")
+    expectEqual(disconnectedErr, "Connect your Even G2 glasses in JOAT Brain first.", "Disconnected startFromPhone returns helpful error")
 
     // 5. Connected startFromPhone + clean session replacement + selectable menu rows
     nav.isPluginConnected = { true }

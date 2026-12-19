@@ -3,6 +3,16 @@ import UniformTypeIdentifiers
 
 // MARK: - Home Card
 
+private extension EnterpriseG2SessionManager {
+    var displaySummary: String {
+        guard isReady else { return "Waiting for pair" }
+        guard scheduler.isPageActive else {
+            return scheduler.hasPageLease ? "Opening display" : "No active page"
+        }
+        return textOnlyMode ? "Text only" : "Page active"
+    }
+}
+
 struct EnterpriseGlassesCard: View {
     @ObservedObject var session: EnterpriseG2SessionManager
     @ObservedObject private var settings = JOATSettings.shared
@@ -26,7 +36,7 @@ struct EnterpriseGlassesCard: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                         if session.isReady {
-                            Text("READY")
+                            Text("PAIR READY")
                                 .font(.caption2.weight(.bold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -58,7 +68,7 @@ struct EnterpriseGlassesCard: View {
 
     private var statusSubtitle: String {
         if let sn = session.readySerialNumber {
-            return "Connected to \(EnterpriseLicenseStore.maskSerial(sn)) · HB \(session.heartbeatCount) · Role \(session.lastSpeakerRole)"
+            return "Connected to \(EnterpriseLicenseStore.maskSerial(sn)) · HB \(session.heartbeatCount) · \(session.displaySummary)"
         }
         if let summary = session.licenseSummary {
             return "Direct BLE · \(summary.count) licensed G2 (\(summary.appID))"
@@ -229,13 +239,11 @@ struct EnterpriseGlassesSheet: View {
             } label: {
                 Label("Paste License JSON", systemImage: "doc.on.clipboard")
             }
-
-            if let err = session.lastError {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
         }
+    }
+
+    private var connectDisabled: Bool {
+        session.hasActiveOtaOperation || session.hasAuthenticatedPair || session.isConnectInProgressOrRetrying
     }
 
     private var scannerSection: some View {
@@ -257,7 +265,7 @@ struct EnterpriseGlassesSheet: View {
                 }
             }
             HStack {
-                Text("Connection State")
+                Text("Pair connection")
                 Spacer()
                 let displayedPhase: String = session.hasAuthenticatedPair
                     ? (session.isReady ? EnterpriseConnectionPhase.ready.rawValue : "syncing clock…")
@@ -285,6 +293,15 @@ struct EnterpriseGlassesSheet: View {
                     .foregroundStyle(.secondary)
             }
 
+            LabeledContent("Display", value: session.displaySummary)
+            LabeledContent("Glasses mic", value: session.scheduler.audioEnabled ? "Enabled" : "Off")
+
+            if let err = session.lastError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
             if session.textOnlyMode {
                 Text("Pictures kept failing to reach your glasses, so JOAT is showing text only. Tap Refresh Glasses Display to try pictures again.")
                     .font(.caption)
@@ -299,25 +316,19 @@ struct EnterpriseGlassesSheet: View {
                         Label("Refresh Glasses Display", systemImage: "eyeglasses")
                     }
                     .disabled(session.hasActiveOtaOperation)
+                } else if !session.hasAuthenticatedPair {
                     Button {
-                        session.forceReconnect(serialNumber: primarySN)
-                    } label: {
-                        Label("Reconnect \(EnterpriseLicenseStore.maskSerial(primarySN))", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .disabled(session.hasActiveOtaOperation)
-                } else {
-                    Button {
-                        session.forceReconnect(serialNumber: primarySN)
+                        session.connect(serialNumber: primarySN)
                     } label: {
                         Label(
                             session.isConnectInProgressOrRetrying
-                                ? "Retry Connect (\(EnterpriseLicenseStore.maskSerial(primarySN)))"
+                                ? "Connecting…"
                                 : "Connect \(EnterpriseLicenseStore.maskSerial(primarySN))",
                             systemImage: "bolt.horizontal.circle.fill"
                         )
                     }
                     .tint(JoatTheme.accent)
-                    .disabled(session.hasActiveOtaOperation)
+                    .disabled(connectDisabled)
                 }
             }
 
@@ -360,12 +371,12 @@ struct EnterpriseGlassesSheet: View {
                     }
                     Spacer()
                     let isActiveCandidate = (session.readySerialNumber == c.serialNumber)
-                    Button(isActiveCandidate ? "Reconnect" : "Connect") {
-                        session.forceReconnect(serialNumber: c.serialNumber)
+                    Button(isActiveCandidate ? "Connected" : "Connect") {
+                        session.connect(serialNumber: c.serialNumber)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(JoatTheme.accent)
-                    .disabled(!c.hasBothSides || !c.isLicensed || session.hasActiveOtaOperation)
+                    .disabled(!c.hasBothSides || !c.isLicensed || connectDisabled)
                 }
             }
         }
@@ -388,12 +399,12 @@ struct EnterpriseGlassesSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Reconnect") {
-                            session.forceReconnect(serialNumber: pair.serialNumber)
+                        Button(session.readySerialNumber == pair.serialNumber ? "Connected" : "Connect") {
+                            session.connectSavedPair(pair)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(JoatTheme.accent)
-                        .disabled(session.hasActiveOtaOperation)
+                        .disabled(connectDisabled)
                     }
                     .swipeActions(edge: .trailing) {
                         Button("Forget", role: .destructive) {

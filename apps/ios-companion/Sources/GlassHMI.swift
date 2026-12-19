@@ -307,10 +307,8 @@ struct G2MenuItemSpec: Equatable {
             "itemId": max(1, itemId),
             "itemName": G2UTF8.sanitizeMenuLabel(itemName),
         ]
-        // Omitting `position` (default 0 for ALL items) matches `EvenDevicesSDK`'s
-        // `G2EvenHubCommandTests` and `@evenrealities/even_hub_sdk` `MenuItemProperty`.
-        // Mixing `position: 0` on item 0 with `position: 1..N` on items 1..N causes
-        // G2 firmware to drop item 0 ("Messages", "Add to note", "Undo last input", ...).
+        // The native G2EvenHubCommandTests cover omitted position. Keep JOAT's
+        // workaround for reported missing first rows. The firmware cause is unverified.
         if position > 0 {
             dict["position"] = min(10, position)
         }
@@ -1349,6 +1347,42 @@ enum GlassTemplates {
                 box: headerRightBox(right), zOrderIndex: startZ.map { $0 + 1 }
             ),
         ]
+    }
+
+    /// Reserve both fields even when no activity is running. Only their contents
+    /// change, so the page lease, custom title, mic and body artwork can stay put.
+    static func withLiveHeader(_ page: G2PageSpec, clock: String, activities: [String]) -> G2PageSpec {
+        let texts = page.textContainers, lists = page.listContainers, images = page.imageContainers
+        let ids = texts.map(\.id) + lists.map(\.id) + images.map(\.id)
+        guard texts.count + 2 <= G2DisplayLimits.maxTextContainers,
+              ids.count + 2 <= G2DisplayLimits.maxContainers,
+              !ids.contains(91), !ids.contains(92),
+              texts.allSatisfy({ $0.y >= 27 }), lists.allSatisfy({ $0.y >= 27 }),
+              let l = images.firstIndex(where: { $0.id == 17 && $0.name == "hdr-left" }),
+              let r = images.firstIndex(where: { $0.id == 18 && $0.name == "hdr-right" }),
+              images[r].x + images[r].width == 504,
+              let title = images[l].cut(x: 88, y: 0, width: max(24, images[l].x + images[l].width - 88), height: 24),
+              let mic = images[r].cut(x: 480, y: 0, width: 24, height: 24) else { return page }
+
+        let z = (texts.compactMap(\.zOrderIndex) + lists.compactMap(\.zOrderIndex)
+                 + images.compactMap(\.zOrderIndex)).max()
+        var output = page
+        output.imageContainers[l] = title
+        output.imageContainers[r] = mic
+        output.textContainers.append(G2TextContainerSpec(
+            id: 91, name: "hdr-clock", x: 24, y: 0, width: 64, height: 27,
+            content: clock, textColor: 3, zOrderIndex: z.map { $0 + 1 }
+        ))
+        output.textContainers.append(G2TextContainerSpec(
+            id: 92, name: "hdr-activity", x: 296, y: 0, width: 180, height: 27,
+            content: activityText(activities), textColor: 3, zOrderIndex: z.map { $0 + 2 }
+        ))
+        return output
+    }
+
+    static func activityText(_ activities: [String]) -> String {
+        let fitted = G2FirmwareText.fitOneLine(activities.joined(separator: " · "), maxWidth: 180)
+        return fitted.isEmpty ? " " : fitted
     }
 
     /// Starts just left of the clock (x 30) and ends after the page name, in 16 px steps.

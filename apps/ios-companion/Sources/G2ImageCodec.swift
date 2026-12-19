@@ -5,9 +5,8 @@ import Compression
 ///
 /// `EvenDevicesSDK` `0.1.0-beta.17` explicitly documents (`enterprise-ios-sdk.md:373-374`)
 /// that `updateImage.data` must already be encoded for the chosen `compressMode` and
-/// does not encode LZ4 for the caller. Meanwhile, the Even Consumer App (`even_hub_sdk`
-/// `0.0.12+`) uses LZ4 (`compressMode: 2`) to shrink 19-21 KB monochrome BMP4 tiles into
-/// a single 4 KB BLE fragment (~5-15x fewer serial `.withResponse` packets).
+/// does not encode LZ4 for the caller. The native mode field alone does not establish
+/// which compressed representation a particular firmware build accepts.
 ///
 /// Default remains `.uncompressed` until verified on hardware via the built-in
 /// Enterprise G2 Settings image-compression probe; any firmware `.deviceRejected` on

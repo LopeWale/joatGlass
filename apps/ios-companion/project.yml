@@ -19,6 +19,9 @@ packages:
     exactVersion: 0.1.0-beta.17
 
 settings:
+  configs:
+    Release:
+      EXCLUDED_SOURCE_FILE_NAMES: "mac-*.json gemini.json claude.json news-config.json"
   base:
     DEVELOPMENT_TEAM: ${JOAT_TEAM_ID}
     CODE_SIGN_STYLE: Automatic

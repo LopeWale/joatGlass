@@ -356,7 +356,7 @@ private func testCommandSchedulerCoalescingDedupeAndBusyRetry() async {
     await waitAsync(0.01)
     expectEqual(executed.count - countBeforeImg, 1, "Deduplicates identical BMP4 image hash")
 
-    expect(G2CommandScheduler.imageGapSeconds >= 0.100, "Respects official >=100ms image-path pacing floor")
+    expect(G2CommandScheduler.imageGapSeconds >= 0.100, "Retains JOAT image pacing policy")
     scheduler.enqueueImageUpdate(containerId: 20, containerName: "navmap", bmp4Data: bmpB)
     await waitAsync(0.02)
     expectEqual(executed.count - countBeforeImg, 1, "Holds burst second image inside 100ms pacing window")
@@ -792,7 +792,7 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 5, event: "menuStartup"))
     for _ in 0..<100 where !(mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count > createsBeforeSleep) { await waitAsync(0.01) }
     let createsAfterWake = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
-    expect(createsAfterWake > createsBeforeSleep, "menuStartup after timeoutPageExit re-creates JOAT Home page")
+    expect(createsAfterWake > createsBeforeSleep, "menuStartup after synthetic closed phase re-creates JOAT Home page")
 
     _ = connectedCallbackCount
 }
@@ -857,7 +857,8 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expect(audioOnAttempts >= 3, "audioControl(enabled: true) retries .notReady until 6402 streamTX is notifying (attempts: \(audioOnAttempts))")
     expect(uplinks.contains { $0.0 == "device" }, "onPairReady emits device uplink")
 
-    // 2. timeoutPageEnter preserves lease; timeoutPageExit retires lease; failed recovers
+    // 2. Adversarial composite events. The synthetic closed phase below retires the lease.
+    // Native timeoutPageExit alone is nonterminal, as covered by EnterpriseG2HMITests.
     func makeHubEvent(phase: String, heartbeatCount: UInt32, event: String?, details: [String: Any] = [:]) -> EnterpriseHubEvent {
         EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
@@ -879,7 +880,7 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expect(session.scheduler.hasPageLease, "timeoutPageEnter with pageSessionId preserves page lease")
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 3, event: "timeoutPageExit"))
     await waitAsync(0.02)
-    expect(!session.scheduler.hasPageLease, "timeoutPageExit retires page lease")
+    expect(!session.scheduler.hasPageLease, "explicit closed phase supersedes the synthetic timeout event")
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 4, event: "menuStartup"))
     for _ in 0..<100 where !(session.scheduler.hasPageLease) { await waitAsync(0.01) }
     expect(session.scheduler.hasPageLease, "menuStartup restores page lease")
