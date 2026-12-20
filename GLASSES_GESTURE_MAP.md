@@ -10,6 +10,8 @@ If the R1 also fails on the native dashboard with iPhone Bluetooth off, isolate 
 
 ## Actions by surface
 
+For a ring-labelled confirmation click JOAT waits 450 ms for a possible double-click. A different gesture, a foreground transition, sleep, a changed confirmation or a closed page cancels the queued approval. Losing the G2 connection declines the pending confirmation. Temple navigation and scrolling remain immediate.
+
 [Enterprise iOS beta.17 input events](https://github.com/even-realities/enterprise_sdk/blob/0.1.0-beta.17/docs/enterprise/enterprise-ios-sdk.md#L391) name events. The table describes JOAT's handlers in EnterpriseGlassesLink.handleHubEvent, handleMenuItemClick and handleMenuSubitemSwitch. These are app actions on receipt. Which left temple, right temple or R1 motion produces an event in each firmware state remains unverified. There is no separate left/right navigation policy in this handler. A swipe here means a reported scroll. The app cannot guarantee interception of a gesture Even OS consumes.
 
 | Surface | Click | Scroll | Double click |

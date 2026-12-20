@@ -2,6 +2,42 @@
 
 Scope is the native iPhone route from c154bae plus the working changes. Paths below are under apps/ios-companion/Sources. See [contract evidence](GLASSES_ENTERPRISE_SDK_COMPLIANCE.md), [feature matrix](GLASSES_FEATURE_MATRIX.md), [gesture map](GLASSES_GESTURE_MAP.md) and [hardware checks](GLASSES_HARDWARE_TESTS.md).
 
+## December 20 follow-up on paired R1 and G2 controls
+
+Four new simulator tests failed on the app at 065a4dc. Each test uses a mock SDK with the production session manager and input handler. Confirmation tests use the real ConfirmGate with a harmless local callback. No provider or external action is attached. The user reported that pairing was restored before this audit.
+
+| Risk | Negative case and observed behavior before the fix | Required result after the fix |
+|---|---|---|
+| Unintended approval after reconnect | Disconnect during a confirmation, reconnect, then tap Home. The tap accepted the outstanding challenge. | Disconnect declines the pending request and clears the menu. A new session cannot approve it. |
+| Double tap approves before cancellation | Inject a ring click immediately followed by doubleClick. The first event approved the action. | Delay ring approval 450 ms. A double click can decline or retry. A single ring click still accepts the same active modal. Foreground loss cancels the delayed tap. |
+| Interrupted recording | Duplicate a press, interrupt it with sleep or a foreground change and send the release late. JOAT emitted duplicate starts, accepted orphan releases and left the on-demand mic enabled. | One start per hold. An interruption cancels it and closes the active on-demand mic. No late release finishes a cancelled hold. |
+| Wrong connection or page | Inject another serial, an older generation, another page, a click with no page, and a heartbeat after closure. Some inputs counted as gestures and old callbacks changed the page state. | Reject mismatched callbacks before touching the scheduler. Keep the live page intact. Accept a real temple swipe and allow unpaged menu startup. |
+
+Run the five `testR1` methods in [EnterpriseG2HMITests.swift](apps/ios-companion/Tests/EnterpriseG2HMITests.swift) for the new cases and the existing recovery regression. The older failure suite now uses the same mock serial for pair readiness and its positive input fixtures. The separate wrong-serial case explicitly exercises rejection.
+
+### Verification
+
+| Run | Result | Local evidence |
+|---|---|---|
+| Four new cases on the original app | All four failed | `dist/check/negative-before.log` |
+| Patched iPhone simulator target | 19 tests passed, including all five R1 tests | `dist/check/negative-after.log` |
+| Full failure suite | 528 checks passed, including 12 seeded sequences of Bluetooth interruptions | `dist/check/shared/enterprise_failure_modes.log` |
+| Display and gesture suite | 129 assertions and 1,620 property checks passed | `dist/check/shared/enterprise_g2_hmi.log` |
+
+The unpaged startup check waits for the asynchronous Home render. The baseline version of that check sampled too early. Its timing failure is excluded from the findings. The local logs are outside version control. To repeat the Xcode tests on this Mac, run the following from the repository root.
+
+```sh
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer TEST_RUNNER_JOAT_SKIP_SIM_PROMPTS=1 \
+  xcodebuild test -project apps/ios-companion/JOATBrain.xcodeproj \
+  -scheme JOATBrain -destination 'platform=iOS Simulator,name=iPhone 18 Pro'
+```
+
+### Remaining risks
+
+* The 450 ms window is an app choice. Measure the interval between paired R1 events on hardware, especially during image transfer. An unlabelled click or a double click arriving after the window can escape this protection. The delay applies only to ring-labelled confirmation clicks.
+* The SDK page identifier stays the same across a rebuild. It cannot identify which row or card the wearer saw during an in-place change. JOAT checks the local page revision before a delayed approval. A live test is still needed for gestures crossing a rebuild.
+* No simulator result proves physical pairing, wear detection, radio reliability, microphone shutdown on the device or display visibility. See [device checks](GLASSES_HARDWARE_TESTS.md). Keep the working pairing intact.
+
 ## Ownership and flow
 
 | Area | Owner and boundary |

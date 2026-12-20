@@ -460,7 +460,7 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
                 activeContainers.removeAll()
                 onEvenHubEvent?(EnterpriseHubEvent(
                     namespace: EnterpriseG2SessionManager.namespace,
-                    serialNumber: "S200G2TEST0279",
+                    serialNumber: harnessSerial,
                     endpointID: UUID(),
                     side: "right",
                     sessionGeneration: 1,
@@ -627,6 +627,9 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
     }
 }
 
+// All events emitted on behalf of makeHarness must match its authenticated pair.
+private let harnessSerial = "G2SN0012345678"
+
 @MainActor
 private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0, foreground: (() -> Bool)? = nil) async -> (
     sdk: HostileEvenHubMockSDK,
@@ -670,7 +673,7 @@ private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0, 
     let leftID = UUID(), rightID = UUID()
     for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, leftID), (.right, rightID), (nil, nil)] {
         sdk.onEvent?(EnterpriseConnectionEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             side: side, endpointID: ep, sessionGeneration: 1, attemptGeneration: 1, phase: .ready, failure: nil
         ))
     }
@@ -1568,7 +1571,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         for i in 0..<50 {
             h.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: UUID(),
                 side: "right",
                 sessionGeneration: 1,
@@ -2267,7 +2270,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         // Simulate a confirmed 5s heartbeat so 19a's intentional LZ4 recovery backoff resets cleanly.
         h.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: "S200G2TEST0279",
+            serialNumber: harnessSerial,
             endpointID: h.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -2292,7 +2295,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         h.sdk.hasActivePage = false
         h.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: "S200G2TEST0279",
+            serialNumber: harnessSerial,
             endpointID: h.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -2320,7 +2323,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         h.sdk.hasActivePage = false
         h.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: "S200G2TEST0279",
+            serialNumber: harnessSerial,
             endpointID: h.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -2425,7 +2428,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         hShut.sdk.hasActivePage = false
         hShut.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: "S200G2TEST0279",
+            serialNumber: harnessSerial,
             endpointID: hShut.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -2445,7 +2448,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         hShut.sdk.protocolViolations.removeAll()
         hShut.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: "S200G2TEST0279",
+            serialNumber: harnessSerial,
             endpointID: hShut.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -2567,7 +2570,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         hPtt.sdk.hasActivePage = false
         hPtt.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: "S200G2TEST0279",
+            serialNumber: harnessSerial,
             endpointID: hPtt.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -2630,13 +2633,13 @@ private func runAllFailureModeTests(repoRoot: String) async {
         let leftEp = UUID()
         for _ in 0..<5 {
             hTxt.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
                 endpointID: rightEp, side: "right", sessionGeneration: 1, attemptGeneration: 1,
                 operation: 1, phase: "input", event: "audioEvent", failure: nil, heartbeatCount: 1,
                 details: ["audioPcm": dummyPcm, "speakerRole": "self"]
             ))
             hTxt.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
                 endpointID: leftEp, side: "left", sessionGeneration: 1, attemptGeneration: 2,
                 operation: 1, phase: "input", event: "audioEvent", failure: nil, heartbeatCount: 1,
                 details: ["audioPcm": dummyPcm, "speakerRole": "self"]
@@ -2705,7 +2708,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
         miscUplinks.removeAll()
         hTxt.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hTxt.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "menuItemClick", failure: nil, heartbeatCount: 5,
             details: ["itemId": 404, "pageSessionId": 1] // MenuID.termBack
@@ -2797,7 +2800,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         seenUplinks.removeAll()
         hMsg.sdk.commands.removeAll()
         hMsg.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hMsg.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "menuItemClick", failure: nil, heartbeatCount: hb,
             details: ["itemId": 101, "pageSessionId": 1] // MenuID.homeMessages
@@ -2812,7 +2815,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         seenUplinks.removeAll()
         hMsg.sdk.commands.removeAll()
         hMsg.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hMsg.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
             details: ["selectedItemIndex": UInt64(0), "pageSessionId": 1]
@@ -2914,7 +2917,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         seenUplinks.removeAll()
         hMsg.sdk.commands.removeAll()
         hMsg.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hMsg.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
             details: ["selectedItemIndex": UInt64(1), "pageSessionId": 1]
@@ -2979,7 +2982,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         await waitAsync(0.05)
         seenUplinks.removeAll()
         hMsg.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hMsg.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
             details: ["selectedItemIndex": UInt64(0), "pageSessionId": 1]
@@ -3099,7 +3102,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "menuItemClick", details: ["itemId": 101, "pageSessionId": 1], hb: &hb)
         await until { hLive.link.presenter.activeSpec?.listContainers.first?.items.contains { $0.contains("Tunde Bakare") } == true }
         hLive.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hLive.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
             details: ["selectedItemIndex": UInt64(1), "pageSessionId": 1]
@@ -3156,7 +3159,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
         // Send New immediate 'Sending to …' -> 'Sent to …' receipt!
         hLive.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hLive.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
             details: ["selectedItemIndex": UInt64(0), "pageSessionId": 1]
@@ -3252,7 +3255,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
         // `Messages.beginNew` with "Tunde Bakare" (in `macRows`, NOT in iPhone Contacts) MUST pick "Tunde Bakare", NEVER "Tanya Baker"!
         hLive.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hLive.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
             details: ["selectedItemIndex": UInt64(0), "pageSessionId": 1]
@@ -3532,7 +3535,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         sendHub(h.sdk, leftID: h.leftID, event: "menuItemClick", details: ["itemId": 101, "pageSessionId": 1], hb: &hb)
         await waitAsync(0.08)
         h.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: h.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
             details: ["selectedItemIndex": UInt64(1), "pageSessionId": 1]
@@ -3855,7 +3858,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         hBusy.sdk.activeContainers.removeAll()
         hBusy.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: sn,
+            serialNumber: harnessSerial,
             endpointID: hBusy.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -3988,7 +3991,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
                   "25f: Home minute tick must reach the live header without uploading artwork")
             // Enter firmware display timeout sleep (`timeoutPageEnter`)
             hSleep.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-                namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, endpointID: hSleep.leftID,
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial, endpointID: hSleep.leftID,
                 side: "right", sessionGeneration: 1, attemptGeneration: 1, operation: 2,
                 phase: "input", event: "timeoutPageEnter", failure: nil, heartbeatCount: 4,
                 details: ["value": 1, "pageSessionId": 1]
@@ -4004,7 +4007,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
                   "Negative control 25f: Spine clock minute tick while in timeoutPageEnter display sleep MUST send 0 text or image writes (got \(sleepBleImages))")
             // Now wearer wakes lens (`timeoutPageExit`) -> MUST immediately catch up the clock!
             hSleep.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-                namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, endpointID: hSleep.leftID,
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial, endpointID: hSleep.leftID,
                 side: "right", sessionGeneration: 1, attemptGeneration: 1, operation: 3,
                 phase: "input", event: "timeoutPageExit", failure: nil, heartbeatCount: 5,
                 details: ["value": 1, "pageSessionId": 1]
@@ -4365,7 +4368,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
             hWake.link.clockNowProviderForTesting = { fixedTime }
             hWake.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: hWake.leftID,
                 side: "right",
                 sessionGeneration: 1,
@@ -4384,7 +4387,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
             // with `pageSessionId` attached by `G2EvenHubSession.emit` (`G2EvenHubSession.swift:433`).
             hWake.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: hWake.leftID,
                 side: "right",
                 sessionGeneration: 1,
@@ -4415,7 +4418,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
             // Unsolicited firmware `exit` (type 7) during idle standby (JOAT never called `enqueueShutdown`):
             hExit.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: hExit.leftID,
                 side: "right",
                 sessionGeneration: 1,
@@ -4443,7 +4446,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
             hExit.sdk.hasActivePage = false
             hExit.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: hExit.leftID,
                 side: "right",
                 sessionGeneration: 1,
@@ -4472,7 +4475,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
             hMenu.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: hMenu.leftID,
                 side: "right",
                 sessionGeneration: 1,
@@ -4643,7 +4646,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
             hTo.sdk.hasActivePage = false
             hTo.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: hTo.leftID,
                 side: "right",
                 sessionGeneration: 1,

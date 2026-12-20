@@ -1975,6 +1975,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
     private var sdkCachedSidesBySerial: [String: Set<EnterpriseTempleSide>] = [:]
     private var sideGenerations: [EnterpriseTempleSide: UInt64] = [:]
     private var readySessionGeneration: UInt64?
+    private var hubPageID: UInt32?
     private var readySyncInFlight = false
     /// Published so Settings can lock its connection buttons for the length of an update.
     @Published private var activeOtaOperationId: Int64?
@@ -2704,6 +2705,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     private func resetControlSession() {
+        hubPageID = nil
         restartingControls = false
         ringGestureCount = 0
         lastRingEventAt = nil
@@ -3326,11 +3328,23 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     private func handleHubEvent(_ event: EnterpriseHubEvent) {
-        // A reconnect can reuse the SDK owner. Do not route input or renew a
-        // page from the previous G2 connection.
-        if event.phase == "input" || event.phase == "heartbeat" {
-            guard !manuallyDisconnected, readySessionGeneration == event.sessionGeneration,
-                  readySerialNumber == event.serialNumber else { return }
+        // Retiring a page or feeding its microphone is as sensitive to old
+        // callbacks as forwarding a gesture. Check ownership before any side effects.
+        guard !manuallyDisconnected, readySessionGeneration == event.sessionGeneration,
+              readySerialNumber == event.serialNumber else { return }
+        let page = (event.details["pageSessionId"] as? NSNumber).flatMap { UInt32(exactly: $0) }
+        if event.details["pageSessionId"] != nil && page == nil { return }
+        if event.phase == "opening" {
+            guard scheduler.hasPageLease, let page else { return }
+            hubPageID = page
+        } else if let page {
+            guard scheduler.hasPageLease, hubPageID == nil || hubPageID == page else { return }
+        } else if event.phase == "input", event.event != "audioEvent" {
+            // beta.17 routes only these three events outside a page.
+            guard ["menuStartup", "timeoutPageEnter", "timeoutPageExit"].contains(event.event) else { return }
+        }
+        if event.phase == "closed" || event.phase == "failed" {
+            hubPageID = nil
         }
         // Fast path for 10-50 Hz glasses PCM audio (`enterprise-ios-sdk.md:420-421`):
         // avoid mutating `@Published` properties on every audio packet so SwiftUI

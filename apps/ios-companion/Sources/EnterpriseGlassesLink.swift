@@ -186,7 +186,10 @@ final class EnterpriseGlassesLink: PluginLink {
         let isTerminalInput: Bool
         let canRetry: Bool
     }
-    private var activeConfirm: ActiveConfirmState?
+    private var pendingRingApproval: DispatchWorkItem?
+    private var activeConfirm: ActiveConfirmState? {
+        didSet { cancelRingApproval() }
+    }
 
     // Timers & due-reminder state
     private var overlaySettleWork: DispatchWorkItem?
@@ -453,6 +456,12 @@ final class EnterpriseGlassesLink: PluginLink {
         self.session.onPairDisconnected = { [weak self] in
             self?.ringExit = nil
             self?.updateConnectedSnapshot(false)
+            self?.cancelControlHold()
+            if let self, let confirmation = self.activeConfirm {
+                self.declineActiveConfirm(confirmation, restore: false)
+            }
+            self?.contextualMenuOverlayOpen = false
+            self?.contextualMenuOpenedAt = nil
             self?.spineClockTimer?.cancel()
             self?.spineClockTimer = nil
             self?.notificationCardTimer?.cancel()
@@ -491,9 +500,6 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.pendingRetryRestoreWork = nil
             self?.activeCommsBinding = nil
             self?.currentBasePageSpec = nil
-            self?.pendingPttHold = false
-            self?.pendingQuickNotesHold = false
-            self?.pendingLongPressStartedAt = nil
             self?.micIsCurrentlyOpen = false
             self?.isDisplayInTimeoutSleep = false
             self?.clearSpeakerSamples()
@@ -1161,6 +1167,7 @@ final class EnterpriseGlassesLink: PluginLink {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: work)
 
         case "confirm.request":
+            cancelControlHold()
             // Cancel any transient notification popup or Stage 1 prompt so Confirm owns the modal stack.
             pendingPromptDismissRestoreWork?.cancel()
             pendingPromptDismissRestoreWork = nil
@@ -4949,6 +4956,28 @@ final class EnterpriseGlassesLink: PluginLink {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: work)
     }
 
+    private func cancelRingApproval() {
+        pendingRingApproval?.cancel()
+        pendingRingApproval = nil
+    }
+
+    // Some R1 double taps arrive as click followed by doubleClick. Only defer
+    // a ring approval, never navigation. The interval is JOAT policy.
+    private func queueRingApproval(_ c: ActiveConfirmState) {
+        let epoch = session.scheduler.pageEpoch
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingRingApproval = nil
+            guard self.session.isReady, self.session.scheduler.isPageActive,
+                  self.session.scheduler.pageEpoch == epoch, self.presenter.modalActive,
+                  !self.session.restartingControls, !self.isDisplayInTimeoutSleep,
+                  self.activeConfirm?.challengeId == c.challengeId else { return }
+            self.acceptActiveConfirm(c)
+        }
+        pendingRingApproval = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+    }
+
     private func acceptActiveConfirm(_ c: ActiveConfirmState) {
         pendingRetryRestoreWork?.cancel()
         pendingRetryRestoreWork = nil
@@ -4965,12 +4994,12 @@ final class EnterpriseGlassesLink: PluginLink {
         ])
     }
 
-    private func declineActiveConfirm(_ c: ActiveConfirmState) {
+    private func declineActiveConfirm(_ c: ActiveConfirmState, restore: Bool = true) {
         pendingRetryRestoreWork?.cancel()
         pendingRetryRestoreWork = nil
         activeConfirm = nil
         presenter.popModal(restore: false)
-        schedulePostConfirmFallbackRestore()
+        if restore { schedulePostConfirmFallbackRestore() }
         if let msgId = c.messageUIActionId {
             var ev: [String: Any] = ["containerName": "message-cancel", "selectedName": msgId]
             if let b = activeCommsBinding {
@@ -5087,6 +5116,28 @@ final class EnterpriseGlassesLink: PluginLink {
         session.scheduler.enqueueAudioControl(enabled: true, force: true)
     }
 
+    private func cancelControlHold() {
+        let cancelNote = pendingQuickNotesHold
+        let cancelSpeech = pendingPttHold
+        pendingLongPressStartedAt = nil
+        pendingQuickNotesHold = false
+        pendingPttHold = false
+        if cancelNote {
+            emitUplink("input", ["event": [
+                "containerName": "capability-lifecycle", "selectedName": "quicknotes-hold-cancel",
+                "requestId": activeListRequestId ?? "",
+            ]])
+        }
+        if cancelSpeech {
+            if session.isReady && session.scheduler.isPageActive {
+                setMicOpen(false, source: activeMicSource, force: true, refreshSpine: false)
+            }
+            emitUplink("input", ["event": [
+                "containerName": "assistant-conversation", "selectedName": "ptt_cancel",
+            ]])
+        }
+    }
+
     private var canRecoverRingHandoff: Bool {
         session.isReady && session.scheduler.isPageActive && !session.restartingControls &&
         !session.hasActiveOtaOperation && !session.imageProbeRunning && !isDisplayInTimeoutSleep &&
@@ -5117,6 +5168,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private func handleHubEvent(_ event: EnterpriseHubEvent) {
         if event.phase != "heartbeat" && event.event != "imuData" && event.event != "audioEvent" {
             ringExit = nil
+            cancelRingApproval()
         }
         // Only reset recovery backoff after a confirmed 5s heartbeat proves the page is
         // genuinely stable — `phase == "active"` fires on `createPage` ACK before images
@@ -5134,7 +5186,7 @@ final class EnterpriseGlassesLink: PluginLink {
             failedPageRecoveryWork?.cancel()
             failedPageRecoveryWork = nil
             presenter.reset()
-            pendingPttHold = false
+            cancelControlHold()
             if micIsCurrentlyOpen && activeMicSource == "glasses" {
                 micIsCurrentlyOpen = false
                 emitUplink("device", [
@@ -5159,7 +5211,7 @@ final class EnterpriseGlassesLink: PluginLink {
             let _ = session.scheduler.consumeIntentionalCloseFlag()
             isDisplayInTimeoutSleep = false
             presenter.reset()
-            pendingPttHold = false
+            cancelControlHold()
             if micIsCurrentlyOpen && activeMicSource == "glasses" {
                 micIsCurrentlyOpen = false
                 emitUplink("device", [
@@ -5175,6 +5227,7 @@ final class EnterpriseGlassesLink: PluginLink {
 
         if ev == "timeoutPageEnter" {
             isDisplayInTimeoutSleep = true
+            cancelControlHold()
             return
         }
         if ev == "timeoutPageExit" {
@@ -5185,6 +5238,7 @@ final class EnterpriseGlassesLink: PluginLink {
             }
             return
         }
+        if ev == "longPressRelease" && pendingLongPressStartedAt == nil { return }
         if isDisplayInTimeoutSleep && ev != "imuData" && ev != "audioEvent" && ev != "foregroundExit" {
             isDisplayInTimeoutSleep = false
         }
@@ -5192,28 +5246,12 @@ final class EnterpriseGlassesLink: PluginLink {
             // JOAT treats a recent hold followed by foregroundEnter as a possible
             // menu interruption. The native SDK does not guarantee this sequence.
             if let started = pendingLongPressStartedAt, Date().timeIntervalSince(started) <= 2.5 {
-                pendingLongPressStartedAt = nil
-                if pendingQuickNotesHold {
-                    pendingQuickNotesHold = false
-                    emitUplink("input", ["event": [
-                        "containerName": "capability-lifecycle",
-                        "selectedName": "quicknotes-hold-cancel",
-                        "requestId": activeListRequestId ?? "",
-                    ]])
-                }
-                if pendingPttHold {
-                    pendingPttHold = false
-                    setMicOpen(false, source: activeMicSource)
-                    emitUplink("input", ["event": [
-                        "containerName": "assistant-conversation",
-                        "selectedName": "ptt_cancel",
-                    ]])
-                }
+                cancelControlHold()
                 contextualMenuOverlayOpen = true
                 contextualMenuOpenedAt = Date()
                 return
             }
-            pendingLongPressStartedAt = nil
+            cancelControlHold()
             if !session.scheduler.hasPageLease || presenter.activeSpec == nil {
                 if !session.imageProbeRunning {
                     recreateCurrentSurface()
@@ -5222,6 +5260,10 @@ final class EnterpriseGlassesLink: PluginLink {
             return
         }
         if ev == "foregroundExit" {
+            if pendingPttHold || pendingQuickNotesHold {
+                cancelControlHold()
+                return
+            }
             if contextualMenuOverlayOpen {
                 contextualMenuOverlayOpen = false
                 contextualMenuOpenedAt = nil
@@ -5236,6 +5278,7 @@ final class EnterpriseGlassesLink: PluginLink {
             return
         }
         if ev == "menuStartup" {
+            cancelControlHold()
             let requestedWidget = Self.intValue(event.details["widgetId"])
             if !session.isReady || session.hasActiveOtaOperation || (requestedWidget != nil && requestedWidget! <= 0) {
                 session.scheduler.enqueueMenuStartupFailed(
@@ -5257,8 +5300,7 @@ final class EnterpriseGlassesLink: PluginLink {
         if ev == "menuItemClick", let itemId = Self.intValue(event.details["itemId"]) {
             contextualMenuOverlayOpen = false
             contextualMenuOpenedAt = nil
-            pendingLongPressStartedAt = nil
-            pendingQuickNotesHold = false
+            cancelControlHold()
             if itemId != MenuID.modalConfirm && itemId != MenuID.modalRetry && itemId != MenuID.modalCancel,
                let prompt = activePrompt {
                 cancelActivePromptFromGlass(prompt, restoreSurface: false)
@@ -5271,8 +5313,7 @@ final class EnterpriseGlassesLink: PluginLink {
            let sub = Self.intValue(event.details["subItemId"]) {
             contextualMenuOverlayOpen = false
             contextualMenuOpenedAt = nil
-            pendingLongPressStartedAt = nil
-            pendingQuickNotesHold = false
+            cancelControlHold()
             session.respondToMenuSubitemSwitch(parentItemId: parent, subItemId: sub, status: 0)
             handleMenuSubitemSwitch(parentId: parent, subId: sub)
             return
@@ -5298,7 +5339,11 @@ final class EnterpriseGlassesLink: PluginLink {
         // Foreground modal confirmation / retry (`EventRouter.ts:412-432`)
         if let confirm = activeConfirm {
             if ev == "click" {
-                acceptActiveConfirm(confirm)
+                if event.details["source"] as? String == "ring" {
+                    queueRingApproval(confirm)
+                } else {
+                    acceptActiveConfirm(confirm)
+                }
                 return
             } else if ev == "doubleClick" {
                 if confirm.canRetry {
@@ -5468,6 +5513,7 @@ final class EnterpriseGlassesLink: PluginLink {
 
         switch ev {
         case "longPress":
+            guard !pendingPttHold, !pendingQuickNotesHold else { return }
             pendingLongPressStartedAt = Date()
             let onNewsRefreshTarget: Bool = {
                 if case .home = surfaceMode, (homeTabOrder[safe: activeHomeTabIndex] ?? "") == "news" { return true }
@@ -5508,7 +5554,7 @@ final class EnterpriseGlassesLink: PluginLink {
             }
             contextualMenuOverlayOpen = false
             contextualMenuOpenedAt = nil
-            if lastQuickNotesMode || pendingQuickNotesHold {
+            if pendingQuickNotesHold {
                 pendingQuickNotesHold = false
                 emitUplink("input", ["event": [
                     "containerName": "capability-lifecycle",
@@ -5517,7 +5563,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 ]])
             } else if case .agentTerminal = surfaceMode, terminalState == "running" {
                 break
-            } else if pendingPttHold || JOATSettings.currentMicModeRaw() == "on_demand" {
+            } else if pendingPttHold {
                 pendingPttHold = false
                 emitUplink("input", ["event": ["containerName": "assistant-conversation", "selectedName": "ptt_end", "eventType": "longPressRelease"]])
             }

@@ -442,7 +442,35 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertEqual(mockSDK.syncTimeCalls, 1)
     }
 
-    func testR1PageRecoveryAndGestureRouting() async throws {
+    @MainActor
+    private struct ControlFixture {
+        let sdk: MockXCTestG2SDK
+        let session: EnterpriseG2SessionManager
+        let link: EnterpriseGlassesLink
+        let serial: String
+        let left = UUID()
+
+        func connection(_ phase: EnterpriseConnectionPhase, generation: UInt64 = 7) {
+            sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: serial, side: nil, endpointID: nil, sessionGeneration: generation,
+                attemptGeneration: 1, phase: phase, failure: nil))
+        }
+
+        func emit(_ name: String?, _ source: String? = nil, page: Int? = 42, generation: UInt64 = 7,
+                  phase: String? = nil, serialOverride: String? = nil) {
+            var details: [String: Any] = [:]
+            if let page { details["pageSessionId"] = page }
+            if let source { details["source"] = source; details["kind"] = "system" }
+            if name == "menuStartup" { details["widgetId"] = 1 }
+            sdk.onEvenHubEvent?(EnterpriseHubEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: serialOverride ?? serial, endpointID: left, side: "left",
+                sessionGeneration: generation, attemptGeneration: 1,
+                operation: UInt64(page ?? 0), phase: phase ?? (name == nil ? "heartbeat" : "input"),
+                event: name, failure: nil, heartbeatCount: 1, details: details))
+        }
+    }
+
+    private func withControls(_ body: @MainActor (ControlFixture) async throws -> Void) async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -462,71 +490,189 @@ final class EnterpriseG2HMITests: XCTestCase {
             })
         session.bootIfPossible()
         let link = EnterpriseGlassesLink(session: session)
-        defer { withExtendedLifetime(link) {} }
-        let left = UUID()
-        let ns = EnterpriseG2SessionManager.namespace
-        sdk.onEvent?(EnterpriseConnectionEvent(namespace: ns, serialNumber: serial,
-            side: nil, endpointID: nil, sessionGeneration: 7, attemptGeneration: 1,
-            phase: .ready, failure: nil))
+
+        let controls = ControlFixture(sdk: sdk, session: session, link: link, serial: serial)
+        defer { session.disconnect() }
+        controls.connection(.ready)
         for _ in 0..<150 where !session.scheduler.isPageActive {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        func count(_ command: String) -> Int { sdk.sentCommands.filter { $0.name == command }.count }
-        sdk.onPageShutdown = { [weak sdk] in
-            sdk?.onEvenHubEvent?(EnterpriseHubEvent(namespace: ns, serialNumber: serial,
-                endpointID: left, side: "left", sessionGeneration: 7, attemptGeneration: 1,
-                operation: 1, phase: "closed", event: nil, failure: nil, heartbeatCount: 0,
-                details: ["pageSessionId": 42]))
+        XCTAssertTrue(session.scheduler.isPageActive)
+        controls.emit(nil, phase: "opening")
+        controls.emit(nil, phase: "active")
+        try await body(controls)
+    }
+
+    func testR1RejectsLateLifecycleAndWrongPageInput() async throws {
+        try await withControls { h in
+            let scheduler = h.session.scheduler
+            h.emit("scrollUp", "ring", page: 41)
+            h.emit("scrollDown", "leftGlasses", serialOverride: "OTHER")
+            h.emit("click", "ring", page: nil)
+            XCTAssertNil(h.session.lastControlInput, "Only the current page can receive gestures")
+            XCTAssertTrue(scheduler.isPageActive, "Malformed input cannot revoke a live page")
+            h.emit("exit", generation: 6, phase: "closed")
+            h.emit(nil, phase: "failed", serialOverride: "OTHER")
+            h.emit("exit", page: 41, phase: "closed")
+            XCTAssertTrue(scheduler.isPageActive, "Late terminal callbacks cannot retire the current page")
+            h.emit("scrollDown", "rightGlasses")
+            XCTAssertEqual(h.session.lastControlInput, "Right temple · scrollDown")
+            XCTAssertEqual(h.session.ringGestureCount, 0)
+            h.emit("exit", phase: "closed")
+            XCTAssertFalse(scheduler.isPageActive)
+            h.emit(nil)
+            h.emit("scrollDown", "ring")
+            XCTAssertFalse(scheduler.isPageActive, "A dead page cannot be revived by a late heartbeat")
+            XCTAssertEqual(h.session.ringGestureCount, 0)
+            h.emit("menuStartup", page: nil)
+            for _ in 0..<100 where !scheduler.isPageActive {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertTrue(scheduler.isPageActive, "A valid unpaged startup can still open a page")
         }
-        func emit(_ name: String?, _ source: String? = nil, page: Int = 42, generation: UInt64 = 7) {
-            var details: [String: Any] = ["pageSessionId": page]
-            if let source { details["source"] = source; details["kind"] = "system" }
-            sdk.onEvenHubEvent?(EnterpriseHubEvent(namespace: ns, serialNumber: serial,
-                endpointID: left, side: "left", sessionGeneration: generation, attemptGeneration: 1,
-                operation: 1, phase: name == nil ? "heartbeat" : "input", event: name,
-                failure: nil, heartbeatCount: 1, details: details))
+    }
+
+    func testR1HoldRequiresOneStartAndCancelsOnInterruption() async throws {
+        let previous = JOATSettings.shared.mic.mode
+        JOATSettings.shared.mic.mode = .onDemand
+        defer { JOATSettings.shared.mic.mode = previous }
+        try await withControls { h in
+            var actions: [String] = []
+            h.link.onUplink = { kind, body, _ in
+                if kind == "input", let event = body["event"] as? [String: Any],
+                   let action = event["selectedName"] as? String, action.hasPrefix("ptt_") {
+                    actions.append(action)
+                }
+            }
+            @MainActor func press(_ event: String) { h.emit(event, "ring") }
+            press("longPressRelease")
+            XCTAssertTrue(actions.isEmpty)
+            press("longPress")
+            press("longPress")
+            XCTAssertTrue(h.session.scheduler.audioEnabled)
+            press("foregroundExit")
+            XCTAssertFalse(h.session.scheduler.audioEnabled)
+            press("longPressRelease")
+            XCTAssertEqual(actions, ["ptt_start", "ptt_cancel"])
+            press("foregroundEnter")
+            press("longPress")
+            press("timeoutPageEnter")
+            press("longPressRelease")
+            XCTAssertFalse(h.session.scheduler.audioEnabled)
+            XCTAssertEqual(actions.suffix(2), ["ptt_start", "ptt_cancel"])
+            press("timeoutPageExit")
+            press("longPress")
+            press("longPressRelease")
+            press("longPressRelease")
+            XCTAssertEqual(actions.suffix(2), ["ptt_start", "ptt_end"])
+            press("longPress")
+            h.connection(.disconnected)
+            XCTAssertEqual(actions.last, "ptt_cancel")
         }
-        XCTAssertEqual(count("createPage"), 1)
-        emit("foregroundExit", "ring")
-        emit("foregroundEnter", "ring")
-        emit(nil)
-        XCTAssertEqual(count("shutdownPage"), 0)
-        XCTAssertEqual(session.ringGestureCount, 0, "Display transitions are not wearer gestures")
-        emit("foregroundExit", "ring")
-        try await Task.sleep(nanoseconds: 1_000_000_000)
-        emit(nil)
-        for _ in 0..<100 where count("createPage") < 2 {
-            try await Task.sleep(nanoseconds: 10_000_000)
+    }
+
+    func testR1DisconnectRetiresPendingConfirmation() async throws {
+        try await withControls { h in
+            let gate = ConfirmGate(link: h.link)
+            h.link.onUplink = { [weak gate] kind, obj, _ in
+                if kind == "confirm" { gate?.handle(kind: kind, message: obj) }
+            }
+            var accepted = false
+            gate.ask(prompt: "Test only?", payload: "fixture") { accepted = $0 == .accepted }
+            XCTAssertTrue(gate.hasPending)
+            h.connection(.disconnected)
+            XCTAssertFalse(gate.hasPending)
+            h.connection(.ready, generation: 8)
+            h.emit(nil, page: 43, generation: 8, phase: "opening")
+            h.emit(nil, page: 43, generation: 8, phase: "active")
+            h.emit("click", "rightGlasses", page: 43, generation: 8)
+            XCTAssertFalse(accepted, "A tap on Home must never approve the prior session's request")
         }
-        XCTAssertEqual(count("shutdownPage"), 1, "Recover a persistent R1 handoff once")
-        XCTAssertEqual(count("createPage"), 2)
-        XCTAssertTrue(session.isReady)
-        emit("scrollDown", "ring", page: 43, generation: 6)
-        XCTAssertNil(session.lastControlInput)
-        let beforeSwipe = sdk.sentCommands.count
-        emit("scrollDown", "ring", page: 43)
-        XCTAssertEqual(session.ringGestureCount, 1)
-        XCTAssertTrue(sdk.sentCommands.dropFirst(beforeSwipe).contains {
-            $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tab-cursor"
-        })
-        emit("foregroundExit", "ring", page: 43)
-        emit("scrollUp", page: 43)
-        XCTAssertEqual(session.lastControlInput, "Unspecified · scrollUp")
-        XCTAssertEqual(session.ringGestureCount, 1)
-        try await Task.sleep(nanoseconds: 1_000_000_000)
-        emit(nil, page: 43)
-        XCTAssertEqual(count("shutdownPage"), 1, "Untagged input also cancels recovery")
-        session.restartControls()
-        session.restartControls()
-        XCTAssertEqual(count("shutdownPage"), 2)
-        session.disconnect()
-        emit("scrollDown", "ring", page: 43)
-        try await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertEqual(count("createPage"), 2, "Disconnect cancels pending restoration")
-        XCTAssertFalse(session.restartingControls)
-        XCTAssertNil(session.lastControlInput)
-        XCTAssertEqual(session.ringGestureCount, 0)
-        XCTAssertNil(session.lastRingEventAt)
+    }
+
+    func testR1DoubleClickDoesNotApproveBeforeCancel() async throws {
+        try await withControls { h in
+            let gate = ConfirmGate(link: h.link)
+            h.link.onUplink = { [weak gate] kind, obj, _ in
+                if kind == "confirm" { gate?.handle(kind: kind, message: obj) }
+            }
+            var decisions: [ConfirmGate.Outcome] = []
+            gate.ask(prompt: "Test only?", payload: "fixture") { decisions.append($0) }
+            h.emit("click", "ring")
+            h.emit("doubleClick", "ring")
+            try await Task.sleep(nanoseconds: 600_000_000)
+            XCTAssertEqual(decisions, [.declined])
+            gate.ask(prompt: "Single tap?", payload: "fixture-2") { decisions.append($0) }
+            h.emit("click", "ring")
+            try await Task.sleep(nanoseconds: 600_000_000)
+            XCTAssertEqual(decisions, [.declined, .accepted])
+            gate.ask(prompt: "Interrupted tap?", payload: "fixture-3") { decisions.append($0) }
+            h.emit("click", "ring")
+            h.emit("foregroundExit", "ring")
+            try await Task.sleep(nanoseconds: 600_000_000)
+            XCTAssertTrue(gate.hasPending)
+            _ = gate.declineActive(reason: "fixture complete")
+        }
+    }
+
+    func testR1PageRecoveryAndGestureRouting() async throws {
+        try await withControls { h in
+            let sdk = h.sdk
+            let session = h.session
+            let ns = EnterpriseG2SessionManager.namespace
+            let serial = h.serial
+            let left = h.left
+            @MainActor func count(_ command: String) -> Int { sdk.sentCommands.filter { $0.name == command }.count }
+            sdk.onPageShutdown = { [weak sdk] in
+                sdk?.onEvenHubEvent?(EnterpriseHubEvent(namespace: ns, serialNumber: serial,
+                    endpointID: left, side: "left", sessionGeneration: 7, attemptGeneration: 1,
+                    operation: 1, phase: "closed", event: nil, failure: nil, heartbeatCount: 0,
+                    details: ["pageSessionId": 42]))
+            }
+            XCTAssertEqual(count("createPage"), 1)
+            h.emit("foregroundExit", "ring")
+            h.emit("foregroundEnter", "ring")
+            h.emit(nil)
+            XCTAssertEqual(count("shutdownPage"), 0)
+            XCTAssertEqual(session.ringGestureCount, 0, "Display transitions are not wearer gestures")
+            h.emit("foregroundExit", "ring")
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            h.emit(nil)
+            for _ in 0..<100 where count("createPage") < 2 {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(count("shutdownPage"), 1, "Recover a persistent R1 handoff once")
+            XCTAssertEqual(count("createPage"), 2)
+            XCTAssertTrue(session.isReady)
+            h.emit(nil, page: 43, phase: "opening")
+            h.emit(nil, page: 43, phase: "active")
+            h.emit("scrollDown", "ring", page: 43, generation: 6)
+            XCTAssertNil(session.lastControlInput)
+            let beforeSwipe = sdk.sentCommands.count
+            h.emit("scrollDown", "ring", page: 43)
+            XCTAssertEqual(session.ringGestureCount, 1)
+            XCTAssertTrue(sdk.sentCommands.dropFirst(beforeSwipe).contains {
+                $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tab-cursor"
+            })
+            h.emit("foregroundExit", "ring", page: 43)
+            h.emit("scrollUp", page: 43)
+            XCTAssertEqual(session.lastControlInput, "Unspecified · scrollUp")
+            XCTAssertEqual(session.ringGestureCount, 1)
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            h.emit(nil, page: 43)
+            XCTAssertEqual(count("shutdownPage"), 1, "Untagged input also cancels recovery")
+            session.restartControls()
+            session.restartControls()
+            XCTAssertEqual(count("shutdownPage"), 2)
+            session.disconnect()
+            h.emit("scrollDown", "ring", page: 43)
+            try await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertEqual(count("createPage"), 2, "Disconnect cancels pending restoration")
+            XCTAssertFalse(session.restartingControls)
+            XCTAssertNil(session.lastControlInput)
+            XCTAssertEqual(session.ringGestureCount, 0)
+            XCTAssertNil(session.lastRingEventAt)
+        }
     }
 
     func testRealBrainCapabilityMenuAndWakeRecovery() async throws {

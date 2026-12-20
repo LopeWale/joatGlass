@@ -4,6 +4,22 @@ On 19 December 2026 Xcode 27.2 devicectl listed a connected simulated iPhone 18 
 
 ## Reproduction protocol
 
+### R1 negative tests after pairing
+
+Keep the current pairing intact. Run these on a device with no pending real approvals. Use only a local test action with a completion that records a result and has no external effect. Skip approval tests if such a fixture is unavailable.
+
+| Situation | Expected result | Record |
+|---|---|---|
+| Swipe on Home with the R1, then in reverse on the right and left temples | Each swipe moves once. A working swipe can be unlabelled. | Tab changes and Last input in Enterprise G2 |
+| Double tap to cancel a harmless confirmation | No acceptance. A retryable request may return to editing. | Order, source and elapsed time between click and doubleClick |
+| Single tap a harmless confirmation and put the display to sleep immediately | No delayed acceptance after wake if sleep arrived during the 450 ms window | Confirmation outcome, page and timestamps |
+| Lose the G2 link with a pending test confirmation and reconnect | The old request is declined. The next Home tap acts on Home. | Prior action outcome and new connection generation |
+| Interrupt an on-demand hold with the system menu, sleep or a link loss. Release after returning. | The interrupted hold is cancelled once. The late release sends no command. | Mic enable and disable acknowledgements, cancellation and next successful hold |
+
+Run each with the display idle and again during a picture update. A simulator can inject these callbacks but cannot measure radio latency, firmware gesture order or which page was visible to the wearer.
+
+### General checks
+
 Use a licensed pair and the same build recorded in GLASSES_REMAINING_GAPS.md. Verify the license in Glasses before starting. Export Diagnostics after each run. New file logs use Documents/brain-g2.log. Review exports before sharing. Never attach a license, audio recording or message text.
 
 | Run | Wearer checks | Evidence to compare |
