@@ -19,3 +19,11 @@ Local checks verified strict code signing, shared app group, matching extension 
 No public submission, tester changes or firmware operations were made.
 
 App Store Connect subsequently confirmed build 202612191740 as VALID, unexpired and IN_BETA_TESTING internally. External state was READY_FOR_BETA_SUBMISSION. No external review was submitted.
+
+## R1 control follow-up
+
+JOAT 1.0 build 202612200828 includes local commit a408487. App Store Connect confirmed VALID, unexpired and IN_BETA_TESTING internally. External state was READY_FOR_BETA_SUBMISSION. Xcode reported a missing EvenDevicesSDK.framework dSYM. See dist/ios-archive/JOATBrain-202612200828.xcarchive and dist/ios-export/202612200828/export.log.
+
+The initial simulated R1 regression failed against the December 19 implementation. After the changes all 15 Xcode tests passed. Two standalone timing failures cleared on repeat runs. The audio retry fixture now selects the glasses mic and restores the prior setting. The final standalone run passed 129 assertions and 1,620 property checks. Evidence is in dist/check/r1-before.log, dist/check/r1-final.log and dist/check/shared/enterprise_g2_hmi.log.
+
+No physical phone was connected for this verification. Test the native G2 dashboard and wake independently of JOAT, then compare R1 and temple swipes as described in GLASSES_GESTURE_MAP.md. The cause of lost control outside JOAT remains unknown. This update does not create or remove a ring pairing.
