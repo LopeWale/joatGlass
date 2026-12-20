@@ -629,11 +629,11 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
         sessionGeneration: 1,
         attemptGeneration: 1,
         operation: 3,
-        phase: "completed",
-        event: "clickEvent",
+        phase: "input",
+        event: "click",
         failure: nil,
         heartbeatCount: 3,
-        details: ["source": "ring"]
+        details: ["source": "ring", "kind": "system", "pageSessionId": 1]
     ))
     await waitAsync(0.02)
     expect(BleDiagnostics.shared.enterpriseBusinessFrames - bizBefore >= 2, "Records 0x04 and 0x80 business frames")
@@ -799,6 +799,10 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
 
 @MainActor
 private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
+    // The audio retry assertion requires a glasses mic request on pair ready.
+    let previousMic = JOATSettings.shared.mic.mode
+    JOATSettings.shared.mic.mode = .glasses
+    defer { JOATSettings.shared.mic.mode = previousMic }
     let tmpDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("joat-contracts-\(UUID().uuidString)", isDirectory: true)
     try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)

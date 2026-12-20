@@ -1884,6 +1884,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
     @Published private(set) var heartbeatCount: UInt32 = 0
     @Published private(set) var ringGestureCount = 0
     @Published private(set) var lastRingEventAt: Date?
+    @Published private(set) var lastControlInput: String?
+    @Published private(set) var restartingControls = false
     @Published private(set) var lastSpeakerRole = "-"
     @Published private(set) var bluetoothState: EnterpriseBluetoothState = .unknown
     @Published private(set) var lastClockSyncAt: Date?
@@ -2587,6 +2589,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
         Log.recordMetric("g2 disconnect requested \(linkTrace)")
         manuallyDisconnected = true
+        resetControlSession()
         cancelReconnectTimers(cancelPreConnect: true)
         pendingAutoConnectSerial = nil
         desiredAutoReconnectSerial = nil
@@ -2698,6 +2701,38 @@ final class EnterpriseG2SessionManager: ObservableObject {
     func respondToMenuSubitemSwitch(parentItemId: Int, subItemId: Int, status: Int = 0) {
         guard isReady else { return }
         scheduler.enqueueMenuSubitemResponse(parentItemId: parentItemId, subItemId: subItemId, status: status)
+    }
+
+    private func resetControlSession() {
+        restartingControls = false
+        ringGestureCount = 0
+        lastRingEventAt = nil
+        lastControlInput = nil
+        pendingGestureAt = nil
+        lastGestureToAckMs = nil
+    }
+
+    /// Renew the page that receives input. This does not pair accessories or restart Bluetooth.
+    func restartControls() {
+        guard isReady, !hasActiveOtaOperation, !imageProbeRunning, !restartingControls,
+              scheduler.inFlightCommand != "shutdownPage", let restore = onRestoreWorkspace else { return }
+        guard scheduler.hasPageLease else { restore(); return }
+        let generation = readySessionGeneration
+        let owner = sessionOwnerEpoch
+        let page = scheduler.pageEpoch
+        restartingControls = true
+        Log.recordMetric("g2 controls restart epoch=\(page) \(linkTrace)")
+        scheduler.enqueueShutdown(exitMode: 0) { [weak self] in
+            // beta.17 emits closed before completing shutdown. Let both unwind first.
+            DispatchQueue.main.async {
+                guard let self, self.restartingControls, self.sessionOwnerEpoch == owner,
+                      self.readySessionGeneration == generation else { return }
+                self.restartingControls = false
+                guard self.isReady, !self.hasActiveOtaOperation, !self.imageProbeRunning,
+                      self.scheduler.pageEpoch == page, !self.scheduler.hasPageLease else { return }
+                restore()
+            }
+        }
     }
 
     func restoreWorkspaceOnGlasses() {
@@ -2884,6 +2919,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         // (mirrors `examples/ios/EnterpriseSDKExample/GlassesViewController.swift`).
         sessionOwnerEpoch &+= 1
         let epoch = sessionOwnerEpoch
+        resetControlSession()
         cancelReconnectTimers(cancelPreConnect: true)
         sdkCachedSidesBySerial.removeAll()
         #if canImport(EvenDevicesSDK)
@@ -3130,6 +3166,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
             if overallPhase != .ready { overallPhase = .ready }
             if leftPhase != .ready { leftPhase = .ready }
             if rightPhase != .ready { rightPhase = .ready }
+            resetControlSession()
             readySerialNumber = event.serialNumber
             readySessionGeneration = event.sessionGeneration
             pendingAutoConnectSerial = nil
@@ -3163,6 +3200,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
             scheduler.setReady(false)
             heartbeatCount = 0
             if wasReady {
+                resetControlSession()
                 onPairDisconnected?()
             }
         }
@@ -3288,6 +3326,12 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     private func handleHubEvent(_ event: EnterpriseHubEvent) {
+        // A reconnect can reuse the SDK owner. Do not route input or renew a
+        // page from the previous G2 connection.
+        if event.phase == "input" || event.phase == "heartbeat" {
+            guard !manuallyDisconnected, readySessionGeneration == event.sessionGeneration,
+                  readySerialNumber == event.serialNumber else { return }
+        }
         // Fast path for 10-50 Hz glasses PCM audio (`enterprise-ios-sdk.md:420-421`):
         // avoid mutating `@Published` properties on every audio packet so SwiftUI
         // never re-renders the view tree dozens of times per second on the main queue.
@@ -3340,16 +3384,22 @@ final class EnterpriseG2SessionManager: ObservableObject {
             failure: event.failure
         )
 
-        if (event.details["source"] as? String) == "ring" {
-            ringGestureCount += 1
-            lastRingEventAt = Date()
-            if let evName = event.event {
-                Log.recordMetric("g2 r1 ring event=\(evName) kind=\((event.details["kind"] as? String) ?? "system")")
+        if isReady, let name = event.event,
+           ["click", "doubleClick", "scrollUp", "scrollDown", "longPress", "longPressRelease"].contains(name) {
+            let source = event.details["source"] as? String
+            let origin: String
+            switch source {
+            case "ring":
+                origin = "R1"
+                ringGestureCount += 1
+                lastRingEventAt = Date()
+                Log.recordMetric("g2 r1 ring event=\(name)")
+            case "leftGlasses": origin = "Left temple"
+            case "rightGlasses": origin = "Right temple"
+            default: origin = "Unspecified"
             }
-        }
-
-        if ["click", "doubleClick", "scrollUp", "scrollDown", "longPress"].contains(event.event) {
-            pendingGestureAt = Date()
+            lastControlInput = "\(origin) · \(name)"
+            if name != "longPressRelease" { pendingGestureAt = Date() }
         }
 
         if let failure = event.failure {

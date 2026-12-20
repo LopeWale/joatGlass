@@ -49,6 +49,7 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
     var onEvent: ((EnterpriseConnectionEvent) -> Void)?
     var onBusinessEvent: ((EnterpriseBusinessFrameEvent) -> Void)?
     var onEvenHubEvent: ((EnterpriseHubEvent) -> Void)?
+    var onPageShutdown: (() -> Void)?
     var onOtaEvent: ((EnterpriseOtaProgressEvent) -> Void)?
 
     var syncTimeCalls = 0
@@ -76,6 +77,7 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
         completion: @escaping (Result<[String: Any], EnterpriseCommandError>) -> Void
     ) {
         sentCommands.append((name, parameters))
+        if name == "shutdownPage" { onPageShutdown?() }
         if name == "audioControl",
            (parameters["enabled"] as? Bool) == true,
            failNextAudioWithNotReadyCount > 0 {
@@ -438,6 +440,93 @@ final class EnterpriseG2HMITests: XCTestCase {
         try? await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertTrue(session.isReady)
         XCTAssertEqual(mockSDK.syncTimeCalls, 1)
+    }
+
+    func testR1PageRecoveryAndGestureRouting() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = EnterpriseLicenseStore(documentsDirectory: dir, bundle: .main)
+        let serial = "G2SN0012345678"
+        let signature = Data(repeating: 0x22, count: 64).base64EncodedString()
+        _ = try store.saveImportedLicense(jsonData: JSONSerialization.data(withJSONObject: [
+            "format": "enterprise-sdk-license-v1", "app_id": "com.joat.brain",
+            "licenses": [["sn": serial, "signature": signature]]
+        ]))
+        let sdk = MockXCTestG2SDK()
+        let session = EnterpriseG2SessionManager(licenseStore: store, settings: .shared,
+            sdkFactory: { _, _, _, connection, _, hub, _ in
+                sdk.onEvent = connection
+                sdk.onEvenHubEvent = hub
+                return sdk
+            })
+        session.bootIfPossible()
+        let link = EnterpriseGlassesLink(session: session)
+        defer { withExtendedLifetime(link) {} }
+        let left = UUID()
+        let ns = EnterpriseG2SessionManager.namespace
+        sdk.onEvent?(EnterpriseConnectionEvent(namespace: ns, serialNumber: serial,
+            side: nil, endpointID: nil, sessionGeneration: 7, attemptGeneration: 1,
+            phase: .ready, failure: nil))
+        for _ in 0..<150 where !session.scheduler.isPageActive {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        func count(_ command: String) -> Int { sdk.sentCommands.filter { $0.name == command }.count }
+        sdk.onPageShutdown = { [weak sdk] in
+            sdk?.onEvenHubEvent?(EnterpriseHubEvent(namespace: ns, serialNumber: serial,
+                endpointID: left, side: "left", sessionGeneration: 7, attemptGeneration: 1,
+                operation: 1, phase: "closed", event: nil, failure: nil, heartbeatCount: 0,
+                details: ["pageSessionId": 42]))
+        }
+        func emit(_ name: String?, _ source: String? = nil, page: Int = 42, generation: UInt64 = 7) {
+            var details: [String: Any] = ["pageSessionId": page]
+            if let source { details["source"] = source; details["kind"] = "system" }
+            sdk.onEvenHubEvent?(EnterpriseHubEvent(namespace: ns, serialNumber: serial,
+                endpointID: left, side: "left", sessionGeneration: generation, attemptGeneration: 1,
+                operation: 1, phase: name == nil ? "heartbeat" : "input", event: name,
+                failure: nil, heartbeatCount: 1, details: details))
+        }
+        XCTAssertEqual(count("createPage"), 1)
+        emit("foregroundExit", "ring")
+        emit("foregroundEnter", "ring")
+        emit(nil)
+        XCTAssertEqual(count("shutdownPage"), 0)
+        XCTAssertEqual(session.ringGestureCount, 0, "Display transitions are not wearer gestures")
+        emit("foregroundExit", "ring")
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        emit(nil)
+        for _ in 0..<100 where count("createPage") < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(count("shutdownPage"), 1, "Recover a persistent R1 handoff once")
+        XCTAssertEqual(count("createPage"), 2)
+        XCTAssertTrue(session.isReady)
+        emit("scrollDown", "ring", page: 43, generation: 6)
+        XCTAssertNil(session.lastControlInput)
+        let beforeSwipe = sdk.sentCommands.count
+        emit("scrollDown", "ring", page: 43)
+        XCTAssertEqual(session.ringGestureCount, 1)
+        XCTAssertTrue(sdk.sentCommands.dropFirst(beforeSwipe).contains {
+            $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tab-cursor"
+        })
+        emit("foregroundExit", "ring", page: 43)
+        emit("scrollUp", page: 43)
+        XCTAssertEqual(session.lastControlInput, "Unspecified · scrollUp")
+        XCTAssertEqual(session.ringGestureCount, 1)
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        emit(nil, page: 43)
+        XCTAssertEqual(count("shutdownPage"), 1, "Untagged input also cancels recovery")
+        session.restartControls()
+        session.restartControls()
+        XCTAssertEqual(count("shutdownPage"), 2)
+        session.disconnect()
+        emit("scrollDown", "ring", page: 43)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(count("createPage"), 2, "Disconnect cancels pending restoration")
+        XCTAssertFalse(session.restartingControls)
+        XCTAssertNil(session.lastControlInput)
+        XCTAssertEqual(session.ringGestureCount, 0)
+        XCTAssertNil(session.lastRingEventAt)
     }
 
     func testRealBrainCapabilityMenuAndWakeRecovery() async throws {

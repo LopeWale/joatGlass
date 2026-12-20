@@ -192,6 +192,8 @@ final class EnterpriseGlassesLink: PluginLink {
     private var overlaySettleWork: DispatchWorkItem?
     private var reminderStatusTimer: DispatchWorkItem?
     private var failedPageRecoveryWork: DispatchWorkItem?
+    private var ringExit: (page: UInt32, epoch: UInt64, at: TimeInterval)?
+    private var ringRestarts: [TimeInterval] = []
     private var activeReminderDue: (id: String, attemptId: String, generation: Int)?
 
     // List state
@@ -392,7 +394,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 "micSource": self.activeMicSource,
                 "micOpen": enabled,
             ])
-            if changed && self.session.isReady && !self.isDisplayInTimeoutSleep && !self.session.imageProbeRunning {
+            if changed && self.session.isReady && !self.session.restartingControls && !self.isDisplayInTimeoutSleep && !self.session.imageProbeRunning {
                 self.refreshVisibleSurfaceForSpineTick()
             }
         }
@@ -403,6 +405,8 @@ final class EnterpriseGlassesLink: PluginLink {
         }
         self.session.onPairReady = { [weak self] _ in
             guard let self else { return }
+            self.ringExit = nil
+            self.ringRestarts.removeAll()
             self.updateConnectedSnapshot(true)
             self.presenter.reset()
             self.consecutiveFailedRecoveries = 0
@@ -447,6 +451,7 @@ final class EnterpriseGlassesLink: PluginLink {
             self.prewarmCommonHudTilesOffMain()
         }
         self.session.onPairDisconnected = { [weak self] in
+            self?.ringExit = nil
             self?.updateConnectedSnapshot(false)
             self?.spineClockTimer?.cancel()
             self?.spineClockTimer = nil
@@ -5082,12 +5087,44 @@ final class EnterpriseGlassesLink: PluginLink {
         session.scheduler.enqueueAudioControl(enabled: true, force: true)
     }
 
+    private var canRecoverRingHandoff: Bool {
+        session.isReady && session.scheduler.isPageActive && !session.restartingControls &&
+        !session.hasActiveOtaOperation && !session.imageProbeRunning && !isDisplayInTimeoutSleep &&
+        !contextualMenuOverlayOpen && !pendingPttHold && !pendingQuickNotesHold &&
+        !lastQuickNotesMode && activeConfirm == nil && activePrompt == nil && failedPageRecoveryWork == nil
+    }
+
+    /// JOAT policy, not a firmware disconnect signal. Reuse the previous build's
+    /// grace period and cap, but require an R1 exit and a subsequent same-page
+    /// heartbeat without any intervening interaction or foreground return.
+    private func checkRingHandoff(_ event: EnterpriseHubEvent) {
+        guard let exit = ringExit else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard canRecoverRingHandoff, session.scheduler.pageEpoch == exit.epoch,
+              (event.details["pageSessionId"] as? NSNumber)?.uint32Value == exit.page else {
+            ringExit = nil
+            return
+        }
+        guard now - exit.at >= 0.8 else { return }
+        ringExit = nil
+        ringRestarts.removeAll { now - $0 >= 60 }
+        guard ringRestarts.count < 3 else { return }
+        ringRestarts.append(now)
+        Log.recordMetric("g2 R1 foreground recovery epoch=\(exit.epoch) attempt=\(ringRestarts.count)")
+        session.restartControls()
+    }
+
     private func handleHubEvent(_ event: EnterpriseHubEvent) {
+        if event.phase != "heartbeat" && event.event != "imuData" && event.event != "audioEvent" {
+            ringExit = nil
+        }
         // Only reset recovery backoff after a confirmed 5s heartbeat proves the page is
         // genuinely stable — `phase == "active"` fires on `createPage` ACK before images
         // upload, so resetting there would turn `createPage -> image fail` into a 250ms loop.
         if event.phase == "heartbeat" {
             consecutiveFailedRecoveries = 0
+            checkRingHandoff(event)
+            if session.restartingControls { return }
             ensureGlassesMicSyncedIfNeeded()
         } else if event.phase == "active" {
             ensureGlassesMicSyncedIfNeeded()
@@ -5188,6 +5225,11 @@ final class EnterpriseGlassesLink: PluginLink {
             if contextualMenuOverlayOpen {
                 contextualMenuOverlayOpen = false
                 contextualMenuOpenedAt = nil
+            } else if canRecoverRingHandoff, event.phase == "input",
+                      event.details["source"] as? String == "ring",
+                      let page = (event.details["pageSessionId"] as? NSNumber)?.uint32Value,
+                      pendingLongPressStartedAt.map({ Date().timeIntervalSince($0) > 2.5 }) ?? true {
+                ringExit = (page, session.scheduler.pageEpoch, ProcessInfo.processInfo.systemUptime)
             }
             // Enterprise beta.17 decodes foregroundExit as nonterminal input.
             // Only closed/failed revoke the page. Keep its audio and image state.

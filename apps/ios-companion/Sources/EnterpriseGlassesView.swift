@@ -102,6 +102,7 @@ struct EnterpriseGlassesSheet: View {
                 behaviorSection
                 licenseSection
                 scannerSection
+                if session.isReady { controlsSection }
                 savedPairsSection
                 clockAndSessionSection
                 otaSection
@@ -181,6 +182,27 @@ struct EnterpriseGlassesSheet: View {
             }
         }
         .tint(JoatTheme.accent)
+    }
+
+    private var controlsSection: some View {
+        Section {
+            LabeledContent("Last input", value: session.lastControlInput ?? "None this session")
+            LabeledContent("R1 gestures", value: String(session.ringGestureCount))
+            if let at = session.lastRingEventAt {
+                LabeledContent("Last R1 input", value: at.formatted(date: .omitted, time: .standard))
+            }
+            Button {
+                session.restartControls()
+            } label: {
+                Label(session.restartingControls ? "Restarting…" : "Restart JOAT Controls",
+                      systemImage: "arrow.clockwise")
+            }
+            .disabled(session.hasActiveOtaOperation || session.imageProbeRunning || session.restartingControls)
+        } header: {
+            Text("R1 & temple controls")
+        } footer: {
+            Text("Try a swipe on JOAT Home. G2 can report swipes without naming the device. Restarting reopens JOAT’s page and briefly interrupts the glasses mic. It keeps Bluetooth connected and cannot pair a ring.")
+        }
     }
 
     private var behaviorSection: some View {
