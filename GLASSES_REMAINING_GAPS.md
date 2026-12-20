@@ -1,5 +1,13 @@
 # Release evidence and remaining work
 
+## Paired controls audit, build 202612201709
+
+JOAT 1.0 internal TestFlight build 202612201709 contains commit 6448002. App Store Connect reported VALID, unexpired and IN_BETA_TESTING internally. External state was READY_FOR_BETA_SUBMISSION. The archive passed signing, resource and entitlement checks. Xcode reported the missing EvenDevicesSDK.framework dSYM. The app and extension symbol files are present.
+
+See [negative test results](GLASSES_AUDIT.md) and [physical checks](GLASSES_HARDWARE_TESTS.md). The R1 pairing was already working according to the wearer. The audit changed input handling and left device pairing alone. No physical phone was available for this run.
+
+Local artifacts are `dist/ios-archive/JOATBrain-202612201709.xcarchive` and `dist/ios-export/202612201709/export.log`.
+
 ## Wearer impact
 
 1. Confirm real license, pair startup, lock, temple loss, display ownership and audio delivery on the iPhone. No physical trace was available to explain the original intermittent disconnect or identify the exact rejected operation. Automated tests only reproduce specific state transitions.
