@@ -2,6 +2,46 @@
 
 Scope is the native iPhone route from c154bae plus the working changes. Paths below are under apps/ios-companion/Sources. See [contract evidence](GLASSES_ENTERPRISE_SDK_COMPLIANCE.md), [feature matrix](GLASSES_FEATURE_MATRIX.md), [gesture map](GLASSES_GESTURE_MAP.md) and [hardware checks](GLASSES_HARDWARE_TESTS.md).
 
+## December 20 follow-up on uploads, page changes, audio, reconnect and Mac access
+
+The new [XCTest cases](apps/ios-companion/Tests/EnterpriseG2HMITests.swift) run the production scheduler, session manager and gesture handler with a controllable SDK. The image fixture holds a 4 KiB write at the SDK boundary. It tests ordering and ownership without measuring radio throughput or optical rendering. The tests use local callbacks and intercepted requests for confirmations, sends and agent commands.
+
+| Negative case | Observed failure or risk | Change and positive control |
+|---|---|---|
+| Hold image completion and switch from Home to a selectable list | A tap dispatched the replacement request ID before mount on all six test lists. | Suppress page-specific controls while preparing a list or awaiting a lifecycle write. Once mounted, one temple tap selects the new request exactly once. Swipes during an ordinary upload still update the cursor when the writer is free. |
+| Hold both the preceding image and a confirmation rebuild | A tap could target an unseen modal. | A temple tap behind an image and an R1 click during rebuild cannot approve a local challenge. Double click after the rebuild declines it. |
+| Queue two different layouts before the first Bluetooth session is ready | The second layout replaced an unsent create with a rebuild. The mock SDK returned notReady and the QuickNotes workflow lost its first page. | The presenter and scheduler preserve createPage and the latest widget ID until the first dispatch. A later layout on a mounted page uses rebuildPage. |
+| Request mute while mic enable is awaiting a reply | The scheduler discarded a newer mute. A first fix still published a brief open state. A late success could also revive a retired page. | Respect the newer request, suppress the obsolete open notification and require an active lease for completion. The motion sensor also honours a stop queued during enable. |
+| Deliver old disconnect, connecting and ready events during an upload and during a new handshake | The session could lose the active pair or accept the old pair again before the new one became ready. | Reject lower session generations for the lifetime of one SDK owner. Discovery remains separate. A valid new pair can mount its page. The old image completion cannot release the new writer. |
+| Malformed, offline or refused Messages and Terminal responses | Invalid inbox data looked empty. Cached agents could appear online after a failed quiet refresh. A 200 response alone could be mistaken for delivery. | Check the service response before reporting success. An ambiguous text warns that delivery is uncertain. Neither an unclear response nor a later state read proves an agent command succeeded. Tests verify recovery and count writes. |
+| Revoke Terminal access after opening a real session in the simulator with a mock server | The glasses still showed ready and cached approvals after a 401. | Keep the transcript, mark the session unavailable and lanes offline, hide approval badges, block stale decisions and restore status on a valid poll. |
+
+The tests distinguish queued work from new work. A simulated Home header completed 389 ms after being queued, after a swipe sampled at 350 ms. The idle swipe test now checks that the existing queue drained before counting any additional image. A separate test holds an image open and verifies immediate input handling with serialized writes. The Terminal test waits for the requested state instead of treating the first asynchronous response as the final result. The message receipt test separates two outstanding reads by thread ID.
+
+### Mac mini and Tailscale
+
+Commit `116c5f7` excluded generated personal credential files from Release. Phones relying on those files lost the Mac settings on upgrade unless a separate configuration was present. The phone's previous storage was unavailable for inspection. The failure preceded the reported flat battery. On the Mac, read-only checks of Messages baseline and Terminal state returned HTTP 200 and valid response shapes through both localhost and the Mac's Tailscale HTTPS address. Agent health also returned HTTP 200. This does not establish that the phone reached the Mac or that an agent executed a command.
+
+The [Mac helper](scripts/Pair%20JOAT%20iPhone.command) displays a private QR containing the existing Mac credentials. Keep the code private even after the window closes. In JOAT Brain choose **Agents → Pair Mac** and verify the host before accepting. The phone checks Messages and Terminal, saves one device-only Keychain entry and reloads the three clients. The assistant token is not tested by submitting a prompt. The helper's local QR read-back check does not exercise the phone camera.
+
+### Results for the follow-up
+
+| Test run | Passed | Local evidence under `dist/check` |
+|---|---:|---|
+| JOATBrainTests on iPhone 18 Pro simulator | 29 tests | `deep-cold.log` |
+| Enterprise failures, including QuickNotes, notifications, audio and randomized Bluetooth interruption | 528 assertions | `shared/enterprise_failure_modes.log` |
+| G2 display, image handling, scheduling and controls | 130 assertions and 1,620 invariant checks | `relay-final/enterprise_g2_hmi.log` |
+| Phone interactions, Messages, Terminal, prompts and notifications | 393 assertions | `relay-final/phone_brain_surfaces_and_prompts.log` |
+| Assistant and connectors | 1,191 and 156 assertions | `relay-final/assistant_omnifunction.log` and `relay-final/connectors_mcp_and_tools.log` |
+| Navigation routing and maps | 91 and 282 assertions | `shared/navigation_share_and_urls.log` and `deep-nav-final.log` |
+| Notes, speech and wake handling | 172, 70 and 137 assertions | `shared/notes_insights.log`, `shared/speech_transcriber_pipeline.log` and `shared/wake_discipline.log` |
+| Foundation and Gmail | 97 and 64 assertions | `shared/foundation_contracts.log` and `deep-gmail.log` |
+| Mac unit and integration | 3,598 tests | `deep-mac-rerun.log` |
+
+These are results across successive runs. The failure, display, phone interaction and Xcode suites ran against the final app changes. The other suites ran earlier during the audit. The speech suite skipped the optional real G2 WAV benchmark because no sample directory was supplied. Xcode listed simulators only. No physical G2 or R1, live outbound message, agent execution or account approval was tested.
+
+The standalone navigation test supplies its own doubles and must run through its own Swift entry point. The isolated Enterprise failure run avoids inheriting the notes fixture's bundle identifier, which changes the simulated phone microphone path. The QuickNotes hold case explicitly checks JOAT's active microphone setting. The Mac cold-start shutdown test records child creation in the parent process because a reaped child can exit before its fixture writes a log. The test continues to require one child, a completed shutdown and no restart.
+
 ## December 20 follow-up on paired R1 and G2 controls
 
 Four new simulator tests failed on the app at 065a4dc. Each test uses a mock SDK with the production session manager and input handler. Confirmation tests use the real ConfirmGate with a harmless local callback. No provider or external action is attached. The user reported that pairing was restored before this audit.

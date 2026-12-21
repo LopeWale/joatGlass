@@ -1,5 +1,15 @@
 # Release evidence and remaining work
 
+## Extended negative tests and Mac pairing, build 202612202224
+
+JOAT Brain 1.0 for `com.joat.brain` contains the code in `74b1dee`. Use this build for the [expanded negative test coverage](GLASSES_AUDIT.md) and [Mac pairing recovery](GLASSES_HARDWARE_TESTS.md#upgrade-and-recover-mac-features). Build 202612202216 was an intermediate local archive and was never uploaded.
+
+App Store Connect confirmed processing complete for build 202612202224. The build is VALID, unexpired and IN_BETA_TESTING internally. External status is READY_FOR_BETA_SUBMISSION. No external review or public release was requested.
+
+The Release archive passed code signing and entitlement checks for the app and share extension, App Intents checks, permission checks including camera access, native SDK linkage, assets and a targeted private credential scan. Xcode reported upload success and a missing EvenDevicesSDK.framework dSYM. The app and share extension include their own symbols. Swift concurrency warnings remain. Local artifacts are `dist/ios-archive/JOATBrain-202612202224.xcarchive` and `dist/ios-export/202612202224/export.log`.
+
+The Mac passed read-only checks through Tailscale. No physical iPhone was available through Xcode. Still verify scanning, persistence after upgrade, the phone's network path, R1 and temple input, locked-phone recovery, microphone capture and image latency on a real pair. No firmware update or change to ring pairing is required by the patch.
+
 ## Paired controls audit, build 202612201709
 
 JOAT 1.0 internal TestFlight build 202612201709 contains commit 6448002. App Store Connect reported VALID, unexpired and IN_BETA_TESTING internally. External state was READY_FOR_BETA_SUBMISSION. The archive passed signing, resource and entitlement checks. Xcode reported the missing EvenDevicesSDK.framework dSYM. The app and extension symbol files are present.
@@ -12,7 +22,7 @@ Local artifacts are `dist/ios-archive/JOATBrain-202612201709.xcarchive` and `dis
 
 1. Confirm real license, pair startup, lock, temple loss, display ownership and audio delivery on the iPhone. No physical trace was available to explain the original intermittent disconnect or identify the exact rejected operation. Automated tests only reproduce specific state transitions.
 2. Measure the live header on the lenses, including long titles, activity combinations and text-only fallback. Verify artwork completion during navigation and voice capture. See GLASSES_CONTAINER_INVENTORY.md and GLASSES_PERFORMANCE.md. Actual packet duration, fragmentation overhead, visible latency and battery cost remain unknown.
-3. Verify configuration on the upgraded phone. This worktree did not have an Enterprise license file. EnterpriseLicenseStore reads Documents/enterprise-licenses.json first, and Glasses supports import. The release intentionally excludes personal news choices, AI keys and Mac credentials. Previously bundle-only configuration will need provisioning on the phone. MacLink, MacMessages and MacTerminal check Documents for mac-link.json, mac-messages.json and mac-terminal.json respectively. Never put bearer tokens into a distributed app. Review and rotate any credentials distributed through older builds separately.
+3. Verify configuration on the upgraded phone. This worktree did not have an Enterprise license file. EnterpriseLicenseStore reads Documents/enterprise-licenses.json first, and Glasses supports import. The release intentionally excludes personal news choices, AI keys and Mac credentials. For previously bundled Mac configuration, use [Agents → Pair Mac](GLASSES_HARDWARE_TESTS.md#upgrade-and-recover-mac-features). MacLink, MacMessages and MacTerminal prefer the new Keychain entry and retain support for their legacy Documents files. The QR window closes automatically but the underlying tokens remain valid. Keep the code private. Review and rotate any credentials distributed through older builds separately.
 4. Exercise actual providers, permission denial and the full voice workflow. Phone calls, system notification mirroring and music controls lack verified routes. The feature matrix records source-level wiring. It does not certify every action, background state, external account or iOS capability.
 5. Free-form Log.add entries retain source locations only. This reduces troubleshooting detail for non-G2 services. Add typed counters as needed. Earlier brain.log files remain outside the new export path. Do not share them without review.
 

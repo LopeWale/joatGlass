@@ -35,6 +35,10 @@ CapabilityMenu.retire releases the current visit. Its request checks suppress ou
 
 ## Follow-up verification
 
+The new screen-transition fixture covers selectable lists labelled Messages, Mail, Reminders, QuickNotes, News and Agent Terminal. Each case checks the request ID that reaches the input handler. The separate feature suites exercise the feature logic. Real service delivery and lens visibility still need device checks.
+
+**Agents → Pair Mac** configures Messages, Agent Terminal and the Mac assistant over Tailscale. These services share a hostname and use separate credentials. A working BLE connection cannot establish Mac availability. Cached terminal data is no longer evidence of a successful refresh. See the [failure cases and recovery instructions](GLASSES_AUDIT.md).
+
 Mail.pageList filters the existing threads. The previous setting observer applied the new filter before comparing both snapshots, suppressing the redraw. Mail now publishes once per changed value. The foundation suite checks the two filter directions, the contents inside the callback and duplicate suppression.
 
 Messages.resolveRecipient previously returned a cached conversation named Alex before looking up contacts. In a new draft this hid the choice between three matching contacts. The shared resolver now consults contacts first and uses cached threads for a missing result. Replies continue to use their selected thread. The glasses picker, voice and assistant paths are exercised by test_phone_brain_surfaces_and_prompts.swift using fake contacts and mock endpoints. No live message delivery was attempted.

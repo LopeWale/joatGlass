@@ -4,6 +4,14 @@ On 19 December 2026 Xcode 27.2 devicectl listed a connected simulated iPhone 18 
 
 ## Reproduction protocol
 
+### Upgrade and recover Mac features
+
+1. Keep the existing JOAT installation and G2/R1 pairing. Update in place. Confirm Tailscale is connected on both devices and JOAT is running on the Mac.
+2. Open [Pair JOAT iPhone.command](scripts/Pair%20JOAT%20iPhone.command) on the Mac. In JOAT Brain choose **Agents → Pair Mac**. Check the hostname against the Mac before accepting. Never record, photograph or share the code.
+3. Check the Messages connection and Terminal agent list. Reopen the app to verify persistence. Leave real conversations and agent commands untouched.
+4. In a controlled session with no active work, interrupt the phone's network and request a refresh. Expect a failure or standby status. Restore the network and confirm a fresh read succeeds without changing Bluetooth pairing.
+5. While artwork is arriving, swipe on the current Home tab and open a different list. Confirm the cursor catches up, the first row does not open by itself and one deliberate tap after the list appears selects once. Use a harmless list and avoid live confirmations.
+
 ### R1 negative tests after pairing
 
 Keep the current pairing intact. Run these on a device with no pending real approvals. Use only a local test action with a completion that records a result and has no external effect. Skip approval tests if such a fixture is unavailable.
