@@ -2,10 +2,8 @@ import Foundation
 
 /// The phone configuring the wearer's home Mac Agent Terminal over Tailscale.
 ///
-/// Modeled on `MacMessages.swift`: nothing personal is hardcoded here.
-/// `scripts/build_ios.sh` writes `Generated/mac-terminal.json` from
-/// `~/Library/Application Support/JOAT/terminal-token` and Tailscale's DNS
-/// name; `Documents/mac-terminal.json` overrides the bundled copy if present.
+/// Pair Mac supplies credentials through the device Keychain, with fallback
+/// to Documents or local development credentials for older installations.
 ///
 /// Endpoints on `services/terminal_endpoint.py` (exposed via Tailscale Serve
 /// at `https://<mac>.<tailnet>.ts.net/terminal`):
@@ -13,7 +11,7 @@ import Foundation
 /// - `POST /v1/config` -> model/cwd changes, Gemini key rotation, sessions, CLI sign-in
 @MainActor
 final class MacTerminal: ObservableObject {
-    struct Config: Decodable {
+    struct Config: Decodable, Equatable {
         /// https://<mac>.<tailnet>.ts.net/terminal
         let url: String
         let token: String
@@ -409,6 +407,7 @@ final class MacTerminal: ObservableObject {
     private let usesExplicitConfig: Bool
     private(set) var config: Config?
     var configured: Bool { config != nil }
+    var connectionFailed: Bool { if case .failed = connectionState { return true }; return false }
     var hostLabel: String? { config.flatMap { URL(string: $0.url)?.host } }
 
     @Published private(set) var connectionState: ConnectionState = .idle
@@ -474,7 +473,7 @@ final class MacTerminal: ObservableObject {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("mac-terminal.json")
         let candidates = [docs, Bundle.main.url(forResource: "mac-terminal", withExtension: "json")].compactMap { $0 }
-        let loaded = candidates.lazy.compactMap { url -> Config? in
+        let loaded = MacPairing.load()?.terminalConfig ?? candidates.lazy.compactMap { url -> Config? in
             guard let data = try? Data(contentsOf: url),
                   let raw = try? JSONDecoder().decode(Config.self, from: data) else { return nil }
             let cleanURL = raw.url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -483,6 +482,16 @@ final class MacTerminal: ObservableObject {
             guard !cleanURL.isEmpty, !cleanToken.isEmpty else { return nil }
             return Config(url: cleanURL, token: cleanToken)
         }.first
+        if config != loaded {
+            loginPoller?.cancel()
+            loginPoller = nil
+            state = StateSnapshot()
+            didReconcileConnectorsOnConnect = false
+            lastUpdated = nil
+            notice = nil
+            actionError = nil
+            connectionState = .idle
+        }
         config = loaded
         if loaded == nil {
             connectionState = .unconfigured
@@ -518,8 +527,14 @@ final class MacTerminal: ObservableObject {
         if !quiet, state.agents.isEmpty {
             connectionState = .loading
         }
+        let owner = config
         do {
             let data = try await perform(path: "/v1/state", method: "GET")
+            guard config == owner, !Task.isCancelled else { return }
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  object["ok"] as? Bool != false, object["agents"] is [Any] || object["lanes"] is [Any] else {
+                throw HTTPError(status: 200, message: "The Mac returned invalid agent state.")
+            }
             let decoded = try JSONDecoder().decode(StateSnapshot.self, from: data)
             applySnapshot(decoded)
             if !quiet { actionError = nil }
@@ -537,14 +552,12 @@ final class MacTerminal: ObservableObject {
                 }
             }
         } catch {
+            guard config == owner, !Task.isCancelled else { return }
             didReconcileConnectorsOnConnect = false
             let msg = Self.describe(error)
             Log.add("mac terminal state failed: \(msg)")
-            if state.agents.isEmpty {
-                connectionState = .failed(msg)
-            } else if !quiet {
-                actionError = msg
-            }
+            connectionState = .failed(msg)
+            if !quiet { actionError = msg }
         }
     }
 
@@ -773,13 +786,16 @@ final class MacTerminal: ObservableObject {
         defer {
             if !quiet { isPerformingAction = false }
         }
+        let owner = config
         do {
             let payload = try JSONSerialization.data(withJSONObject: body)
             let data = try await perform(path: "/v1/config", method: "POST", body: payload)
+            guard config == owner, !Task.isCancelled else { return false }
             try await handleConfigResponse(data)
             Log.add("mac terminal: \(logLabel) ok")
             return true
         } catch {
+            guard config == owner, !Task.isCancelled else { return false }
             let msg = Self.describe(error)
             Log.add("mac terminal: \(logLabel) failed (\(msg))")
             if !quiet { actionError = msg }
@@ -788,7 +804,14 @@ final class MacTerminal: ObservableObject {
     }
 
     private func handleConfigResponse(_ data: Data) async throws {
-        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        // A later GET only describes the terminal. It cannot acknowledge a
+        // previous instruction whose response was lost or malformed.
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              obj["ok"] as? Bool != false,
+              obj["ok"] as? Bool == true || obj["agents"] is [[String: Any]] ||
+                (obj["state"] as? [String: Any])?["agents"] is [[String: Any]] else {
+            throw HTTPError(status: 200, message: "Mac did not confirm the action. Check Terminal before retrying.")
+        }
         let topNotice = (obj["notice"] as? String ?? obj["message"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -864,7 +887,7 @@ final class MacTerminal: ObservableObject {
 
     private static func extractErrorMessage(doc: [String: Any], status: Int) -> String {
         if status == 401 {
-            return "The Mac refused this phone's terminal token. Rebuild JOAT Brain on the Mac."
+            return "The Mac refused this phone's terminal token. Open Agents → Pair Mac in JOAT Brain."
         }
         if let errStr = doc["error"] as? String, !errStr.isEmpty {
             return errStr

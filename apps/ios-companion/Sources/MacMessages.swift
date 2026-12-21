@@ -7,9 +7,8 @@ import Combine
 /// ways). The Mac side is services/messages_endpoint.py, served over the
 /// tailnet by Tailscale Serve at https://<mac>.<tailnet>.ts.net/messages.
 ///
-/// Nothing here is personal to one wearer: the address and the bearer token
-/// come from the build (scripts/build_ios.sh writes Generated/mac-messages.json
-/// from `tailscale status` and the Mac's messages-token; git ignores it).
+/// Pair Mac supplies the credentials through the device Keychain. Older
+/// installations can continue using Documents or a local development build.
 ///
 /// The Mac never shows the phone a chat GUID or a number it did not already
 /// have: a conversation is an opaque thread id, sent back to reply.
@@ -45,7 +44,20 @@ final class MacMessages: ObservableObject {
         let possiblySent: Bool
     }
 
-    let config: Config?
+    private let configLock = NSLock()
+    private var storedConfig: Config?
+    var config: Config? { configLock.withLock { storedConfig } }
+    private var delivery: (@MainActor (Incoming, @escaping () -> Void) -> Void)?
+
+    @MainActor func usePairing(_ pair: MacPairing) {
+        let previous = hostLabel
+        poller?.cancel()
+        poller = nil
+        configLock.withLock { storedConfig = pair.messagesConfig }
+        if previous != nil && previous != pair.host { UserDefaults.standard.removeObject(forKey: Self.afterKey) }
+        reachable = false
+        if let delivery { start(deliver: delivery) }
+    }
     var configured: Bool { config != nil }
     var hostLabel: String? { config.flatMap { URL(string: $0.url)?.host } }
     @Published private(set) var reachable = false
@@ -73,11 +85,11 @@ final class MacMessages: ObservableObject {
             .appendingPathComponent("mac-messages.json")
         let candidates = [docs, Bundle.main.url(forResource: "mac-messages", withExtension: "json")].compactMap { $0 }
         let loaded = candidates.lazy.compactMap { try? JSONDecoder().decode(Config.self, from: Data(contentsOf: $0)) }.first
-        self.init(config: loaded, session: nil)
+        self.init(config: MacPairing.load()?.messagesConfig ?? loaded, session: nil)
     }
 
     init(config: Config?, session: URLSession? = nil) {
-        self.config = config
+        self.storedConfig = config
         self.session = session ?? Self.makeDefaultSession()
         Log.add(config == nil ? "mac messages: not configured" : "mac messages: \(URL(string: config!.url)?.host ?? "?")")
     }
@@ -88,6 +100,7 @@ final class MacMessages: ObservableObject {
     /// the text is on the glasses (or kept off them): the next text, and the
     /// saved position, wait for it. Safe to call again: one poller runs.
     func start(deliver: @escaping @MainActor (Incoming, @escaping () -> Void) -> Void) {
+        delivery = deliver
         guard config != nil, poller == nil else { return }
         poller = Task { [weak self] in
             var pause: UInt64 = 5
@@ -95,11 +108,13 @@ final class MacMessages: ObservableObject {
                 guard let self else { return }
                 do {
                     try await self.pollOnce(deliver: deliver)
+                    try Task.checkCancellation()
                     await MainActor.run { if !self.reachable { self.reachable = true } }
                     pause = 5
                 } catch is CancellationError {
                     return
                 } catch {
+                    guard !Task.isCancelled else { return }
                     await MainActor.run { if self.reachable { self.reachable = false } }
                     Log.add("mac messages: \((error as NSError).code), retrying in \(pause) s")
                     try? await Task.sleep(nanoseconds: pause * 1_000_000_000)
@@ -110,6 +125,7 @@ final class MacMessages: ObservableObject {
     }
 
     func stop() {
+        delivery = nil
         poller?.cancel()
         poller = nil
         DispatchQueue.main.async { self.reachable = false }
@@ -119,19 +135,26 @@ final class MacMessages: ObservableObject {
         guard let after = UserDefaults.standard.object(forKey: Self.afterKey) as? Int else {
             // First contact: begin from now, never replay the Mac's history.
             let doc = try await get("/v1/events")
-            if let mark = doc["after"] as? Int { UserDefaults.standard.set(mark, forKey: Self.afterKey) }
+            try Task.checkCancellation()
+            guard let mark = doc["after"] as? Int else { throw URLError(.cannotParseResponse) }
+            UserDefaults.standard.set(mark, forKey: Self.afterKey)
             Log.add("mac messages: listening from \((doc["after"] as? Int) ?? 0)")
             return
         }
         let doc = try await get("/v1/events?after=\(after)&wait=\(Self.longPollSeconds)")
-        let texts = (doc["texts"] as? [[String: Any]] ?? []).compactMap(Self.incoming)
+        guard let rows = doc["texts"] as? [[String: Any]], let mark = doc["after"] as? Int, mark >= after else {
+            throw URLError(.cannotParseResponse)
+        }
+        let texts = rows.compactMap(Self.incoming)
         // Every text, however late, goes to the glasses as its own card.
         for text in texts {
+            try Task.checkCancellation()
             await withCheckedContinuation { (finished: CheckedContinuation<Void, Never>) in
                 Task { @MainActor in deliver(text) { finished.resume() } }
             }
         }
-        if let mark = doc["after"] as? Int { UserDefaults.standard.set(mark, forKey: Self.afterKey) }
+        try Task.checkCancellation()
+        UserDefaults.standard.set(mark, forKey: Self.afterKey)
         // The Mac answers at once when it has more, and after the wait when not.
     }
 
@@ -262,7 +285,7 @@ final class MacMessages: ObservableObject {
         } catch {
             let code = (error as NSError).code
             // Once the request left the phone, a lost answer is not a refusal.
-            let maybe = [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost].contains(code)
+            let maybe = [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorCannotParseResponse].contains(code)
             Log.add("mac messages send failed: \(code)")
             return .failure(Failure(
                 text: maybe ? "The Mac did not answer. The text may have been sent: check Messages."
@@ -273,7 +296,7 @@ final class MacMessages: ObservableObject {
 
     private static func failure(_ e: HTTPError) -> Failure {
         switch (e.status, e.type) {
-        case (401, _): return Failure(text: "The Mac refused this phone's key. Rebuild JOAT Brain on the Mac.", possiblySent: false)
+        case (401, _): return Failure(text: "The Mac refused this phone's key. Open Agents → Pair Mac in JOAT Brain.", possiblySent: false)
         case (404, "unknown_thread"): return Failure(text: "I lost that conversation. Open it again from Messages.", possiblySent: false)
         case (400, "not_replyable"): return Failure(text: "That conversation can't be replied to from here.", possiblySent: false)
         case (502, "send_failed"):
@@ -308,16 +331,29 @@ final class MacMessages: ObservableObject {
     private func run(_ request: URLRequest) async throws -> [String: Any] {
         do {
             let (data, response) = try await session.data(for: request)
+            try Task.checkCancellation()
             let doc = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard status == 200 else {
                 if status == 401 || status >= 500 {
+                    try Task.checkCancellation()
                     await MainActor.run { if self.reachable { self.reachable = false } }
                 }
                 let err = doc["error"] as? [String: Any]
                 throw HTTPError(status: status, type: err?["type"] as? String ?? "",
                                 possiblySent: err?["possibly_sent"] as? Bool ?? false)
             }
+            // A proxy or an old server can reply 200 without a usable result.
+            // In particular, never report delivery for an ambiguous send.
+            let valid: Bool
+            switch request.url?.lastPathComponent {
+            case "events": valid = doc["texts"] is [[String: Any]] && (doc["after"] as? Int ?? -1) >= 0
+            case "threads": valid = doc["threads"] is [[String: Any]]
+            case "messages": valid = doc["messages"] is [[String: Any]]
+            case "read", "send": valid = doc["ok"] as? Bool == true
+            default: valid = false
+            }
+            guard valid else { throw URLError(.cannotParseResponse) }
             await MainActor.run { if !self.reachable { self.reachable = true } }
             return doc
         } catch {

@@ -744,6 +744,7 @@ private func testGlassesTerminalThreeLevelsGesturesAndActivity() async {
     sessionCfg.protocolClasses = [MockRelayURLProtocol.self]
     let mockSession = URLSession(configuration: sessionCfg)
 
+    var relayOffline = false
     var claudeBusy = false
     var claudeMessages: [[String: String]] = [
         ["role": "user", "text": "Audit notification counts"],
@@ -822,6 +823,7 @@ private func testGlassesTerminalThreeLevelsGesturesAndActivity() async {
     MockRelayURLProtocol.install { req, body in
         let path = req.url?.path ?? ""
         if path.hasSuffix("/v1/state") {
+            if relayOffline { return .init(statusCode: 401, body: Data("{}".utf8)) }
             let state = makeTerminalState()
             return .init(statusCode: 200, body: try! JSONSerialization.data(withJSONObject: state))
         }
@@ -1030,14 +1032,40 @@ private func testGlassesTerminalThreeLevelsGesturesAndActivity() async {
     link.clear()
     claudeBusy = false
     claudeMessages.append(["role": "assistant", "text": "Simulator harness passed with 0 diffs."])
-    for _ in 0..<30 where !link.sent.contains(where: { $0.string("kind") == "agent_terminal.view" }) {
-        try? await Task.sleep(nanoseconds: 20_000_000)
+    // An in-flight POST can deliver one final running snapshot. Wait for
+    // the completion poll, not the first frame after the mock becomes idle.
+    func waitForTerminalState(_ expected: String) async {
+        for _ in 0..<100 {
+            if link.sent.last(where: { $0.string("kind") == "agent_terminal.view" })?
+                .object("terminal")?.string("state") == expected { return }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
     }
+    await waitForTerminalState("ready")
     let settledView = link.sent.last { $0.string("kind") == "agent_terminal.view" }?.object("terminal")
     expectEqual(settledView?.string("state"), "ready", "Poller transitioned state back to ready on completion")
     let settledMsgs = settledView?["messages"] as? [[String: String]] ?? []
     expectEqual(settledMsgs.last?["text"], "Simulator harness passed with 0 diffs.",
                 "Poller streamed completed assistant message onto 5-container terminal")
+
+    // Losing access after a successful conversation must retire cached status
+    // and approval badges. Keep the transcript available during recovery.
+    link.clear()
+    relayOffline = true
+    await waitForTerminalState("unavailable")
+    let offline = link.sent.last { $0.string("kind") == "agent_terminal.view" }?.object("terminal")
+    expectEqual(offline?.string("state"), "unavailable", "A rejected poll must override cached ready state")
+    let offlineLanes = offline?["lanesDetail"] as? [[String: Any]] ?? []
+    expect(!offlineLanes.isEmpty && offlineLanes.allSatisfy {
+        $0["state"] as? String == "offline" && $0["approvals"] == nil
+    }, "No cached approvals or connected agents on a failed refresh")
+    expectEqual((offline?["messages"] as? [[String: String]])?.last?["text"], settledMsgs.last?["text"],
+                "A failed poll does not erase the local transcript")
+    link.clear()
+    relayOffline = false
+    await waitForTerminalState("ready")
+    let recovered = link.sent.last { $0.string("kind") == "agent_terminal.view" }?.object("terminal")
+    expectEqual(recovered?.string("state"), "ready", "A valid poll restores the active Terminal")
 
     // 4f. Navigate `2x tap` (`terminal-sessions` -> `terminal-agents`) to `Codex` (approval needed!)
     // and test `[!] Approval needed: ...` + `approve_terminal` / `deny_terminal` / `cancel_terminal` / `retry_terminal`
@@ -1101,6 +1129,19 @@ private func testGlassesTerminalThreeLevelsGesturesAndActivity() async {
         codexActivity.hasSuffix("[!] Approval needed: bash: pytest -q"),
         "Activity ends with '[!] Approval needed: bash: pytest -q' (got: \(codexActivity))"
     )
+
+    // A cached decision must not leave the phone if authorization was lost.
+    relayOffline = true
+    await waitForTerminalState("unavailable")
+    MockRelayURLProtocol.clearRequests()
+    for decision in ["approve_terminal", "deny_terminal"] {
+        brain.glassesTerminal.handle(kind: "terminal.action", message: ["action": decision])
+    }
+    try? await Task.sleep(nanoseconds: 150_000_000)
+    expect(!MockRelayURLProtocol.recordedRequests().contains { $0.url.hasSuffix("/v1/config") },
+           "No approvals sent using stale Terminal state")
+    relayOffline = false
+    await waitForTerminalState("ready")
 
     // Gesture `approve_terminal`
     MockRelayURLProtocol.clearRequests()
@@ -1798,6 +1839,7 @@ private func testNotificationAndMessageReadSyncAcrossGlassesThreadsMailAndMac() 
     expectEqual((reconnectNotifs?["cards"] as? [[String: Any]])?.count, 0, "Plugin reconnect keeps Evan's notification read (0 unread)")
 
     // 3. While Evan's `MESSAGES · CONVERSATION` is STILL open on the glasses, a second text arrives from Evan (`id: 702`)!
+    MockRelayURLProtocol.clearRequests()
     await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
         brain.messages.arrivedFromMac(
             .init(
@@ -1810,6 +1852,10 @@ private func testNotificationAndMessageReadSyncAcrossGlassesThreadsMailAndMac() 
     }
     expectEqual(brain.cards.active.count, 0, "Text arriving while that conversation is open on the glasses is marked read immediately")
     expect(brain.cards.dismissedOriginIds.contains("msg:mac-702"), "Open-thread arrival recorded in dismissedOriginIds so reconnect never resurrects it")
+    // The delivery callback can precede its asynchronous read receipt.
+    for _ in 0..<100 where !MockRelayURLProtocol.recordedRequests().contains(where: {
+        $0.url.hasSuffix("/v1/read") && $0.body?["thread"] as? String == evanThreadId
+    }) { try? await Task.sleep(nanoseconds: 10_000_000) }
 
     // 4. Dismissing a Messages notification card on Home propagates read status to `Messages` + Mac `/v1/read`!
     brain.capabilities.openHome()
@@ -1830,10 +1876,14 @@ private func testNotificationAndMessageReadSyncAcrossGlassesThreadsMailAndMac() 
         kind: "input",
         message: ["kind": "input", "event": ["containerName": "notification-dismiss", "traceId": momCardId]]
     )
-    try? await Task.sleep(nanoseconds: 80_000_000)
+    for _ in 0..<100 where !MockRelayURLProtocol.recordedRequests().contains(where: {
+        $0.url.hasSuffix("/v1/read")
+    }) { try? await Task.sleep(nanoseconds: 10_000_000) }
     expectEqual(brain.cards.active.count, 0, "Mom's card dismissed")
     let momReadReqs = MockRelayURLProtocol.recordedRequests().filter { $0.url.hasSuffix("/v1/read") }
     expectEqual(momReadReqs.last?.body?["thread"] as? String, momThreadId, "Dismissing Mom's notification card propagates POST /v1/read to Mac Mini")
+    expect(momReadReqs.allSatisfy { $0.body?["thread"] as? String == momThreadId },
+           "Dismissing one card must not mark a different thread read")
 
     // 5. Opening a `Mail` thread (`MAIL · CONVERSATION`) clears its `mail:<id>` card AND triggers Gmail IMAP `\Seen`!
     var markedSeenAccountAndUIDs: [(String, [UInt32])] = []
@@ -2107,12 +2157,10 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
     //  3) Long live sentences wrap continuously (no hard 62-col `\n` inserted mid-sentence).
     //  4) Pausing (tap) or releasing hold (long tap) before `DictationTranscriber` finalizes NEVER erases live `partial`
     //     words off the glasses and commits them safely instead of dropping the utterance!
-    let prevMicMode = UserDefaults.standard.string(forKey: BleDiagnostics.micModeKey)
-    UserDefaults.standard.set("on_demand", forKey: BleDiagnostics.micModeKey)
-    defer {
-        if let prevMicMode { UserDefaults.standard.set(prevMicMode, forKey: BleDiagnostics.micModeKey) }
-        else { UserDefaults.standard.removeObject(forKey: BleDiagnostics.micModeKey) }
-    }
+    let prevMicMode = JOATSettings.shared.mic.mode
+    JOATSettings.shared.mic.mode = .onDemand
+    defer { JOATSettings.shared.mic.mode = prevMicMode }
+    expectEqual(JOATSettings.currentMicModeRaw(), "on_demand", "QuickNotes uses on-demand microphone policy")
 
     // Arm a residual JOAT nameOnly window ("JOAT" -> "Yes?") right before creating a QuickNote!
     brain.handle(.final("JOAT", latencyMs: 10))
@@ -2190,6 +2238,7 @@ private func testQuickNotesGlassesAppendResumeDiscardUndoAndTools() async {
            "Pausing QuickNote before finalization preserves unfinalized live words on the glasses (\(tapPausedBody))")
 
     // (b) LONG TAP (hold-to-talk): start hold -> immediately requests mic + commits previous unfinalized tap partial cleanly!
+    expectEqual(JOATSettings.currentMicModeRaw(), "on_demand", "On-demand policy still active at hold start")
     link.clear()
     brain.capabilities.handle(
         kind: "input",

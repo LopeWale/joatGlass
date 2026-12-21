@@ -971,6 +971,15 @@ final class G2CommandScheduler {
     private(set) var lz4AutoFallbackActive = false
 
     var hasPendingAudioEnable: Bool { pendingAudioEnabled == true }
+    // A queued create reserves the lease before the SDK has a page. If a
+    // new layout replaces it, the replacement still needs its own widget ID.
+    var needsPageCreation: Bool {
+        !hasPageLease || (!isPageActive && pendingLifecycle.contains { $0.name == "createPage" })
+    }
+    var pageTransitionPending: Bool {
+        !pendingLifecycle.isEmpty || failedPageEpoch == pageEpoch ||
+            inFlightCommand == "createPage" || inFlightCommand == "rebuildPage" || inFlightCommand == "shutdownPage"
+    }
     var hasPendingWork: Bool {
         inFlight || !pendingLifecycle.isEmpty || !pendingUnpaged.isEmpty || !pendingMenuResponses.isEmpty
             || pendingAudioEnabled != nil || pendingImuControl != nil || !pendingText.isEmpty || !pendingImages.isEmpty
@@ -1239,13 +1248,9 @@ final class G2CommandScheduler {
     ) {
         var effectiveName = name
         var effectiveParams = parameters
-        if effectiveName == "createPage" && hasPageLease {
-            if !isPageActive && pendingLifecycle.contains(where: { $0.name == "createPage" }) {
-                effectiveName = "createPage"
-            } else {
-                effectiveName = "rebuildPage"
-                effectiveParams.removeValue(forKey: "widgetId")
-            }
+        if effectiveName == "createPage" && !needsPageCreation {
+            effectiveName = "rebuildPage"
+            effectiveParams.removeValue(forKey: "widgetId")
         }
         pageEpoch &+= 1
         failedPageEpoch = nil
@@ -1376,7 +1381,7 @@ final class G2CommandScheduler {
     }
 
     func enqueueAudioControl(enabled: Bool, force: Bool = false) {
-        if !force && pendingAudioEnabled == nil && audioEnabled == enabled {
+        if !force && inFlightCommand != "audioControl" && pendingAudioEnabled == nil && audioEnabled == enabled {
             return
         }
         pendingAudioEnabled = enabled
@@ -1386,7 +1391,7 @@ final class G2CommandScheduler {
 
     func enqueueImuControl(enabled: Bool, reportFrequency: Int = 100) {
         let clampedFreq = max(100, min(1000, reportFrequency))
-        if pendingImuControl == nil && imuEnabled == enabled {
+        if inFlightCommand != "imuControl" && pendingImuControl == nil && imuEnabled == enabled {
             return
         }
         pendingImuControl = (enabled: enabled, reportFrequency: clampedFreq)
@@ -1495,9 +1500,15 @@ final class G2CommandScheduler {
             pendingAudioForceSend = false
             if wasForce || targetAudio != audioEnabled {
                 sendCommand(name: "audioControl", parameters: ["enabled": targetAudio], executor: executor) { [weak self] result in
-                    guard let self else { return }
+                    guard let self, self.isPageActive, self.hasPageLease else { return }
                     switch result {
                     case .success:
+                        // The SDK opened the mic, but capture was already cancelled.
+                        // Send the mute even though the app still reports closed.
+                        if targetAudio && self.pendingAudioEnabled == false {
+                            self.pendingAudioForceSend = true
+                            return
+                        }
                         self.setAudioEnabledState(targetAudio, forceNotify: true)
                     case .failure:
                         if targetAudio {
@@ -1517,8 +1528,8 @@ final class G2CommandScheduler {
                     "reportFrequency": targetImu.reportFrequency,
                 ]
                 sendCommand(name: "imuControl", parameters: params, executor: executor) { [weak self] result in
-                    if case .success = result {
-                        self?.imuEnabled = targetImu.enabled
+                    if let self, self.isPageActive, self.hasPageLease, case .success = result {
+                        self.imuEnabled = targetImu.enabled
                     }
                 }
                 return
@@ -1967,6 +1978,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
     private let preConnectDiscoveryTimeout: TimeInterval
     private var sdk: G2NativeSDKProtocol?
     private var sessionOwnerEpoch: UInt64 = 0
+    private var latestSessionGeneration: UInt64 = 0
     private var discoveredBySerial: [String: [EnterpriseTempleSide: UUID]] = [:]
     /// Tracks sides discovered via `.discovered` in the CURRENT `EvenDevicesG2SDK` instance since
     /// the last Bluetooth reset (`EvenDevicesG2SDK.swift:477-492, 768`). When both `.left` and `.right`
@@ -2820,7 +2832,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 "height": h,
             ]],
         ]
-        let pageCmd = scheduler.hasPageLease ? "rebuildPage" : "createPage"
+        let pageCmd = scheduler.needsPageCreation ? "createPage" : "rebuildPage"
         var fullPageParams = pageParams
         if pageCmd == "createPage" { fullPageParams["widgetId"] = G2DisplayLimits.widgetId }
 
@@ -2920,6 +2932,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         // callbacks from the old owner cannot mutate state of the new instance
         // (mirrors `examples/ios/EnterpriseSDKExample/GlassesViewController.swift`).
         sessionOwnerEpoch &+= 1
+        latestSessionGeneration = 0
         let epoch = sessionOwnerEpoch
         resetControlSession()
         cancelReconnectTimers(cancelPreConnect: true)
@@ -3049,6 +3062,10 @@ final class EnterpriseG2SessionManager: ObservableObject {
             Log.recordMetric("g2 link phase=\(event.phase.rawValue) side=\(event.side?.rawValue ?? "pair")"
                 + " session=\(event.sessionGeneration) attempt=\(attempt) failure=\(event.failure ?? "-") \(linkTrace)")
             guard !manuallyDisconnected else { return }
+            // A delayed event from the previous pair must not tear down the
+            // active writer or replace its endpoints. Generations are per SDK owner.
+            guard event.sessionGeneration >= latestSessionGeneration else { return }
+            latestSessionGeneration = event.sessionGeneration
         }
         if let side = event.side, let endpoint = event.endpointID,
            !event.serialNumber.isEmpty,

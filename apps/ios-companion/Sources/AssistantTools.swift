@@ -2956,7 +2956,7 @@ final class PhoneToolBelt {
         terminal.reloadConfig()
         guard terminal.configured else {
             return PhoneToolOutcome(
-                "Mac Agent Terminal is not linked on this iPhone yet. Pair over Tailscale via build_ios.sh to inspect Claude, Codex, and Antigravity."
+                "Mac Agent Terminal is not linked on this iPhone yet. Open Agents → Pair Mac to inspect Claude, Codex, and Antigravity."
             )
         }
 
@@ -3040,7 +3040,7 @@ final class PhoneToolBelt {
         terminal.reloadConfig()
         guard terminal.configured else {
             return PhoneToolOutcome(
-                "Mac Agent Terminal is not linked on this iPhone yet. Pair over Tailscale via build_ios.sh to control Claude Code, Codex, and Antigravity."
+                "Mac Agent Terminal is not linked on this iPhone yet. Open Agents → Pair Mac to control Claude Code, Codex, and Antigravity."
             )
         }
 

@@ -627,7 +627,7 @@ final class GlassWorkspacePresenter {
             return
         }
 
-        let useCreate = !scheduler.hasPageLease || activeSpec == nil
+        let useCreate = scheduler.needsPageCreation || activeSpec == nil
         let cmdName = useCreate ? "createPage" : "rebuildPage"
         activeSpec = spec
         lastTextById.removeAll()

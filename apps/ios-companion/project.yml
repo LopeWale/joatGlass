@@ -84,6 +84,7 @@ targets:
         # iOS Background App Refresh for weather, calendar, and BLE session health.
         UIBackgroundModes: [audio, location, bluetooth-central, fetch, processing]
         BGTaskSchedulerPermittedIdentifiers: [com.joat.brain.refresh]
+        NSCameraUsageDescription: Scan the private JOAT pairing code displayed on your Mac.
         NSBluetoothAlwaysUsageDescription: JOAT Brain connects directly to your Even G2 smart glasses over Bluetooth for display, temple controls, and 4-microphone voice capture.
         NSLocationWhenInUseUsageDescription: JOAT Brain uses your location for turn-by-turn glasses navigation, nearby searches, and saving places.
         NSLocationAlwaysAndWhenInUseUsageDescription: JOAT Brain uses your location in the background for continuous turn-by-turn glasses navigation and live weather updates even when your iPhone is locked.

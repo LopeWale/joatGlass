@@ -148,7 +148,7 @@ final class GlassesTerminal: BrainFeature {
                         "title": "AGENT TERMINAL",
                         "items": [
                             "Mac Agent Terminal is not linked yet.",
-                            "Pair your Mac over Tailscale in JOAT Brain.",
+                            "JOAT Brain → Agents → Pair Mac.",
                         ],
                         "hint": "2x tap: back",
                         "selectable": false,
@@ -183,7 +183,7 @@ final class GlassesTerminal: BrainFeature {
                       case .agentPicker(let curReq) = self.screen,
                       curReq == requestId else { return }
 
-                if terminal.state.agents.isEmpty {
+                if terminal.state.agents.isEmpty || terminal.connectionFailed {
                     self.agentRowKeys = []
                     let offlineItems: [String]
                     if case .failed(let err) = terminal.connectionState {
@@ -311,7 +311,7 @@ final class GlassesTerminal: BrainFeature {
                         "title": "AGENT TERMINAL",
                         "items": [
                             "Mac Agent Terminal is not linked yet.",
-                            "Pair your Mac over Tailscale in JOAT Brain.",
+                            "JOAT Brain → Agents → Pair Mac.",
                         ],
                         "hint": "2x tap: back",
                         "selectable": false,
@@ -350,7 +350,7 @@ final class GlassesTerminal: BrainFeature {
                       case .sessionPicker(_, let curReq) = self.screen,
                       curReq == requestId else { return }
 
-                if terminal.state.agents.isEmpty {
+                if terminal.state.agents.isEmpty || terminal.connectionFailed {
                     if case .failed(let err) = terminal.connectionState {
                         self.sendHudList(
                             [
@@ -695,12 +695,16 @@ final class GlassesTerminal: BrainFeature {
         transientStatus: String? = nil,
         now: Date = Date()
     ) -> [String: Any] {
-        let approvalCount = agent.map { max($0.pendingApprovals, $0.pendingApprovalItems.count) } ?? 0
+        // Preserve the cached transcript, but only publish actionable state
+        // while the Mac is reachable. A later successful poll restores it.
+        let offline: Bool
+        if case .failed = connectionState { offline = true } else { offline = !configured }
+        let approvalCount = offline ? 0 : (agent.map { max($0.pendingApprovals, $0.pendingApprovalItems.count) } ?? 0)
         let optRunning = optimisticTurn?.isStillRunning(at: now, agent: agent) == true
         let isBusy = (agent?.busy == true) || optRunning
 
         let state: String
-        if !configured {
+        if offline {
             state = "unavailable"
         } else if isBusy {
             state = "running"
@@ -714,18 +718,20 @@ final class GlassesTerminal: BrainFeature {
         let lanes: [String]
         let lanesDetail: [[String: Any]]
         if allAgents.isEmpty {
-            lanes = [String("\(laneName): \(isBusy ? "running" : "ready")".prefix(48))]
+            let label = offline ? "offline" : (isBusy ? "running" : "ready")
+            lanes = [String("\(laneName): \(label)".prefix(48))]
             let canonicalKey = resolveAgentHint(laneName) ?? laneName.lowercased()
             lanesDetail = [[
                 "key": String(canonicalKey.prefix(32)),
                 "label": String(defaultDisplayTitle(for: laneName).prefix(32)),
-                "state": isBusy ? "running" : (configured ? "ready" : "offline"),
+                "state": label,
             ]]
         } else {
             lanes = Array(allAgents.prefix(3).map { item -> String in
                 let itemName = item.name.isEmpty ? item.provider : item.name
                 let itemBusy = item.busy || (itemName.caseInsensitiveCompare(laneName) == .orderedSame && isBusy)
-                return String("\(itemName): \(itemBusy ? "running" : "ready")".prefix(48))
+                let label = offline ? "offline" : (itemBusy ? "running" : "ready")
+                return String("\(itemName): \(label)".prefix(48))
             })
             lanesDetail = Array(allAgents.prefix(3).map { item -> [String: Any] in
                 let itemName = item.name.isEmpty ? item.provider : item.name
@@ -733,7 +739,7 @@ final class GlassesTerminal: BrainFeature {
                 let itemApprovals = max(item.pendingApprovals, item.pendingApprovalItems.count)
                 let itemBusy = item.busy || (itemName.caseInsensitiveCompare(laneName) == .orderedSame && isBusy)
                 let itemState: String
-                if !item.installed || !item.loggedIn {
+                if offline || !item.installed || !item.loggedIn {
                     itemState = "offline"
                 } else if itemApprovals > 0 {
                     itemState = "approval"
@@ -747,7 +753,7 @@ final class GlassesTerminal: BrainFeature {
                     "label": String(item.displayTitle.prefix(32)),
                     "state": itemState,
                 ]
-                if itemApprovals > 0 {
+                if !offline && itemApprovals > 0 {
                     entry["approvals"] = itemApprovals
                 }
                 return entry
@@ -782,8 +788,8 @@ final class GlassesTerminal: BrainFeature {
             activityLines.append("[!] \(cleanErr)")
         } else if !configured {
             reason = "Mac Agent Terminal is not linked yet."
-            activityLines.append("Pair your Mac over Tailscale in JOAT Brain.")
-        } else if case .failed(let connErr) = connectionState, agent == nil {
+            activityLines.append("JOAT Brain → Agents → Pair Mac.")
+        } else if case .failed(let connErr) = connectionState {
             let cleanErr = compactText(connErr, maxChars: 160)
             reason = String(cleanErr.prefix(64))
             activityLines.append(cleanErr)
@@ -815,12 +821,12 @@ final class GlassesTerminal: BrainFeature {
         var terminalDict: [String: Any] = [
             "openingRequestId": String(requestId.prefix(128)),
             "openingSelectionId": String(selectionId.prefix(128)),
-            "state": transientStatus != nil ? "running" : state,
+            "state": transientStatus != nil && !offline ? "running" : state,
             "focus": focus,
             "lanes": lanes,
             "lanesDetail": lanesDetail,
-            "activity": transientStatus ?? activity,
-            "terminalReason": String((transientStatus ?? reason).prefix(64)),
+            "activity": offline ? activity : (transientStatus ?? activity),
+            "terminalReason": String((offline ? reason : (transientStatus ?? reason)).prefix(64)),
             "approvals": approvalCount,
             "conversationId": String("\(laneName)-\(sessionTag)".prefix(128)),
             "messages": mappedMessages,
@@ -1144,6 +1150,10 @@ final class GlassesTerminal: BrainFeature {
                   curLane == laneKey, curReq == reqId, curSel == selId else { return }
 
             let terminal = self.activeTerminal
+            if terminal.connectionFailed && (action == "approve_terminal" || action == "deny_terminal") {
+                self.emitCurrentTerminalViewIfOpen(force: true)
+                return
+            }
             let agent = Self.findAgent(matching: laneKey, in: terminal.state.agents)
             let providerName = agent.map { $0.name.isEmpty ? $0.provider : $0.name } ?? laneKey
             let displayTitle = agent?.displayTitle ?? Self.defaultDisplayTitle(for: laneKey)

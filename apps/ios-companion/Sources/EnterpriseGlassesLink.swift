@@ -97,6 +97,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var activeReaderCuesEnabled = true
     private var activeReaderCanCreateReminders = true
     private var activeListHint = "2x tap: back"
+    private var awaitingListRender = false
     private var activeQuickNotesPage: (index: Int, count: Int)?
     private var activePageControls: (newerIndex: Int?, olderIndex: Int?)?
     private var pendingLongPressStartedAt: Date?
@@ -866,6 +867,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 explicit: object["terminalCard"] as? [String: Any]
             )
             activeTerminalCard = selectable ? parsedTerminalCard : nil
+            awaitingListRender = true
             activeListItems = rawListItems
             activeListRequestId = reqId
             activeListSelection = 0
@@ -2402,6 +2404,7 @@ final class EnterpriseGlassesLink: PluginLink {
             return
         }
         offMainRasterGeneration &+= 1
+        awaitingListRender = false
         let (sl, sr) = makeSpine(label: lbl)
         if upper.hasPrefix("POMODORO"), let pomo = homePanels["pomodoro"]?["pomodoro"] as? [String: Any] {
             let (tkDim, tkBright) = composeTimekeepingCard(from: pomo)
@@ -5292,6 +5295,20 @@ final class EnterpriseGlassesLink: PluginLink {
             }
             return
         }
+        // The model advances before rasterization and the firmware page ACK.
+        // Never apply input from the departing page to its replacement. An
+        // image upload alone does not change ownership of the controls.
+        let preparingList: Bool
+        if case .list = surfaceMode, activeConfirm == nil, activePrompt == nil, activeNotificationPopup == nil {
+            preparingList = awaitingListRender
+        } else {
+            preparingList = false
+        }
+        let changingPage = preparingList || session.scheduler.pageTransitionPending
+        if changingPage && ["click", "doubleClick", "scrollUp", "scrollDown", "longPress", "longPressRelease", "menuItemClick"].contains(ev) {
+            cancelControlHold()
+            return
+        }
         if (event.details["containerName"] as? String) == "probe-txt" && (ev == "doubleClick" || ev == "click") {
             recreateCurrentSurface()
             return
@@ -5315,6 +5332,7 @@ final class EnterpriseGlassesLink: PluginLink {
             contextualMenuOpenedAt = nil
             cancelControlHold()
             session.respondToMenuSubitemSwitch(parentItemId: parent, subItemId: sub, status: 0)
+            guard !changingPage else { return }
             handleMenuSubitemSwitch(parentId: parent, subId: sub)
             return
         }

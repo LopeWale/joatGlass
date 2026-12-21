@@ -557,7 +557,7 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
         "rows": ["Standup at 10am"],
         "activate": true,
     ])
-    await waitAsync(0.85)
+    for _ in 0..<200 where !session.scheduler.isPageActive { await waitAsync(0.01) }
     expect(mockSDK.sentHubCommands.contains { $0.name == "createPage" },
            "EnterpriseGlassesLink routes home.state to createPage (cmds=\(mockSDK.sentHubCommands.map(\.name)) ready=\(session.isReady) lease=\(session.scheduler.hasPageLease))")
 
@@ -758,6 +758,10 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     expectEqual(createCountAtBoot, 1, "E2E boot emits exactly 1 createPage")
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 1, event: "doubleClick"))
     await waitAsync(0.35)
+    // Let artwork already queued by Home drain before counting new uploads.
+    // The held-image XCTest covers swiping while that writer is occupied.
+    for _ in 0..<150 where session.scheduler.hasPendingWork { await waitAsync(0.01) }
+    expect(!session.scheduler.hasPendingWork, "Home artwork drained before measuring cursor updates")
     let imagesBeforeSwipe = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "scrollDown"))
     await waitAsync(0.15)
@@ -1620,7 +1624,12 @@ private func testAllSurfacesHubPluginParityAndRealWireSchemas() async {
         "items": ["● Claude · Ready", "○ Codex · Ready"], "hint": "tap: sessions · left x2: home",
         "terminalCard": ["mode": "fleet", "bright": "MAC FLEET · 2 LIVE\n \n \n \n \n ", "dim": " \n● 0 Working · ○ 2 Ready\n \n \n \n "],
     ])
-    await waitAsync(0.03)
+    // A cold header is rasterized off the main queue. Observe the actual
+    // picker before advancing to the session list, even on a busy simulator.
+    for _ in 0..<100 {
+        if link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "tp-frame" }) == true { break }
+        await waitAsync(0.01)
+    }
     expect(link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "tp-frame" }) == true,
            "AGENT TERMINAL fleet picker must render TerminalPickerCard (tp-frame)")
     link.send([

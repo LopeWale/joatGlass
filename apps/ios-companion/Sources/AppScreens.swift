@@ -381,6 +381,7 @@ struct HomeView: View {
         let enabledMailCount = gmailStore.enabledAccounts.count
         let agentSummary: String = {
             guard macTerminal.configured else { return "Not linked" }
+            if case .failed = macTerminal.connectionState { return "Mac offline" }
             return "\(readyAgentsCount) \(readyAgentsCount == 1 ? "agent" : "agents") ready"
         }()
 
@@ -430,7 +431,7 @@ struct HomeView: View {
                 JoatMetricTile(
                     title: "Mac Messages",
                     value: "Not linked",
-                    detail: "iMessage relay only · Pair via build_ios.sh",
+                    detail: "iMessage relay only · Agents → Pair Mac",
                     icon: "message.fill",
                     tint: .secondary
                 )
@@ -1150,7 +1151,7 @@ private struct MacMessagesMetricTile: View {
             ? "iMessage Relay · Live"
             : (macMessages.configured ? "iMessage Relay · Standby" : "Not linked")
         let detailText = macMessages.hostLabel.map { "No Shortcuts · \($0)" }
-            ?? (macMessages.configured ? "Direct Mac Relay · No Shortcuts" : "Pair via build_ios.sh")
+            ?? (macMessages.configured ? "Direct Mac Relay · No Shortcuts" : "Agents → Pair Mac")
         let tintColor: Color = macMessages.reachable
             ? JoatTheme.accent
             : (macMessages.configured ? JoatTheme.amber : .secondary)
@@ -3580,6 +3581,7 @@ struct AgentsView: View {
         NavigationStack {
             List {
                 connectionSection
+                MacPairingSection(model: model)
                 sharedConnectorsSection
                 if let login = model.state.login {
                     loginSection(login)
@@ -3664,7 +3666,7 @@ struct AgentsView: View {
                     JoatHeroCard(
                         eyebrow: "Tailscale Terminal",
                         title: "Agent Terminal not linked",
-                        subtitle: "Rebuild JOAT Brain from your Mac with scripts/build_ios.sh while JOAT and Tailscale are running.",
+                        subtitle: "Use Pair Mac below to connect Messages and Agent Terminal.",
                         icon: "terminal",
                         statusColor: JoatTheme.amber
                     ) {
@@ -3688,7 +3690,7 @@ struct AgentsView: View {
                             }
                         }
 
-                    case .failed(let message) where model.state.agents.isEmpty:
+                    case .failed(let message):
                         JoatHeroCard(
                             eyebrow: "Tailscale Terminal",
                             title: "Mac unreachable",
@@ -3766,8 +3768,8 @@ struct AgentsView: View {
             .listRowSeparator(.hidden)
         } footer: {
             if !model.configured {
-                Text("build_ios.sh pairs this iPhone with your Mac's /terminal endpoint over Tailscale automatically—no manual hostnames or tokens needed.")
-            } else if let host = model.hostLabel {
+                Text("Pairing stays on this iPhone across TestFlight updates.")
+            } else if case .connected = model.connectionState, let host = model.hostLabel {
                 Text("Connected via \(host). Open Agent Terminal from the glasses menu to pick a session and talk hands-free.")
             }
         }
