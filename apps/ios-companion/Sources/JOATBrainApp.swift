@@ -67,7 +67,8 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
             guard hasAppBundle else { return "headless" }
             return UIApplication.shared.applicationState == .background ? "background" : "foreground"
         }()
-        Log.add("app launched (\(reason), \(stateLabel))")
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
+        Log.recordMetric("g2 launch build=\(build) app=\(stateLabel)")
         if hasAppBundle {
             UNUserNotificationCenter.current().delegate = self
             registerBackgroundRefreshIfNeeded()

@@ -970,6 +970,7 @@ final class G2CommandScheduler {
     private(set) var audioEnabled = false
     private(set) var lz4AutoFallbackActive = false
 
+    var hasPendingImages: Bool { !pendingImages.isEmpty || inFlightCommand == "updateImage" }
     var hasPendingAudioEnable: Bool { pendingAudioEnabled == true }
     // A queued create reserves the lease before the SDK has a page. If a
     // new layout replaces it, the replacement still needs its own widget ID.
@@ -1007,69 +1008,9 @@ final class G2CommandScheduler {
     private var closeWaiters: [() -> Void] = []
     private var pendingIntentionalCloseEvent = false
 
-    // MARK: Text-only fallback
-    //
-    // `G2EvenHubSession` retires the whole page (and the microphone) when one `updateImage`
-    // still fails after its native retry. Rebuilding the same page with the same images can
-    // then loop forever, so repeated image failures switch this launch to text-only pages.
-    static let imageFailureLimit = 2
-    static let imageFailureWindowSeconds: TimeInterval = 180
-    static let textHeaderContainerId = 90
-    static let textHeaderContainerName = "hdr-text"
-
-    private(set) var imagesSuspended = false
-    var onImagesSuspendedChanged: ((Bool) -> Void)?
-    /// Header line (clock and page name) shown in place of the `hdr-left`/`hdr-right` images.
-    var textOnlyHeaderProvider: (() -> String)?
-    private var imagePageFailures: [Date] = []
-    /// A `compressMode: 2` rejection is excluded: it already falls back to mode 0 on its own.
+    // A native page failure retires all its containers. Recovery always recreates
+    // the complete layout. Never turn an interrupted transfer into a different UI.
     private var inFlightPlainImage = false
-    private var mountedTextHeader: String?
-
-    private func noteImageRetiredPage(now: Date = Date()) {
-        imagePageFailures = imagePageFailures.filter { now.timeIntervalSince($0) < Self.imageFailureWindowSeconds }
-        imagePageFailures.append(now)
-        guard !imagesSuspended, imagePageFailures.count >= Self.imageFailureLimit else { return }
-        imagesSuspended = true
-        onImagesSuspendedChanged?(true)
-    }
-
-    /// Lets images be tried again. Only an explicit user action calls this.
-    func resumeImages() {
-        imagePageFailures.removeAll()
-        guard imagesSuspended else { return }
-        imagesSuspended = false
-        mountedTextHeader = nil
-        onImagesSuspendedChanged?(false)
-    }
-
-    private func textOnlyParameters(_ parameters: [String: Any]) -> [String: Any] {
-        mountedTextHeader = nil
-        let images = parameters["imageObjects"] as? [[String: Any]] ?? []
-        guard !images.isEmpty else { return parameters }
-        var result = parameters
-        result["imageObjects"] = [[String: Any]]()
-        var texts = parameters["textObjects"] as? [[String: Any]] ?? []
-        let lists = parameters["listObjects"] as? [[String: Any]] ?? []
-        let hadHeader = images.contains { ($0["containerName"] as? String) == "hdr-left" }
-        // A page needs at least one container, and text containers are capped at 8.
-        guard hadHeader || (texts.isEmpty && lists.isEmpty),
-              texts.count < G2DisplayLimits.maxTextContainers else { return result }
-        let header = G2UTF8.fit(textOnlyHeaderProvider?() ?? "JOAT", maxBytes: 120)
-        var container: [String: Any] = [
-            "containerId": Self.textHeaderContainerId,
-            "containerName": Self.textHeaderContainerName,
-            "xPosition": 0, "yPosition": 0, "width": 576, "height": 30,
-            "content": header.isEmpty ? " " : header,
-        ]
-        // `zOrderIndex` is all-or-nothing and unique per page.
-        let zValues = (texts + lists).compactMap { $0["zOrderIndex"] as? Int }
-        if let top = zValues.max() { container["zOrderIndex"] = top + 1 }
-        texts.append(container)
-        result["textObjects"] = texts
-        mountedTextHeader = header
-        return result
-    }
 
     func consumeIntentionalCloseFlag() -> Bool {
         let wasIntentional = pendingIntentionalCloseEvent
@@ -1129,7 +1070,6 @@ final class G2CommandScheduler {
             hasPageLease = false
             inFlightCommand = nil
             inFlightPlainImage = false
-            mountedTextHeader = nil
             let wasAudioEnabled = audioEnabled
             audioEnabled = false
             let droppedText = pendingText
@@ -1173,14 +1113,9 @@ final class G2CommandScheduler {
                 hasPageLease = true
             }
         case "closed", "failed":
-            // beta.17 emits the specific reason before completing updateImage with a
-            // generic transportFailed. A link loss or interleaved renewal can also retire
-            // the page mid-image. Only count the SDK's image retry failure reasons.
             if phase == "failed", inFlightPlainImage {
                 inFlightPlainImage = false
-                let counted = ["timedOut", "transportRejected", "deviceRejected"].contains(failure ?? "")
-                Log.recordMetric("g2 image failure seq=\(commandSequence) reason=\(failure ?? "-") counted=\(counted)")
-                if counted { noteImageRetiredPage() }
+                Log.recordMetric("g2 image failure seq=\(commandSequence) reason=\(failure ?? "-")")
             }
             isPageActive = false
             hasPageLease = false
@@ -1267,9 +1202,6 @@ final class G2CommandScheduler {
             consecutiveTextDispatches = 0
             lastDispatchedTextId = 0
             pendingLifecycle.removeAll { $0.name == "createPage" || $0.name == "rebuildPage" }
-            if imagesSuspended {
-                effectiveParams = textOnlyParameters(effectiveParams)
-            }
         }
         supersededText.values.forEach { $0.onResult?(.failure(.cancelled)) }
         supersededImages.values.forEach { $0.onResult?(.failure(.cancelled)) }
@@ -1335,21 +1267,6 @@ final class G2CommandScheduler {
             onResult?(.failure(.cancelled))
             return
         }
-        if imagesSuspended {
-            // Keep the clock in the text header current when the header image would have changed.
-            if containerName == "hdr-left", let shown = mountedTextHeader {
-                let header = G2UTF8.fit(textOnlyHeaderProvider?() ?? shown, maxBytes: 120)
-                if !header.isEmpty, header != shown {
-                    mountedTextHeader = header
-                    enqueueTextUpdate(
-                        containerId: Self.textHeaderContainerId,
-                        containerName: Self.textHeaderContainerName,
-                        content: header
-                    )
-                }
-            }
-            return
-        }
         // The in-flight picture will replace the last ACK. Compare against that
         // future state so A -> B -> A restores A if B already left the queue.
         let queued = pendingImages[containerId]
@@ -1403,6 +1320,23 @@ final class G2CommandScheduler {
 
         if !pendingLifecycle.isEmpty {
             let op = pendingLifecycle.removeFirst()
+            // A rebuild queued behind a create only has a provisional lease.
+            // If the preceding command lost the page, let the link recreate the
+            // latest surface after backoff, without sending an invalid rebuild.
+            if op.name == "rebuildPage" && !isPageActive {
+                hasPageLease = false
+                failedPageEpoch = pageEpoch
+                let text = pendingText, images = pendingImages
+                pendingText.removeAll()
+                pendingImages.removeAll()
+                pendingMenuResponses.removeAll()
+                Log.recordMetric("g2 page cancelled command=rebuildPage epoch=\(pageEpoch) reason=noActivePage")
+                text.values.forEach { $0.onResult?(.failure(.cancelled)) }
+                images.values.forEach { $0.onResult?(.failure(.cancelled)) }
+                op.onDone?(.failure(.cancelled))
+                pump()
+                return
+            }
             let opEpoch = pageEpoch
             sendCommand(name: op.name, parameters: op.parameters, onDone: op.onDone, executor: executor) { [weak self] result in
                 guard let self else { return }
@@ -1667,6 +1601,23 @@ final class G2CommandScheduler {
         }
     }
 
+    // Only numeric layout metadata. Never log text, names, menu items or bitmap bytes.
+    static func pageDiagnostic(_ parameters: [String: Any]) -> String {
+        let texts = parameters["textObjects"] as? [[String: Any]] ?? []
+        let images = parameters["imageObjects"] as? [[String: Any]] ?? []
+        let lists = parameters["listObjects"] as? [[String: Any]] ?? []
+        let menu = parameters["menu"] as? [String: Any]
+        let menuCount = (menu?["items"] as? [[String: Any]])?.count ?? 0
+        let bytes = texts.reduce(0) { $0 + (($1["content"] as? String)?.utf8.count ?? 0) }
+        let captures = (texts + lists).filter { $0["isEventCapture"] as? Bool == true }.count
+        let boxes = images.map { box in
+            ["containerId", "xPosition", "yPosition", "width", "height"]
+                .map { String(box[$0] as? Int ?? -1) }.joined(separator: ",")
+        }.joined(separator: "|")
+        return "text=\(texts.count) textBytes=\(bytes) lists=\(lists.count) menu=\(menuCount)"
+            + " captures=\(captures) images=\(images.count) boxes=\(boxes)"
+    }
+
     private func sendCommand(
         name: String,
         parameters: [String: Any],
@@ -1689,6 +1640,10 @@ final class G2CommandScheduler {
             if let content = parameters["content"] as? String { return content.utf8.count }
             return 0
         }()
+        let pageCommand = name == "createPage" || name == "rebuildPage"
+        if pageCommand {
+            Log.recordMetric("g2 page start seq=\(sequence) epoch=\(epochAtSend) command=\(name) \(Self.pageDiagnostic(parameters))")
+        }
         if name == "updateImage" {
             let id = parameters["containerId"] as? Int ?? -1
             let mode = parameters["compressMode"] as? Int ?? 0
@@ -1718,6 +1673,9 @@ final class G2CommandScheduler {
             let durationMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000.0).rounded()))
             switch result {
             case .success(let ack):
+                if pageCommand {
+                    Log.recordMetric("g2 page ack seq=\(sequence) epoch=\(epochAtSend) command=\(name) ms=\(durationMs)")
+                }
                 if name == "updateImage", let retries = ack["retries"] as? Int, retries > 0 {
                     Log.recordMetric("g2 image recovered seq=\(sequence) sdkRetries=\(retries) ms=\(durationMs)")
                 }
@@ -1740,7 +1698,8 @@ final class G2CommandScheduler {
                 self.pump()
             case .failure(let err):
                 Log.recordMetric("g2 ble failed seq=\(sequence) epoch=\(epochAtSend) command=\(name) error=\(err.rawValue)"
-                    + " ms=\(durationMs) bytes=\(payloadBytes) hostRetries=\(retriesSoFar) audio=\(audioAtSend)")
+                    + " ms=\(durationMs)" + (pageCommand ? "" : " bytes=\(payloadBytes)")
+                    + " hostRetries=\(retriesSoFar) audio=\(audioAtSend)")
                 self.onCommandMetric?(G2CommandTimingMetric(
                     command: name,
                     detail: detail,
@@ -1902,8 +1861,6 @@ final class EnterpriseG2SessionManager: ObservableObject {
     @Published private(set) var lastClockSyncAt: Date?
     @Published private(set) var clockDriftDetected = false
     @Published private(set) var otaEvent: EnterpriseOtaProgressEvent?
-    /// True once repeated image failures switched the glasses to text-only pages.
-    @Published private(set) var textOnlyMode = false
     @Published private(set) var lastImageMetric: G2ImageTransferMetric?
     @Published private(set) var imageUploadCount = 0
     @Published private(set) var imageFailureCount = 0
@@ -2005,6 +1962,46 @@ final class EnterpriseG2SessionManager: ObservableObject {
     private var disconnectedWatchdogWork: DispatchWorkItem?
     private var waitingForForegroundRescueWork: DispatchWorkItem?
     private var autoReconnectFailureCount = 0
+
+    // "busy" alone cannot distinguish a live session from a draining cancellation.
+    // Track the failed handshake AND the subsequent whole-pair retirement before
+    // considering a fresh SDK owner. Allow one replacement per outage.
+    struct AdmissionRecovery {
+        private var failed: String?
+        private var retired: String?
+        private var replaced = false
+        private(set) var attempts = 0
+
+        mutating func noteFailure(_ serial: String) {
+            failed = serial
+            retired = nil
+            attempts = 0
+        }
+
+        mutating func noteRetirement(_ serial: String) {
+            if failed == serial { retired = serial }
+        }
+
+        mutating func progressed() {
+            failed = nil
+            retired = nil
+            attempts = 0
+        }
+
+        mutating func retryDelay() -> TimeInterval {
+            attempts = min(6, attempts + 1)
+            return [1.35, 2.5, 5, 10, 20, 32][attempts - 1]
+        }
+
+        mutating func claimReplacement(for serial: String) -> Bool {
+            guard !replaced, !serial.isEmpty, retired == serial, attempts >= 5 else { return false }
+            replaced = true
+            progressed()
+            return true
+        }
+    }
+
+    private var admission = AdmissionRecovery()
     private var sawBackgroundWaitingForForeground = false
     private var lastClockSyncOffsetMinutes: Int?
     private var lastPublishedSpeakerRoleAt: Date = .distantPast
@@ -2145,10 +2142,6 @@ final class EnterpriseG2SessionManager: ObservableObject {
             self.lz4FallbackNotice = "\(failedMode.shortLabel) rejected by G2 firmware — fell back to safe BMP4 (mode 0)."
             Log.recordMetric("g2 img auto-fallback: \(failedMode.rawValue) rejected -> compressMode=0")
         }
-        self.scheduler.onImagesSuspendedChanged = { [weak self] suspended in
-            self?.textOnlyMode = suspended
-            Log.recordMetric("g2 text-only mode \(suspended ? "on: images kept closing the page" : "off")")
-        }
         self.scheduler.executor = { [weak self] name, params, completion in
             // The SDK refuses page commands while it owns the link for an update.
             guard let self, let sdk = self.sdk, self.isReady, self.activeOtaOperationId == nil else {
@@ -2250,6 +2243,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
             // leaves `.poweredOn` (excluding initial `.unknown`). Mirror that boundary exactly so
             // background reconnect never assumes stale `candidates` survived a Bluetooth reset.
             sdkCachedSidesBySerial.removeAll()
+            admission = AdmissionRecovery()
             // Only the preliminary scan owns this provisional phase. Before connectG2
             // there is no native session to emit disconnected on a power transition.
             let interruptedScan = preConnectDiscoverySerial
@@ -2602,6 +2596,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
         Log.recordMetric("g2 disconnect requested \(linkTrace)")
         manuallyDisconnected = true
+        admission = AdmissionRecovery()
         resetControlSession()
         cancelReconnectTimers(cancelPreConnect: true)
         pendingAutoConnectSerial = nil
@@ -2752,7 +2747,6 @@ final class EnterpriseG2SessionManager: ObservableObject {
     func restoreWorkspaceOnGlasses() {
         guard isReady, activeOtaOperationId == nil else { return }
         Log.recordMetric("g2 display refresh requested \(linkTrace)")
-        scheduler.resumeImages()
         onRestoreWorkspace?()
     }
 
@@ -2785,7 +2779,6 @@ final class EnterpriseG2SessionManager: ObservableObject {
         imageProbeStatus = "Testing \(mode.shortLabel) on glasses…"
         scheduler.resetCompressionFallback()
         // An explicit image test must reach the glasses, or its completion would never run.
-        scheduler.resumeImages()
         lz4FallbackNotice = nil
 
         let w = 240, h = 80
@@ -2944,6 +2937,9 @@ final class EnterpriseG2SessionManager: ObservableObject {
         #endif
         sdk?.stopScan()
         sdk?.disconnect()
+        sdk = nil
+        sideGenerations.removeAll()
+        admission.progressed()
         sdk = try sdkFactory(
             Self.namespace,
             licenseData,
@@ -3010,7 +3006,23 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 self.rightPhase = .disconnected
                 self.overallPhase = .disconnected
             }
-            guard !self.isConnectInProgressOrRetrying else { return }
+            guard !self.manuallyDisconnected, !self.isConnectInProgressOrRetrying else { return }
+            // Only after the delayed retry, outside the SDK callback. A fresh
+            // owner must rediscover the pair before consulting saved endpoints.
+            if self.isForegroundActive, self.overallPhase == .disconnected,
+               self.leftPhase == .disconnected, self.rightPhase == .disconnected,
+               self.admission.attempts >= 5, let data = self.licenseStore.loadRawData(),
+               self.admission.claimReplacement(for: serialNumber) {
+                Log.recordMetric("g2 connect stalled after retired handshake, renewing SDK owner \(self.linkTrace)")
+                do {
+                    try self.initializeSDK(with: data)
+                    self.connect(serialNumber: serialNumber)
+                } catch {
+                    self.lastError = "Could not restart the glasses connection. Tap Connect to retry."
+                    Log.recordMetric("g2 connect owner initialization failed")
+                }
+                return
+            }
             if self.isForegroundActive || self.sdkHasCachedPeripherals(for: serialNumber) {
                 self.finishConnectDispatch(serialNumber: serialNumber)
             } else {
@@ -3107,22 +3119,27 @@ final class EnterpriseG2SessionManager: ObservableObject {
             if hasNativeTempleHandshake || preConnectDiscoveryWork != nil {
                 return
             }
-            // `readySerialNumber == nil` and neither temple owns a native handshake: `connectG2` was
-            // rejected because `!canceling.isEmpty` (`EvenDevicesG2SDK.swift:196`) while the peer temple's
-            // disconnect barrier is still draining. Clear optimistic `.connecting` and retry after drain!
-            if settings.enterprise.autoConnectSavedPair,
+            if !manuallyDisconnected, settings.enterprise.autoConnectSavedPair,
                activeOtaOperationId == nil,
                let targetSN = resolveReconnectTargetSerial(from: event.serialNumber) {
                 leftPhase = .disconnected
                 rightPhase = .disconnected
                 overallPhase = .disconnected
                 if lastError == "G2 pair: busy" { lastError = nil }
-                Log.recordMetric("enterprise g2 connect hit SDK canceling barrier (.busy); retrying after 1.35s drain")
-                scheduleHostAutoReconnect(serialNumber: targetSN, delay: 1.35, passiveForegroundScan: false)
+                let delay = admission.retryDelay()
+                Log.recordMetric("g2 connect busy delayMs=\(Int(delay * 1000)) \(linkTrace)")
+                scheduleHostAutoReconnect(serialNumber: targetSN, delay: delay, passiveForegroundScan: false)
                 return
             }
         }
 
+        if event.phase == .failed && event.failure == "connectionFailed" && event.side != nil {
+            admission.noteFailure(event.serialNumber)
+        } else if event.phase == .disconnected && event.side == nil {
+            admission.noteRetirement(event.serialNumber)
+        } else if event.phase != .discovered {
+            admission.progressed()
+        }
         if [.connecting, .enterpriseAuthorizing, .businessAuthenticating, .retrying].contains(event.phase) {
             sawBackgroundWaitingForForeground = false
             waitingForForegroundRescueWork?.cancel()
@@ -3169,6 +3186,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
 
         if event.phase == .ready && event.side == nil {
+            admission = AdmissionRecovery()
             cancelReconnectTimers(cancelPreConnect: true)
             autoReconnectFailureCount = 0
             serviceMissingFailureCount = 0
@@ -3435,7 +3453,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
 
         if let failure = event.failure {
             if failure != "busy" {
-                let text = "EvenHub \(event.phase): \(failure)"
+                let command = scheduler.inFlightCommand ?? "display"
+                let text = "EvenHub \(command) \(event.phase) · \(failure)"
                 if lastError != text { lastError = text }
             }
         } else if event.phase == "active", lastError?.hasPrefix("EvenHub ") == true {

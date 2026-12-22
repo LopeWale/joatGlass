@@ -9,7 +9,7 @@ private extension EnterpriseG2SessionManager {
         guard scheduler.isPageActive else {
             return scheduler.hasPageLease ? "Opening display" : "No active page"
         }
-        return textOnlyMode ? "Text only" : "Page active"
+        return "Page active"
     }
 }
 
@@ -322,12 +322,6 @@ struct EnterpriseGlassesSheet: View {
                 Text(err)
                     .font(.caption)
                     .foregroundStyle(.red)
-            }
-
-            if session.textOnlyMode {
-                Text("Pictures kept failing to reach your glasses, so JOAT is showing text only. Tap Refresh Glasses Display to try pictures again.")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
             }
 
             if let primarySN = session.primaryKnownSerialNumber {

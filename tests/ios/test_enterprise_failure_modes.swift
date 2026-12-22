@@ -4667,37 +4667,72 @@ private func runAllFailureModeTests(repoRoot: String) async {
                   "27f(ii): EvenHub page failure `timedOut` MUST wait >= 0.85s for CoreBluetooth ATT writeLedger drain before recovery createPage (prematureAt400ms=\(prematureCreate), createdAfterDrain=\(drainedCreate))")
         }
 
-    print("\n=== TEST 28: Text-only fallback, protected updates, missing Enterprise service ===")
-    for reason in ["disconnected", "heartbeatRejected", "busy", "unknown", "transportRejected", "deviceRejected", "timedOut"] {
-        let scheduler = G2CommandScheduler()
-        scheduler.setReady(true)
-        var sends = 0
-        scheduler.executor = { [weak scheduler] name, _, complete in
-            if name == "updateImage" {
-                sends += 1
-                scheduler?.noteHubLifecycleEvent(phase: "failed", failure: reason)
-                complete(.failure(reason == "disconnected" ? .disconnected : reason == "deviceRejected" ? .deviceRejected : .transportFailed))
-            } else {
-                complete(.success([:]))
-            }
-        }
-        for _ in 0..<2 {
-            scheduler.noteHubLifecycleEvent(phase: "active")
-            scheduler.enqueueImageUpdate(containerId: 19, containerName: "home-top", bmp4Data: Data([1]))
-        }
-        let expected = ["transportRejected", "deviceRejected", "timedOut"].contains(reason)
-        check(sends == 2 && scheduler.imagesSuspended == expected,
-              "28: classify the native failure during updateImage (\(reason))")
+    print("\n=== TEST 28: Hybrid page recovery, protected updates, missing Enterprise service ===")
+    do {
+        var recovery = EnterpriseG2SessionManager.AdmissionRecovery()
+        for _ in 0..<8 { _ = recovery.retryDelay() }
+        check(!recovery.claimReplacement(for: "A"), "28: busy alone cannot retire a session")
+        recovery.noteFailure("A")
+        for _ in 0..<5 { _ = recovery.retryDelay() }
+        check(!recovery.claimReplacement(for: "A"), "28: failed leg alone cannot retire a session")
+        recovery.progressed()
+        recovery.noteFailure("A")
+        recovery.noteRetirement("A")
+        let delays = (0..<5).map { _ in recovery.retryDelay() }
+        check(delays == [1.35, 2.5, 5, 10, 20], "28: space repeated admission failures")
+        check(!recovery.claimReplacement(for: "B") && recovery.claimReplacement(for: "A"),
+              "28: only the retired pair can get a fresh owner")
+        recovery.noteFailure("A")
+        recovery.noteRetirement("A")
+        for _ in 0..<8 { _ = recovery.retryDelay() }
+        check(!recovery.claimReplacement(for: "A"), "28: never repeat owner renewal during one outage")
+        check(EnterpriseGlassesLink.recoveryDelay(after: 27, reason: "timedOut") == 45,
+              "28: prolonged page failures must back off")
     }
     do {
-        // 28a: images that keep retiring the page must end on a stable text page with the mic on.
+        // Recorded sequence: create #1 outstanding, replacement #2 queued, then
+        // SDK failed(timedOut) BEFORE completing create with transportFailed.
+        let scheduler = G2CommandScheduler()
+        scheduler.setReady(true)
+        var sent: [String] = []
+        var finish: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
+        scheduler.executor = { name, _, complete in
+            sent.append(name)
+            finish = complete
+        }
+        let page: [String: Any] = [
+            "widgetId": 11417,
+            "textObjects": [["containerId": 3, "content": "private", "isEventCapture": true]],
+            "imageObjects": [["containerId": 20, "xPosition": 18, "yPosition": 116, "width": 120, "height": 134]],
+        ]
+        let metadata = G2CommandScheduler.pageDiagnostic(page)
+        check(metadata.contains("boxes=20,18,116,120,134") && !metadata.contains("private"),
+              "28: log actual image geometry without wearer content")
+        scheduler.enqueuePage(name: "createPage", parameters: page)
+        var cancelled = false
+        scheduler.enqueuePage(name: "createPage", parameters: page) { result in
+            if case .failure(.cancelled) = result { cancelled = true }
+        }
+        scheduler.noteHubLifecycleEvent(phase: "failed", failure: "timedOut")
+        finish?(.failure(.transportFailed))
+        check(cancelled && sent == ["createPage"] && scheduler.needsPageCreation,
+              "28: no rebuild may reach the SDK after a failed create")
+        scheduler.enqueuePage(name: "createPage", parameters: page)
+        check(sent == ["createPage", "createPage"], "28: recovery must create a fresh page")
+    }
+    do {
+        // Preserve all three artwork containers even after two failed uploads.
         let h = await makeHarness(micMode: "glasses", asyncDelayMs: 2)
         defer { h.cleanup() }
         h.sdk.commands.removeAll()
         h.sdk.protocolViolations.removeAll()
-        h.sdk.imageFailuresThatRetirePage = 1_000
+        h.sdk.imageFailuresThatRetirePage = 2
         h.session.restoreWorkspaceOnGlasses()
-        for _ in 0..<80 where !(h.session.textOnlyMode && h.sdk.hasActivePage && h.sdk.simulatedAudioStreaming) { await waitAsync(0.1) }
+        for _ in 0..<100 {
+            if h.sdk.imageFailuresThatRetirePage == 0 && h.sdk.hasActivePage &&
+                h.sdk.simulatedAudioStreaming && h.sdk.commands.filter({ $0.name == "updateImage" }).count >= 5 { break }
+            await waitAsync(0.1)
+        }
         let imageSends = h.sdk.commands.filter { $0.name == "updateImage" }.count
         let records = Log.shared.lines
         check(records.contains { $0.contains("g2 display phase=failed") && $0.contains("pending=updateImage") && $0.contains("failure=timedOut") },
@@ -4705,24 +4740,15 @@ private func runAllFailureModeTests(repoRoot: String) async {
         check(records.contains { $0.contains("g2 ble failed seq=") && $0.contains("command=updateImage error=transportFailed") },
               "28a: command completion must record the SDK's separate generic error")
         let page = h.sdk.commands.last { $0.name == "createPage" || $0.name == "rebuildPage" }?.parameters ?? [:]
-        let texts = page["textObjects"] as? [[String: Any]] ?? []
-        let z = (texts + (page["listObjects"] as? [[String: Any]] ?? [])).compactMap { $0["zOrderIndex"] as? Int }
-        check(h.session.textOnlyMode && imageSends == 2, "28a: two image failures MUST switch to text-only (mode=\(h.session.textOnlyMode), image sends=\(imageSends))")
-        check(h.sdk.hasActivePage && (page["imageObjects"] as? [[String: Any]] ?? []).isEmpty, "28a: recovery page MUST be active with no image containers")
-        check(texts.contains { ($0["containerName"] as? String) == "hdr-text" } && texts.count <= 8, "28a: text header MUST replace the header images within the 8-text limit (texts=\(texts.count))")
-        check(z.isEmpty || (z.count == texts.count + ((page["listObjects"] as? [[String: Any]])?.count ?? 0) && Set(z).count == z.count), "28a: zOrderIndex MUST stay all-or-nothing and unique (\(z))")
-        check(h.sdk.simulatedAudioStreaming, "28a: glasses microphone MUST be streaming again after the fallback")
-        let before = h.sdk.commands.filter { $0.name == "createPage" || $0.name == "updateImage" }.count
-        await waitAsync(1.5)
-        let after = h.sdk.commands.filter { $0.name == "createPage" || $0.name == "updateImage" }.count
-        check(before == after && h.sdk.hasActivePage, "28a: text-only page MUST stay up with no further page or image retries (\(before) -> \(after))")
-        check(h.sdk.protocolViolations.isEmpty, "28a: fallback MUST NOT break SDK rules (\(h.sdk.protocolViolations))")
-
-        // 28b: the user's Refresh button tries images again.
-        h.sdk.imageFailuresThatRetirePage = 0
+        let images = page["imageObjects"] as? [[String: Any]] ?? []
+        let ids = Set(images.compactMap { $0["containerId"] as? Int })
+        check(h.sdk.hasActivePage && ids == [17, 18, 20] && imageSends >= 5,
+              "28a: both header images and Home tabs must survive repeated image failures")
+        check(h.sdk.simulatedAudioStreaming, "28a: restore the glasses microphone on the hybrid page")
+        check(h.sdk.protocolViolations.isEmpty, "28a: recovery must respect SDK ordering \(h.sdk.protocolViolations)")
         h.session.restoreWorkspaceOnGlasses()
         for _ in 0..<30 where h.sdk.commands.filter({ $0.name == "updateImage" }).count == imageSends { await waitAsync(0.05) }
-        check(!h.session.textOnlyMode && h.sdk.commands.filter { $0.name == "updateImage" }.count > imageSends, "28b: Refresh MUST leave text-only mode and send images again")
+        check(h.sdk.commands.filter { $0.name == "updateImage" }.count > imageSends, "28b: Refresh sends images again")
     }
     do {
         // Negative control 28a-neg: one failure must not give up on images.
@@ -4732,7 +4758,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         h.sdk.imageFailuresThatRetirePage = 1
         h.session.restoreWorkspaceOnGlasses()
         for _ in 0..<40 where !(h.sdk.hasActivePage && h.sdk.commands.filter({ $0.name == "updateImage" }).count >= 2) { await waitAsync(0.1) }
-        check(!h.session.textOnlyMode && h.sdk.commands.filter { $0.name == "updateImage" }.count >= 2, "Negative control 28a-neg: a single image failure MUST keep images on")
+        check(h.sdk.commands.filter { $0.name == "updateImage" }.count >= 2, "Negative control 28a-neg: a single image failure MUST keep images on")
     }
     do {
         // 28c: nothing except Cancel OTA may interrupt an update.

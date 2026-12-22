@@ -81,8 +81,6 @@ final class EnterpriseGlassesLink: PluginLink {
     private var navMapRasterInFlight = false
     private var navHeaderRasterInFlight = false
     private var lastNavSpineLeft: Data?
-    /// Page name in the header, reused by the text-only header.
-    private var lastSpineLabel = "JOAT"
     private var lastNavSpineRight: Data?
 
     // Reader / ScrollBox / Live QuickNote paging state (`HudPresenter.ts:413-432`)
@@ -403,10 +401,6 @@ final class EnterpriseGlassesLink: PluginLink {
             }
         }
 
-        self.session.scheduler.textOnlyHeaderProvider = { [weak self] in
-            guard let self else { return "JOAT" }
-            return "\(self.currentClockString())   \(self.lastSpineLabel)"
-        }
         self.session.onPairReady = { [weak self] _ in
             guard let self else { return }
             self.ringExit = nil
@@ -508,7 +502,11 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.presenter.reset()
         }
         self.session.onRestoreWorkspace = { [weak self] in
-            self?.recreateCurrentSurface()
+            guard let self else { return }
+            self.failedPageRecoveryWork?.cancel()
+            self.failedPageRecoveryWork = nil
+            self.consecutiveFailedRecoveries = 0
+            self.recreateCurrentSurface()
         }
         self.session.onAudioPCM = { [weak self] pcm, role, direction in
             self?.ingestGlassesAudio(pcm, speakerRole: role, direction: direction)
@@ -564,8 +562,7 @@ final class EnterpriseGlassesLink: PluginLink {
         }
         if activeConfirm == nil && activePrompt == nil && !activeConversationOverlay && activeNotificationPopup == nil && activeAssistantOverlay == nil {
             // Keep the original underlay for overlays, which draw their own header.
-            // In fallback mode the scheduler provides the single text-only header.
-            let visible = session.textOnlyMode ? spec : GlassTemplates.withLiveHeader(
+            let visible = GlassTemplates.withLiveHeader(
                 spec, clock: currentClockString(), activities: activeActivityChips()
             )
             presenter.present(visible)
@@ -1735,7 +1732,7 @@ final class EnterpriseGlassesLink: PluginLink {
 
         // Queue text even during a long image transfer. There is no need to
         // regenerate the map or reader artwork just to advance the minute.
-        if !session.textOnlyMode, !presenter.modalActive,
+        if !presenter.modalActive,
            let clock = page.textContainers.firstIndex(where: { $0.name == "hdr-clock" }),
            let status = page.textContainers.firstIndex(where: { $0.name == "hdr-activity" }) {
             if case .home = surfaceMode {
@@ -1761,7 +1758,7 @@ final class EnterpriseGlassesLink: PluginLink {
         let needHomeTabs = !G2HudRasterizer.shared.isHomeTabsTileCached(tabs: tabs)
         let clock = currentClockString()
         let acts = activeActivityChips()
-        let homeClock = session.textOnlyMode ? clock : " "
+        let homeClock = " "
         var labels: [String] = ["JOAT"]
         let activeLbl = currentUnderlayTitle()
         if !labels.contains(activeLbl) { labels.append(activeLbl) }
@@ -1866,7 +1863,6 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private func makeSpine(label: String) -> (left: Data, right: Data) {
         let clock = currentClockString()
-        lastSpineLabel = label
         return G2HudRasterizer.shared.renderHeaderSpine(
             clock: clock,
             label: label,
@@ -2770,8 +2766,7 @@ final class EnterpriseGlassesLink: PluginLink {
         let unreadCount = max(ambientUnread, homeNotificationsCount)
         let tabs = homeTabSpecs()
         // Do not send clock or activity changes through the raster cache.
-        // The text-only fallback uses a changing left image to refresh its header.
-        let clock = session.textOnlyMode ? currentClockString() : " "
+        let clock = " "
         let mic = micIsCurrentlyOpen
 
         // Per `enterprise-ios-sdk.md:482-483`: offload cold CoreGraphics + BMP4 rasterization
@@ -2794,7 +2789,6 @@ final class EnterpriseGlassesLink: PluginLink {
         }
         offMainRasterGeneration &+= 1
 
-        lastSpineLabel = "JOAT"
         let (spineL, spineR) = G2HudRasterizer.shared.renderHeaderSpine(
             clock: clock, label: "JOAT", activities: [], micOpen: mic
         )
@@ -5073,19 +5067,28 @@ final class EnterpriseGlassesLink: PluginLink {
         }
     }
 
+    // Keep a transient failure responsive, then space out full hybrid retries.
+    // In particular, an ACK before a failed image does not reset this budget.
+    static func recoveryDelay(after failures: Int, reason: String?) -> TimeInterval {
+        let delays: [TimeInterval] = [0.25, 0.9, 3.24, 10, 20, 45]
+        let base = delays[min(max(1, failures), delays.count) - 1]
+        switch reason {
+        case "busy", "timedOut", "transportRejected", "transportFailed": return max(0.85, base)
+        default: return base
+        }
+    }
+
     private func scheduleFailedPageRecovery(failureReason: String? = nil) {
         guard !session.imageProbeRunning else { return }
         failedPageRecoveryWork?.cancel()
         consecutiveFailedRecoveries += 1
-        // Existing JOAT retry policy. These intervals are not SDK requirements.
-        let baseDelay = min(5.0, 0.25 * pow(3.6, Double(max(0, consecutiveFailedRecoveries - 1))))
-        let needsAttLedgerDrain = (failureReason == "busy" || failureReason == "timedOut" || failureReason == "transportFailed")
-        let delay = needsAttLedgerDrain ? max(0.85, baseDelay) : baseDelay
+        let delay = Self.recoveryDelay(after: consecutiveFailedRecoveries, reason: failureReason)
         Log.recordMetric("g2 display recovery scheduled reason=\(failureReason ?? "closed") attempt=\(consecutiveFailedRecoveries) delayMs=\(Int(delay * 1000))")
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.failedPageRecoveryWork = nil
-            if self.session.isReady && !self.session.scheduler.hasPageLease && !self.session.imageProbeRunning {
+            if self.session.isReady && !self.session.scheduler.hasPageLease &&
+                !self.session.imageProbeRunning && !self.session.hasActiveOtaOperation && !self.session.restartingControls {
                 Log.recordMetric("g2 display recovery starting")
                 self.recreateCurrentSurface()
             }
@@ -5177,7 +5180,8 @@ final class EnterpriseGlassesLink: PluginLink {
         // genuinely stable — `phase == "active"` fires on `createPage` ACK before images
         // upload, so resetting there would turn `createPage -> image fail` into a 250ms loop.
         if event.phase == "heartbeat" {
-            consecutiveFailedRecoveries = 0
+            // The SDK can renew a lease between image fragments.
+            if !session.scheduler.hasPendingImages { consecutiveFailedRecoveries = 0 }
             checkRingHandoff(event)
             if session.restartingControls { return }
             ensureGlassesMicSyncedIfNeeded()
