@@ -7,8 +7,8 @@ On 19 December 2026 Xcode 27.2 devicectl listed a connected simulated iPhone 18 
 ### Upgrade and recover Mac features
 
 1. Keep the existing JOAT installation and G2/R1 pairing. Update in place. Confirm Tailscale is connected on both devices and JOAT is running on the Mac.
-2. Open [Pair JOAT iPhone.command](scripts/Pair%20JOAT%20iPhone.command) on the Mac. In JOAT Brain choose **Agents → Pair Mac**. Check the hostname against the Mac before accepting. Never record, photograph or share the code.
-3. Check the Messages connection and Terminal agent list. Reopen the app to verify persistence. Leave real conversations and agent commands untouched.
+2. In JOAT on the Mac, open **Glasses → Show Pairing Code**. In JOAT Brain choose **Agents → Pair Mac**. Check the hostname against the Mac before accepting. Never record, photograph or share the code.
+3. Check the Messages connection and Terminal agent list, and that Home shows the Gemini key as Saved. Reopen the app to verify persistence. Leave real conversations and agent commands untouched.
 4. In a controlled session with no active work, interrupt the phone's network and request a refresh. Expect a failure or standby status. Restore the network and confirm a fresh read succeeds without changing Bluetooth pairing.
 5. While artwork is arriving, swipe on the current Home tab and open a different list. Confirm the cursor catches up, the first row does not open by itself and one deliberate tap after the list appears selects once. Use a harmless list and avoid live confirmations.
 
@@ -19,8 +19,9 @@ Keep the current pairing intact. Run these on a device with no pending real appr
 | Situation | Expected result | Record |
 |---|---|---|
 | Swipe on Home with the R1, then in reverse on the right and left temples | Each swipe moves once. A working swipe can be unlabelled. | Tab changes and Last input in Enterprise G2 |
-| Double tap to cancel a harmless confirmation | No acceptance. A retryable request may return to editing. | Order, source and elapsed time between click and doubleClick |
+| Double tap the ring to cancel a harmless confirmation. The log shows whether `click` comes before `doubleClick` | No acceptance. A retryable request may return to editing. | Order, source and elapsed time between click and doubleClick |
 | Single tap a harmless confirmation and put the display to sleep immediately | No delayed acceptance after wake if sleep arrived during the 450 ms window | Confirmation outcome, page and timestamps |
+| Open a list. Swipe with the ring, then tap the ring, then repeat on a temple | The highlighted row opens | The `kind`, `container`, `row` and `source` fields of each `g2 display` log line |
 | Lose the G2 link with a pending test confirmation and reconnect | The old request is declined. The next Home tap acts on Home. | Prior action outcome and new connection generation |
 | Interrupt an on-demand hold with the system menu, sleep or a link loss. Release after returning. | The interrupted hold is cancelled once. The late release sends no command. | Mic enable and disable acknowledgements, cancellation and next successful hold |
 

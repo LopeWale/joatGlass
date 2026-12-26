@@ -4,7 +4,7 @@ This source trace covers the iPhone target at c154bae plus the reliability workt
 
 | Capability | iPhone and JOAT backend | Wearer action and result | Mac and status |
 |---|---|---|---|
-| Home | Cards.publish and PanelPublisher.publishAll | Browse Notifications, Reminders, News, Pomodoro and QuickNotes tabs | None, implemented |
+| Home | Cards.publish, PanelPublisher.publishAll and Brain.connectOverview | Time, date, weather, Mac status, running things and notifications. Every feature opens from the menu | None, implemented |
 | Notifications | Cards.persist, publish, acknowledge and dismiss JOAT-originated cards | Popup, browse, dismiss or open cue | Source dependent, partially wired. No general phone notification mirror found |
 | Messages | Messages.confirmDraft, MacMessages.threads/history/send, Intents.ShowTextIntent, NextTextIntent and TextSentIntent | Select conversation, dictate, pick contact, review before sending | Requires Mac service for Mac history and delivery. Shortcut-based routes require setup |
 | Mail | Mail, GmailTransport, GmailKeychain and MIMEParser | Unified Gmail list, thread, reply or new draft with confirmation | None, implemented with configured accounts and network |
@@ -37,7 +37,7 @@ CapabilityMenu.retire releases the current visit. Its request checks suppress ou
 
 The new screen-transition fixture covers selectable lists labelled Messages, Mail, Reminders, QuickNotes, News and Agent Terminal. Each case checks the request ID that reaches the input handler. The separate feature suites exercise the feature logic. Real service delivery and lens visibility still need device checks.
 
-**Agents → Pair Mac** configures Messages, Agent Terminal and the Mac assistant over Tailscale. These services share a hostname and use separate credentials. A working BLE connection cannot establish Mac availability. Cached terminal data is no longer evidence of a successful refresh. See the [failure cases and recovery instructions](GLASSES_AUDIT.md).
+**Agents → Pair Mac** configures Messages, Agent Terminal and the Mac assistant over Tailscale, and saves the Mac's Gemini key when the code carries one. These services share a hostname and use separate credentials. A working BLE connection cannot establish Mac availability. Cached terminal data is no longer evidence of a successful refresh. See the [failure cases and recovery instructions](GLASSES_AUDIT.md).
 
 Mail.pageList filters the existing threads. The previous setting observer applied the new filter before comparing both snapshots, suppressing the redraw. Mail now publishes once per changed value. The foundation suite checks the two filter directions, the contents inside the callback and duplicate suppression.
 

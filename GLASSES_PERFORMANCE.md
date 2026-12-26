@@ -12,7 +12,7 @@
 | Busy text stream | Smallest dirty ID always first | Rotate dirty IDs. Eligible artwork receives a turn after two texts for initial mounting or four for refresh |
 | Disconnect with delayed completion | Previous callback can release next command | Guard sequence and occupied command before touching state |
 
-The header changes apply to eligible base screens. The initial text and controls travel with the page definition, followed by artwork. A text change cannot interrupt an already submitted image. The existing 110 ms spacing is a JOAT policy. The consumer SDK timing quotation formerly in EnterpriseG2Hardware.swift does not establish an Enterprise limit. Text can use this gap. The scheduler uses system uptime so a wall-clock adjustment cannot extend the gap.
+The header changes apply to eligible base screens. The initial text and controls travel with the page definition, followed by artwork. A text change cannot interrupt an already submitted image. JOAT adds no wait between images. It had a 110 ms gap until December 24, taken from the consumer SDK. The Enterprise SDK sends one command at a time and waits for each 4,096-byte block. Every image uses compressMode 0, the SDK default.
 
 ## Evidence and limits
 
