@@ -14,6 +14,9 @@ final class Prompts: BrainFeature {
     private static let partialCoalesceSeconds: TimeInterval = 0.14
     private static let emptyTapLatchExpirySeconds: TimeInterval = 1.50
 
+    /// Why a question ended with no answer.
+    enum Unanswered { case nothingHeard, notSent, micRefused, cancelled }
+
     private struct Open {
         let id: String
         let field: String
@@ -63,6 +66,9 @@ final class Prompts: BrainFeature {
 
     var active: Bool { open != nil }
 
+    /// Set just before `answer(nil)`, for owners that tell the wearer why.
+    private(set) var unanswered: Unanswered = .cancelled
+
     init(link: PluginLink) { self.link = link }
 
     func pluginConnected() {
@@ -86,7 +92,7 @@ final class Prompts: BrainFeature {
         let minEpoch = onResetUtterance?("prompt opened (\(field))") ?? 0
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, let current = self.open, current.id == id else { return }
-            self.finish(nil, notify: true, why: "no answer in \(boundedSeconds) s")
+            self.timedOut(current, after: boundedSeconds)
         }
         open = Open(
             id: id,
@@ -307,7 +313,7 @@ final class Prompts: BrainFeature {
             if DebugSeed.answersQuestions, message.bool("success") == false { return }
             #endif
             if message.bool("success") == false {
-                finish(nil, notify: false, why: "the glasses could not open the mic")
+                finish(nil, notify: false, why: "the glasses could not open the mic", unanswered: .micRefused)
             } else {
                 o.listeningSince = Date()
                 open = o
@@ -396,7 +402,7 @@ final class Prompts: BrainFeature {
         let seconds = o.timeoutSeconds
         let nextTimeout = DispatchWorkItem { [weak self] in
             guard let self, let current = self.open, current.id == promptId else { return }
-            self.finish(nil, notify: true, why: "no answer in \(seconds) s")
+            self.timedOut(current, after: seconds)
         }
         o.timeout = nextTimeout
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(seconds), execute: nextTimeout)
@@ -440,7 +446,12 @@ final class Prompts: BrainFeature {
         return String(chars)
     }
 
-    private func finish(_ said: String?, notify: Bool, why: String) {
+    private func timedOut(_ o: Open, after seconds: Int) {
+        let silent = Self.combine(segments: o.segments, partial: o.partial).isEmpty
+        finish(nil, notify: true, why: "no answer in \(seconds) s", unanswered: silent ? .nothingHeard : .notSent)
+    }
+
+    private func finish(_ said: String?, notify: Bool, why: String, unanswered: Unanswered = .cancelled) {
         guard let o = open else { return }
         open = nil
         o.timeout.cancel()
@@ -459,6 +470,7 @@ final class Prompts: BrainFeature {
             link.send(["kind": "prompt.cancel", "promptId": o.id, "connectionGeneration": generation])
         }
         if finalSaid == nil { Log.add("prompt \(o.id.prefix(6)) closed: \(why)") }
+        self.unanswered = unanswered
         o.answer(finalSaid)
     }
 }

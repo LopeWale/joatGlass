@@ -95,6 +95,7 @@ struct EnterpriseGlassesSheet: View {
     @State private var pendingOtaMeta: G2OtaPackageMetadata?
     @State private var otaValidationError: String?
     @State private var showOtaConfirm = false
+    @AppStorage(G2CommandScheduler.picturesBeforeMicKey) private var picturesBeforeMic = true
 
     var body: some View {
         NavigationStack {
@@ -182,10 +183,25 @@ struct EnterpriseGlassesSheet: View {
             }
         }
         .tint(JoatTheme.accent)
+        .onAppear {
+            session.refreshSystemBluetoothSnapshot()
+            session.searchForRing()
+        }
+    }
+
+    /// What this iPhone itself sees of the ring. Presses have their own rows.
+    private var ringLinkSummary: String {
+        switch session.ringLink {
+        case .notSeen: return "Not seen by this iPhone"
+        case .nearby(let at): return "Nearby, seen \(at.formatted(date: .omitted, time: .shortened))"
+        case .connected: return "Connected to this iPhone"
+        case .disconnected(let at): return "Disconnected from this iPhone at \(at.formatted(date: .omitted, time: .shortened))"
+        }
     }
 
     private var controlsSection: some View {
         Section {
+            LabeledContent("R1 link", value: ringLinkSummary)
             LabeledContent("Last input", value: session.lastControlInput ?? "None this session")
             LabeledContent("R1 gestures", value: String(session.ringGestureCount))
             if let at = session.lastRingEventAt {
@@ -197,11 +213,11 @@ struct EnterpriseGlassesSheet: View {
                 Label(session.restartingControls ? "Restarting…" : "Restart JOAT Controls",
                       systemImage: "arrow.clockwise")
             }
-            .disabled(session.hasActiveOtaOperation || session.imageProbeRunning || session.restartingControls)
+            .disabled(session.hasActiveOtaOperation || session.restartingControls)
         } header: {
             Text("R1 & temple controls")
         } footer: {
-            Text("Try a swipe on JOAT Home. G2 can report swipes without naming the device. Restarting reopens JOAT’s page and briefly interrupts the glasses mic. It keeps Bluetooth connected and cannot pair a ring.")
+            Text("Ring presses reach JOAT through the glasses. “R1 link” only shows what this iPhone sees of the ring over Bluetooth.")
         }
     }
 
@@ -308,15 +324,31 @@ struct EnterpriseGlassesSheet: View {
                     .foregroundStyle(phaseColor)
             }
             HStack {
-                Text("Temples")
+                Text("Left temple")
                 Spacer()
-                Text("L: \(session.leftPhase.rawValue) · R: \(session.rightPhase.rawValue)")
+                let leftIOS = session.systemBluetooth.leftConnectedInIOS ? "iOS BT · " : ""
+                Text("\(leftIOS)\(session.leftPhase.rawValue)")
                     .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(session.leftPhase == .ready ? JoatTheme.accent : .secondary)
             }
+            HStack {
+                Text("Right temple")
+                Spacer()
+                let rightIOS = session.systemBluetooth.rightConnectedInIOS ? "iOS BT · " : ""
+                Text("\(rightIOS)\(session.rightPhase.rawValue)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(session.rightPhase == .ready ? JoatTheme.accent : .secondary)
+            }
+            LabeledContent("Even R1 Ring", value: ringLinkSummary)
 
             LabeledContent("Display", value: session.displaySummary)
             LabeledContent("Glasses mic", value: session.scheduler.audioEnabled ? "Enabled" : "Off")
+
+            if session.isFirstPairing {
+                Text(EnterpriseG2SessionManager.firstPairingHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             if let err = session.lastError {
                 Text(err)
@@ -381,9 +413,12 @@ struct EnterpriseGlassesSheet: View {
                                     .clipShape(Capsule())
                             }
                         }
-                        Text("Left: \(c.leftEndpoint != nil ? "●" : "○")   Right: \(c.rightEndpoint != nil ? "●" : "○")")
+                        let isActiveCandidate = (session.readySerialNumber == c.serialNumber)
+                        let hasLeft = c.leftEndpoint != nil || (isActiveCandidate && session.leftPhase == .ready)
+                        let hasRight = c.rightEndpoint != nil || (isActiveCandidate && session.rightPhase == .ready)
+                        Text("Left: \(hasLeft ? "●" : "○")   Right: \(hasRight ? "●" : "○")")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle((hasLeft && hasRight) ? JoatTheme.accent : .secondary)
                     }
                     Spacer()
                     let isActiveCandidate = (session.readySerialNumber == c.serialNumber)
@@ -392,7 +427,7 @@ struct EnterpriseGlassesSheet: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(JoatTheme.accent)
-                    .disabled(!c.hasBothSides || !c.isLicensed || connectDisabled)
+                    .disabled((!c.hasBothSides && !isActiveCandidate) || !c.isLicensed || connectDisabled)
                 }
             }
         }
@@ -486,7 +521,8 @@ struct EnterpriseGlassesSheet: View {
     }
 
     private var otaSection: some View {
-        Section("Advanced") {
+        Section {
+            Toggle("Send pictures before glasses mic", isOn: $picturesBeforeMic)
             DisclosureGroup("Manual Firmware Update (.evenota)", isExpanded: $showAdvancedOta) {
                 Text("Most people don't need this. To update your glasses, use the Even Realities app; Enterprise connections need firmware 2.5.0 or later. Only use this if Even Realities sends you an official .evenota file for your G2.")
                     .font(.caption)
@@ -530,6 +566,10 @@ struct EnterpriseGlassesSheet: View {
                 }
                 .disabled(!session.isReady || session.hasActiveOtaOperation)
             }
+        } header: {
+            Text("Advanced")
+        } footer: {
+            Text("Leave on. When on, the glasses mic waits for page pictures and pauses briefly while a picture is sent. Turn off only to compare against the Dec 22 behaviour on the same glasses, then export diagnostics.")
         }
     }
 

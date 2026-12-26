@@ -48,6 +48,9 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         var deletedAt: Date? = nil
         /// True when ink strokes or floating canvas images changed and Vision OCR is pending.
         var needsOCR: Bool? = nil
+        // The target and original boundary survive termination during dictated additions.
+        var resumedTextID: String? = nil
+        var resumedParagraphCount: Int? = nil
     }
 
     struct TextNote: Codable {
@@ -90,11 +93,15 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         }
     }
 
+    private(set) var saveFailed = false
+    private(set) var artworkRevision: [String: Int] = [:]
+
     private func persist(notify: Bool = true) {
+        saveFailed = false
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         do { try encoder.encode(stored).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
-        catch { Log.add("quicknotes save failed: \(error)") }
+        catch { saveFailed = true; Log.add("quicknotes save failed: \(error)") }
         if notify { onStoreChange?() }
     }
 
@@ -154,6 +161,15 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     /// Reference-counted pages currently open in `PageView` — prevents split/compact
     /// layout overlap from releasing the editing lock prematurely.
     private var editingPageCounts: [String: Int] = [:]
+    var editorAppend: [String: (String) -> Bool] = [:]
+
+    private var autoSummaryEnabled: Bool {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { JOATSettings.shared.notes.autoSummarizeOnSave }
+        }
+        let key = JOATSettings.NotesSettings.autoSummarizeOnSaveKey
+        return (JOATSettings.resolveDefaultStore().object(forKey: key) as? NSNumber)?.boolValue ?? true
+    }
     private var lastKnownCuesEnabled: Bool = (JOATSettings.resolveDefaultStore().object(forKey: Cues.enabledKey) as? NSNumber)?.boolValue ?? false
     private var defaultsObserver: NSObjectProtocol?
 
@@ -165,6 +181,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         guard let current = editingPageCounts[id] else { return }
         if current <= 1 {
             editingPageCounts.removeValue(forKey: id)
+            editorAppend.removeValue(forKey: id)
         } else {
             editingPageCounts[id] = current - 1
         }
@@ -254,9 +271,32 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     private func recoverInterrupted() {
         var changed = false
         for i in stored.voice.indices.reversed() where stored.voice[i].state == "open" {
-            stored.voice[i].paragraphs = stored.voice[i].paragraphs.filter { !$0.isEmpty }
-            if stored.voice[i].paragraphs.isEmpty { stored.voice.remove(at: i) }
-            else { stored.voice[i].state = "saved" }
+            var entry = stored.voice[i]
+            entry.paragraphs.removeAll { $0.isEmpty }
+            let original = Self.pageParagraphs(typed: entry.typed ?? "", handwriting: entry.handwriting)
+            let boundary = entry.resumedParagraphCount ?? (entry.page == true && entry.paragraphs.starts(with: original) ? original.count : 0)
+            let added = entry.paragraphs.dropFirst(max(0, boundary)).joined(separator: "\n")
+            if let target = entry.resumedTextID,
+               let t = stored.text.firstIndex(where: { $0.id == target && !$0.deleted && $0.deletedAt == nil }) {
+                if !added.isEmpty {
+                    stored.text[t].text = Self.appending(added, to: stored.text[t].text)
+                    stored.text[t].updated = entry.updated
+                    stored.text[t].summary = nil
+                }
+                stored.voice.remove(at: i)
+            } else if entry.page == true || !entry.paragraphs.isEmpty || entry.audioFiles?.isEmpty == false {
+                if entry.page == true {
+                    if !added.isEmpty { entry.typed = Self.appending(added, to: entry.typed ?? "") }
+                    entry.paragraphs = Self.pageParagraphs(typed: entry.typed ?? "", handwriting: entry.handwriting)
+                }
+                if !added.isEmpty && entry.summary != nil { entry.summaryStale = true }
+                entry.state = "saved"
+                entry.resumedTextID = nil
+                entry.resumedParagraphCount = nil
+                stored.voice[i] = entry
+            } else {
+                stored.voice.remove(at: i)
+            }
             changed = true
         }
         if changed { persist() }
@@ -283,11 +323,13 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         defer { audioCaptureLock.unlock() }
         return _isCapturingNoteAudio
     }
+    var onRecordingChanged: (() -> Void)?
     private var rec = Rec.paused {
         didSet {
             audioCaptureLock.lock()
             _isCapturingNoteAudio = (rec == .recording)
             audioCaptureLock.unlock()
+            if rec != oldValue { onRecordingChanged?() }
         }
     }
     private var holding = false
@@ -616,7 +658,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         resumedInitialParagraphCount = 0
         viewedNote = nil
         stored.voice.append(VoiceNote(id: UUID().uuidString.lowercased(), title: raw, state: "open",
-                                      created: now, updated: now, paragraphs: []))
+                                      created: now, updated: now, paragraphs: [], audioFiles: []))
         openIndex = stored.voice.count - 1
         inputs = []; recordedBefore = 0; discardPending = false; resumeAfterKeep = false
         holding = false; holdInput = nil; laneClosedAt = nil; finalizing = false
@@ -652,6 +694,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         guard let idx = stored.voice.firstIndex(where: { $0.id == id && $0.state == "saved" && $0.deletedAt == nil }) else {
             return "That note no longer exists."
         }
+        guard !isEditingPage(id), !PageStore.hasPendingDraft(id) else { return "Finish editing the page on your phone before recording onto it." }
         var snapshot = stored.voice[idx]
         snapshot.paragraphs = snapshot.paragraphs.filter { !$0.isEmpty }
         resumedSnapshot = snapshot
@@ -659,6 +702,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         resumedInitialParagraphCount = snapshot.paragraphs.count
         stored.voice[idx].paragraphs = snapshot.paragraphs
         stored.voice[idx].state = "open"
+        stored.voice[idx].resumedParagraphCount = resumedInitialParagraphCount
         openIndex = idx
         inputs = []; recordedBefore = 0; discardPending = false; resumeAfterKeep = false
         holding = false; holdInput = nil; laneClosedAt = nil; finalizing = false
@@ -712,7 +756,10 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             state: "open",
             created: t.created,
             updated: now,
-            paragraphs: initial
+            paragraphs: initial,
+            audioFiles: [],
+            resumedTextID: id,
+            resumedParagraphCount: initial.count
         ))
         openIndex = stored.voice.count - 1
         inputs = []; recordedBefore = 0; discardPending = false; resumeAfterKeep = false
@@ -1064,26 +1111,32 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             self.cues?.setHoldSuppression(false)
             let title = self.stored.voice[i].title
             var sections = self.stored.voice[i].paragraphs.filter { !$0.isEmpty }
+            let pending = self.stored.voice[i]
             let snapshot = self.resumedSnapshot
             let textSnap = self.resumedTextSnapshot
             let priorCount = self.resumedInitialParagraphCount
             if let textSnap {
-                if self.stored.voice.indices.contains(i) {
-                    self.stored.voice.remove(at: i)
-                }
+                let temporary = self.stored.voice.remove(at: i)
                 let added = Array(sections.dropFirst(min(priorCount, sections.count)))
-                self.clearOpen()
                 guard !added.isEmpty,
                       let tIdx = self.stored.text.firstIndex(where: { $0.id == textSnap.id && !$0.deleted && $0.deletedAt == nil }) else {
+                    self.clearOpen()
                     self.persist()
                     self.changed()
                     completion("No new words recorded; kept “\(title)” unchanged.")
                     return
                 }
-                let existing = self.stored.text[tIdx].text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let existing = self.stored.text[tIdx].text
                 let addedText = added.joined(separator: "\n")
-                let combined = existing.isEmpty ? addedText : existing + "\n" + addedText
-                self.updateTextNote(textSnap.id, text: combined)
+                let combined = Self.appending(addedText, to: existing)
+                guard self.updateTextNote(textSnap.id, text: combined) else {
+                    self.stored.voice.insert(temporary, at: i)
+                    self.finalizing = false
+                    self.changed()
+                    completion("Could not save. Your words are still in the open note. Try again.")
+                    return
+                }
+                self.clearOpen()
                 self.changed()
                 let preview = combined.count <= 72 ? combined : String(combined.prefix(69)) + "…"
                 completion("Saved QuickNote: \(preview)")
@@ -1116,9 +1169,9 @@ final class QuickNotes: VoiceCommand, PanelProvider {
                     return
                 }
                 if self.stored.voice[i].page == true {
-                    let prevTyped = (self.stored.voice[i].typed ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let prevTyped = self.stored.voice[i].typed ?? ""
                     let addedText = added.joined(separator: "\n")
-                    let nextTyped = prevTyped.isEmpty ? addedText : prevTyped + "\n" + addedText
+                    let nextTyped = Self.appending(addedText, to: prevTyped)
                     self.stored.voice[i].typed = nextTyped
                     sections = Self.pageParagraphs(typed: nextTyped, handwriting: self.stored.voice[i].handwriting)
                 }
@@ -1127,6 +1180,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
                     self.stored.voice[i].summaryStale = true
                 }
             }
+            self.stored.voice[i].resumedParagraphCount = nil
             self.stored.voice[i].paragraphs = sections
             if let given = self.cues?.given, !given.isEmpty {
                 let formatted = given.map { "\($0.label): \($0.title) — \($0.body)" }
@@ -1136,18 +1190,20 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             self.stored.voice[i].state = "saved"
             self.stored.voice[i].updated = Date()
             let savedId = self.stored.voice[i].id
+            self.persist(notify: false)
+            guard !self.saveFailed else {
+                self.stored.voice[i] = pending
+                self.finalizing = false
+                self.changed()
+                completion("Could not save. Your words are still in the open note. Try again.")
+                return
+            }
             self.clearOpen()
-            self.persist()
+            self.onStoreChange?()
             self.changed()
             self.publishPanel?()
             completion("Saved Voice Note: \(title). \(sections.count) transcript section\(sections.count == 1 ? "" : "s").")
-            let autoSummarizeEnabled: Bool = {
-                if Thread.isMainThread {
-                    return MainActor.assumeIsolated { JOATSettings.shared.notes.autoSummarizeOnSave }
-                }
-                return (JOATSettings.resolveDefaultStore().object(forKey: JOATSettings.NotesSettings.autoSummarizeOnSaveKey) as? NSNumber)?.boolValue ?? true
-            }()
-            if autoSummarizeEnabled, self.insightsAvailable {
+            if self.autoSummaryEnabled, self.insightsAvailable {
                 self.summarize(savedId) { receipt in Log.add("auto-summary: \(receipt)") }
             }
         }
@@ -1191,9 +1247,9 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     }
 
     static let pageSize = 15
-    /// The newest rows of the open note sent to the glasses, which page it
+    /// The newest text of the open note sent to the glasses, which page it
     /// (a swipe reads back through it).
-    static let liveRows = 400
+    static let liveCharacters = 24_800
     static let liveTitle = "QUICKNOTES · NEW NOTE"
     static let finishControls = [("Save", "stop"), ("Discard", "discard_now"), ("Cancel", "back_to_live")]
     static let discardControls = [("Discard", "confirm_discard"), ("Cancel", "keep")]
@@ -1510,15 +1566,15 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             notice = capturing ? "● Listening…" : "Tap to record, or hold to talk."
         }
         let body = (lines + (notice.map { [$0] } ?? [])).joined(separator: "\n")
-        let rowsOut = Array(ReaderText.rows(body).suffix(Self.liveRows))
-        let trimmedBody = rowsOut.joined()
+        // The glasses reader breaks lines and pages itself, so this sends plain text.
+        let trimmedBody = String(body.suffix(Self.liveCharacters))
         let s = recordedSeconds
         let clock = String(format: "%02d:%02d", s / 60, s % 60)
         let hint = holding ? "● Listening \(clock) · let go: done"
             : capturing ? "● REC \(clock) · tap: pause · left x2: finish"
             : "\(clock) · tap: record · hold: talk"
         let cuesOn = Self.currentCuesEnabled(cues: cues)
-        let key = "\(rowsOut)|\(capturing)|\(holding)|\(cuesOn)"
+        let key = "\(trimmedBody)|\(capturing)|\(holding)|\(cuesOn)"
         if !force, key == liveKey, page == .live { return }
         rows = [.control("live", "toggle")]
         page = .live
@@ -1650,8 +1706,8 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             receipt = startHeld(usePrep: true)
         case let act where act.hasPrefix("resume_note:"):
             let id = String(act.dropFirst("resume_note:".count))
-            _ = resumeSavedNote(id, hold: false)
-            showLive()
+            let receipt = resumeSavedNote(id, hold: false)
+            if active { showLive() } else { hud.receipt(receipt) }
             return
         case let act where act.hasPrefix("note_reminders:"):
             let id = String(act.dropFirst("note_reminders:".count))
@@ -1782,8 +1838,8 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         switch name {
         case "quicknotes-add":
             if !active, let v = viewedNote {
-                _ = resumeSavedNote(v.id, hold: false)
-                showLive()
+                let receipt = resumeSavedNote(v.id, hold: false)
+                if active { showLive() } else { hud.receipt(receipt) }
             }
         case "quicknotes-reminders":
             if !active, let v = viewedNote {
@@ -2058,13 +2114,13 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     static let textNoteSummaryMinWords = 8
 
     private func scheduleTextNoteSummaryIfWarranted(_ id: String, text: String) {
-        guard Self.words(text).count >= Self.textNoteSummaryMinWords else { return }
+        guard autoSummaryEnabled, Self.words(text).count >= Self.textNoteSummaryMinWords else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             // Touch OnPhoneAI / Keychain off the main actor first so deterministic
             // voice commands never block @MainActor on cold Keychain reads.
             _ = OnPhoneAI.shared.anyConfigured
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.insightsAvailable else { return }
+                guard let self, self.autoSummaryEnabled, self.insightsAvailable else { return }
                 self.summarizeTextNote(id)
             }
         }
@@ -2074,26 +2130,60 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         let now = Date()
         let id = UUID().uuidString.lowercased()
         stored.text.append(TextNote(id: id, text: text, created: now, updated: now))
-        persist()
+        persist(notify: false)
+        guard !saveFailed else {
+            stored.text.removeLast()
+            return "error: could not save the QuickNote. Check available storage and try again."
+        }
+        onStoreChange?()
         publishPanel?()
         scheduleTextNoteSummaryIfWarranted(id, text: text)
         let preview = text.count <= 72 ? text : String(text.prefix(69)) + "…"
         return "Saved QuickNote: \(preview)"
     }
 
+    /// A phone draft can outlive a dictation or glasses append. Only merge a clean suffix.
+    func commitTextEdit(_ original: TextNote, draft: String) -> String? {
+        guard let latest = textNotes.first(where: { $0.id == original.id }) else {
+            return "This note is no longer available. Copy your draft before closing."
+        }
+        guard draft != original.text else { return nil }
+        guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "Enter some text before saving."
+        }
+        guard latest.text.hasPrefix(original.text) else {
+            return "This note changed while you were editing. Copy your draft and reopen the note."
+        }
+        var suffix = String(latest.text.dropFirst(original.text.count))
+        if !original.text.hasSuffix("\n"), suffix.hasPrefix("\n") { suffix.removeFirst() }
+        let merged = suffix.isEmpty ? draft : Self.appending(suffix, to: draft)
+        guard updateTextNote(original.id, text: merged) else {
+            return "Could not save. Your draft is still open."
+        }
+        return nil
+    }
+
     /// Updates a Quick Text Note once the wearer finishes editing and closes its sheet,
     /// then refreshes its AI summary in the background.
-    func updateTextNote(_ id: String, text rawText: String) {
+    @discardableResult
+    func updateTextNote(_ id: String, text rawText: String) -> Bool {
         let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, let i = stored.text.firstIndex(where: { $0.id == id && !$0.deleted && $0.deletedAt == nil }) else { return }
-        guard stored.text[i].text != cleaned else { return }
-        stored.text[i].text = cleaned
+        guard !cleaned.isEmpty, let i = stored.text.firstIndex(where: { $0.id == id && !$0.deleted && $0.deletedAt == nil }) else { return false }
+        let before = stored.text[i]
+        guard before.text != rawText else { return true }
+        stored.text[i].text = rawText
         stored.text[i].summary = nil
         stored.text[i].updated = Date()
+        persist(notify: false)
+        guard !saveFailed else {
+            stored.text[i] = before
+            return false
+        }
         insightsGaveUp.remove(id)
-        persist()
+        onStoreChange?()
         publishPanel?()
         scheduleTextNoteSummaryIfWarranted(id, text: cleaned)
+        return true
     }
 
     private func strippedForAppend(_ raw: String) -> String {
@@ -2179,6 +2269,10 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         return best
     }
 
+    static func appending(_ addition: String, to existing: String) -> String {
+        existing + (existing.isEmpty || existing.hasSuffix("\n") ? "" : "\n") + addition
+    }
+
     func appendTextToNote(targetQuery: String?, text rawAddition: String) -> (ok: Bool, message: String, id: String?) {
         let addition = rawAddition.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !addition.isEmpty, !rawAddition.contains("\u{0}") else {
@@ -2200,18 +2294,29 @@ final class QuickNotes: VoiceCommand, PanelProvider {
 
         case .savedText(let ti):
             let noteId = stored.text[ti].id
-            let existing = stored.text[ti].text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let combined = existing.isEmpty ? addition : existing + "\n" + addition
-            updateTextNote(noteId, text: combined)
+            let existing = stored.text[ti].text
+            let combined = Self.appending(addition, to: existing)
+            guard updateTextNote(noteId, text: combined) else {
+                return (false, "Could not save the addition.", noteId)
+            }
             let preview = addition.count <= 60 ? addition : String(addition.prefix(57)) + "…"
             return (true, "Added to QuickNote: \(preview)", noteId)
 
         case .savedVoice(let vi):
-            let noteId = stored.voice[vi].id
+            let previous = stored.voice[vi]
+            let noteId = previous.id
             let title = stored.voice[vi].title.isEmpty ? "Untitled" : stored.voice[vi].title
             if stored.voice[vi].page == true {
-                let prevTyped = (stored.voice[vi].typed ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let nextTyped = prevTyped.isEmpty ? addition : prevTyped + "\n" + addition
+                if isEditingPage(noteId) {
+                    guard editingPageReferenceCount(noteId) == 1, editorAppend[noteId]?(addition) == true else {
+                        return (false, "Page is being edited. Finish editing and try again.", noteId)
+                    }
+                    return (true, "Added to QuickNote “\(title)”.", noteId)
+                }
+                guard !PageStore.hasPendingDraft(noteId) else {
+                    return (false, "Save the draft on your phone before adding to this page.", noteId)
+                }
+                let nextTyped = Self.appending(addition, to: stored.voice[vi].typed ?? "")
                 stored.voice[vi].typed = nextTyped
                 stored.voice[vi].paragraphs = Self.pageParagraphs(typed: nextTyped, handwriting: stored.voice[vi].handwriting)
             } else {
@@ -2222,9 +2327,14 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             if stored.voice[vi].summary != nil {
                 stored.voice[vi].summaryStale = true
             }
-            persist()
+            persist(notify: false)
+            guard !saveFailed else {
+                stored.voice[vi] = previous
+                return (false, "Could not save the addition.", noteId)
+            }
+            onStoreChange?()
             publishPanel?()
-            if insightsAvailable, !isEditingPage(noteId) {
+            if autoSummaryEnabled, insightsAvailable, !isEditingPage(noteId) {
                 summarize(noteId) { receipt in Log.add("append-summary: \(receipt)") }
             }
             return (true, "Added to QuickNote “\(title)”.", noteId)
@@ -2408,6 +2518,8 @@ extension QuickNotes.VoiceNote {
         audioFiles = try c.decodeIfPresent([String].self, forKey: .audioFiles)
         deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
         needsOCR = try c.decodeIfPresent(Bool.self, forKey: .needsOCR)
+        resumedTextID = try c.decodeIfPresent(String.self, forKey: .resumedTextID)
+        resumedParagraphCount = try c.decodeIfPresent(Int.self, forKey: .resumedParagraphCount)
     }
 }
 
@@ -2482,10 +2594,11 @@ extension QuickNotes {
     /// its summary and title as soon as one does. Brain runs this every ten
     /// minutes and soon after launch.
     func retryPendingInsights() {
-        guard insightsAvailable else { return }
+        guard autoSummaryEnabled, insightsAvailable else { return }
         let pending = retained.filter {
             !isEditingPage($0.id)
-                && ($0.summary == nil || ($0.page == true && $0.summaryStale == true))
+                && ($0.page != true || (!PageStore.hasPendingDraft($0.id) && $0.needsOCR != true))
+                && ($0.summary == nil || $0.summaryStale == true)
                 && !transcript($0).isEmpty
                 && !summaryRuns.isRunning($0.id)
                 && !insightsGaveUp.contains($0.id)
@@ -2523,6 +2636,7 @@ extension QuickNotes {
                 if case .success = result { self.insightsGaveUp.insert(id) }
                 return
             }
+            guard self.stored.text[i].text.trimmingCharacters(in: .whitespacesAndNewlines) == body else { return }
             self.stored.text[i].summary = parsed.summary
             self.persist()
         }
@@ -2550,7 +2664,7 @@ extension QuickNotes {
             let rerun = self.summaryRuns.finish(id)
             defer {
                 self.insightsChanged(id)
-                if rerun { self.summarize(id) { receipt in Log.add("summary rerun: \(receipt)") } }
+                if rerun && self.autoSummaryEnabled { self.summarize(id) { receipt in Log.add("summary rerun: \(receipt)") } }
             }
             let raw: String
             switch result {
@@ -2564,6 +2678,10 @@ extension QuickNotes {
                 self.insightsGaveUp.insert(id)
                 self.insightProblems[id] = "The summarizer returned an unusable answer. Tap Re-summarize to retry."
                 completion("The summarizer returned an unusable answer. Say: summarize the last note, to retry.")
+                return
+            }
+            guard self.transcript(self.stored.voice[i]) == text, self.stored.voice[i].state == n.state else {
+                completion("The note changed while it was being summarized.")
                 return
             }
             self.stored.voice[i].summary = parsed.summary
@@ -3100,17 +3218,22 @@ extension QuickNotes {
     /// Add what the wearer accepted (selected items on the glasses' checklist, or
     /// Add in JOAT Brain's Notes tab): that selection is the confirmation.
     func addReminders(_ offer: ReminderOffer, _ completion: @escaping (String) -> Void) {
-        guard let reminders else { completion("Reminders are unavailable on this phone."); return }
+        addReviewedReminders(offer) { message, _ in completion(message) }
+    }
+
+    func addReviewedReminders(_ offer: ReminderOffer, _ completion: @escaping (String, Bool) -> Void) {
+        guard let reminders else { completion("Reminders are unavailable on this phone.", false); return }
         let title = offer.title
         reminders.createBatch(offer.items, label: title, confirmed: true) { r in
-            if let refused = r.refused { completion(refused); return }
-            if r.declined { completion("Reminders cancelled."); return }
+            if let refused = r.refused { completion(refused, false); return }
+            if r.declined { completion("Reminders cancelled.", false); return }
             let total = offer.items.count
             var summary = r.created == total
                 ? "Added \(r.created) reminder\(total == 1 ? "" : "s") from “\(title)”."
                 : "Added \(r.created) of \(total) reminder\(total == 1 ? "" : "s") from “\(title)”."
             if offer.already + r.already > 0 { summary += " \(offer.already + r.already) already in Reminders." }
-            completion(r.problems.first.map { "\(summary) \($0)" } ?? summary)
+            let complete = r.problems.isEmpty && r.created + r.already == total
+            completion(([summary] + r.problems).joined(separator: " "), complete)
         }
     }
 
@@ -3319,15 +3442,20 @@ extension QuickNotes {
         return f.string(from: date)
     }
 
-    func renameNote(_ id: String, to title: String) {
+    @discardableResult
+    func renameNote(_ id: String, to title: String) -> Bool {
         let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, let i = stored.voice.firstIndex(where: { $0.id == id }) else { return }
+        guard !cleaned.isEmpty, let i = stored.voice.firstIndex(where: { $0.id == id && $0.deletedAt == nil }) else { return false }
         let capped = String(cleaned.prefix(120))
-        guard stored.voice[i].title != capped else { return }
+        guard stored.voice[i].title != capped else { return true }
+        let previous = stored.voice[i]
         stored.voice[i].title = capped
         stored.voice[i].updated = Date()
-        persist()
+        persist(notify: false)
+        guard !saveFailed else { stored.voice[i] = previous; return false }
+        onStoreChange?()
         publishPanel?()
+        return true
     }
 
     func renameNote(_ id: String, title: String) {
@@ -3519,6 +3647,7 @@ extension QuickNotes {
     func deleteEmptyPageIfUntouched(_ id: String) {
         guard let n = stored.voice.first(where: { $0.id == id }),
               n.page == true,
+              n.deletedAt == nil, !PageStore.hasPendingDraft(id),
               n.paragraphs.isEmpty,
               (n.typed ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !PageStore.hasInk(id),
@@ -3532,10 +3661,15 @@ extension QuickNotes {
     /// Its text is the typed words, then the handwriting as read by vision OCR.
     /// `inkChanged`: the handwriting is read again (Notebook.read).
     @discardableResult
-    func savePage(id: String?, typed: String, inkChanged: Bool, paperTemplate: String? = nil, quiet: Bool = false) -> String {
+    func savePage(id: String?, typed: String, inkChanged: Bool, paperTemplate: String? = nil, quiet: Bool = false, artworkCleared: Bool = false) -> String {
         let now = Date()
         if let id, let i = stored.voice.firstIndex(where: { $0.id == id }) {
-            let previousTyped = stored.voice[i].typed ?? ""
+            guard stored.voice[i].deletedAt == nil, stored.voice[i].state == "saved" else {
+                saveFailed = true
+                return id
+            }
+            let previous = stored.voice[i]
+            let previousTyped = previous.typed ?? ""
             let typedChanged = previousTyped != typed
             stored.voice[i].page = true
             stored.voice[i].typed = typed
@@ -3543,7 +3677,9 @@ extension QuickNotes {
                 stored.voice[i].paperTemplate = paperTemplate
             }
             if inkChanged {
-                stored.voice[i].needsOCR = true
+                artworkRevision[id, default: 0] += 1
+                stored.voice[i].needsOCR = !artworkCleared
+                if artworkCleared { stored.voice[i].handwriting = "" }
             }
             // Changed ink keeps the last reading (and any prior summary stays
             // marked stale) until the page is closed and re-read.
@@ -3552,10 +3688,12 @@ extension QuickNotes {
                 insightsGaveUp.remove(id)
                 if stored.voice[i].summary != nil { stored.voice[i].summaryStale = true }
             }
-            stored.voice[i].updated = now
-            persist(notify: !quiet)
-            if !quiet { publishPanel?() }
-            Log.add("notebook: page \(id.prefix(6)) auto-saved (\(typed.count) typed chars)")
+            clearInsightsIfEmpty(at: i)
+            if typedChanged || inkChanged { stored.voice[i].updated = now }
+            persist(notify: false)
+            guard !saveFailed else { stored.voice[i] = previous; return id }
+            if !quiet { onStoreChange?(); publishPanel?() }
+            Log.add("notebook: page \(id.prefix(6)) saved (\(typed.count) typed chars)")
             return id
         }
         let newId = id ?? UUID().uuidString.lowercased()
@@ -3564,24 +3702,39 @@ extension QuickNotes {
                                       paragraphs: Self.pageParagraphs(typed: typed, handwriting: nil),
                                       page: true, typed: typed,
                                       paperTemplate: paperTemplate ?? "ruled",
-                                      needsOCR: inkChanged ? true : nil))
-        persist(notify: !quiet)
-        if !quiet { publishPanel?() }
+                                      needsOCR: inkChanged && !artworkCleared ? true : nil))
+        persist(notify: false)
+        guard !saveFailed else { stored.voice.removeLast(); return newId }
+        if !quiet { onStoreChange?(); publishPanel?() }
         Log.add("notebook: page \(newId.prefix(6)) saved (\(typed.count) typed chars)")
         return newId
     }
 
+    private func clearInsightsIfEmpty(at i: Int) {
+        guard stored.voice[i].paragraphs.isEmpty else { return }
+        stored.voice[i].summary = nil
+        stored.voice[i].keyPoints = []
+        stored.voice[i].todos = []
+        stored.voice[i].summaryStale = nil
+    }
+
     /// The handwriting as read by vision OCR ("NONE": no words on the page).
     func pageRead(_ id: String, handwriting raw: String, summarize: Bool = true, offerReminders: Bool = false) {
-        guard let i = stored.voice.firstIndex(where: { $0.id == id }) else { return }
+        guard let i = stored.voice.firstIndex(where: { $0.id == id && $0.deletedAt == nil && $0.page == true }) else { return }
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previous = stored.voice[i]
         stored.voice[i].handwriting = text.uppercased() == "NONE" ? "" : text
+        if previous.handwriting != stored.voice[i].handwriting, previous.summary != nil {
+            stored.voice[i].summaryStale = true
+        }
         stored.voice[i].needsOCR = false
         stored.voice[i].paragraphs = Self.pageParagraphs(typed: stored.voice[i].typed ?? "",
                                                          handwriting: stored.voice[i].handwriting)
+        clearInsightsIfEmpty(at: i)
         insightsGaveUp.remove(id)
-        stored.voice[i].updated = Date()
-        persist()
+        persist(notify: false)
+        guard !saveFailed else { stored.voice[i] = previous; return }
+        onStoreChange?()
         publishPanel?()
         Log.add("notebook: page \(id.prefix(6)) read, \(text.count) chars")
         if summarize { pageReady(id, offerReminders: offerReminders) }
@@ -3623,7 +3776,7 @@ extension QuickNotes {
     #endif
 
     /// One paragraph per line, typed first, then handwritten.
-    static func pageParagraphs(typed: String, handwriting: String?) -> [String] {
+    nonisolated static func pageParagraphs(typed: String, handwriting: String?) -> [String] {
         (typed + "\n" + (handwriting ?? "")).components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }

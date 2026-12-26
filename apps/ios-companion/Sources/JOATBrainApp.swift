@@ -10,6 +10,10 @@ struct JOATBrainApp: App {
     init() {
         // Started at process launch, not when the screen appears: an AppIntent
         // launch can start JOAT Brain in the background with no screen.
+        #if DEBUG && !targetEnvironment(simulator)
+        SavedMacConnection.seedLocalInstall()
+        AIKeychain.seedLocalGemini()
+        #endif
         JOATRuntime.shared.start(reason: "launch")
     }
 

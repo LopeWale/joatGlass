@@ -1,5 +1,6 @@
 import Foundation
 import EventKit
+import Combine
 
 /// The brain loop on the phone: glasses mic → on-device STT → wake gate →
 /// deterministic commands or streaming on-phone/Mac assistant → the glasses'
@@ -264,7 +265,14 @@ final class Brain {
         quickNotes.endConversationalSTT = { [weak stt] discard in
             await stt?.exitConversationalNoteModeAndFinalize(discard: discard)
         }
-        let handleConnect: @Sendable () -> Void = { [weak self, router, pomodoro] in
+        let handleConnect: @Sendable () -> Void = { [weak self, router, pomodoro, cards, panels] in
+            // The link draws its first page as soon as this returns, and the router reaches the
+            // features only on the next main-queue turn. So the saved cards and the running
+            // timers go to the link now.
+            if Thread.isMainThread {
+                cards.pluginConnected()
+                panels.publish("pomodoro")
+            }
             router.pluginConnected()
             let finishConnect = { @MainActor in
                 if let self {
@@ -330,7 +338,70 @@ final class Brain {
                     _ = await self.toolBelt.execute(name: action.toolName, arguments: args)
                 }
             }
+            connectOverview(to: enterprise)
         }
+    }
+
+    // MARK: - What the overview shows from the phone and the Mac
+
+    private var overviewSources: Set<AnyCancellable> = []
+    private let startedAt = Date()
+
+    @MainActor
+    private func connectOverview(to enterprise: EnterpriseGlassesLink) {
+        let mac = macMessages, terminal = macTerminal, notes = quickNotes
+        enterprise.macOnline = { [weak self] in
+            MainActor.assumeIsolated { self?.macIsOnline() }
+        }
+        enterprise.otherRunningWork = {
+            MainActor.assumeIsolated {
+                var work: [G2RunningWork] = []
+                // Only a Mac that answers can say what its agents are doing.
+                if terminal.connectionState == .connected {
+                    work = terminal.state.agents.filter(\.busy).map {
+                        G2RunningWork(name: $0.displayTitle == "Claude Code" ? "Claude" : $0.displayTitle, value: "working")
+                    }
+                }
+                if notes.isCapturingNoteAudio {
+                    work.append(G2RunningWork(name: "QuickNotes", value: "listening"))
+                }
+                return work
+            }
+        }
+        enterprise.refreshHomeStatus = {
+            Task { @MainActor in
+                if terminal.configured { await terminal.fetchState(quiet: true) }
+            }
+        }
+        notes.onRecordingChanged = { [weak enterprise] in
+            DispatchQueue.main.async { enterprise?.homeStatusChanged() }
+        }
+        let changes: [AnyPublisher<Void, Never>] = [
+            mac.$reachable.removeDuplicates().map { _ in }.eraseToAnyPublisher(),
+            terminal.$connectionState.removeDuplicates().map { _ in }.eraseToAnyPublisher(),
+            terminal.$state.map { $0.agents.filter(\.busy).map(\.displayTitle) }.removeDuplicates()
+                .map { _ in }.eraseToAnyPublisher(),
+        ]
+        // `@Published` fires before the value is stored, so read it on the next turn.
+        Publishers.MergeMany(changes).receive(on: DispatchQueue.main)
+            .sink { [weak enterprise] in enterprise?.homeStatusChanged() }
+            .store(in: &overviewSources)
+    }
+
+    /// Nil until the Mac has answered or failed to, and when none is paired.
+    @MainActor
+    private func macIsOnline() -> Bool? {
+        guard macMessages.configured || macTerminal.configured else { return nil }
+        if macMessages.reachable { return true }
+        if macTerminal.configured {
+            switch macTerminal.connectionState {
+            case .connected: return true
+            case .failed: return false
+            default: return nil
+            }
+        }
+        // The first answer from Messages can take one 20 second wait.
+        return Date().timeIntervalSince(startedAt) > 45 ? false : nil
     }
 
     private var insightsTimer: Timer?

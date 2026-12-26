@@ -141,13 +141,19 @@ final class Prep: ObservableObject {
         }
     }
 
-    private func persist() {
+    @discardableResult
+    private func persist() -> Bool {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601
         do {
             try e.encode(Stored(notes: allNotes, docs: nil, activeId: activeId))
                 .write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        } catch { Log.add("prep save failed: \(error)") }
+        } catch {
+            status = "Couldn’t save Prep to this device. Check available storage."
+            Log.add("prep save failed: \(error)")
+            return false
+        }
+        return true
     }
 
     // MARK: - Prep notes
@@ -236,10 +242,16 @@ final class Prep: ObservableObject {
 
     func removeItem(_ itemId: String, from noteId: String) {
         guard let i = allNotes.firstIndex(where: { $0.id == noteId && $0.deletedAt == nil }) else { return }
+        guard allNotes[i].items.contains(where: { $0.id == itemId }) else { return }
+        let previous = allNotes[i]
         allNotes[i].items.removeAll { $0.id == itemId }
+        allNotes[i].points = []
         allNotes[i].updated = Date()
+        guard persist() else {
+            allNotes[i] = previous
+            return
+        }
         syncPublishedNotes()
-        persist()
         makePoints(noteId)
     }
 
@@ -285,11 +297,15 @@ final class Prep: ObservableObject {
     }
 
     /// Typed or pasted notes, or a notebook page (title and source given).
-    func addText(_ text: String, title: String = "Notes", source: String = "Typed", to noteId: String?) {
+    @discardableResult
+    func addText(_ text: String, title: String = "Notes", source: String = "Typed", to noteId: String?) -> Bool {
         do {
-            add(Item(id: Self.newId(), title: String(title.prefix(60)), source: source, text: try PrepExtract.tidy(text),
+            return add(Item(id: Self.newId(), title: String(title.prefix(60)), source: source, text: try PrepExtract.tidy(text),
                      added: Date()), to: noteId)
-        } catch { status = "\(error)" }
+        } catch {
+            status = "\(error)"
+            return false
+        }
     }
 
     /// Whatever is on the clipboard: a link, or text.
@@ -303,22 +319,38 @@ final class Prep: ObservableObject {
 
     private static func newId() -> String { UUID().uuidString.lowercased() }
 
-    private func add(_ item: Item, to noteId: String?) {
+    @discardableResult
+    private func add(_ item: Item, to noteId: String?) -> Bool {
+        let before = allNotes
+        let previousActive = activeId
         let id: String
-        if let noteId, allNotes.contains(where: { $0.id == noteId && $0.deletedAt == nil }) {
+        if let noteId {
+            guard allNotes.contains(where: { $0.id == noteId && $0.deletedAt == nil }) else {
+                status = "Import cancelled because the prep note was deleted."
+                return false
+            }
             id = noteId
         } else {
-            // A new prep note, named after its first item until AI names it.
-            id = create()
-            if let i = allNotes.firstIndex(where: { $0.id == id }) { allNotes[i].title = item.title }
+            // Save the new folder with its first item in a single write.
+            id = Self.newId()
+            let now = Date()
+            allNotes.insert(Note(id: id, title: item.title, named: false, items: [], points: [],
+                                 added: now, updated: now), at: 0)
+            activeId = id
         }
-        guard let i = allNotes.firstIndex(where: { $0.id == id && $0.deletedAt == nil }) else { return }
+        guard let i = allNotes.firstIndex(where: { $0.id == id && $0.deletedAt == nil }) else { return false }
         allNotes[i].items.append(item)
+        allNotes[i].points = []
         allNotes[i].updated = Date()
+        guard persist() else {
+            allNotes = before
+            activeId = previousActive
+            return false
+        }
         syncPublishedNotes()
-        persist()
         Log.add("prep: added \(item.source) (\(item.text.count) chars) to “\(allNotes[i].title)”")
         makePoints(id)
+        return true
     }
 
     // MARK: - Talking points
@@ -348,6 +380,10 @@ final class Prep: ObservableObject {
             guard let self else { return }
             self.making[id] = nil
             guard let i = self.allNotes.firstIndex(where: { $0.id == id && $0.deletedAt == nil }) else { return }
+            guard self.changes[id] == asked else {
+                self.makePoints(id)
+                return
+            }
             switch result {
             case .success(let reply):
                 let parsed = Self.parsePoints(reply)
@@ -360,7 +396,6 @@ final class Prep: ObservableObject {
             }
             self.syncPublishedNotes()
             self.persist()
-            if (self.changes[id] ?? 0) != asked { self.makePoints(id) }
         }
     }
 

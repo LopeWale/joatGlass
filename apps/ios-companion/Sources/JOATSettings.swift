@@ -88,15 +88,12 @@ final class JOATSettings: ObservableObject {
         "joat.followUpSeconds",
         "joat.mail.directOnly",
         "joat.diagnostics.keepNoteAudio",
+        "joat.notes.autoSavePages",
         "joat.notes.autoSummarizeOnSave",
         "joat.notes.defaultTemplate",
         "joat.pomodoro.checkpoint.v1",
         "joat.enterprise.autoConnect",
         "joat.enterprise.autoSyncTime",
-        "joat.enterprise.imageCompression",
-        "joat.enterprise.imageCompressionMigratedToLZ4V1",
-        "joat.enterprise.imageCompressionRevertedToBMP4V2",
-        "joat.enterprise.imageCompressionCleanV3",
         "joat.enterprise.preferredSN",
         "joat.enterprise.savedPairs.v1",
     ]
@@ -314,6 +311,7 @@ final class JOATSettings: ObservableObject {
     @MainActor
     final class NotesSettings: ObservableObject {
         nonisolated static let aiCuesEnabledKey = "joat.cues.enabled"
+        nonisolated static let autoSavePagesKey = "joat.notes.autoSavePages"
         nonisolated static let autoSummarizeOnSaveKey = "joat.notes.autoSummarizeOnSave"
         nonisolated static let saveNoteAudioKey = "joat.diagnostics.keepNoteAudio"
         nonisolated static let defaultPaperTemplateKey = "joat.notes.defaultTemplate"
@@ -324,6 +322,13 @@ final class JOATSettings: ObservableObject {
             didSet {
                 guard !coord.isSyncing else { return }
                 coord.write { $0.set(aiCuesEnabled, forKey: Self.aiCuesEnabledKey) }
+            }
+        }
+
+        @Published var autoSavePages: Bool {
+            didSet {
+                guard !coord.isSyncing else { return }
+                coord.write { $0.set(autoSavePages, forKey: Self.autoSavePagesKey) }
             }
         }
 
@@ -357,6 +362,7 @@ final class JOATSettings: ObservableObject {
             self.coord = coord
             let d = coord.defaults
             self.aiCuesEnabled = (d.object(forKey: Self.aiCuesEnabledKey) as? NSNumber)?.boolValue ?? false
+            self.autoSavePages = (d.object(forKey: Self.autoSavePagesKey) as? NSNumber)?.boolValue ?? true
             self.autoSummarizeOnSave = (d.object(forKey: Self.autoSummarizeOnSaveKey) as? NSNumber)?.boolValue ?? true
             self.saveNoteAudio = (d.object(forKey: Self.saveNoteAudioKey) as? NSNumber)?.boolValue ?? false
             self.defaultPaperTemplate = Self.normalizeTemplate(d.string(forKey: Self.defaultPaperTemplateKey))
@@ -366,6 +372,9 @@ final class JOATSettings: ObservableObject {
             let d = coord.defaults
             let nextCues = (d.object(forKey: Self.aiCuesEnabledKey) as? NSNumber)?.boolValue ?? false
             if aiCuesEnabled != nextCues { aiCuesEnabled = nextCues }
+
+            let nextAutoSave = (d.object(forKey: Self.autoSavePagesKey) as? NSNumber)?.boolValue ?? true
+            if autoSavePages != nextAutoSave { autoSavePages = nextAutoSave }
 
             let nextAutoSum = (d.object(forKey: Self.autoSummarizeOnSaveKey) as? NSNumber)?.boolValue ?? true
             if autoSummarizeOnSave != nextAutoSum { autoSummarizeOnSave = nextAutoSum }
@@ -646,9 +655,6 @@ final class JOATSettings: ObservableObject {
         static let retiredTransportKeys = ["joat.enterprise.transport", "joat.enterprise.transportMigratedToDirectV1"]
         static let autoConnectKey = "joat.enterprise.autoConnect"
         static let autoSyncTimeKey = "joat.enterprise.autoSyncTime"
-        static let imageCompressionKey = "joat.enterprise.imageCompression"
-        static let imageCompressionRevertedKey = "joat.enterprise.imageCompressionRevertedToBMP4V2"
-        static let imageCompressionCleanV3Key = "joat.enterprise.imageCompressionCleanV3"
         static let preferredSNKey = "joat.enterprise.preferredSN"
         static let savedPairsKey = "joat.enterprise.savedPairs.v1"
 
@@ -665,13 +671,6 @@ final class JOATSettings: ObservableObject {
             didSet {
                 guard !coord.isSyncing, autoSyncTimeOnConnect != oldValue else { return }
                 coord.write { $0.set(autoSyncTimeOnConnect, forKey: Self.autoSyncTimeKey) }
-            }
-        }
-
-        @Published var imageCompressionMode: EnterpriseImageCompressionMode {
-            didSet {
-                guard !coord.isSyncing, imageCompressionMode != oldValue else { return }
-                coord.write { $0.set(imageCompressionMode.rawValue, forKey: Self.imageCompressionKey) }
             }
         }
 
@@ -696,16 +695,6 @@ final class JOATSettings: ObservableObject {
             Self.retiredTransportKeys.forEach { d.removeObject(forKey: $0) }
             self.autoConnectSavedPair = d.object(forKey: Self.autoConnectKey) == nil ? true : d.bool(forKey: Self.autoConnectKey)
             self.autoSyncTimeOnConnect = d.object(forKey: Self.autoSyncTimeKey) == nil ? true : d.bool(forKey: Self.autoSyncTimeKey)
-            // Always use the single official EvenDevicesSDK-verified BMP4 Mode 0 transfer format
-            // (`compressMode: 0`) so no stale experimental LZ4 preference ever breaks rendering.
-            self.imageCompressionMode = .uncompressed
-            if d.string(forKey: Self.imageCompressionKey) != EnterpriseImageCompressionMode.uncompressed.rawValue
-                || !d.bool(forKey: Self.imageCompressionRevertedKey)
-                || !d.bool(forKey: Self.imageCompressionCleanV3Key) {
-                d.set(EnterpriseImageCompressionMode.uncompressed.rawValue, forKey: Self.imageCompressionKey)
-                d.set(true, forKey: Self.imageCompressionRevertedKey)
-                d.set(true, forKey: Self.imageCompressionCleanV3Key)
-            }
             self.preferredSerialNumber = d.string(forKey: Self.preferredSNKey) ?? ""
             self.allSavedPairs = Self.decodeSavedPairs(from: d)
         }
@@ -748,8 +737,6 @@ final class JOATSettings: ObservableObject {
 
             let nextAutoSync = d.object(forKey: Self.autoSyncTimeKey) == nil ? true : d.bool(forKey: Self.autoSyncTimeKey)
             if autoSyncTimeOnConnect != nextAutoSync { autoSyncTimeOnConnect = nextAutoSync }
-
-            if imageCompressionMode != .uncompressed { imageCompressionMode = .uncompressed }
 
             let nextSN = d.string(forKey: Self.preferredSNKey) ?? ""
             if preferredSerialNumber != nextSN { preferredSerialNumber = nextSN }

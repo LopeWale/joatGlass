@@ -41,7 +41,7 @@ enum AIKeychain {
     }
 
     @discardableResult
-    static func save(_ rawKey: String, account: String) -> Bool {
+    static func save(_ rawKey: String, account: String, replaceExisting: Bool = true) -> Bool {
         let clean = normalizeKey(rawKey)
         guard !clean.isEmpty else { return false }
         let data = Data(clean.utf8)
@@ -50,12 +50,13 @@ enum AIKeychain {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(baseQuery as CFDictionary)
+        // Update in place so an unsuccessful save cannot delete a working credential.
         var addQuery = baseQuery
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         addQuery[kSecValueData as String] = data
         let status = SecItemAdd(addQuery as CFDictionary, nil)
         if status == errSecDuplicateItem {
+            guard replaceExisting else { return true }
             let updateAttrs: [String: Any] = [
                 kSecValueData as String: data,
                 kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
@@ -64,6 +65,19 @@ enum AIKeychain {
         }
         return status == errSecSuccess
     }
+
+    #if DEBUG && !targetEnvironment(simulator)
+    static func seedLocalGemini() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        guard !FileManager.default.fileExists(atPath: docs.appendingPathComponent("gemini.json").path),
+              let url = Bundle.main.url(forResource: "gemini", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let config = try? JSONDecoder().decode(GeminiLink.Config.self, from: data) else { return }
+        if !save(config.key, account: "gemini", replaceExisting: false) {
+            Log.add("Local Gemini key could not be retained for updates")
+        }
+    }
+    #endif
 
     static func delete(account: String) {
         let query: [String: Any] = [

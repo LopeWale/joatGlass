@@ -47,7 +47,9 @@ final class Cards: BrainFeature {
 
     static let storeKey = "joat.cards.store.v2"
     /// Matched 1:1 across `hud.notifications`, `hud.ambient`, and `NOTIFICATIONS` list.
-    static let keep = 25
+    static let keep = 100
+    /// Room for a whole email. The glasses scroll it, so only an extreme text is cut.
+    static let longestBody = 8_000
     static let dismissedOriginKeep = 200
 
     private let link: PluginLink
@@ -91,6 +93,10 @@ final class Cards: BrainFeature {
                 defaults.removeObject(forKey: Self.storeKey)
             }
         }
+    }
+
+    private static func fitBody(_ text: String) -> String {
+        text.count > longestBody ? text.prefix(longestBody - 1) + "…" : text
     }
 
     private func recordDismissedOrigin(_ originId: String?) {
@@ -142,7 +148,7 @@ final class Cards: BrainFeature {
             source: source,
             channel: channel,
             summary: summary,
-            body: body,
+            body: Self.fitBody(body),
             at: at,
             originId: cleanOrigin
         )
@@ -241,8 +247,8 @@ final class Cards: BrainFeature {
         let unread = active
         link.send(["kind": "hud.notifications",
                    "cards": unread.reversed().prefix(Self.keep).map { c -> [String: Any] in
-                       var body = (c.body.isEmpty ? c.summary : c.body).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-                       if body.count > 600 { body = String(body.prefix(599)).trimmingCharacters(in: .whitespaces) + "…" }
+                       let body = Self.fitBody(c.body.isEmpty ? c.summary : c.body)
+                           .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
                        return ["id": c.id, "app": String(c.channel.prefix(48)), "sender": String(c.source.prefix(48)),
                                "body": body, "at": Int(c.at.timeIntervalSince1970 * 1000), "urgent": false]
                    }])

@@ -1,7 +1,7 @@
 // Comprehensive unit & integration test suite for Phone-First JOAT Brain:
 // 1. `Cards` persistence (`joat.cards.store.v2`), `originId` deduplication,
 //    200-ID FIFO dismissal tombstones across reconnects & process restarts,
-//    `keep = 25` 1:1 unread count parity across `hud.notifications` / `hud.ambient` / `NOTIFICATIONS`,
+//    `keep = 100` 1:1 unread count parity across `hud.notifications` / `hud.ambient` / `NOTIFICATIONS`,
 //    exact elapsed `at` timestamps from `Messages` & `Mail`, and critical wire ordering
 //    (`publish()` BEFORE `hud.text` notification popup!).
 // 2. `Prompts` + `Brain` pre-prompt fence (`spokeUntil < listeningSince ?? askedAt`),
@@ -304,7 +304,7 @@ private func testCardsPersistenceDedupTimestampsAndOrdering() async {
 
     let link = RecordingLink()
     let cards = Cards(link: link, defaults: defaults)
-    expectEqual(Cards.keep, 25, "Cards.keep is 25 for 1:1 parity with plugin notificationStack")
+    expectEqual(Cards.keep, 100, "Cards.keep holds a busy day of notifications")
 
     let now = Date()
     let fifteenMinAgo = now.addingTimeInterval(-15 * 60)
@@ -426,8 +426,8 @@ private func testCardsPersistenceDedupTimestampsAndOrdering() async {
     expectEqual(restartedCards.active.count, 0, "Dismissed origin tombstone survives restart and blocks replay")
     expectEqual(linkAfterRestart.sent.count, 0, "Zero frames emitted for replayed dismissed origin")
 
-    // 1d. Verify 25-card cap parity and 200-item `dismissedOriginIds` cap
-    for i in 1...30 {
+    // 1d. Verify the card cap and 200-item `dismissedOriginIds` cap
+    for i in 1...120 {
         restartedCards.post(
             source: "Sender \(i)",
             channel: "Messages",
@@ -435,11 +435,11 @@ private func testCardsPersistenceDedupTimestampsAndOrdering() async {
             originId: "msg:burst-\(i)"
         )
     }
-    expectEqual(restartedCards.active.count, 25, "Active unread cards capped at Cards.keep (25)")
+    expectEqual(restartedCards.active.count, 100, "Active unread cards capped at Cards.keep")
     let capNotifs = linkAfterRestart.sent.last { $0.string("kind") == "hud.notifications" }
     let capAmbient = linkAfterRestart.sent.last { $0.string("kind") == "hud.ambient" }
-    expectEqual((capNotifs?["cards"] as? [[String: Any]])?.count, 25, "hud.notifications sends all 25 active cards")
-    expectEqual(capAmbient?.int("unread"), 25, "hud.ambient unread matches 25 1:1")
+    expectEqual((capNotifs?["cards"] as? [[String: Any]])?.count, 100, "hud.notifications sends every active card")
+    expectEqual(capAmbient?.int("unread"), 100, "hud.ambient unread matches")
 
     for i in 1...230 {
         restartedCards.post(source: "S", channel: "Messages", summary: "T\(i)", originId: "origin-\(i)")

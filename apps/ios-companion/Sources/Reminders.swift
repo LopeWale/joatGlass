@@ -1477,7 +1477,7 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
         let body = lines.joined(separator: "\n")
         menu?.sendList([
             "title": "REMINDERS · DETAIL",
-            "items": ReaderText.rows(body),
+            "items": [String](),
             "body": body,
             "hint": CapabilityMenu.backHint,
             "selectable": false,

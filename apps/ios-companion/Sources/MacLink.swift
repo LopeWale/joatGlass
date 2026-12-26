@@ -1,4 +1,74 @@
 import Foundation
+import Security
+
+/// Same device-only Keychain record as JOAT's later paired builds. An existing
+/// phone selection wins. Only a locally installed, signed app may seed it.
+struct SavedMacConnection: Codable {
+    let version: Int
+    let host: String
+    let messages: String
+    let terminal: String
+    let agent: String
+
+    private static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.joat.brain.mac-pair",
+         kSecAttrAccount as String: "home"]
+    }
+
+    var valid: Bool {
+        let labels = host.components(separatedBy: ".")
+        return version == 1 && host.utf8.count <= 253 && host.hasSuffix(".ts.net")
+            && labels.count >= 4 && labels.allSatisfy { label in
+                (1...63).contains(label.utf8.count) && !label.hasPrefix("-") && !label.hasSuffix("-")
+                    && label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+            } && [messages, terminal, agent].allSatisfy { token in
+                (16...256).contains(token.utf8.count) && token.utf8.allSatisfy { (33...126).contains($0) }
+            }
+    }
+
+    static func load() -> SavedMacConnection? {
+        var q = query
+        q[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data, data.count <= 2048,
+              let saved = try? JSONDecoder().decode(Self.self, from: data), saved.valid else { return nil }
+        return saved
+    }
+
+    // Validate all three independently provisioned URLs before combining their
+    // credentials. Never substitute a different hostname for a service.
+    static func connection(from resource: (String) -> Data?) -> Self? {
+        func route(_ name: String) -> MacLink.Config? {
+            guard let data = resource(name), data.count < 2048 else { return nil }
+            return try? JSONDecoder().decode(MacLink.Config.self, from: data)
+        }
+        guard let terminal = route("mac-terminal"), let messages = route("mac-messages"),
+              let agent = route("mac-link"), let host = URL(string: terminal.url)?.host,
+              terminal.url == "https://\(host)/terminal",
+              messages.url == "https://\(host)/messages",
+              agent.url == "https://\(host)/agent/v1/chat/completions" else { return nil }
+        let saved = Self(version: 1, host: host, messages: messages.token, terminal: terminal.token, agent: agent.token)
+        return saved.valid ? saved : nil
+    }
+
+    #if DEBUG && !targetEnvironment(simulator)
+    static func seedLocalInstall() {
+        guard let record = connection(from: { name in
+            Bundle.main.url(forResource: name, withExtension: "json").flatMap { try? Data(contentsOf: $0) }
+        }), let data = try? JSONEncoder().encode(record) else { return }
+        var q = query
+        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        q[kSecValueData as String] = data
+        let status = SecItemAdd(q as CFDictionary, nil)
+        if status != errSecSuccess && status != errSecDuplicateItem {
+            Log.add("Mac connection could not be saved for future updates (\(status))")
+        }
+    }
+    #endif
+}
+
 
 /// The phone asking the Mac when it can reach it (the wearer's choice,
 /// 2026-10-22): the Mac's agent endpoint (services/agent_endpoint.py), the

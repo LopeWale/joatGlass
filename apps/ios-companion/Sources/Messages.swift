@@ -60,6 +60,8 @@ final class Messages: VoiceCommand, HoldableChannel {
         /// A group chat's name ("Family"): the send automation finds that
         /// conversation (iOS 27 Send Message takes group chats). Nil for one person.
         var group: String? = nil
+        /// The Mac's id for the open conversation, so the sent text joins it.
+        var threadId: String? = nil
     }
 
     static let storeKey = "joat.messages.v1"
@@ -830,13 +832,48 @@ final class Messages: VoiceCommand, HoldableChannel {
             finish(Self.macRequiredRefusal)
             return
         }
-        let item = Outgoing(id: ConfirmGate.hex(8), label: label, recipient: recipient, body: body, queuedAt: Date(),
-                            uiAction: uiAction, group: group)
         let resolvedTid: String? = {
             if case .thread(let tid) = route { return tid }
             return threadId
         }()
+        let item = Outgoing(id: ConfirmGate.hex(8), label: label, recipient: recipient, body: body, queuedAt: Date(),
+                            uiAction: uiAction, group: group, threadId: resolvedTid)
         sendViaMac(item, route, threadId: resolvedTid)
+    }
+
+    private func isOnOpenThread(_ item: Outgoing) -> Bool {
+        (item.threadId != nil && activeThread?.id == item.threadId)
+            || (threadSender?.caseInsensitiveCompare(item.label) == .orderedSame)
+    }
+
+    /// The text joins its conversation as `▷` while it goes out.
+    private func showSending(_ item: Outgoing) {
+        texts.removeAll { $0.id == item.id }
+        texts.append(Text(id: item.id, from: item.label, handle: item.recipient, body: item.body,
+                          at: Date(), outgoing: true, threadId: item.threadId, isGroup: item.group != nil))
+        lastSendGlyph[item.id] = "▷"
+        if isOnOpenThread(item) {
+            onThreadChange?()
+        } else {
+            hud.receipt("Sending to \(item.label)…")
+        }
+        onChange?()
+    }
+
+    private func sendFailed(_ item: Outgoing, _ text: String, possiblySent: Bool) {
+        if possiblySent {
+            lastSendGlyph[item.id] = "?"
+            persist()
+        } else {
+            texts.removeAll { $0.id == item.id }
+            lastSendGlyph.removeValue(forKey: item.id)
+        }
+        if isOnOpenThread(item) { onThreadChange?() }
+        onChange?()
+        if let a = item.uiAction, let d = draftUI, d.id == a {
+            ui(d, possiblySent ? "uncertain" : "failed", text)
+        }
+        finish(text)
     }
 
     /// Legacy Shortcuts intent hook ("Get Text to Send").
@@ -865,6 +902,22 @@ final class Messages: VoiceCommand, HoldableChannel {
         finishSent(inFlight.removeLast())
     }
 
+    /// The Mac's history now holds the sent text: poll immediately and once more
+    /// after 2 s so macOS `imagent` -> `chat.db` flush is picked up cleanly.
+    private func syncFromMac(_ item: Outgoing) {
+        let sync = { [weak self] in
+            guard let self else { return }
+            if let tid = item.threadId, !tid.isEmpty {
+                self.refreshHistory(threadId: tid)
+            } else {
+                self.refreshHistory(item.label)
+            }
+            self.refreshFromMac()
+        }
+        sync()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: sync)
+    }
+
     /// The home Mac sends it (MacMessages.swift): no Shortcuts automation, so
     /// no notification, no collection step, no waiting on a Notification
     /// automation that may not run.
@@ -875,58 +928,23 @@ final class Messages: VoiceCommand, HoldableChannel {
         case .to: via = "handle"
         }
         Log.add("text out via the Mac (\(via)): to=\(item.label) (\(item.body.count) chars)")
-        let onThisThread = (threadId != nil && activeThread?.id == threadId)
-            || (threadSender?.caseInsensitiveCompare(item.label) == .orderedSame)
-        // Record provisional in-flight row (`▷`) immediately so `MESSAGES · CONVERSATION`
-        // and `MESSAGES` update on the lens at once instead of staying frozen while
+        // The `▷` row shows at once instead of staying frozen while
         // Tailscale + AppleScript + macOS `imagent` (`chat.db`) run.
-        texts.removeAll { $0.id == item.id }
-        texts.append(Text(id: item.id, from: item.label, handle: item.recipient, body: item.body,
-                          at: Date(), outgoing: true, threadId: threadId, isGroup: item.group != nil))
-        lastSendGlyph[item.id] = "▷"
-        if onThisThread {
-            onThreadChange?()
-        } else {
-            hud.receipt("Sending to \(item.label)…")
-        }
-        onChange?()
+        showSending(item)
 
-        mac?.send(route, text: item.body, clientId: item.id) { [weak self] result in
+        // An older conversation may be gone from the Mac's list: one person's
+        // text then goes to the number Contacts confirms, never a group's.
+        let number = item.group == nil && Self.looksLikeHandle(item.recipient)
+            && Self.refusal(label: item.label, recipient: item.recipient) == nil ? item.recipient : nil
+        mac?.send(route, text: item.body, clientId: item.id, name: item.label, number: number) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success:
                 self.finishSent(item, threadId: threadId)
-                // The Mac's history now holds the sent text: poll immediately and once more
-                // after 2 s so macOS `imagent` -> `chat.db` flush is picked up cleanly.
-                let syncMac = { [weak self] in
-                    guard let self else { return }
-                    if let tid = threadId, !tid.isEmpty {
-                        self.refreshHistory(threadId: tid)
-                    } else {
-                        self.refreshHistory(item.label)
-                    }
-                    self.refreshFromMac()
-                }
-                syncMac()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: syncMac)
+                self.syncFromMac(item)
             case .failure(let failure):
                 Log.add("text out via the Mac failed: \(failure.possiblySent ? "maybe sent" : "not sent")")
-                if failure.possiblySent {
-                    self.lastSendGlyph[item.id] = "?"
-                    self.persist()
-                } else {
-                    self.texts.removeAll { $0.id == item.id }
-                    self.lastSendGlyph.removeValue(forKey: item.id)
-                }
-                if (threadId != nil && self.activeThread?.id == threadId)
-                    || (self.threadSender?.caseInsensitiveCompare(item.label) == .orderedSame) {
-                    self.onThreadChange?()
-                }
-                self.onChange?()
-                if let a = item.uiAction, let d = self.draftUI, d.id == a {
-                    self.ui(d, failure.possiblySent ? "uncertain" : "failed", failure.text)
-                }
-                self.finish(failure.text)
+                self.sendFailed(item, failure.text, possiblySent: failure.possiblySent)
             }
         }
     }
@@ -956,11 +974,6 @@ final class Messages: VoiceCommand, HoldableChannel {
             finish("Sent to \(item.label).")
         }
         onChange?()
-    }
-
-    private func uiFailed(_ item: Outgoing, _ text: String) {
-        guard let a = item.uiAction, let d = draftUI, d.id == a else { return }
-        ui(d, "failed", text)
     }
 
     private func finish(_ text: String) {
@@ -1441,6 +1454,13 @@ final class Messages: VoiceCommand, HoldableChannel {
 
     private static let finishedStates: Set<String> = ["cancelled", "sent", "failed", "uncertain"]
 
+    /// A question or a review is open. A text already confirmed is on its way and must
+    /// not stop the wearer from starting the next one.
+    private var isDrafting: Bool {
+        guard let d = draftUI else { return false }
+        return d.state != "sending" && !Self.finishedStates.contains(d.state)
+    }
+
     /// message.ui: exactly these six keys, or the plugin drops it.
     private func ui(_ d: Draft, _ state: String, _ text: String) {
         d.state = state
@@ -1456,7 +1476,7 @@ final class Messages: VoiceCommand, HoldableChannel {
             finish("Open Messages and choose a conversation first.")
             return
         }
-        if let d = draftUI, !Self.finishedStates.contains(d.state) { return }
+        if isDrafting { return }
         let macTid: String? = active.id.hasPrefix("local-") ? nil : active.id
         let d = Draft(requestId: v.requestId, selectionId: v.selectionId, label: active.label,
                       recipient: replyRecipient(active.label, isGroupOverride: active.group),
@@ -1479,7 +1499,7 @@ final class Messages: VoiceCommand, HoldableChannel {
         clearRecipientPicker()
         visit = (requestId, traceId)
         activeThread = nil
-        if let d = draftUI, !Self.finishedStates.contains(d.state) { return }
+        if isDrafting { return }
         let d = Draft(requestId: requestId, selectionId: traceId, label: "", recipient: "")
         draftUI = d
         ui(d, "preparing", "Preparing your message…")

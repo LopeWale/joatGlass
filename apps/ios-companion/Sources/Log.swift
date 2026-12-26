@@ -1,5 +1,6 @@
 import Foundation
 import os
+import OSLog
 
 /// In-memory log mirrored to the unified log (subsystem com.joatlabs.joatbrain, category spike).
 /// Stream it from the Mac with:  log stream --device --predicate 'subsystem == "com.joatlabs.joatbrain"'
@@ -76,10 +77,34 @@ final class Log: ObservableObject {
                 let body = !diskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? diskText
                     : (fallbackLines.joined(separator: "\n") + "\n")
-                try? Data(body.utf8).write(to: outURL, options: .atomic)
+                let export = body + sdkLogSection()
+                try? Data(export.utf8).write(to: outURL, options: .atomic)
                 cont.resume(returning: outURL)
             }
         }
+    }
+
+    /// EvenDevicesSDK's own entries from this launch, so page failures can be read next to the
+    /// SDK's business and heartbeat diagnostics. The SDK marks these public and states it never
+    /// logs payloads, page text or licenses. Its per-write `EvenHubATT` trace is debug level, which
+    /// iOS does not keep; stream it live in Console.app with debug messages enabled.
+    nonisolated static func sdkLogSection(maxEntries: Int = 1_500) -> String {
+        var out = "\n=== EvenDevicesSDK log (this launch, notice level and above) ===\n"
+        do {
+            let store = try OSLogStore(scope: .currentProcessIdentifier)
+            let start = store.position(date: Date().addingTimeInterval(-6 * 3600))
+            let predicate = NSPredicate(format: "subsystem == %@ OR composedMessage BEGINSWITH %@",
+                                        "com.evenrealities.devices", "[EvenDevicesSDK]")
+            var rows: [String] = []
+            for case let entry as OSLogEntryLog in try store.getEntries(at: start, matching: predicate) {
+                rows.append("\(fileStamp.string(from: entry.date)) sdk \(entry.category) \(entry.composedMessage)")
+                if rows.count > maxEntries { rows.removeFirst(rows.count - maxEntries) }
+            }
+            out += rows.isEmpty ? "(no SDK entries retained)\n" : rows.joined(separator: "\n") + "\n"
+        } catch {
+            out += "(SDK log unavailable: \((error as NSError).code))\n"
+        }
+        return out
     }
 
     /// Exports a `.txt` snapshot of `brain-g2.log` (and in-memory lines) so iOS Share Sheet,

@@ -12,12 +12,15 @@ struct MacPairing: Codable, Equatable {
     let messages: String
     let terminal: String
     let agent: String
+    /// Only in the scanned code, and only when the Mac has a key. It is kept
+    /// with the phone's other AI keys, never in the Mac pairing record.
+    var gemini: String? = nil
 
     enum Failure: LocalizedError, Equatable {
         case invalid, storage, unreachable(String), refused(String), unexpected(String)
         var errorDescription: String? {
             switch self {
-            case .invalid: return "Invalid JOAT pairing code. Open Pair JOAT iPhone.command on your Mac."
+            case .invalid: return "Invalid JOAT pairing code. On your Mac, open JOAT → Glasses → Show Pairing Code."
             case .storage: return "Could not save the Mac connection in Keychain. Unlock this iPhone and retry."
             case .unreachable(let name): return "\(name) is unreachable. Check Tailscale on both devices and JOAT on the Mac."
             case .refused(let name): return "\(name) refused the connection. Generate a fresh code on your Mac."
@@ -34,7 +37,7 @@ struct MacPairing: Codable, Equatable {
                   (1...63).contains($0.utf8.count) && !$0.hasPrefix("-") && !$0.hasSuffix("-")
                       && $0.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
               }),
-              [p.messages, p.terminal, p.agent].allSatisfy({
+              ([p.messages, p.terminal, p.agent] + [p.gemini].compactMap { $0 }).allSatisfy({
                   (16...256).contains($0.utf8.count) && $0.utf8.allSatisfy { (33...126).contains($0) }
               }) else { throw Failure.invalid }
         return p
@@ -56,10 +59,15 @@ struct MacPairing: Codable, Equatable {
         guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return nil }
         return try? parse(data)
     }
+    var macRecord: Self {
+        var record = self
+        record.gemini = nil
+        return record
+    }
     func save() throws {
         let values: [String: Any] = [
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            kSecValueData as String: try JSONEncoder().encode(self)
+            kSecValueData as String: try JSONEncoder().encode(macRecord)
         ]
         let query = Self.query
         var status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
@@ -125,7 +133,7 @@ struct MacPairingSection: View {
             }.disabled(verifying || model.isPerformingAction)
             if let result { Text(result).font(.footnote) }
         } footer: {
-            Text("Connect Tailscale on both devices. Open Pair JOAT iPhone.command on your Mac, then scan the private code here. This links Messages, Agent Terminal and the Mac assistant.")
+            Text("Connect Tailscale on both devices. On your Mac, open JOAT → Glasses → Show Pairing Code, then scan it here. This links Messages, Agent Terminal, the Mac assistant and the Mac's Gemini key. You only need to do this once.")
         }
         .sheet(isPresented: $scanning, onDismiss: { confirming = candidate != nil }) {
             NavigationStack {
@@ -145,7 +153,7 @@ struct MacPairingSection: View {
             Button("Pair") { candidate = nil; Task { await pairMac(pair) } }
             Button("Cancel", role: .cancel) { candidate = nil }
         } message: { pair in
-            Text("Verify \(pair.host) matches the name on your Mac. This Mac can handle your messages, agent commands and shared connectors.")
+            Text("Verify \(pair.host) matches the name on your Mac. This Mac can handle your messages, agent commands and shared connectors.\(pair.gemini == nil ? "" : " Its Gemini key will be saved on this iPhone, replacing any key already here.")")
         }
     }
 
@@ -163,7 +171,9 @@ struct MacPairingSection: View {
             brain?.macLink.usePairing(pair)
             brain?.macMessages.usePairing(pair)
             model.reloadConfig()
+            let gemini = pair.gemini.map { OnPhoneAI.shared.setGeminiKey($0) }
             result = "Verified Messages and Agent Terminal on \(pair.host)."
+                + (gemini.map { $0 ? " Gemini key saved." : " The Gemini key could not be saved; scan again or add it in Home." } ?? "")
             await model.fetchState()
         } catch { result = error.localizedDescription }
     }

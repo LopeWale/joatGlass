@@ -1088,6 +1088,10 @@ private func testReviewerRegressions165() async throws {
         "Split-View New Page honors JOATSettings.shared.notes.defaultPaperTemplate"
     )
 
+    let prevAutoSave = JOATSettings.shared.notes.autoSavePages
+    defer { JOATSettings.shared.notes.autoSavePages = prevAutoSave }
+    JOATSettings.shared.notes.autoSavePages = true
+
     // 8c. Split-View page switch settle fallback when PageCanvas.dismantleUIView nil-outs weak handle.view
     let emptyId = qn.createBlankPage(paperTemplate: PaperTemplate.dotGrid.rawValue)
     let emptyController = PageEditorController(noteId: emptyId, typedText: "", drawing: PKDrawing(), template: .dotGrid, quickNotes: qn)
