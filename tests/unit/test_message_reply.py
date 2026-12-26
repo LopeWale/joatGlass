@@ -7,6 +7,8 @@ import hashlib
 import json
 import logging
 import os
+import shutil
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -16,7 +18,7 @@ from typing import Any
 import pytest
 
 from joat.channels.imessage import MessageThread
-from joat.channels.message_sender import MessageSendError, MessagesAppSender
+from joat.channels.message_sender import MessageSendError, MessagesAppSender, _app_file_is_gone
 from joat.core.interfaces import MessageSender
 from joat.core.confirmation import ConfirmationResult
 from joat.persistence.actions import ActionJournal
@@ -732,6 +734,7 @@ class TestMessagesAppSender:
         monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
         sender = MessagesAppSender(terminate_grace_s=0.01, kill_grace_s=0.1)
         assert await sender.check_permission(timeout_s=0.02) == state
+        assert sender.last_permission == state
         # Read-only: no recipient, no body ever rides the probe.
         assert calls == [("osascript", "-e", 'tell application "Messages" to count accounts')]
 
@@ -760,6 +763,52 @@ class TestMessagesAppSender:
         assert caught.value.possible_external_commit is False
         assert caught.value.code == f"automation-{probe_state}"
         assert spawned == []
+
+    async def test_a_replaced_app_is_told_to_reopen_not_to_change_settings(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """2026-12-23: an update deleted the running JOAT's program file; macOS
+        refused the send, and no setting could have fixed it."""
+        class Refused:
+            returncode = 1
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                return b"", b"Not authorized to send Apple events to Messages. (-1743)"
+
+        spawned: list[tuple[object, ...]] = []
+
+        async def spawn(*args: object, **_kwargs: object) -> Refused:
+            spawned.append(args)
+            return Refused()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr("joat.channels.message_sender._app_file_is_gone", lambda: True)
+        with pytest.raises(MessageSendError, match="reopen JOAT") as caught:
+            await MessagesAppSender(preflight=True).send_chat("iMessage;-;+13125550123", "on my way")
+        assert caught.value.code == "automation-reopen"
+        assert caught.value.possible_external_commit is False
+        assert len(spawned) == 1  # the harmless probe, never the text
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS process lookup")
+    def test_a_deleted_program_file_is_seen_on_a_real_process(self, tmp_path: Path) -> None:
+        # A framework Python's launcher re-executes this one, so copy it directly.
+        source = Path(sys.base_prefix) / "Resources/Python.app/Contents/MacOS/Python"
+        if not source.is_file():
+            pytest.skip("needs a framework Python")
+        program = tmp_path / "app"
+        shutil.copy(source, program)
+        process = subprocess.Popen(
+            [str(program), "-c", "import sys; print(1, flush=True); sys.stdin.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        try:
+            assert process.stdout is not None and process.stdout.readline() == b"1\n"
+            assert _app_file_is_gone(process.pid) is False
+            program.unlink()
+            assert _app_file_is_gone(process.pid) is True
+        finally:
+            process.kill()
+            process.communicate()
 
     async def test_preflight_granted_sends_as_before(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls: list[tuple[object, ...]] = []

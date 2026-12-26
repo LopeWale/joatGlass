@@ -139,6 +139,15 @@ class IMessageStore:
     def available(self) -> bool:
         return self._path.is_file()
 
+    @property
+    def readable(self) -> bool:
+        """Whether macOS lets this process open the store (Full Disk Access)."""
+        try:
+            with self._path.open("rb"):
+                return True
+        except OSError:
+            return False
+
     def baseline(self) -> int:
         with self._connect() as conn:
             row = conn.execute("SELECT COALESCE(MAX(ROWID), 0) FROM message").fetchone()

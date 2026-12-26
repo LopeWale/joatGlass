@@ -54,6 +54,16 @@ for arg in "$@"; do
   esac
 done
 
+# macOS ties JOAT's permissions (Messages, Full Disk Access) to the program file
+# it was started from. Replacing that file under a running JOAT made macOS refuse
+# every send from the glasses until JOAT was reopened (2026-12-23).
+require_joat_closed() {
+  if pgrep -f "^/Applications/JOAT.app/Contents/MacOS/JOAT" >/dev/null; then
+    die "JOAT is running. Quit it, run this again, then open JOAT."
+  fi
+}
+if [ "$WANT_INSTALL" = 1 ]; then require_joat_closed; fi
+
 command -v xcodegen >/dev/null || die "xcodegen missing: brew install xcodegen"
 if ! xcodebuild -version >/dev/null 2>&1 && [ -d /Applications/Xcode.app/Contents/Developer ]; then
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
@@ -148,6 +158,7 @@ if [ "$WANT_INSTALL" = 1 ]; then
   ditto "$APP" "$INSTALL_STAGE_APP"
   codesign --verify --strict "$INSTALL_STAGE_APP" \
     || die "staged app signature verification failed"
+  require_joat_closed
 
   if [ -e "$INSTALL_TARGET" ]; then
     INSTALL_BACKUP_DIR="$(mktemp -d /Applications/JOAT-backup.XXXXXX)"

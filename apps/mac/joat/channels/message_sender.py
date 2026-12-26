@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import errno
 import logging
 import math
+import os
 from typing import Literal
 
 from ..core.interfaces import MessageSender
@@ -41,6 +44,23 @@ _PERMISSION_PROBE_SCRIPT = 'tell application "Messages" to count accounts'
 # errAEEventNotPermitted, as osascript reports a refused Apple Event.
 _NOT_PERMITTED_MARKERS = ("-1743", "Not authorized to send Apple events")
 AUTOMATION_SETTINGS_PATH = "System Settings > Privacy & Security > Automation > JOAT > Messages"
+
+
+# A refused Apple Event also means this: the app was replaced while it ran.
+_REOPEN_REASON = "JOAT was updated while it was running. Quit and reopen JOAT on the Mac, then send again."
+
+
+def _app_file_is_gone(pid: int | None = None) -> bool:
+    """macOS ties permissions to the program file of the app that started this
+    engine. Once an update deletes that file, macOS cannot identify the running
+    app and refuses every request until it is reopened (2026-12-23)."""
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        path = ctypes.create_string_buffer(4096)
+        found = libproc.proc_pidpath(os.getppid() if pid is None else pid, path, len(path))
+        return found <= 0 and ctypes.get_errno() == errno.ENOENT
+    except (OSError, AttributeError):
+        return False
 
 
 def _not_permitted(stderr: bytes) -> bool:
@@ -99,12 +119,21 @@ class MessagesAppSender(MessageSender):
         self._kill_grace_s = kill_grace_s
         self._preflight = preflight
         self._preflight_timeout_s = preflight_timeout_s
+        self.last_permission: AutomationState | None = None
+        """The latest answer from macOS; None until the first check ends."""
 
     async def check_permission(self, timeout_s: float) -> AutomationState:
         """Whether this process may control Messages, by asking it something
         harmless. ``pending``: macOS is showing (or would show) the consent
         prompt and nobody answered in time. Run at start with a long timeout
         while the wearer is at the Mac; before a send with a short one."""
+        state = await self._probe_permission(timeout_s)
+        # A slow Mac can miss a short check; that does not undo a grant.
+        if state != "pending" or self.last_permission != "granted":
+            self.last_permission = state
+        return state
+
+    async def _probe_permission(self, timeout_s: float) -> AutomationState:
         try:
             process = await asyncio.create_subprocess_exec(
                 "osascript", "-e", _PERMISSION_PROBE_SCRIPT,
@@ -163,6 +192,11 @@ class MessagesAppSender(MessageSender):
             # Nothing has been handed to Messages yet: a failure here is a
             # definite "not sent", shown at once instead of a stuck "sending".
             state = await self.check_permission(self._preflight_timeout_s)
+            if state == "denied" and _app_file_is_gone():
+                log.warning("JOAT was replaced while running — reply not sent; reopen JOAT")
+                raise MessageSendError(
+                    _REOPEN_REASON, possible_external_commit=False, code="automation-reopen",
+                )
             if state != "granted":
                 reasons = {
                     "denied": f"The Mac is not allowed to control Messages. Allow it in {AUTOMATION_SETTINGS_PATH}.",

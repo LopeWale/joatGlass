@@ -253,6 +253,7 @@ class MessagesEndpoint:
         clock: Callable[[], float] = time.monotonic,
         read_state_path: Path | None = None,
         read_marker: Callable[[MessageThread], Awaitable[bool]] | None = None,
+        on_request: Callable[[], None] | None = None,
     ) -> None:
         if not token:
             raise ValueError("messages token must be non-empty")
@@ -267,6 +268,7 @@ class MessagesEndpoint:
         self._clock = clock
         self._read_state_path = read_state_path
         self._read_marker = read_marker
+        self._on_request = on_request
         self._server: asyncio.AbstractServer | None = None
         self._threads: OrderedDict[str, MessageThread] = OrderedDict()
         self._read_state: OrderedDict[str, dict[str, float | int]] = OrderedDict()
@@ -432,6 +434,8 @@ class MessagesEndpoint:
             return 200, {"ok": True, "messages": self._store.available}
         if not self._authorized(request.headers.get("authorization", "")):
             return 401, _error("unauthorized", "unauthorized")
+        if self._on_request is not None:
+            self._on_request()
         if not self._store.available:
             return 502, _error("store_unavailable", "Messages is not readable on this Mac")
         query = parse_qs(request.query, keep_blank_values=False)

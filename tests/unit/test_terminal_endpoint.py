@@ -989,3 +989,106 @@ async def test_real_claude_and_antigravity_adapters_list_and_resume_over_http(
     assert ag_status == 200
     assert ag_body["notice"] == "Resumed antigravity session."
     assert ag_agent.conversation_id == "ag-conv-1"
+
+
+async def test_an_unreadable_sign_in_is_checked_again_instead_of_looking_signed_out(
+    terminal_service: Any,
+) -> None:
+    endpoint, *_, signin = terminal_service
+    real_status = signin.status
+
+    async def timed_out(profile: AccountProfile) -> AccountStatus:
+        return AccountStatus("unknown")
+
+    signin.status = timed_out
+    await endpoint.probe_all()
+    states = {a["provider"]: a["state"] for a in endpoint.agent_states()}
+    assert states["claude"] == "checking"
+
+    signin.status = real_status
+    await _call(endpoint, "GET", "/v1/state")
+    for _ in range(50):
+        if all(a["state"] == "ready" for a in endpoint.agent_states()):
+            break
+        await asyncio.sleep(0.01)
+    assert {a["provider"]: a["state"] for a in endpoint.agent_states()} == {
+        "claude": "ready", "codex": "ready", "antigravity": "ready",
+    }
+    assert "example.com" not in json.dumps(endpoint.agent_states())
+
+
+async def test_an_unread_sign_in_is_its_own_state_and_takes_an_instruction(
+    controllable_terminal: Any,
+) -> None:
+    endpoint, *_ = controllable_terminal
+    answers = {"claude": "unknown", "codex": "logged_out"}
+
+    async def status(profile: AccountProfile) -> AccountStatus:
+        return AccountStatus(answers[profile.provider])
+
+    endpoint._signin.status = status
+    await endpoint.probe_all()
+    _, body = await _call(endpoint, "GET", "/v1/state")
+    agents = {a["provider"]: a for a in body["agents"]}
+    # `loggedIn` is all an older phone build reads: false there means signed out.
+    assert (agents["claude"]["signIn"], agents["claude"]["loggedIn"]) == ("unknown", True)
+    assert agents["claude"]["statusDetail"] == "Checking sign-in"
+    assert (agents["codex"]["signIn"], agents["codex"]["loggedIn"]) == ("logged_out", False)
+    states = {a["provider"]: a["state"] for a in endpoint.agent_states()}
+    assert (states["claude"], states["codex"]) == ("checking", "signed_out")
+
+    sent, _ = await _call(endpoint, "POST", "/v1/config", {
+        "action": "send_instruction", "provider": "claude", "instruction": "Run the checks",
+    })
+    assert sent == 200
+
+
+async def test_an_unread_sign_in_is_not_asked_about_on_every_request(terminal_service: Any) -> None:
+    endpoint, *_, signin = terminal_service
+    asked: list[str] = []
+
+    async def timed_out(profile: AccountProfile) -> AccountStatus:
+        asked.append(profile.provider)
+        return AccountStatus("unknown")
+
+    signin.status = timed_out
+    await endpoint.probe_all()
+    asked.clear()
+    for _ in range(5):
+        await _call(endpoint, "GET", "/v1/state")
+    assert sorted(asked) == ["claude", "codex"]
+
+
+async def test_each_config_request_is_logged_without_what_was_said(
+    controllable_terminal: Any, caplog: pytest.LogCaptureFixture,
+) -> None:
+    endpoint, *_ = controllable_terminal
+    caplog.set_level("INFO", logger="joat.services.terminal_endpoint")
+    secret = "PRIVATE-words-to-keep-out"
+    for body in (
+        {"action": "send_instruction", "provider": "claude", "instruction": secret},
+        {"action": "send_instruction", "provider": secret, "instruction": secret},
+        {"action": "login.code", "code": secret},
+        {"action": secret},
+    ):
+        await _call(endpoint, "POST", "/v1/config", body)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("terminal request")]
+    assert [line.rsplit(" ms=", 1)[0] for line in lines] == [
+        "terminal request action=send_instruction agent=claude status=200",
+        "terminal request action=send_instruction agent=other status=400",
+        "terminal request action=login.code agent=- status=400",
+        "terminal request action=unknown agent=- status=400",
+    ]
+    assert all(line.rsplit(" ms=", 1)[1].isdigit() for line in lines)
+    assert secret not in caplog.text and TOKEN not in caplog.text
+
+
+async def test_only_an_authorized_request_counts_as_the_phone(terminal_service: Any) -> None:
+    endpoint, *_ = terminal_service
+    seen: list[int] = []
+    endpoint._on_request = lambda: seen.append(1)
+    await _call(endpoint, "GET", "/health", token=None)
+    await _call(endpoint, "GET", "/v1/state", token="wrong")
+    assert seen == []
+    await _call(endpoint, "GET", "/v1/state")
+    assert seen == [1]

@@ -207,6 +207,7 @@ class CliSignIn:
         except TimeoutError:
             proc.kill()
             await proc.wait()
+            log.warning("%s %s timed out after %.0f s", profile.provider, argv[-1], PROBE_TIMEOUT_S)
             return None, ""
         return proc.returncode, out.decode(errors="replace")
 
