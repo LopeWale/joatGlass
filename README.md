@@ -10,7 +10,7 @@ Voice in, waveguide HUD out: **JOAT Brain** on the iPhone connects straight to t
 
 ## On the glasses (`576×288` Even G2 HUD)
 
-Captured in `evenhub-simulator` (`576×288` monochrome green waveguide) with synthetic demo data (see [docs/TESTING.md](docs/TESTING.md)).
+Captured in `evenhub-simulator` (`576×288` monochrome green waveguide) with synthetic demo data, before the older plugin was removed.
 
 | | |
 |---|---|
@@ -92,11 +92,6 @@ Even Realities G2 (576×288 green waveguide, dual-BLE lenses, LC3 mic, temple to
 ```text
 joatGlass/
 ├── apps/
-│   ├── hub-plugin/               # Older Even Hub plugin: not used by the iPhone app, which bundles only its fonts
-│   │   ├── joat.ehpk             # Packaged Even Hub plugin build
-│   │   └── src/                  # HUD surfaces: NavigationCard, NavigationSchematic, TimekeepingCard,
-│   │                             # AssistantConversationSurface, NativeTerminalSurface, MessagesViewState,
-│   │                             # NotificationCard, DeviceMonitor, EventRouter, HudPresenter
 │   ├── ios-companion/            # JOAT Brain iPhone & Duo app (SwiftUI + XcodeGen)
 │   │   ├── Sources/              # Brain, WakeGate, OnPhoneAI, AssistantTools (32 tools), Prompts,
 │   │   │                         # GlassesTerminal, MacTerminal, MacMessages, Messages, Recipients, Mail,
@@ -113,9 +108,9 @@ joatGlass/
 │       ├── channels/             # macOS iMessage (`chat.db`), Mail, Notification triage
 │       ├── computeruse/          # Sandboxed cua + Lume & iPhone Mirroring drivers
 │       └── services/             # VoiceOrchestrator, MessagesEndpoint, TerminalEndpoint, AgentEndpoint
-├── docs/                         # Architecture, iOS app, Mac app, Hub plugin, testing, rules & demo video
+├── docs/                         # Architecture, iOS app, Mac app, testing, rules & demo video
 │   └── demo/joat-hackathon-demo.mp4
-├── scripts/                      # Build/deploy scripts (`build_ios.sh`, `build_app.sh`) & simulator E2Es
+├── scripts/                      # Build/deploy scripts (`build_ios.sh`, `build_app.sh`) & checks
 └── tests/                        # `tests/ios/` Swift suites + `tests/unit/` & `tests/integration/` pytest
 ```
 
@@ -128,8 +123,7 @@ joatGlass/
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layered architecture, interfaces, data flow, Mac CLI adapters + Verifier Gate |
 | [docs/IOS_APP.md](docs/IOS_APP.md) | `JOAT Brain` on iPhone & Duo — screens, Apple Pencil notebook, 32-tool assistant, Navigation, Timekeeping, Reminders & Messages |
 | [docs/MAC_APP.md](docs/MAC_APP.md) | `JOAT.app` on Mac — direct brain, Tailscale `/messages` & `/terminal` relays, pairing |
-| [docs/HUB_PLUGIN.md](docs/HUB_PLUGIN.md) | Older Even Hub plugin — container geometry, BLE budget, audio/IMU/location & native surfaces |
-| [docs/TESTING.md](docs/TESTING.md) | Vitest, Swift Simulator suites, `evenhub-simulator` E2E flows, and hardware verification |
+| [docs/TESTING.md](docs/TESTING.md) | Swift, Mac and Python tests, and hardware verification |
 | [docs/RULES.md](docs/RULES.md) | Engineering rules, privacy/allowlist invariants, `ConfirmGate` safety, ToS constraints |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Project phases and milestones |
 
@@ -139,7 +133,7 @@ joatGlass/
 
 Personal hostnames, team IDs, and keys live only in gitignored `.env` files — nothing personal is committed.
 
-### Option A (Recommended): Phone-First (`JOAT Brain` on iPhone + Home Mac Relays)
+### Phone-First (`JOAT Brain` on iPhone + Home Mac Relays)
 
 You need an Apple silicon Mac (with Xcode + `brew install xcodegen`), Even G2 glasses on firmware 2.5.0 or later, [Tailscale](https://tailscale.com) on the Mac and iPhone, an Even developer account with an Enterprise license for your glasses ([Even's Enterprise docs](https://hub.evenrealities.com/docs/enterprise/index)), and an Apple Developer account.
 
@@ -159,19 +153,12 @@ You need an Apple silicon Mac (with Xcode + `brew install xcodegen`), Even G2 gl
 3. **Connect the glasses.** In `JOAT Brain › Home`, open **Enterprise G2**, tap **Import .licenses.json File** (the license from the Even developer portal, for your bundle ID and glasses), then **Scan for G2 Glasses** and pick your pair.
 4. **Pair the Mac.** `JOAT Brain › Agents › Pair Mac` turns on Messages and Agent Terminal.
 
-### Option B: Direct Mac Brain Only (older Even Hub plugin)
-
-Follow step 1 above, then pack the plugin with `JOAT_RELEASE_WS_URLS` set to `wss://<your-mac>.<your-tailnet>.ts.net/glasses`, pair once in `JOAT.app`, and launch JOAT on the glasses. See [docs/HUB_PLUGIN.md](docs/HUB_PLUGIN.md) and [docs/MAC_APP.md](docs/MAC_APP.md).
-
 ---
 
 ## Verification
 
 ```bash
-# 1. Older Even Hub plugin (its layout is what the iPhone display tests compare against): typecheck, unit suites (Vitest) & release-manifest guards
-cd apps/hub-plugin && npx tsc --noEmit && npm test && npm run test:release-candidates
-
-# 2. JOAT Brain (iOS) unit & integration suites
+# 1. JOAT Brain (iOS) unit & integration suites
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift tests/ios/test_wake_discipline.swift
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift tests/ios/test_assistant_omnifunction.swift
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift tests/ios/test_phone_brain_surfaces_and_prompts.swift
@@ -179,16 +166,15 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift tests/ios/t
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift tests/ios/test_navigation_and_grammar.swift
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swiftc apps/ios-companion/Sources/{GmailKeychain,MIMEParser,GmailTransport}.swift tests/ios/test_gmail_mime_and_imap.swift -o /tmp/test_gmail && /tmp/test_gmail && rm -f /tmp/test_gmail
 
-# 3. Mac Python unit suites & real evenhub-simulator E2E flows
+# 2. Mac Python unit suites
 PYTHONPATH=.:apps/mac .venv/bin/pytest tests/unit
-PYTHONPATH=.:apps/mac .venv/bin/python -u scripts/simulator_nav_schematic_flow.py
 ```
 
 ---
 
 ## Key constraints (read [docs/RULES.md](docs/RULES.md) before coding)
 
-- HUD canvas is **576×288 monochrome green** — build and verify every surface against real G2 container limits (`≤ 999` UTF-8 bytes per text upgrade) and `evenhub-simulator` optical screenshots.
+- HUD canvas is **576×288 monochrome green** — build and verify every surface against real G2 container limits (`≤ 999` UTF-8 bytes per text upgrade).
 - One BLE central per lens; stay on stock G2 firmware.
 - Every outbound message, email, reminder mutation, or consequential computer-use action requires explicit hardware confirmation (`ConfirmGate` touchpad tap, IMU nod, or R1 ring).
 - Subscription-backed CLI agents (`claude`, `codex`, `antigravity`) invoke their official binaries only — never extract or reuse OAuth tokens in third-party clients.

@@ -2,7 +2,6 @@ import AppKit
 import ApplicationServices
 import ServiceManagement
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Owns the Python engine as a child process (docs/MAC_APP.md §Native shell).
 ///
@@ -137,12 +136,9 @@ final class EngineController: ObservableObject {
     @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
     @Published var launchAtLoginNotice: String?
     @Published var accessibilityTrusted = false
-    @Published var pairingNotice: String?
     @Published var calendarAccess = "not determined"
     @Published var remindersAccess = "not determined"
     @Published var contactsAccess = "not determined"
-    @Published var g2DiagnosticsEnabled: Bool
-    @Published var g2DiagnosticNotice: String?
     @Published var privateTailnetGateway: Bool
 
     let commands = EngineCommandChannel()
@@ -156,7 +152,6 @@ final class EngineController: ObservableObject {
     private var scheduledRecovery: Task<Void, Never>?
 
     private let defaults = UserDefaults.standard
-    private let g2DiagnosticsKey = "G2DiagnosticsEnabled"
     private let privateTailnetGatewayKey = "PrivateTailnetGateway"
     private let logURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/joat/brain.log")
@@ -171,7 +166,6 @@ final class EngineController: ObservableObject {
     }
 
     init() {
-        g2DiagnosticsEnabled = UserDefaults.standard.bool(forKey: "G2DiagnosticsEnabled")
         privateTailnetGateway = UserDefaults.standard.bool(forKey: "PrivateTailnetGateway")
         guard Self.shouldRunAppServices(
             environment: ProcessInfo.processInfo.environment,
@@ -340,7 +334,6 @@ final class EngineController: ObservableObject {
     nonisolated static func engineArguments(
         enginePort: Int,
         sttPort: Int,
-        g2DiagnosticsEnabled: Bool,
         privateTailnetGateway: Bool
     ) -> [String] {
         var arguments = [
@@ -348,7 +341,6 @@ final class EngineController: ObservableObject {
             "--port", String(enginePort),
             "--stt-port", String(sttPort),
         ]
-        if g2DiagnosticsEnabled { arguments.append("--g2-diagnostics") }
         if privateTailnetGateway {
             arguments.append("--private-tailnet-gateway")
             // A home Mac that is on the tailnet also serves its Messages to the
@@ -383,7 +375,6 @@ final class EngineController: ObservableObject {
         p.arguments = Self.engineArguments(
             enginePort: Self.enginePort,
             sttPort: Self.sttPort,
-            g2DiagnosticsEnabled: g2DiagnosticsEnabled,
             privateTailnetGateway: privateTailnetGateway
         )
         p.currentDirectoryURL = repo
@@ -509,29 +500,6 @@ final class EngineController: ObservableObject {
 
     // MARK: conveniences
 
-    /// Open the only path by which a remote peer may become trusted.
-    ///
-    /// Pair / Replace Glasses: the key leaves the keychain and the engine is
-    /// told, over its private pipe, that a 120-second window is open. Nothing
-    /// on disk opens it, so no other program can.
-    func openPairingWindow() {
-        guard !isPreview else { return }
-        guard commands.isConnected, commands.supportsPairing else {
-            pairingNotice = "Pairing stayed closed: JOAT is still starting. Try again in a moment."
-            return
-        }
-        do {
-            let expiresAt = try pairingKeys.openWindow()
-            try commands.sendPairingState(token: nil, windowExpiresAt: expiresAt)
-            let time = expiresAt.formatted(date: .omitted, time: .shortened)
-            pairingNotice = "Pairing open until \(time). Connect the intended glasses now."
-            appendLog("pairing window opened locally for 120 seconds")
-        } catch {
-            pairingNotice = "Pairing stayed closed: \(error.localizedDescription)"
-            appendLog("pairing window failed closed: \(error.localizedDescription)")
-        }
-    }
-
     /// The engine said hello: hand it the keychain's key (moving pairing.json
     /// into the keychain the first time), or no key and any open window.
     private func handOverPairingKey() {
@@ -542,7 +510,6 @@ final class EngineController: ObservableObject {
             try commands.sendPairingState(
                 token: current.token, windowExpiresAt: current.windowExpiresAt)
         } catch {
-            pairingNotice = "The glasses key could not be read: \(error.localizedDescription)"
             appendLog("[shell] pairing key not handed to the engine: \(error.localizedDescription)")
         }
     }
@@ -552,39 +519,10 @@ final class EngineController: ObservableObject {
         do {
             try pairingKeys.keep(token)
             try? commands.sendPairingState(token: token, windowExpiresAt: nil)
-            pairingNotice = "Glasses paired. The key is kept in your keychain."
             appendLog("[shell] glasses paired; key kept in the keychain")
         } catch {
-            pairingNotice = "Paired, but the key was not kept (\(error.localizedDescription)). "
-                + "Pair again after JOAT restarts."
             appendLog("[shell] paired key not kept: \(error.localizedDescription)")
         }
-    }
-
-    /// Enable a bounded, content-free G2 support capture. Changing the mode
-    /// restarts the child so the authenticated gateway can inform the plugin;
-    /// ordinary HUD rendering remains on its production path throughout.
-    func setG2DiagnosticsEnabled(_ enabled: Bool) {
-        guard !isPreview else { return }
-        guard enabled != g2DiagnosticsEnabled else { return }
-        if enabled {
-            do {
-                try G2DiagnosticExport.clear()
-            } catch {
-                g2DiagnosticNotice = "Trace stayed off: \(error.localizedDescription)"
-                appendLog("G2 diagnostic trace stayed off: \(error.localizedDescription)")
-                return
-            }
-        }
-        defaults.set(enabled, forKey: g2DiagnosticsKey)
-        g2DiagnosticsEnabled = enabled
-        g2DiagnosticNotice = enabled
-            ? (state == .running
-               ? "G2 diagnostic trace is selected. Restarting the engine to begin this capture."
-               : "G2 diagnostic trace is selected. Start the engine to begin this capture.")
-            : "G2 diagnostic trace is off. The redacted capture remains available to export."
-        appendLog(enabled ? "G2 diagnostic trace enabled" : "G2 diagnostic trace disabled")
-        if state == .running { restart() }
     }
 
     /// Select the supported unattended-Mini listener topology. This does not
@@ -600,22 +538,6 @@ final class EngineController: ObservableObject {
                 ? "private Tailnet home-brain gateway selected; restart to apply"
                 : "direct development gateway selected; restart to apply"
         )
-    }
-
-    func exportG2Diagnostics() {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "joat-g2-diagnostics-redacted.json"
-        panel.allowedContentTypes = [.json]
-        panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let destination = panel.url else { return }
-        do {
-            try G2DiagnosticExport.export(to: destination)
-            g2DiagnosticNotice = "Redacted G2 trace exported to \(destination.lastPathComponent)."
-            appendLog("redacted G2 diagnostic trace exported")
-        } catch {
-            g2DiagnosticNotice = "G2 trace export failed: \(error.localizedDescription)"
-            appendLog("G2 diagnostic trace export failed: \(error.localizedDescription)")
-        }
     }
 
     func openLog() {

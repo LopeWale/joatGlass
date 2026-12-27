@@ -128,7 +128,6 @@ final class EnterpriseGlassesLink: PluginLink {
     /// pause when the ACK arrives. `micIsCurrentlyOpen` still reports only firmware-acknowledged capture.
     private var glassesMicRequested = false
     private var micIconOpen: Bool { micIsCurrentlyOpen || (glassesMicRequested && activeMicSource == "glasses") }
-    private var imuTraceEnabled = false
     var clockNowProviderForTesting: (() -> Date)?
 
     private static let homeDateFormatter: DateFormatter = {
@@ -655,14 +654,6 @@ final class EnterpriseGlassesLink: PluginLink {
             let src = (object["source"] as? String) ?? activeMicSource
             setMicOpen(open, source: src)
 
-        case "imu.control":
-            let open = (object["open"] as? Bool) ?? (object["enabled"] as? Bool) ?? false
-            let pace = Self.intValue(object["paceMs"]) ?? Self.intValue(object["reportFrequency"]) ?? 100
-            session.scheduler.enqueueImuControl(enabled: open, reportFrequency: pace)
-
-        case "imu.trace":
-            imuTraceEnabled = (object["enabled"] as? Bool) ?? false
-
         case "hud.panel":
             if let tab = object["tab"] as? String {
                 homePanels[tab] = object
@@ -1055,13 +1046,6 @@ final class EnterpriseGlassesLink: PluginLink {
                     restoreCurrentBaseSurface()
                 }
             }
-
-        case "message.ui":
-            // Intermediate states (`preparing`, `awaiting_input`, `awaiting_confirmation`, `sending`)
-            // are owned by `prompt.present` and `confirm.request`; finished states (`sent`, `cancelled`,
-            // `failed`, `uncertain`) repaint the underlying thread via `hud.list` or `hud.receipt`
-            // (exact `CapabilityMenu.ts:590-596` contract).
-            break
 
         case "prompt.present":
             pendingPromptDismissRestoreWork?.cancel()
@@ -5078,12 +5062,7 @@ final class EnterpriseGlassesLink: PluginLink {
             guard !changingPage else { return }
             handleMenuSubitemSwitch(parentId: parent, subId: item)
             return
-        case .motion(let x, let y, let z):
-            if imuTraceEnabled {
-                emitUplink("imu", ["x": x, "y": y, "z": z, "at": Int(Date().timeIntervalSince1970 * 1000)])
-            }
-            return
-        case .microphone, .timeout, .logOnly:
+        case .motion, .microphone, .timeout, .logOnly:
             return
         }
 

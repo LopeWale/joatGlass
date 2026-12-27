@@ -491,27 +491,6 @@ private func testSplitCallAndBleIsolation(brain: Brain, link: RecordingPluginLin
     expect((lastTurns(link).last?["text"] ?? "").hasPrefix("It is "),
            "second half of split dictation immediately answers the question")
 
-    // R1 Ring device status (deviceRole == "other") records BLE diagnostics without touching G2 wear/mic resume:
-    link.clear()
-    let beforeRingCount = BleDiagnostics.shared.otherDeviceEvents
-    brain.router.route(
-        kind: "device",
-        message: [
-            "kind": "device",
-            "connect": "disconnected",
-            "deviceRole": "other",
-            "snTail": "4412",
-            "wearing": false,
-            "battery": 0,
-        ],
-        raw: #"{"kind":"device","connect":"disconnected","deviceRole":"other","snTail":"4412","wearing":false}"#
-    )
-    settle(0.05)
-    expectEqual(BleDiagnostics.shared.otherDeviceEvents, beforeRingCount + 1,
-                "R1/other device status recorded in BleDiagnostics")
-    expect(!link.sent.contains { ($0["kind"] as? String) == "audio.control" },
-           "R1/other device status does NOT trigger G2 audio.control")
-
     // Log share export produces a .txt file so chat/AirDrop uploads never fail as 'Invalid Media':
     Log.add("diagnostic export check PRIVATE-CANARY")
     let exportURL = Log.exportShareURL()
@@ -520,26 +499,6 @@ private func testSplitCallAndBleIsolation(brain: Brain, link: RecordingPluginLin
 
     let exported = (try? String(contentsOf: exportURL, encoding: .utf8)) ?? ""
     expect(!exported.isEmpty && !exported.contains("PRIVATE-CANARY"), "Free-form text cannot enter diagnostics")
-
-    // MicResume tracks 'mic' field from kind: 'device' and reopens mic on wear under 'auto'/'mac',
-    // while respecting micMode == 'on_demand' (R1-safe zero idle BLE mic):
-    link.clear()
-    brain.router.route(kind: "policy", message: ["kind": "policy", "resume": "auto", "micMode": "glasses"], raw: "{}")
-    brain.router.route(kind: "device", message: ["kind": "device", "connect": "connected", "mic": false], raw: "{}")
-    brain.router.route(kind: "device", message: ["kind": "device", "connect": "connected", "wearing": false], raw: "{}")
-    brain.router.route(kind: "device", message: ["kind": "device", "connect": "connected", "wearing": true], raw: "{}")
-    settle(0.05)
-    expect(link.sent.contains { ($0["kind"] as? String) == "audio.control" && ($0["open"] as? Bool) == true },
-           "MicResume reopens mic on wear when mic was false and micMode is glasses")
-
-    link.clear()
-    brain.router.route(kind: "policy", message: ["kind": "policy", "resume": "auto", "micMode": "on_demand"], raw: "{}")
-    brain.router.route(kind: "device", message: ["kind": "device", "connect": "connected", "mic": false], raw: "{}")
-    brain.router.route(kind: "device", message: ["kind": "device", "connect": "connected", "wearing": false], raw: "{}")
-    brain.router.route(kind: "device", message: ["kind": "device", "connect": "connected", "wearing": true], raw: "{}")
-    settle(0.05)
-    expect(!link.sent.contains { ($0["kind"] as? String) == "audio.control" && ($0["open"] as? Bool) == true },
-           "MicResume keeps idle BLE mic OFF in on_demand (R1-safe) mode")
 
     // Voice QuickNote control command works even while wantsSpeech is active (never swallowed into note body):
     brain.conversationChoice("exit")
@@ -773,36 +732,20 @@ private func testZeroGapTranscriberPromptFenceAndAppleOnDeviceAI(brain: Brain, l
         "DictationTranscriber disables live punctuation/cleaning while the wearer is speaking (raw STT first)"
     )
 
-    // Policy sync on plugin connect: JOAT Brain pushes policy.set (resume: auto) and ignores stale pre-handshake confirm echo:
-    let prevResumeChoice = BleDiagnostics.shared.resumeChoice
+    // On connect JOAT Brain sends the chosen mic mode:
     let prevMicChoice = BleDiagnostics.shared.micMode
-    let prevResumeRaw = UserDefaults.standard.string(forKey: BleDiagnostics.resumePolicyKey)
     let prevMicRaw = UserDefaults.standard.string(forKey: BleDiagnostics.micModeKey)
     defer {
-        BleDiagnostics.shared.resumeChoice = prevResumeChoice
         BleDiagnostics.shared.micMode = prevMicChoice
-        if let prevResumeRaw { UserDefaults.standard.set(prevResumeRaw, forKey: BleDiagnostics.resumePolicyKey) }
-        else { UserDefaults.standard.removeObject(forKey: BleDiagnostics.resumePolicyKey) }
         if let prevMicRaw { UserDefaults.standard.set(prevMicRaw, forKey: BleDiagnostics.micModeKey) }
         else { UserDefaults.standard.removeObject(forKey: BleDiagnostics.micModeKey) }
     }
     BleDiagnostics.shared.micMode = .glasses
-    BleDiagnostics.shared.resumeChoice = .auto
     link.clear()
     brain.onGlassesConnected()
     try? await Task.sleep(nanoseconds: 20_000_000)
     let pushedPolicy = link.sent.last { ($0["kind"] as? String) == "policy.set" }
-    expectEqual(pushedPolicy?["resume"] as? String, "auto", "onPluginConnected pushes policy.set with resume='auto'")
-    // Simulate Even Hub's stale pre-policy.set announce() frame arriving right after connect:
-    BleDiagnostics.shared.observePolicy(["kind": "policy", "resume": "confirm", "micMode": "glasses"])
-    expectEqual(BleDiagnostics.shared.resumeChoice, .auto,
-                "Stale pre-ack announce() policy='confirm' must NEVER clobber JOAT Brain's Resume Automatically")
-    // Once Even Hub echoes the applied policy ('auto'), later deliberate dropdown changes in Even Hub DO sync:
-    BleDiagnostics.shared.observePolicy(["kind": "policy", "resume": "auto", "micMode": "glasses"])
-    BleDiagnostics.shared.observePolicy(["kind": "policy", "resume": "confirm", "micMode": "glasses"])
-    expectEqual(BleDiagnostics.shared.resumeChoice, .confirm,
-                "After handshake ack, deliberate user dropdown changes in Even Hub sync back to JOAT Brain")
-    BleDiagnostics.shared.resumeChoice = .auto
+    expectEqual(pushedPolicy?["micMode"] as? String, "glasses", "connecting sends the chosen mic mode")
 
     // Voice headphone vs open-air echo gate: personal headphones (AirPods / BT HFP / A2DP) NEVER discard
     // the wearer's opening words as acoustic echo, whereas open-air `.carAudio` still guards against echo!

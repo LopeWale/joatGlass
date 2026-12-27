@@ -103,7 +103,7 @@ func runEntry() {
     // Match the app's bundled assets. A simulator process reading the checkout
     // under Documents directly can block in loadAtlas during the first render.
     for asset in ["even-font.json", "even-font.png"] {
-        let source = repoRoot.appendingPathComponent("apps/hub-plugin/src/assets/\(asset)")
+        let source = repoRoot.appendingPathComponent("apps/ios-companion/Fonts/\(asset)")
         do {
             try FileManager.default.copyItem(at: source, to: tempDir.appendingPathComponent(asset))
         } catch {
@@ -1541,7 +1541,7 @@ private func runLiveSeamJourney(outPath: String) async {
         "title": "QUICKNOTES · NEW NOTE",
         "requestId": "qn-live-1",
         "cuesEnabled": true,
-        "body": "We should ship the Enterprise SDK verification harness before Friday and make sure every surface matches the golden hub-plugin geometry.",
+        "body": "We should ship the Enterprise SDK verification harness before Friday and make sure every surface matches its agreed glasses layout.",
         "hint": "tap: record · hold: talk · menu: options",
     ])
     await captureCheckpoint("22a_quicknotes_live")
@@ -1727,7 +1727,7 @@ private func runLiveSeamJourney(outPath: String) async {
                 ["key": "antigravity", "label": "Antigravity", "state": "ready", "approvals": 0],
             ],
             "messages": [
-                ["id": "m1", "role": "user", "text": "Audit EnterpriseGlassesLink against hub-plugin"],
+                ["id": "m1", "role": "user", "text": "Audit EnterpriseGlassesLink page layouts"],
                 ["id": "m2", "role": "assistant", "text": "⏺ Read(NavigationHud.ts)\nFound the latitude/longitude schema mismatch and restored full parity."],
             ],
         ],
@@ -1754,8 +1754,8 @@ private func runLiveSeamJourney(outPath: String) async {
                 ["key": "antigravity", "label": "Antigravity", "state": "ready", "approvals": 0],
             ],
             "messages": [
-                ["id": "m1", "role": "user", "text": "Audit EnterpriseGlassesLink layout against hub-plugin golden contracts"],
-                ["id": "m2", "role": "assistant", "text": "⏺ Bash(node tests/ios/hub_plugin_golden.mjs)\nInspecting GlassHMI.swift, EnterpriseGlassesLink.swift, and G2HudRasterizer.swift for LVGL wrap limits."],
+                ["id": "m1", "role": "user", "text": "Audit EnterpriseGlassesLink layout against the glasses page contracts"],
+                ["id": "m2", "role": "assistant", "text": "⏺ Bash(tests/ios/verify_enterprise_page.py)\nInspecting GlassHMI.swift, EnterpriseGlassesLink.swift, and G2HudRasterizer.swift for LVGL wrap limits."],
             ],
         ],
     ])

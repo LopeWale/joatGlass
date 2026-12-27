@@ -38,7 +38,7 @@ log = logging.getLogger(__name__)
 
 #: The focus-page title each tab expands into on the glass. A reader page
 #: extends it ("NEWS · ARTICLE"), which is how the plugin's two-deep Back
-#: knows the parent. Plugin counterpart: PANEL_TAB_TITLES in PanelRail.ts.
+#: knows the parent.
 #: QuickNotes and the Planner have none: a tap on their tabs opens the
 #: QuickNotes and Planning capabilities, whose pages the capability router owns.
 PANEL_TITLES: dict[str, str] = {

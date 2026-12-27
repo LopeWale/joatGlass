@@ -89,7 +89,7 @@ final class Messages: VoiceCommand, HoldableChannel {
     var onPresentRecipientPicker: (([String: Any], Bool) -> Void)?
     /// The Messages page is open: repaint it.
     var onChange: (() -> Void)?
-    /// The glasses' own wire (message.ui) and their questions (Prompts).
+    /// The glasses link and their questions (Prompts).
     var link: PluginLink?
     var prompts: Prompts?
     /// The conversation on the glasses changed (a reply went out): repaint it.
@@ -1368,12 +1368,9 @@ final class Messages: VoiceCommand, HoldableChannel {
         return d.state != "sending" && !Self.finishedStates.contains(d.state)
     }
 
-    /// message.ui: exactly these six keys, or the plugin drops it.
     private func ui(_ d: Draft, _ state: String, _ text: String) {
         d.state = state
-        link?.send(["kind": "message.ui", "requestId": d.requestId, "selectionId": d.selectionId,
-                    "actionId": d.id, "state": state, "text": String(text.prefix(1000))])
-        Log.add("tx message.ui \(state): \(text.prefix(80))")
+        Log.add("message draft \(state): \(text.prefix(80))")
         if Self.finishedStates.contains(state), draftUI === d { draftUI = nil }
     }
 
@@ -2258,18 +2255,16 @@ final class Messages: VoiceCommand, HoldableChannel {
 
 
 /// Holds incoming cards (`Messages` and `Mail`) while the glasses cannot show
-/// them: taken off, in the case, or the plugin disconnected.
+/// them, because they are not connected.
 final class MessageHold: BrainFeature {
     private struct WeakChannel {
         weak var value: HoldableChannel?
     }
 
     let name = "message hold"
-    let uplinkKinds: Set<String> = ["device"]
+    let uplinkKinds: Set<String> = []
     private let channels: [WeakChannel]
     private let connected: () -> Bool
-    /// Nil until the plugin reports; unknown counts as worn.
-    private var wearing: Bool?
 
     init(channels: [HoldableChannel], connected: @escaping () -> Bool) {
         self.channels = channels.map { WeakChannel(value: $0) }
@@ -2283,7 +2278,7 @@ final class MessageHold: BrainFeature {
         self.init(channels: [messages], connected: connected)
     }
 
-    private var ready: Bool { connected() && wearing != false }
+    private var ready: Bool { connected() }
 
     private func flushHeld() {
         for entry in channels {
@@ -2292,8 +2287,6 @@ final class MessageHold: BrainFeature {
     }
 
     func pluginConnected() {
-        // A fresh connection reports wearing again; until then, unknown.
-        wearing = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self, self.ready else { return }
             self.flushHeld()
@@ -2301,9 +2294,5 @@ final class MessageHold: BrainFeature {
     }
 
     func handle(kind: String, message: [String: Any]) {
-        guard let worn = message.bool("wearing") else { return }
-        let before = wearing
-        wearing = worn
-        if worn, before != true, connected() { flushHeld() }
     }
 }

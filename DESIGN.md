@@ -51,9 +51,9 @@ chrome, and no visual element that asks the wearer to study the glass.
 - **Anti-references:** floating browser dialogs, glassmorphism, card grids,
   decorative icons, and gesture hints for actions the runtime does not implement.
 - **Token ownership/runtime mapping:** this file mirrors the canonical runtime
-  geometry in `apps/hub-plugin/src/HudPageBuilder.ts` and the pixels authored by
-  `apps/hub-plugin/src/HudCanvasRenderer.ts`. Drift is gated by builder,
-  presenter, renderer/surface tests and the official Even Hub simulator.
+  geometry in `apps/ios-companion/Sources/GlassHMI.swift` and the pixels drawn by
+  `apps/ios-companion/Sources/G2HudRasterizer.swift`. The iPhone display tests
+  check both.
 
 ## Colors
 
@@ -106,7 +106,7 @@ and pending frames coalesce to the newest complete state so token streams and
 countdowns cannot build a stale BLE backlog. A failed partial frame triggers
 one bounded page rebuild. Only the overview, the Planning month and the live
 map are tiles at all: the confirmation, the question, the readers, the lists
-and the conversation pages are the firmware's own pages (docs/HUB_PLUGIN.md),
+and the conversation pages are the firmware's own pages,
 and a page the host refuses to show leaves the input gate closed and the page
 beneath untouched.
 

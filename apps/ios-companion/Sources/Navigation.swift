@@ -7,11 +7,10 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
     let name = "navigation"
     let uplinkKinds: Set<String> = [
         "navigation.action", "navigation.view.ack", "navigation.origin", "navigation.origin.failed",
-        "navigation.route.ack", "navigation.state", "navigation.reroute.request", "places", "location",
+        "navigation.route.ack", "navigation.state", "navigation.reroute.request", "location",
     ]
 
     static let placesKey = "joat.navigation.places.v1"
-    static let migratedPluginPlaceIdsKey = "joat.navigation.migratedPluginPlaceIds.v1"
     static let spokenDirectionsKey = "joat.navigation.voiceCues"
     /// session.py MAX_NAVIGATION_DESTINATION_CHARS
     static let maxDestinationChars = 200
@@ -391,8 +390,6 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
             guard point.isValid else { return }
             fix = (point, Date(), (message["accuracy"] as? NSNumber)?.doubleValue)
             if let id = message.string("refreshId"), let done = refreshes.removeValue(forKey: id) { done(point) }
-        case "places":
-            acceptPlaces(message)
         default:
             session?.accept(kind: kind, message: message)
         }
@@ -509,77 +506,6 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
         guard places.count != before else { return }
         persistPlaces()
         onMenuChanged?()
-    }
-
-    /// One-shot migration for legacy Even Hub WebView `places` uplinks:
-    /// - Ignores empty `places: []` payloads so phone-saved places are never wiped.
-    /// - Tracks `joat.navigation.migratedPluginPlaceIds.v1` so each legacy ID is
-    ///   imported at most once and never resurrects after `removePlace(id:)`.
-    func acceptPlaces(_ message: [String: Any]) {
-        guard let raw = message["places"] as? [Any], raw.count <= 50 else {
-            Log.add("places update rejected: not a list of at most 50")
-            return
-        }
-        guard !raw.isEmpty else { return }
-
-        var parsed: [SavedPlace] = []
-        for item in raw {
-            guard let p = item as? [String: Any], let place = Self.place(p) else {
-                Log.add("places update rejected: one entry is invalid")
-                return
-            }
-            parsed.append(place)
-        }
-        guard Set(parsed.map(\.id)).count == parsed.count else {
-            Log.add("places update rejected: an id repeats")
-            return
-        }
-
-        var migrated = Set(defaults.stringArray(forKey: Self.migratedPluginPlaceIdsKey) ?? [])
-        var changed = false
-        var migratedChanged = false
-
-        for candidate in parsed {
-            if migrated.contains(candidate.id) {
-                continue
-            }
-            migrated.insert(candidate.id)
-            migratedChanged = true
-            if !places.contains(where: { $0.id == candidate.id }), places.count < 50 {
-                places.append(candidate)
-                changed = true
-            }
-        }
-
-        if migratedChanged {
-            defaults.set(Array(migrated).sorted(), forKey: Self.migratedPluginPlaceIdsKey)
-        }
-        if changed {
-            persistPlaces()
-            onMenuChanged?()
-            Log.add("places: migrated legacy entries (total=\(places.count))")
-        }
-    }
-
-    static func place(_ raw: [String: Any]) -> SavedPlace? {
-        let allowed: Set<String> = ["id", "name", "address", "latitude", "longitude"]
-        guard Set(raw.keys).isSubset(of: allowed), let id = raw["id"] as? String,
-              (1...64).contains(id.count), let rawName = raw["name"] as? String else { return nil }
-        let name = rawName.collapsed
-        guard (1...40).contains(name.count) else { return nil }
-        var address: String?
-        if let a = raw["address"], !(a is NSNull) {
-            guard let s = a as? String else { return nil }
-            let c = s.collapsed
-            address = c.isEmpty ? nil : c
-            if let address, address.count > 120 { return nil }
-        }
-        let lat = (raw["latitude"] as? NSNumber)?.doubleValue
-        let lon = (raw["longitude"] as? NSNumber)?.doubleValue
-        guard (lat == nil) == (lon == nil) else { return nil }
-        if let lat, let lon, !NavPoint(lat, lon).isValid { return nil }
-        guard address != nil || lat != nil else { return nil }
-        return SavedPlace(id: id, name: name, address: address, latitude: lat, longitude: lon)
     }
 
     /// navigation.py _saved_place_for: "my home", "the office." and "Home"

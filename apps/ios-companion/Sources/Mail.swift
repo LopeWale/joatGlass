@@ -666,7 +666,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         showCard(for: itemId, speak: false)
     }
 
-    // MARK: - Glasses Draft UI (`message.ui` + `Prompts` + `ConfirmGate`)
+    // MARK: - Glasses Draft UI (`Prompts` + `ConfirmGate`)
 
     private final class Draft {
         let id = "messages-ui-" + ConfirmGate.hex(16)
@@ -715,15 +715,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
 
     private func ui(_ d: Draft, _ state: String, _ text: String) {
         d.state = state
-        link?.send([
-            "kind": "message.ui",
-            "requestId": d.requestId,
-            "selectionId": d.selectionId,
-            "actionId": d.id,
-            "state": state,
-            "text": String(text.prefix(1000)),
-        ])
-        Log.add("tx mail message.ui \(state): \(text.prefix(80))")
+        Log.add("mail draft \(state): \(text.prefix(80))")
         if Self.finishedStates.contains(state), draftUI === d {
             draftUI = nil
         }

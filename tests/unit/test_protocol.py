@@ -1,9 +1,7 @@
 """Protocol mirror tests.
 
-These use the exact wire shapes apps/hub-plugin/src/types.ts emits. If the TS
-side changes and this file isn't updated in the same commit, these fail — which
-is the point: silent protocol drift between the two ends is the failure mode
-this whole module exists to prevent.
+These pin the exact JSON the Mac sends and accepts, so a changed message shape
+fails here first.
 """
 
 from __future__ import annotations
@@ -873,7 +871,7 @@ class TestDownlinkWire:
         assert wire["selectable"] is True
 
     def test_hud_list_page_controls_name_row_indices_and_drop_out_of_range(self) -> None:
-        # Mirror: `pageControls` on the hud.list downlink in types.ts. Present
+        # `pageControls` on the hud.list downlink. Present
         # (even empty) means the paging rows exist, so the plugin may draw the
         # thread as a firmware list; absent means the old swipe-paging thread.
         items = ["Latest messages", "Evan · Hi", "▼ Older messages"]
@@ -1414,11 +1412,8 @@ class TestDownlinkWire:
         assert ConfirmRequest(**base, purpose="terminal_input").to_wire()["purpose"] == "terminal_input"  # type: ignore[arg-type]
         with pytest.raises(ProtocolError):
             ConfirmRequest(**base, purpose="anything").to_wire()  # type: ignore[arg-type]
-        source = (Path(__file__).resolve().parents[2] / "apps/hub-plugin/src/types.ts").read_text()
-        assert "export type ConfirmationPurpose = 'terminal_input';" in source
-        assert "purpose?: ConfirmationPurpose" in source
 
-    def test_confirm_cancel_wire_shape_and_typescript_mirror(self) -> None:
+    def test_confirm_cancel_wire_shape(self) -> None:
         assert ConfirmCancel("act-1").to_wire() == {
             "kind": "confirm.cancel",
             "actionId": "act-1",
@@ -1426,9 +1421,6 @@ class TestDownlinkWire:
         for invalid in ("", "   ", "x" * 129):
             with pytest.raises(ProtocolError):
                 ConfirmCancel(invalid).to_wire()
-        source = (Path(__file__).resolve().parents[2] / "apps/hub-plugin/src/types.ts").read_text()
-        assert "| { kind: 'confirm.cancel'; actionId: string }" in source
-        assert "'Messages', 'Mail', 'Reminders', 'Navigation'," in source
 
     def test_shutdown_defaults_to_confirmation_dialog(self) -> None:
         # exitMode 1 = show a dialog. Defaulting to 0 would close the app out
@@ -1436,8 +1428,7 @@ class TestDownlinkWire:
         assert Shutdown().to_wire()["exitMode"] == 1
 
     def test_heartbeat_wire_shapes(self) -> None:
-        # Mirror: link.ping / link.pong and hello.heartbeat in types.ts.
-        from joat.core.protocol import PLUGIN_HEARTBEAT_LOST_CLOSE_CODE, LinkPing, LinkPong
+        from joat.core.protocol import LinkPing, LinkPong
 
         assert LinkPing(seq=3).to_wire() == {"kind": "link.ping", "seq": 3}
         assert parse_uplink({"kind": "link.pong", "seq": 3}) == LinkPong(seq=3)
@@ -1448,10 +1439,6 @@ class TestDownlinkWire:
         hello = {"kind": "hello", "sn": "S", "model": "g2", "launchSource": "appMenu"}
         assert parse_uplink(hello).heartbeat is False  # type: ignore[union-attr]
         assert parse_uplink({**hello, "heartbeat": True}).heartbeat is True  # type: ignore[union-attr]
-        source = (Path(__file__).resolve().parents[2] / "apps/hub-plugin/src/types.ts").read_text()
-        assert f"PLUGIN_HEARTBEAT_LOST_CLOSE_CODE = {PLUGIN_HEARTBEAT_LOST_CLOSE_CODE};" in source
-        assert "{ kind: 'link.ping'; seq: number }" in source
-        assert "{ kind: 'link.pong'; seq: number }" in source
 
     def test_pairing_ack_uplink_parses(self) -> None:
         # The Mac persists the token ONLY on this ack; a drifted key would
@@ -1493,7 +1480,7 @@ class TestDownlinkWire:
             parse_uplink({"kind": "pairing"})
 
     def test_dashboard_container_ids_are_pinned(self) -> None:
-        # Mirrored in types.ts — a drifted value silently paints the wrong
+        # A drifted value silently paints the wrong
         # region on the glasses.
         assert ContainerId.CONTEXT == 5
         assert ContainerId.TRAY == 6
@@ -1525,7 +1512,7 @@ class TestHudTextAppend:
 
 
 class TestLocationAndIdentity:
-    """New wire shapes for audit findings 12/15/16/21 — mirrored in types.ts."""
+    """New wire shapes for audit findings 12/15/16/21."""
 
     def test_location_parses(self) -> None:
         msg = parse_uplink({"kind": "location", "latitude": 41.88, "longitude": -87.63,
@@ -1669,22 +1656,21 @@ class TestLocationAndIdentity:
 
 class TestVoiceGenerationConvention:
     def test_voice_request_prefix_matches_the_plugin_constant(self) -> None:
-        # apps/hub-plugin/src/types.ts VOICE_REQUEST_PREFIX must equal this;
-        # the plugin adopts Mac-initiated lists strictly by this prefix.
+        # A client adopts Mac-initiated lists strictly by this prefix.
         from joat.core.protocol import VOICE_REQUEST_PREFIX
 
         assert VOICE_REQUEST_PREFIX == "voice-"
 
 
 class TestHudPanelWire:
-    """The overview's tabbed panel. apps/hub-plugin/src/types.ts `hud.panel`
-    reads these keys literally, and `panelRequestId` there must mint the same
-    string `panel_request_id` mints here — a row tap echoes it back."""
+    """The overview's tabbed panel. The client reads the
+    `hud.panel` keys literally, and a row tap echoes back the string
+    `panel_request_id` mints here."""
 
     def test_panel_tabs_match_the_plugin_content_tabs(self) -> None:
         from joat.core.protocol import PANEL_TABS
 
-        # PANEL_CONTENT_TABS in types.ts: the rail's planner, news, pomodoro
+        # The rail's planner, news, pomodoro
         # and quicknotes (the Planner replaced Notifications as the first tab,
         # 2026-10-15; QuickNotes replaced Search on the rail, 2026-10-11), and
         # Search, whose page the menu opens. Notifications is never pushed:
@@ -1780,96 +1766,20 @@ class TestHudPanelWire:
         assert parse_panel_request_id(None) is None
 
 
-class TestTheTwoLanguagesDescribeTheSameWire:
-    """CLAUDE.md: the wire lives twice by design and both files must change
-    in the same commit. Nothing enforced that. An audit found types.ts
-    still declaring the pre-split fat Brainstorm frame — endpointHost,
-    terminalState, noToolsChecked, approvals on a payload the engine has
-    never sent — so the two halves disagreed about the frame they both
-    describe and a cross-surface read type-checked.
-
-    Verified by hand once; a hand check protects one commit. This compares
-    the ACTUAL serialized payload against the ACTUAL TypeScript interface,
-    in both directions, so the next one-sided edit fails here.
-    """
-
-    @staticmethod
-    def _ts_fields(interface: str) -> set[str]:
-        import re
-        from pathlib import Path
-
-        source = (Path(__file__).resolve().parents[2]
-                  / "apps/hub-plugin/src/types.ts").read_text()
-        def fields(name: str) -> set[str]:
-            match = re.search(rf"export interface {re.escape(name)}(?: extends (\w+))? \{{(.*?)\n\}}", source, re.S)
-            assert match is not None, f"{name} has been renamed or removed"
-            # Two-space indent only: nested object literals sit deeper.
-            own = set(re.findall(r"^\s{2}(\w+)\??:", match[2], re.M))
-            return own | (fields(match[1]) if match[1] else set())
-        return fields(interface)
-
-    def test_messages_ui_receipt_matches_its_typescript_payload(self) -> None:
+class TestWirePayloads:
+    def test_messages_ui_receipt_payload(self) -> None:
         from joat.core.protocol import MessageUIView
         wire = MessageUIView('request', 'selection', 'messages-ui-action',
                              'sent', 'Submitted; delivery unverified.').to_wire()
-        assert set(wire) == self._ts_fields('MessageUIMessage')
         assert wire['requestId'] == 'request'
         assert wire['selectionId'] == 'selection'
         assert wire['actionId'] == 'messages-ui-action'
 
-    def test_the_terminal_frame_matches_its_typescript_model(self) -> None:
-        view = AgentTerminalHudView(
-            state="ready", focus="claude", lanes=["l"], activity="x",
-            reason="r", approvals=1,
-            opening_request_id="visit", opening_selection_id="selection",
-            conversation_id="conversation", history_truncated=False, input_required=True,
-            task_recovery=False,
-            workspace="repo",
-            lanes_detail=({"key": "claude", "label": "Claude Code", "state": "ready"},),
-            tool_count=0,
-            supports_session_menu=True,
-        )
-        wire = view.to_wire()
+    def test_the_terminal_frame_leaves_out_retired_fields(self) -> None:
+        wire = AgentTerminalHudView(state="ready", focus="claude", lanes=["l"], activity="x").to_wire()
         payload_key = next(k for k in wire if k != "kind")
-        emitted = set(wire[payload_key].keys())
-        declared = self._ts_fields("AgentTerminalHudModel")
-        assert emitted == declared, (
-            f"engine-only: {sorted(emitted - declared)}, "
-            f"plugin-only: {sorted(declared - emitted)}"
-        )
-        assert "endpointHost" not in emitted
-        assert "noToolsChecked" not in emitted
-
-    def test_terminal_action_and_hud_state_match_typescript_types(self) -> None:
-        import re
-
-        source = (Path(__file__).resolve().parents[2]
-                  / "apps/hub-plugin/src/types.ts").read_text()
-        state_match = re.search(r"export type TerminalHudState =\s*(.*?);", source, re.S)
-        assert state_match is not None
-        ts_states = set(re.findall(r"'([^']+)'", state_match.group(1)))
-        assert ts_states == TERMINAL_HUD_STATES
-
-        action_match = re.search(r"export type TerminalAction =\s*(.*?);", source, re.S)
-        assert action_match is not None
-        ts_actions = tuple(re.findall(r"'([^']+)'", action_match.group(1)))
-        assert set(ts_actions) == set(TERMINAL_ACTIONS)
-        assert self._ts_fields("TerminalActionMessage") == {"kind", "action"}
-
-        for removed in (
-            "BrainstormViewPayload",
-            "BrainstormHudScreen",
-            "BrainstormHudState",
-            "BrainstormHudModel",
-            "BrainstormAction",
-            "ControlStateView",
-            "ControlActionMessage",
-            "'brainstorm.view'",
-            "'brainstorm.action'",
-            "'control.state'",
-            "'control.action'",
-        ):
-            assert removed not in source, f"types.ts still contains {removed}"
+        assert "endpointHost" not in wire[payload_key]
+        assert "noToolsChecked" not in wire[payload_key]
 
 
 class TestHubGatewayTerminalAction:
@@ -1915,8 +1825,7 @@ def test_terminal_opening_requires_a_complete_nonempty_binding(request_id, selec
 
 
 class TestHudNotifications:
-    """The unread list the glasses' notification card reads. Plugin
-    counterpart: HudNotificationsMessage in apps/hub-plugin/src/types.ts."""
+    """The unread list the glasses' notification card reads."""
 
     def test_wire_shape(self) -> None:
         from joat.core.protocol import HudNotificationCard, HudNotifications

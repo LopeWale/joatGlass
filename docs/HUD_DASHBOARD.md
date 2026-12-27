@@ -2,8 +2,11 @@
 
 The resting display for the 576x288 monochrome-green HUD, and the pages the
 wearer moves between. Written against the real container model and the
-measured constraints in [HUB_PLUGIN.md](HUB_PLUGIN.md); every claim about
-current behaviour carries a file:line.
+measured constraints of the older Even Hub plugin.
+
+HISTORY: the plugin this describes was deleted on 2026-12-27. The `.ts` files and
+`HUB_PLUGIN.md` it names are only in git history. Today's glasses pages are in
+`apps/ios-companion/Sources`.
 
 STATUS: the custom visual dashboard is implemented. The current runtime uses
 four 288×144 Gray4 image containers as one authored 576×288 frame and one empty

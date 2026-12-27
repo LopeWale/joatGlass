@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# verify_ios_fast.sh — Token-minimal, hard-fail iOS + G2 simulator verification gate.
+# verify_ios_fast.sh — Token-minimal, hard-fail iOS + G2 verification gate.
 #
 # Suppresses noisy [brain] runtime logs on pass (printing ONLY failures + concise summary)
 # and enforces hard exit(1) on:
 #   1. Hostile-SDK & negative-control failure modes (`test_enterprise_failure_modes.swift`)
-#   2. Golden hub-plugin contract + real `evenhub-simulator` optical parity (`diffPx <= 64`)
-#      + BLE single-rebuild / zero-!LAG timing budgets (`verify_enterprise_golden_and_sim.py`)
+#   2. BLE single-rebuild / zero-!LAG timing budgets (`verify_enterprise_page_traffic.py`)
 
 set -euo pipefail
 
@@ -42,11 +41,11 @@ if ! xcrun swift tests/ios/test_enterprise_failure_modes.swift >"$LOG_DIR/failur
 fi
 grep "FAILURE-MODE SUITE RESULT:" "$LOG_DIR/failure_modes.log"
 
-echo "[gate 2/2] Running golden + evenhub-simulator optical & BLE timing hard gate..."
-if ! "$PY" tests/ios/verify_enterprise_golden_and_sim.py --out-dir /tmp/joat_enterprise_seam_verify >"$LOG_DIR/golden_sim.log" 2>&1; then
-  echo "FAIL: verify_enterprise_golden_and_sim.py (failures):" >&2
-  tail -n 60 "$LOG_DIR/golden_sim.log" >&2
+echo "[gate 2/2] Checking page traffic and BLE timing..."
+if ! "$PY" tests/ios/verify_enterprise_page_traffic.py >"$LOG_DIR/page_traffic.log" 2>&1; then
+  echo "FAIL: verify_enterprise_page_traffic.py (failures):" >&2
+  tail -n 60 "$LOG_DIR/page_traffic.log" >&2
   exit 1
 fi
-grep -E "OPTICAL SIMULATOR AUDIT:|ALL GOLDEN|\!LAG|\!2xREB|\!>3s" "$LOG_DIR/golden_sim.log" || true
-echo "[gate] PASS — full logs & 80 simulator PNGs in /tmp/joat_enterprise_seam_verify"
+grep "PAGE TRAFFIC CHECK PASSED" "$LOG_DIR/page_traffic.log"
+echo "[gate] PASS — full logs in $LOG_DIR"

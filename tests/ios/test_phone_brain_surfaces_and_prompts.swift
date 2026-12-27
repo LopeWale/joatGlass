@@ -8,7 +8,7 @@
 //    multi-clause dictation accumulation (`1.5s` `settleWorkItem` on `body` / `instruction`),
 //    volatile speech sliding window, `0 ms` tap commit (`prompt-commit`), and `Messages`
 //    `"Loading Messages from your Mac…"` sync state.
-// 3. `CapabilityMenu` zero-handoff routing (`CapabilityMenu.macPages == []`, `Messages`,
+// 3. `CapabilityMenu` zero-handoff routing (`Messages`,
 //    `Agent Terminal`, `Activity` summary rows, and direct voice opens `"open Claude"`,
 //    `"open Codex"`, `"open Antigravity"`).
 // 4. `MacTerminal` (`SessionItem` + `resumeSession`) and 3-level `GlassesTerminal`
@@ -1671,8 +1671,9 @@ private func testReplyListeningSettleEarlyTapRetryAndThinkingState() async {
     _ = messages.thread("+13125550199", requestId: "req-retry-1", traceId: "trace-retry-1")
     msgLink.clear()
     messages.beginReply()
-    let firstActionId = msgLink.sent.last { $0.string("kind") == "message.ui" }?.string("actionId") ?? ""
     _ = msgPrompts.heard("Cut off mid sentence and")
+    let firstActionId = msgLink.sent.last { $0.string("kind") == "confirm.request" }?.string("messageUIActionId") ?? ""
+    expect(!firstActionId.isEmpty, "The review card carries the draft's id")
     expectEqual(confirm.hasPending, true, "ConfirmGate pending on review card")
 
     msgLink.clear()
@@ -1693,8 +1694,9 @@ private func testReplyListeningSettleEarlyTapRetryAndThinkingState() async {
     for _ in 0..<20 where !(msgLink.sent.last { $0.string("kind") == "prompt.present" }?.string("field") == "body") {
         try? await Task.sleep(nanoseconds: 15_000_000)
     }
-    let newDraftActionId = msgLink.sent.last { $0.string("kind") == "message.ui" }?.string("actionId") ?? ""
     _ = msgPrompts.heard("First draft text")
+    let newDraftActionId = msgLink.sent.last { $0.string("kind") == "confirm.request" }?.string("messageUIActionId") ?? ""
+    expect(!newDraftActionId.isEmpty, "The new message's review card carries the draft's id")
     expectEqual(confirm.hasPending, true, "New message Stage 2 ConfirmGate pending")
     msgLink.clear()
     messages.retryUI(actionId: newDraftActionId)
@@ -3428,14 +3430,6 @@ private func testMessagesGroupVsDirectIsolationAndAmbiguousContactPicker() async
     let toolConfirm = link.sent.last { $0.string("kind") == "confirm.request" }?.string("prompt") ?? ""
     expect(toolConfirm.contains("Alex Rivera") && toolConfirm.contains("0333") && toolConfirm.contains("On my way"),
            "Tapping Alex Rivera after tool picker arms ConfirmGate for Alex Rivera (…0333) with 'On my way' (\(toolConfirm))")
-    expect(
-        link.sent.contains {
-            $0.string("kind") == "message.ui"
-                && $0.string("requestId") == toolPickReq
-                && $0.string("selectionId") == "t-tool-pick-2"
-        },
-        "Tapping a row on voice/tool MESSAGES · PICK CONTACT emits message.ui so CapabilityMenu clears its 12s responseTimeout"
-    )
     brain.confirm.declineActive(reason: "test cleanup")
 
     // Flow D: Voice-initiated Stage 2 review card (`diagnosticKind == "messages"`, no `messageUIActionId`)

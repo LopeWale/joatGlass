@@ -33,7 +33,7 @@ Clone into `vendor/` via `scripts/clone_vendors.sh`. Wrap with adapters (RULES.m
 | [Mentra-Community/MentraOS](https://github.com/Mentra-Community/MentraOS) | Full G2 support on iOS + Android (shipped May 2026); `G2.kt` driver to port to Swift — or use MentraOS as the whole phone layer |
 | ffs-os G2 driver (see awesome list) | Clean-room Swift G2 BLE driver for the companion |
 | [gpsnmeajp/g2_helloworld](https://github.com/gpsnmeajp/g2_helloworld) | Sideload app + WebSocket demo for Hub plugin patterns |
-| [brianmatzelle/even-realities-g2-glasses](https://github.com/brianmatzelle/even-realities-g2-glasses) | TypeScript + Vite starter template for Hub plugins → seed for `apps/hub-plugin` |
+| [brianmatzelle/even-realities-g2-glasses](https://github.com/brianmatzelle/even-realities-g2-glasses) | TypeScript + Vite starter template for Hub plugins (seeded the older plugin, since removed) |
 
 ## Also worth watching (not cloning yet)
 

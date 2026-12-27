@@ -12,7 +12,7 @@ struct OverviewView: View {
             HStack(alignment: .center, spacing: 24) {
                 Image(systemName: "eyeglasses")
                     .font(.system(size: 46, weight: .light))
-                    .foregroundStyle(readiness.linked ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(readiness.phoneConnected ? Color.accentColor : Color.secondary)
                     .frame(width: 92, height: 78)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 10) {

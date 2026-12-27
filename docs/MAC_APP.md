@@ -100,14 +100,7 @@ once while logged into that mini's normal macOS user:
    mini's `~/Library/Application Support/JOAT/openclaw.json`, then approve the
    resulting **per-mini** OpenClaw device request. The identity and token stay
    in that mini's Keychain; they are not copied from the development Mac.
-4. Add the mini's `wss://…/glasses` URL to `JOAT_RELEASE_WS_URLS` in
-   `apps/hub-plugin/.env` and repack. The pack makes those URLs the package's
-   entire network whitelist. Even Hub enforces exact declared origins with no
-   wildcards, so adding a new mini requires a new package, not a runtime URL
-   field.
-5. Pair the G2 once through JOAT.app's local 120-second pairing window, then
-   enable JOAT.app's Login Item. Thereafter the glasses/phone reconnect to the
-   remembered healthy home brain without visiting the Mac.
+4. Enable JOAT.app's Login Item, then pair the iPhone app in **JOAT Brain › Agents › Pair Mac**.
 
 After the one-time OpenClaw approval, verify this Mini **once** from its local
 user session (or through the Mini's own administrative terminal):
@@ -162,31 +155,6 @@ off. It does not print existing route values, connect a WebSocket, touch the
 G2 pairing token, or contact Hermes. Run it once after configuring Serve—not
 before ordinary glasses use.
 
-When producing the EHPK for that Mini, never use the development
-`VITE_MAC_WS_URL` (`:8787`). Set its TLS route and your package id in
-`apps/hub-plugin/.env`, then pack:
-
-```sh
-# apps/hub-plugin/.env
-JOAT_PACKAGE_ID=com.yourname.joat
-JOAT_RELEASE_WS_URLS=wss://home-mac.example-tailnet.ts.net/glasses
-
-cd apps/hub-plugin && npm run pack
-```
-
-The packer rejects non-TLS transport, a non-`/glasses` path, a duplicate
-candidate or the placeholder package id before it creates `joat.ehpk`. This
-builds the artifact; it does not upload, install, configure Serve, or grant
-pairing.
-
-The wearer-facing candidate in the packaged plugin is the port-443 origin
-`wss://home-mac.example-tailnet.ts.net/glasses`; the accompanying manifest
-whitelist uses that same origin without a path. Tailscale's HTTPS edge is the
-TLS boundary, while the app-level pairing token is still required after the
-WebSocket upgrade. Do not point the plugin directly at `wss://…:8787`: JOAT's
-local gateway intentionally speaks plain WebSocket and does not mint TLS
-certificates itself.
-
 This is a setup operation, not a daily control step. Tailscale Serve persists
 when configured in background mode, and JOAT.app starts at login. A Mini user
 session must still be logged in and unlocked for its Keychain-backed OpenClaw
@@ -206,7 +174,7 @@ acceptance run that `--g2-diagnostics` used to arm was deleted on 2026-10-06:
 it waited for a raster frame receipt and a terminal-to-room tap, neither of
 which exists since Brainstorm became firmware text. `--g2-diagnostics` still
 turns on the content-free gesture and paint trace; the Brainstorm itself is
-checked by `scripts/simulator_brainstorm_native_probe.py` and on the glasses.
+checked on the glasses.
 
 ## Runtime layout
 

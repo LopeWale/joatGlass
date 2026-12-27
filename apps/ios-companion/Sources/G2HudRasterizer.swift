@@ -197,13 +197,12 @@ final class G2HudRasterizer {
         let here = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // Sources
             .deletingLastPathComponent() // ios-companion
-            .deletingLastPathComponent() // apps
-            .appendingPathComponent("hub-plugin/src/assets/\(name).\(ext)")
+            .appendingPathComponent("Fonts/\(name).\(ext)")
         if FileManager.default.fileExists(atPath: here.path) {
             return here
         }
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("apps/hub-plugin/src/assets/\(name).\(ext)")
+            .appendingPathComponent("apps/ios-companion/Fonts/\(name).\(ext)")
         return FileManager.default.fileExists(atPath: cwd.path) ? cwd : nil
     }
 

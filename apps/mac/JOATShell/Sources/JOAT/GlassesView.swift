@@ -35,25 +35,6 @@ struct GlassesView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
             }
             .sheet(isPresented: $pairingPhone) { PhonePairingSheet() }
-            DisclosureGroup("Older Even app plugin") {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Only for the JOAT plugin inside the Even app. JOAT Brain doesn’t need this.")
-                        .fixedSize(horizontal: false, vertical: true)
-                    LabeledContent("Plugin", value: readiness.isLive
-                        ? (readiness.relayConnected ? "Connected" : "Not connected") : "Not reporting")
-                    if readiness.isLive && !readiness.status.device.isEmpty {
-                        LabeledContent("Reported device", value: readiness.status.device)
-                            .textSelection(.enabled)
-                    }
-                    Button("Open Pairing Window", systemImage: "link.badge.plus") { engine.openPairingWindow() }
-                        .disabled(engine.state != .running || engine.isTransitioning)
-                    Text("Allows the intended device to pair for 120 seconds.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if let notice = engine.pairingNotice {
-                        WorkspaceNotice(text: notice, isError: notice.hasPrefix("Pairing stayed closed"))
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
-            }
         }
     }
 }

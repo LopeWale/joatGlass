@@ -38,19 +38,6 @@ final class FeatureRouter {
 
     func route(kind: String, message: [String: Any], raw: String) {
         let deliver = { @MainActor in
-            if kind == "device" {
-                BleDiagnostics.shared.observeDevice(message)
-                // Non-glasses Even accessories (e.g. Even R1 smart ring) share SDK
-                // `onDeviceStatusChanged` with `wearing: false` and `battery: 0` defaults.
-                // Record them in BLE diagnostics, never as G2 doff/don!
-                if message.string("deviceRole") == "other" {
-                    return
-                }
-            } else if kind == "policy" {
-                if !BleDiagnostics.shared.observePolicy(message) {
-                    return
-                }
-            }
             let owners = self.features.filter { $0.uplinkKinds.contains(kind) }
             guard !owners.isEmpty else {
                 let n = (self.unhandled[kind] ?? 0) + 1
@@ -76,14 +63,9 @@ final class FeatureRouter {
 final class BleDiagnostics: ObservableObject {
     static let shared = BleDiagnostics()
     static let micModeKey = "joat.mic.mode"
-    static let resumePolicyKey = "joat.mic.resume"
 
     nonisolated static func currentMicModeRaw() -> String {
         JOATSettings.currentMicModeRaw()
-    }
-
-    nonisolated static func currentResumePolicyRaw() -> String {
-        JOATSettings.currentResumePolicyRaw()
     }
 
     @Published var micMode: MicModeChoice = JOATSettings.shared.mic.mode {
@@ -91,26 +73,10 @@ final class BleDiagnostics: ObservableObject {
             if !isSyncingSettings, JOATSettings.shared.mic.mode != micMode {
                 JOATSettings.shared.mic.mode = micMode
             }
-            if !suppressSync { pushPolicyToActiveServer() }
+            pushPolicyToActiveServer()
         }
     }
 
-    @Published var resumeChoice: MicResumeChoice = JOATSettings.shared.mic.resumePolicy {
-        didSet {
-            if !isSyncingSettings, JOATSettings.shared.mic.resumePolicy != resumeChoice {
-                JOATSettings.shared.mic.resumePolicy = resumeChoice
-            }
-            if !suppressSync { pushPolicyToActiveServer() }
-        }
-    }
-
-    @Published private(set) var glassesSnTail: String = "—"
-    @Published private(set) var glassesConnectState: String = "—"
-    @Published private(set) var otherDeviceEvents: Int = 0
-    @Published private(set) var lastOtherDeviceSummary: String = "None recorded"
-    @Published private(set) var ringTouches: Int = 0
-    @Published private(set) var micRearms: Int = 0
-    @Published private(set) var lastRearmReason: String = "—"
     @Published private(set) var routeChanges: Int = 0
     @Published private(set) var lastRouteSummary: String = "—"
     @Published private(set) var enterpriseBusinessFrames: Int = 0
@@ -119,10 +85,8 @@ final class BleDiagnostics: ObservableObject {
 
     weak var activeLink: PluginLink?
     var isActiveLinkConnected: (() -> Bool)?
-    private var suppressSync = false
     private var isSyncingSettings = false
     private var cancellables: Set<AnyCancellable> = []
-    private var awaitingPolicyAck: (resume: String, micMode: String, sentAt: Date)?
     private let stamp: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
@@ -139,20 +103,6 @@ final class BleDiagnostics: ObservableObject {
                 self.isSyncingSettings = false
             }
             .store(in: &cancellables)
-
-        JOATSettings.shared.mic.$resumePolicy
-            .dropFirst()
-            .sink { [weak self] next in
-                guard let self, self.resumeChoice != next else { return }
-                self.isSyncingSettings = true
-                self.resumeChoice = next
-                self.isSyncingSettings = false
-            }
-            .store(in: &cancellables)
-    }
-
-    func noteHandshakePolicySent(resume: String, micMode: String) {
-        awaitingPolicyAck = (resume: resume, micMode: micMode, sentAt: Date())
     }
 
     func pushPolicyToActiveServer() {
@@ -161,77 +111,17 @@ final class BleDiagnostics: ObservableObject {
     }
 
     func syncPolicy(to link: PluginLink) {
-        noteHandshakePolicySent(resume: resumeChoice.rawValue, micMode: micMode.rawValue)
         link.send([
             "kind": "policy.set",
-            "resume": resumeChoice.rawValue,
             "micMode": micMode.rawValue,
         ])
-        Log.add("tx policy.set resume=\(resumeChoice.rawValue) micMode=\(micMode.rawValue)")
-    }
-
-    @discardableResult
-    func observePolicy(_ message: [String: Any]) -> Bool {
-        if let pending = awaitingPolicyAck {
-            if Date().timeIntervalSince(pending.sentAt) < 3.0 {
-                let incomingResume = message.string("resume") ?? pending.resume
-                let incomingMic = message.string("micMode") ?? pending.micMode
-                if incomingResume == pending.resume && incomingMic == pending.micMode {
-                    awaitingPolicyAck = nil
-                } else {
-                    // Ignore Even Hub's stale pre-`policy.set` `announce()` echo so
-                    // WebView's default `confirm` never overwrites `Resume Automatically`.
-                    return false
-                }
-            } else {
-                awaitingPolicyAck = nil
-            }
-        }
-        suppressSync = true
-        defer { suppressSync = false }
-        if let m = message.string("micMode"), let parsed = MicModeChoice(rawValue: m), parsed != micMode {
-            micMode = parsed
-        }
-        if let r = message.string("resume"), let parsed = MicResumeChoice(rawValue: r),
-           parsed != resumeChoice {
-            resumeChoice = parsed
-        }
-        return true
+        Log.add("tx policy.set micMode=\(micMode.rawValue)")
     }
 
     func recordEnterpriseBusinessFrame(serviceRaw: UInt8, bytes: Int) {
         enterpriseBusinessFrames += 1
         let hex = String(format: "0x%02X", serviceRaw)
         lastEnterpriseServiceSummary = "service=\(hex) (\(bytes)B)"
-    }
-
-    func observeDevice(_ message: [String: Any]) {
-        let role = message.string("deviceRole")
-        let tail = message.string("snTail")
-        let conn = message.string("connect") ?? "unknown"
-        if role == "other" {
-            otherDeviceEvents += 1
-            let batteryNote = message.int("battery").map { " bat=\($0)%" } ?? ""
-            let label = "\(stamp.string(from: Date())) · ..\(tail ?? "ring") \(conn)\(batteryNote)"
-            lastOtherDeviceSummary = label
-            Log.add("ble accessory (\(otherDeviceEvents)): \(label)")
-            return
-        }
-        if let tail, !tail.isEmpty {
-            glassesSnTail = "..\(tail)"
-        }
-        if message["wearing"] != nil || role == "glasses" {
-            let wornText = message.bool("wearing").map { $0 ? "worn" : "off-head" } ?? ""
-            glassesConnectState = [conn, wornText].filter { !$0.isEmpty }.joined(separator: " · ")
-        }
-        if let rearm = message.string("rearmReason"), !rearm.isEmpty {
-            micRearms += 1
-            lastRearmReason = "\(stamp.string(from: Date())) · \(rearm)"
-            Log.add("ble mic re-arm (\(micRearms)): \(rearm)")
-        }
-        if let touches = message.int("ringTouches") {
-            ringTouches = touches
-        }
     }
 
     func recordAudioRoute(route: String, reason: String?, bluetoothActive: Bool) {
@@ -245,58 +135,7 @@ final class BleDiagnostics: ObservableObject {
     }
 
     func resetCounters() {
-        otherDeviceEvents = 0
-        lastOtherDeviceSummary = "None recorded"
-        ringTouches = 0
-        micRearms = 0
-        lastRearmReason = "—"
         routeChanges = 0
-    }
-}
-
-/// The mic after the glasses come back on (__main__.py on_device). Tracks
-/// real `mic` state from `kind: "device"`, syncs `JOAT Brain`'s policy on
-/// connect, and reopens listening under `"auto"` or `"mac"` unless the wearer
-/// chose `"on_demand"` (R1-safe hold-to-talk) or `"confirm"`.
-final class MicResume: BrainFeature {
-    let name = "mic resume"
-    let uplinkKinds: Set<String> = ["device", "policy"]
-    private let link: PluginLink
-    private var policy: String?
-    private var micMode: String = BleDiagnostics.currentMicModeRaw()
-    private var micOpen: Bool?
-    private var wearing: Bool?
-
-    init(link: PluginLink) { self.link = link }
-
-    func pluginConnected() {
-        micOpen = nil
-        wearing = nil
-        micMode = BleDiagnostics.currentMicModeRaw()
-    }
-
-    func handle(kind: String, message: [String: Any]) {
-        if kind == "policy" {
-            policy = message.string("resume")
-            if let m = message.string("micMode") {
-                micMode = m
-            }
-            Log.add("mic resume policy: \(policy ?? "?") (micMode=\(micMode))")
-            return
-        }
-        if let mic = message.bool("mic") { micOpen = mic }
-        guard let worn = message.bool("wearing") else { return }
-        let before = wearing
-        wearing = worn
-        if before != worn {
-            Log.add("glasses \(worn ? "on" : "off") (mic \(micOpen == true ? "on" : "off"), resume \(policy ?? "?"), mode \(micMode))")
-        }
-        guard worn, before != true, micOpen != true, micMode != "on_demand" else { return }
-        let effectivePolicy = policy ?? BleDiagnostics.currentResumePolicyRaw()
-        guard effectivePolicy == "mac" || effectivePolicy == "auto" else { return }
-        let source = micMode == "phone" ? "phone" : "glasses"
-        Log.add("glasses on under \"\(effectivePolicy)\": asking for \(source) mic")
-        link.send(["kind": "audio.control", "open": true, "source": source])
     }
 }
 
@@ -304,7 +143,7 @@ final class MicResume: BrainFeature {
 /// `input` with containerName "assistant-conversation").
 final class ConversationInput: BrainFeature {
     let name = "conversation"
-    let uplinkKinds: Set<String> = ["input", "device", "policy"]
+    let uplinkKinds: Set<String> = ["input", "device"]
     private let choice: (String) -> Void
 
     init(_ choice: @escaping (String) -> Void) { self.choice = choice }
@@ -314,14 +153,8 @@ final class ConversationInput: BrainFeature {
     }
 
     func handle(kind: String, message: [String: Any]) {
-        if kind == "policy" {
-            if let mode = message.string("micMode"), mode != "on_demand" {
-                choice("ptt_cancel")
-            }
-            return
-        }
         if kind == "device" {
-            if message.string("connect") == "disconnected" || message.bool("wearing") == false {
+            if message.string("connect") == "disconnected" {
                 choice("ptt_cancel")
             }
             return

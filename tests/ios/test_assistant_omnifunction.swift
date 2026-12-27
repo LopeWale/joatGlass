@@ -1124,14 +1124,7 @@ private func testGeminiThoughtSignatureAndToolStreaming(brain: Brain, link: Reco
 private func testAlwaysOnMacHandoffMessagesAndTerminal(brain: Brain, link: RecordingPluginLink) async {
     let belt = brain.toolBelt!
 
-    // 5a. CapabilityMenu NEVER emits `brain.handoff` — `macPages` is empty and
-    // `Messages`, `Agent Terminal`, and `Activity` are served locally on `JOAT Brain`!
-    expectEqual(
-        CapabilityMenu.macPages,
-        Set<String>(),
-        "CapabilityMenu.macPages is empty so JOAT Brain never hands off the WebSocket"
-    )
-
+    // 5a. CapabilityMenu never emits `brain.handoff`: every page is served by JOAT Brain.
     brain.capabilities.pluginConnected()
     for (localCap, expectedTitle) in [
         ("Messages", "MESSAGES"),

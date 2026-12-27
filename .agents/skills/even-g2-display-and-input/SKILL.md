@@ -16,7 +16,7 @@ Adapted from Even Realities' official `even-realities/everything-evenhub` plugin
 - **No overlap**: containers on a page never overlap, so JOAT sends no `zOrderIndex`. The Enterprise guide does not describe stacking. `G2PageSpec` logs `PAGE LAYOUT ERROR` if two boxes overlap.
 - **`textColor`**: Brightness level `0...4` (default `4`).
 - **Firmware typography (`@evenrealities/pretext`)**:
-  - Line height: **27 px** fixed (match in `G2FirmwareText` and `verify_enterprise_golden_and_sim.py`).
+  - Line height: **27 px** fixed (match in `G2FirmwareText` and `G2HudRasterizer.swift`).
   - List item height: **40 px** fixed, horizontal padding **12 px** per side.
   - Always subtract `2 * (paddingLength + borderWidth)` when measuring inner text width.
 

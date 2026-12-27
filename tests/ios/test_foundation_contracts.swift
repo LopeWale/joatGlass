@@ -255,7 +255,6 @@ private func testJOATSettingsAndOOPConsolidation() async {
     s.ai.followUpSeconds = -5
     expectEqual(s.ai.followUpSeconds, 0.0, "followUpSeconds clamps to 0...30 lower bound")
     expectEqual(s.mic.mode, .glasses, "Default mic.mode == .glasses")
-    expectEqual(s.mic.resumePolicy, .auto, "Default mic.resumePolicy == .auto")
     expectEqual(s.notes.aiCuesEnabled, false, "Default aiCuesEnabled == false")
     expectEqual(s.notes.autoSummarizeOnSave, true, "Default autoSummarizeOnSave == true")
     expectEqual(s.notes.saveNoteAudio, false, "Default saveNoteAudio == false")

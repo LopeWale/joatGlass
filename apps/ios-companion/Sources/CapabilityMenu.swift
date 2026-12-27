@@ -5,9 +5,6 @@ import Foundation
 final class CapabilityMenu: BrainFeature, VoiceCommand {
     let name = "capabilities"
     let uplinkKinds: Set<String> = ["input", "hello"]
-    /// No capability transfers ownership of the glasses to the Mac.
-    static let macPages: Set<String> = []
-
     /// capabilities.py BACK_HINT
     static let backHint = "left x2: back"
     static let planningNames: Set<String> = ["PLANNING", "CALENDAR", "TASKS"]

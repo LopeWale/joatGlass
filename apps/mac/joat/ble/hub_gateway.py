@@ -109,8 +109,8 @@ REMINDER_DUE_ACK_MIN_INTERVAL_SECONDS = 5.0
 EVEN_LOCATION_ONE_SHOT_TIMEOUT_S = 5.0
 DEFAULT_LOCATION_REFRESH_TIMEOUT_S = 7.0
 # The Hub plugin drops the Mac link when one Mac->plugin message has not been
-# handled within this long (``downlinkHandlerTimeoutMs`` in
-# apps/hub-plugin/src/MacLink.ts). From the Mac that looks like an
+# handled within this long (its
+# ``downlinkHandlerTimeoutMs``). From the Mac that looks like an
 # authenticated connection that lives ~15 s and closes with code 1005 (the
 # socket closed with no close frame), over and over: 2,352 times on
 # 2026-10-08/09 while a page-part image write hung on the glasses, and every

@@ -63,7 +63,7 @@ Diagnostics › **The glasses' mic & log export** and **Bluetooth & R1 Ring Coex
 - While a note records, the log gets the glasses' sound level once a second (frames, RMS and peak in dBFS).
 - **Save note audio** (off by default) keeps each note's audio on the phone as a WAV, to share and listen to. Swipe one to delete it.
 - **Share the log (.txt)** exports `joat-brain-diagnostics.txt` and **Copy log to clipboard** copies the newest log lines directly.
-- **Glasses Mic Mode (`joat.mic.mode`):** switch live between **Always On (Glasses Mic)**, **Hold to Talk (R1-Safe)** (`0` idle BLE audio packets/sec near Even R1, AirPods, or car Bluetooth), and **Phone Mic (R1-Safe)** while tracking G2 vs. R1/accessory status events and Classic BT `AVAudioSession` route switches.
+- **Glasses Mic Mode (`joat.mic.mode`):** switch live between **Always On (Glasses Mic)**, **Hold to Talk (R1-Safe)** (`0` idle BLE audio packets/sec near Even R1, AirPods, or car Bluetooth), and **Phone Mic (R1-Safe)** while tracking Classic BT `AVAudioSession` route switches.
 
 ## JOAT Assistant on the phone
 

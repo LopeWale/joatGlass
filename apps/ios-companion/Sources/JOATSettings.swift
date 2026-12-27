@@ -18,9 +18,9 @@ enum AssistantEngineChoice: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-/// User-configurable microphone transport mode (`joat.mic.mode`), synced live
-/// with the Even Hub plugin so the wearer can eliminate 24/7 G2 BLE audio
-/// interference with the Even R1 ring, AirPods, or car Bluetooth in one tap.
+/// User-configurable microphone transport mode (`joat.mic.mode`), so the
+/// wearer can stop constant glasses audio over Bluetooth next to the Even R1
+/// ring, AirPods, or car Bluetooth in one tap.
 enum MicModeChoice: String, CaseIterable, Identifiable, Codable {
     case glasses = "glasses"
     case onDemand = "on_demand"
@@ -33,23 +33,6 @@ enum MicModeChoice: String, CaseIterable, Identifiable, Codable {
         case .glasses: return "Always On (Glasses Mic)"
         case .onDemand: return "Hold to Talk (Low BLE)"
         case .phone: return "Phone Mic (Zero BLE Audio)"
-        }
-    }
-}
-
-/// Policy when the Even G2 glasses are put back on (`joat.mic.resume`).
-enum MicResumeChoice: String, CaseIterable, Identifiable, Codable {
-    case auto = "auto"
-    case confirm = "confirm"
-    case mac = "mac"
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .auto: return "Resume Automatically"
-        case .confirm: return "Ask on Glasses First"
-        case .mac: return "Brain Decides"
         }
     }
 }
@@ -75,7 +58,6 @@ final class JOATSettings: ObservableObject {
 
     private nonisolated static let explicitMigrationKeys: [String] = [
         "joat.navigation.places.v1",
-        "joat.navigation.migratedPluginPlaceIds.v1",
         "joat.navigation.voiceCues",
         "joat.navigation.preferredMode",
         "joat.ai.engine",
@@ -83,7 +65,6 @@ final class JOATSettings: ObservableObject {
         "joat.ai.geminiModelsCache.v1",
         "joat.cues.enabled",
         "joat.mic.mode",
-        "joat.mic.resume",
         "joat.voice.spokenReplies",
         "joat.followUpSeconds",
         "joat.mail.directOnly",
@@ -143,11 +124,6 @@ final class JOATSettings: ObservableObject {
     nonisolated static func currentMicModeRaw() -> String {
         let raw = resolveDefaultStore().string(forKey: MicSettings.modeKey) ?? "glasses"
         return ["glasses", "phone", "on_demand"].contains(raw) ? raw : "glasses"
-    }
-
-    nonisolated static func currentResumePolicyRaw() -> String {
-        let raw = resolveDefaultStore().string(forKey: MicSettings.resumePolicyKey) ?? "auto"
-        return ["auto", "confirm", "mac"].contains(raw) ? raw : "auto"
     }
 
     nonisolated static func keepNoteAudioEnabled() -> Bool {
@@ -273,7 +249,6 @@ final class JOATSettings: ObservableObject {
     @MainActor
     final class MicSettings: ObservableObject {
         nonisolated static let modeKey = "joat.mic.mode"
-        nonisolated static let resumePolicyKey = "joat.mic.resume"
 
         fileprivate let coord: StoreCoordinator
 
@@ -284,27 +259,16 @@ final class JOATSettings: ObservableObject {
             }
         }
 
-        @Published var resumePolicy: MicResumeChoice {
-            didSet {
-                guard !coord.isSyncing else { return }
-                coord.write { $0.set(resumePolicy.rawValue, forKey: Self.resumePolicyKey) }
-            }
-        }
-
         fileprivate init(coord: StoreCoordinator) {
             self.coord = coord
             let d = coord.defaults
             self.mode = d.string(forKey: Self.modeKey).flatMap(MicModeChoice.init(rawValue:)) ?? .glasses
-            self.resumePolicy = d.string(forKey: Self.resumePolicyKey).flatMap(MicResumeChoice.init(rawValue:)) ?? .auto
         }
 
         fileprivate func reload() {
             let d = coord.defaults
             let nextMode = d.string(forKey: Self.modeKey).flatMap(MicModeChoice.init(rawValue:)) ?? .glasses
             if mode != nextMode { mode = nextMode }
-
-            let nextResume = d.string(forKey: Self.resumePolicyKey).flatMap(MicResumeChoice.init(rawValue:)) ?? .auto
-            if resumePolicy != nextResume { resumePolicy = nextResume }
         }
     }
 

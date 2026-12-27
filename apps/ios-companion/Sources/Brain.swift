@@ -225,7 +225,6 @@ final class Brain {
         commands.append(quickNotes)
         commands.append(PomodoroCommands(pomodoro: pomodoro, panels: panels))
         router.register(confirm)
-        router.register(MicResume(link: activeLink))
         router.register(MessageHold(channels: [messages, mail], connected: { [weak enterprise] in
             hasTestLink || enterprise?.isConnected == true
         }))

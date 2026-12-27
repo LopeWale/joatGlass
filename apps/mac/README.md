@@ -1,6 +1,6 @@
 # apps/mac — the brain
 
-Python 3.12+ package. Receives audio/IMU/input from the Hub plugin, runs STT and reasoning, renders replies to the HUD.
+Python 3.12+ package. Receives audio and input over its glasses link, runs STT and reasoning, renders replies to the HUD.
 
 ## Run the tests
 
@@ -17,7 +17,7 @@ Covers protocol parsing/serialization, VAD segmentation, orchestrator & wake flo
 
 | Module | Status |
 |---|---|
-| `joat/core/protocol.py` | Mirror of `types.ts`, with explicit `parse_uplink` and `to_wire` |
+| `joat/core/protocol.py` | The message format, with explicit `parse_uplink` and `to_wire` |
 | `joat/core/interfaces.py` | `GlassesTransport`, `SttEngine`, `Confirmer`, and channel/agent ABCs |
 | `joat/ble/hub_gateway.py` | `HubGatewayTransport`, WebSocket server for Even Hub (`ws://` / Tailscale `wss://`) |
 | `joat/audio/` | `whisperkit.py`, `whisper_serve.py` (resident STT), adaptive `vad.py`, `lc3` decode |
@@ -30,7 +30,7 @@ Covers protocol parsing/serialization, VAD segmentation, orchestrator & wake flo
 
 ## Protocol drift is the main hazard
 
-`joat/core/protocol.py` and `apps/hub-plugin/src/types.ts` describe the same wire format in two languages. **Change them in the same commit.** `tests/unit/test_protocol.py` uses the exact JSON the plugin emits, so drift fails there rather than in the field — but only if the TS side is the thing you updated first.
+`joat/core/protocol.py` holds the wire format, and the iPhone app uses the same message shapes in `EnterpriseGlassesLink.swift`. **Change both in the same commit.** `tests/unit/test_protocol.py` checks the exact JSON.
 
 Naming convention across the boundary: the wire is **camelCase** (`actionId`, `containerId`, `paceMs`), Python is **snake_case**. Every `to_wire()` and every `parse_uplink` branch does that translation explicitly. Don't add a generic auto-converter — the explicit mapping is what makes a missing field a loud parse error instead of a silent `None`.
 
@@ -80,9 +80,7 @@ glasses use does not require opening the Mac app.
 For the private Tailnet home-Mini topology, enable **Private Tailnet home
 brain** in the app's Settings once and restart it. The engine then listens only
 on `127.0.0.1:8787` while still requiring Hub pairing; configure the Mini's
-private Tailscale Serve HTTPS proxy to that loopback address and build the
-plugin with the port-443 `wss://<mini>.ts.net/glasses` candidate listed in
-`JOAT_RELEASE_WS_URLS`. This is not a public Funnel and does
+private Tailscale Serve HTTPS proxy to that loopback address. This is not a public Funnel and does
 not make loopback an authentication exemption.
 
 Each home brain has one-time setup: its `openclaw.json` contains only the
@@ -90,11 +88,6 @@ approved Gateway origin and `hermes` agent ID; JOAT.app keeps the resulting
 device identity/token in that Mac's Keychain and the OpenClaw host approves
 that device. See [the Mac app deployment contract](../../docs/MAC_APP.md#home-mac-mini-brain-contract)
 before treating a new mini as an Agent Terminal failover.
-
-The one step it will not automate: adding the new Mac's Tailscale URL to
-`JOAT_RELEASE_WS_URLS` in `apps/hub-plugin/.env` and repacking the plugin.
-That is a deliberate security decision — the script detects the mismatch and
-tells you what to add, but you make the change.
 
 Model choice: `JOAT_STT_MODEL=<name>` overrides the default `large-v3_turbo`
 (e.g. `base` on a low-RAM machine).

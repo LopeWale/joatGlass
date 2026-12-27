@@ -230,7 +230,7 @@ private final class MockPluginLink: PluginLink {
     }
 }
 
-private func testPlaceMigrationMenuAndSessionLifecycle() {
+private func testSavedPlacesMenuAndSessionLifecycle() {
     let suiteName = "com.joat.test.nav.\(UUID().uuidString)"
     guard let defaults = UserDefaults(suiteName: suiteName) else {
         expect(false, "Created isolated UserDefaults suite")
@@ -242,44 +242,14 @@ private func testPlaceMigrationMenuAndSessionLifecycle() {
     let nav = Navigation(link: link, defaults: defaults)
     expectEqual(nav.spokenDirections, true, "spokenDirections defaults to true")
 
-    // 1. Legacy plugin push imports once
-    let legacyHome: [String: Any] = [
-        "id": "legacy-home",
-        "name": "Home",
-        "address": "100 Main St",
-        "latitude": 41.881,
-        "longitude": -87.632,
-    ]
-    let legacyWork: [String: Any] = [
-        "id": "legacy-work",
-        "name": "Work",
-        "address": "233 S Wacker Dr",
-        "latitude": 41.8789,
-        "longitude": -87.6359,
-    ]
-    nav.acceptPlaces(["places": [legacyHome, legacyWork]])
-    expectEqual(nav.places.map(\.id), ["legacy-home", "legacy-work"], "Imported initial legacy places")
+    // 1. Saved places are added and removed on the phone
+    _ = nav.upsertPlace(name: "Home", address: "100 Main St", point: NavPoint(41.881, -87.632))
+    _ = nav.upsertPlace(name: "Work", address: "233 S Wacker Dr", point: NavPoint(41.8789, -87.6359))
+    _ = nav.upsertPlace(name: "Gym", address: "50 E Monroe St", point: NavPoint(41.8807, -87.6258))
+    if let home = nav.places.first(where: { $0.name == "Home" }) { nav.removePlace(id: home.id) }
+    expectEqual(Set(nav.places.map(\.name)), ["Work", "Gym"], "Removed Home, kept Work and Gym")
 
-    // 2. Empty `places: []` on reconnect never wipes phone places
-    nav.acceptPlaces(["places": []])
-    expectEqual(nav.places.count, 2, "Empty legacy places array ignored")
-
-    // 3. Delete `legacy-home` on phone; reconnect with `[legacyHome, legacyWork, legacyGym]`
-    //    must NOT resurrect `legacy-home`, while importing new `legacy-gym` once!
-    nav.removePlace(id: "legacy-home")
-    expectEqual(nav.places.map(\.id), ["legacy-work"], "Removed legacy-home")
-
-    let legacyGym: [String: Any] = [
-        "id": "legacy-gym",
-        "name": "Gym",
-        "address": "50 E Monroe St",
-        "latitude": 41.8807,
-        "longitude": -87.6258,
-    ]
-    nav.acceptPlaces(["places": [legacyHome, legacyWork, legacyGym]])
-    expectEqual(nav.places.map(\.id), ["legacy-work", "legacy-gym"], "Deleted legacy-home never resurrected; new legacy-gym imported once")
-
-    // 4. Phone upsert & offline guard
+    // 2. Phone upsert & offline guard
     let coffee = nav.upsertPlace(name: "Blue Bottle", address: "313 W Wolf Point", point: NavPoint(41.888, -87.636))
     expect(coffee != nil, "Upserted phone place")
     expectEqual(nav.places.count, 3, "Three saved places stored")
@@ -619,11 +589,11 @@ func runEntry() {
     Task { @MainActor in
         testPointDistance()
         testParsedQueryAndPolicies()
-        testPlaceMigrationMenuAndSessionLifecycle()
+        testSavedPlacesMenuAndSessionLifecycle()
         testSpokenTurnByTurnCues()
         testSharedAddressParserAndHandoffModels()
         testG2BMP4Encoder()
-        print("PASS: all \(passedAssertions) iOS navigation distance, grammar, place-migration, cue, and picture-encoding assertions succeeded.")
+        print("PASS: all \(passedAssertions) iOS navigation distance, grammar, saved-place, cue, and picture-encoding assertions succeeded.")
         sema.signal()
     }
     while sema.wait(timeout: .now()) == .timedOut {

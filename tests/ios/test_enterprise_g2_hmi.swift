@@ -1141,13 +1141,6 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expect(infoUpdatesAfterAmbient > infoUpdatesBeforeAmbient && imgUpdatesAfterAmbient == imgUpdatesBeforeAmbient,
            "hud.ambient updates firmware-font 'info' in-place via updateText with ZERO updateImage BLE writes")
 
-    // Verify Enterprise IMU control scheduling & QuickNotes speakerRole tagging
-    enterpriseLink.send(["kind": "imu.control", "open": true, "paceMs": 100])
-    await waitAsync(0.05)
-    expect(mockSDK.sentHubCommands.contains {
-        $0.name == "imuControl" && ($0.parameters["enabled"] as? Bool) == true
-    }, "imu.control schedules native imuControl command")
-
     // Verify G2HudRasterizer honest spine (battery: nil) & trimmed home-top BMP4
     let (hdrL, hdrR) = G2HudRasterizer.shared.renderHeaderSpine(clock: "9:41", label: "JOAT", activities: ["Focus 12m"], micOpen: true, battery: nil, charging: false)
     expect(hdrL.count > G2BMP4Encoder.headerByteCount && hdrL[0] == 0x42 && hdrL[1] == 0x4D, "Header left BMP4 valid")

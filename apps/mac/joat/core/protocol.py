@@ -1,12 +1,12 @@
-"""Python mirror of apps/hub-plugin/src/types.ts.
+"""The message format between the Mac and the glasses client.
 
 The two ends of the WebSocket must agree exactly on message shapes. Keeping
 this as hand-written dataclasses (rather than raw dicts) means a protocol
 change breaks at parse time with a clear error, instead of surfacing as a
 KeyError three layers into the orchestrator.
 
-Wire format is JSON with a `kind` discriminator, matching the TS unions.
-When you change types.ts, change this file in the same commit.
+Wire format is JSON with a `kind` discriminator. The iPhone app uses the same
+shapes in EnterpriseGlassesLink.swift; change both in the same commit.
 """
 
 from __future__ import annotations
@@ -27,27 +27,25 @@ CANVAS_WIDTH = 576
 CANVAS_HEIGHT = 288
 CANVAS_GREY_LEVELS = 16
 
-# Private WebSocket close code agreed with types.ts (RFC 6455 section 7.4.2).
+# Private WebSocket close code (RFC 6455 section 7.4.2).
 # A replaced plugin yields instead of reconnecting and evicting its successor.
 PLUGIN_REPLACED_CLOSE_CODE = 4409
 # A standby dial (``?standby=1``: a display another one replaced, asking
 # whether the glasses are free) is refused with this while a display holds
-# them. Twin: apps/hub-plugin/src/types.ts.
+# them.
 PLUGIN_SLOT_OCCUPIED_CLOSE_CODE = 4410
 # The Mac heard nothing from a plugin that keeps a JOAT heartbeat for too long
-# (its page is frozen or gone). Twin: apps/hub-plugin/src/types.ts.
+# (its page is frozen or gone).
 PLUGIN_HEARTBEAT_LOST_CLOSE_CODE = 4408
 
 # Request ids the MAC mints for voice-initiated surfaces. The plugin adopts a
 # list whose request id carries this prefix instead of dropping it as stale,
-# so "JOAT, show my messages" can paint without a preceding menu tap. Plugin
-# counterpart: VOICE_REQUEST_PREFIX in apps/hub-plugin/src/types.ts.
+# so "JOAT, show my messages" can paint without a preceding menu tap.
 VOICE_REQUEST_PREFIX = "voice-"
 CONFIRM_PROMPT_MAX_UTF16_UNITS = 120
 # A Messages draft is reviewed in JOAT's box, which holds up to seven rows
 # (the question, then the words wrapped under "You:"), not on the native
-# confirmation page the 120 above was sized for. Plugin twin:
-# MESSAGE_REVIEW_PROMPT_MAX_UNITS in apps/hub-plugin/src/types.ts.
+# confirmation page the 120 above was sized for.
 MESSAGE_REVIEW_PROMPT_MAX_UTF16_UNITS = 280
 
 
@@ -627,7 +625,7 @@ class HudText:
     length: int | None = None
     append: bool = False
     """append=True streams onto the container (debate turns, token streams);
-    False repaints it. Mirrors types.ts hud.text."""
+    False repaints it."""
     text_color: int | None = None
     """Firmware brightness 0-4 per paint (SDK 0.0.14) — urgency can be
     BRIGHT now, not merely punctuated."""
@@ -927,14 +925,12 @@ class HudList:
     # Row indices of the "newer"/"older" paging rows appended to a Messages
     # conversation. Present (even empty) means the rows carry paging, so the
     # plugin may draw the thread as a firmware list, which emits no scroll
-    # events; a tap on one of these rows is the page request. Mirror:
-    # `pageControls` in apps/hub-plugin/src/types.ts.
+    # events; a tap on one of these rows is the page request.
     page_controls: tuple[int | None, int | None] | None = None
     # A reader's whole text (a News article, a Messages conversation, a
     # saved QuickNote: the reader template), after any rows in `items`. It
     # is no list row, so the list caps below do not apply: the plugin lays
-    # it out as one document the glasses scroll. Mirror: `body` in
-    # apps/hub-plugin/src/types.ts.
+    # it out as one document the glasses scroll.
     body: str | None = None
     note_can_create_reminders: bool | None = None
 
@@ -1558,8 +1554,7 @@ class HudNotificationCard:
 class HudNotifications:
     """Every unread JOAT notification, newest first, republished whenever
     the card log changes. The glasses' card reads its next unread from here,
-    so a tap moves to it without a round trip to the Mac.
-    Plugin counterpart: HudNotificationsMessage in apps/hub-plugin/src/types.ts."""
+    so a tap moves to it without a round trip to the Mac."""
 
     cards: tuple[HudNotificationCard, ...] = ()
 
@@ -1575,7 +1570,6 @@ class HudNotifications:
 #: 2026-10-15; it is now the first row of the menu on the overview, so the
 #: Planner (the open reminders) leads the rail and every tab is a push.
 #: Search left the rail for the menu (2026-10-11) and still pushes its page.
-#: Plugin counterpart: PANEL_CONTENT_TABS in apps/hub-plugin/src/types.ts.
 PANEL_TABS: tuple[str, ...] = ("planner", "news", "pomodoro", "search", "quicknotes")
 POMODORO_PHASES = frozenset({"idle", "focus", "break", "long_break", "timer"})
 #: SDK caps carried over from HudList: a panel is a list the plugin caches.
@@ -2297,7 +2291,6 @@ def _trace_shape(
 # halves (16, 17) and Home's column (18, 19). Refusing the page parts is how
 # the 2026-10-08/09 link drops went unexplained: every hung header or column
 # write the glasses reported was dropped here as "containerId is invalid".
-# Plugin twin: TraceTileContainer in apps/hub-plugin/src/G2DiagnosticTrace.ts.
 TRACE_TILE_CONTAINERS = (4, 8, 9, 10, 16, 17, 18, 19, 21, 22, 25)
 
 

@@ -51,7 +51,7 @@ Domain models (dataclasses): `HudPage`, `Transcript`, `DebateTask`, `Plan`, `Cla
 ## 4. Operating modes & host handoff
 
 1. **Mac direct-BLE** (desk): CoreBluetooth via the gateway; lowest latency; needs raw LC3 decode.
-2. **Even Hub relay** (mobility, and the fastest path to a working system): our Hub plugin (WebView + WebSocket) → Mac over LAN. Officially supported APIs — decoded PCM, IMU, location, camera. Phone must stay foregrounded (Guided Access, Auto-Lock Never). WebSocket domains must be exact-matched in `app.json`. See [HUB_PLUGIN.md](HUB_PLUGIN.md).
+2. **iPhone app with Even's Enterprise SDK** (what JOAT uses): JOAT Brain connects to both temples over Bluetooth. See [IOS_APP.md](IOS_APP.md). The Even Hub plugin that came before it was removed on 2026-12-27.
 3. **Custom iOS companion** (Phase 5): background BLE via `bluetooth-central` + State Preservation/Restoration.
 
 `HandoffManager` (in `services/`) owns the switch: disconnect current central → rescan both lens addresses → reconnect → replay 7-packet auth + init (time-sync, pipe-role, heartbeat) → resend current page state. Only one central per lens, ever.

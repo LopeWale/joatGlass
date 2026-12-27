@@ -2,27 +2,12 @@
 
 Ordered, with the reasoning. Everything here is Phase 0 unless noted.
 
-## 1. Scaffold the real Hub plugin build — DONE
+## 1 to 3. Older plugin work — REMOVED
 
-Build config (`package.json`, `vite.config.ts`, `tsconfig.json`) and `app.json` exist; the
-manifest was generated with the official CLI (`evenhub init`, from
-`@evenrealities/evenhub-cli` — the binary is `evenhub`/`eh`, not `even-hub`) and merged.
-The checked-in manifest is generic (placeholder package id, loopback simulator
-origins only). Each builder's package id and Mac URLs live in the ignored
-`apps/hub-plugin/.env` (`JOAT_PACKAGE_ID`, `JOAT_RELEASE_WS_URLS`); `npm run pack`
-writes them into the packaged manifest. Adding another Mac = one more URL there and a
-repack — `scripts/setup_brain.sh` warns when run on a Mac that is missing from it.
-
-## 2. Stand up the Mac side of the link — DONE
-
-`joat/ble/hub_gateway.py` implements `GlassesTransport`; `joat/core/protocol.py`
-mirrors `types.ts` (drift pinned by `tests/unit/test_protocol.py`). Round-trip proven
-live against the simulator over the tailnet, including HUD text rendered from Python.
-
-## 3. Test in the simulator before touching hardware — DONE
-
-Tier 2 complete (see docs/TESTING.md, including the simulator findings: no IMU,
-right-temple-only input, double-click = system exit).
+The Even Hub plugin was the first way onto the glasses. The iPhone app with Even's Enterprise SDK
+replaced it, and the plugin was deleted on 2026-12-27. The Mac side of its link
+(`joat/ble/hub_gateway.py`, `joat/core/protocol.py`) stays, because the Mac assistant and Agent
+Terminal are built on it. Notes below that mention the plugin describe that older path.
 
 ## 4. Wire STT + MLX reply — WIRED; PHYSICAL LATENCY OPEN
 

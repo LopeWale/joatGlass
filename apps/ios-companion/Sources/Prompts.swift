@@ -9,7 +9,7 @@ import Foundation
 /// (`prompt-commit`) commits what was heard to Stage 2, and `2x tap` cancels.
 final class Prompts: BrainFeature {
     let name = "prompts"
-    let uplinkKinds: Set<String> = ["prompt.ack", "prompt.cancel", "input", "device", "policy"]
+    let uplinkKinds: Set<String> = ["prompt.ack", "prompt.cancel", "input", "device"]
 
     private static let partialCoalesceSeconds: TimeInterval = 0.14
     private static let emptyTapLatchExpirySeconds: TimeInterval = 1.50
@@ -287,14 +287,6 @@ final class Prompts: BrainFeature {
     func handle(kind: String, message: [String: Any]) {
         if kind == "device" {
             if let source = message.string("micSource"), source == "glasses" || source == "phone" { micSource = source }
-            return
-        }
-        if kind == "policy" {
-            if message.string("micMode") == "phone" {
-                micSource = "phone"
-            } else if let mode = message.string("micMode"), mode == "always" || mode == "on_demand" {
-                if micSource != "glasses" && micSource != "phone" { micSource = "glasses" }
-            }
             return
         }
         if kind == "prompt.cancel", let id = held, message.string("promptId") == id {

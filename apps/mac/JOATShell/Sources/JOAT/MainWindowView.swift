@@ -151,22 +151,6 @@ struct MainWindowView: View {
                     }
                 }.padding(8)
             }
-            GroupBox("Glasses support capture") {
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle("Record G2 diagnostics", isOn: Binding(
-                        get: { engine.g2DiagnosticsEnabled },
-                        set: { engine.setG2DiagnosticsEnabled($0) }
-                    )).disabled(engine.isTransitioning || engine.isPreview)
-                    Text("Records page, gesture, rendering, and recovery metadata. Changing this setting restarts a running engine.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Button("Export Redacted Trace…", systemImage: "square.and.arrow.up") { engine.exportG2Diagnostics() }
-                        .disabled(engine.isPreview)
-                    if let notice = engine.g2DiagnosticNotice {
-                        WorkspaceNotice(text: notice,
-                                        isError: notice.hasPrefix("G2 trace export failed") || notice.hasPrefix("Trace stayed off"))
-                    }
-                }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
-            }
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("Recent log").font(.headline)

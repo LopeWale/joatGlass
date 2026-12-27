@@ -36,7 +36,7 @@ from typing import Any
 DEFAULT_LOG = Path.home() / "Library/Logs/joat/brain.log"
 DEFAULT_TRACE = Path.home() / "Library/Application Support/JOAT/g2-diagnostics.json"
 
-# apps/hub-plugin/src/MacLink.ts ``downlinkHandlerTimeoutMs``; the Mac's
+# The client's ``downlinkHandlerTimeoutMs``; the Mac's
 # twin is ``PLUGIN_DOWNLINK_WATCHDOG_S`` in joat/ble/hub_gateway.py.
 WATCHDOG_S = 15.0
 WATCHDOG_TOLERANCE_S = 3.0

@@ -19,11 +19,10 @@ final class MacWorkspaceTests: XCTestCase {
         XCTAssertFalse(state.detail.contains("Even app"))
     }
 
-    func testLinkedPhoneIsReadyWithoutTheOldPlugin() {
+    func testLinkedPhoneIsReady() {
         var status = liveStatus()
         status.phone.lastSeen = Date().timeIntervalSince1970 - 30
         let state = MacReadiness(status: status, engineRunning: true)
-        XCTAssertFalse(state.relayConnected)
         XCTAssertTrue(state.ready)
         XCTAssertEqual(state.phoneValue, "Connected")
         XCTAssertEqual(MacReadiness(status: status, engineRunning: false).phoneValue, "Not reporting")
@@ -56,11 +55,11 @@ final class MacWorkspaceTests: XCTestCase {
     }
 
     func testStoppedOrStaleEngineCannotAdvertiseReadiness() {
-        var status = EngineStatus()
-        status.at = Date().timeIntervalSince1970
+        var status = liveStatus()
         status.glasses = "connected"
-        status.stt = "ready"
-        status.llm = "ready"
+        XCTAssertFalse(MacReadiness(status: status, engineRunning: true).ready,
+                       "a plugin connection is not a linked iPhone")
+        status.phone.lastSeen = Date().timeIntervalSince1970 - 30
         XCTAssertTrue(MacReadiness(status: status, engineRunning: true).ready)
         XCTAssertFalse(MacReadiness(status: status, engineRunning: false).ready)
         status.at -= 60

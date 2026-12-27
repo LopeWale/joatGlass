@@ -11,10 +11,7 @@
 #   --warm      pre-download the Whisper model now (~1.5 GB) instead of on
 #               the first utterance
 #
-# What it does NOT do: start JOAT.app's native bridge or edit the plugin's
-# release URLs. Adding a Mac the plugin may dial is a deliberate security
-# decision — this script only TELLS you when the current machine is missing
-# from JOAT_RELEASE_WS_URLS in apps/hub-plugin/.env.
+# What it does NOT do: start JOAT.app's native bridge.
 
 set -euo pipefail
 
@@ -91,23 +88,7 @@ fi
 say "running the test suite"
 "$VENV/bin/python" -m pytest -q "$REPO_DIR/tests" | tail -1
 
-# ── 7. Plugin target check (the silent-failure trap) ────────────────────────
-# A packaged plugin can reach only the Macs named in JOAT_RELEASE_WS_URLS in
-# apps/hub-plugin/.env (they become its whole network whitelist).
-PLUGIN_ENV="$REPO_DIR/apps/hub-plugin/.env"
-SHORT_NAME="$(hostname -s)"
-if ! grep -q '^JOAT_RELEASE_WS_URLS=' "$PLUGIN_ENV" 2>/dev/null; then
-  warn "no JOAT_RELEASE_WS_URLS in apps/hub-plugin/.env yet — copy .env.example there,"
-  warn "set your package id and this Mac's wss://<name>.<tailnet>.ts.net/glasses URL,"
-  warn "then npm run pack. See apps/hub-plugin/README.md."
-elif ! grep '^JOAT_RELEASE_WS_URLS=' "$PLUGIN_ENV" | grep -qi "$SHORT_NAME"; then
-  warn "this Mac ($SHORT_NAME) does not appear in JOAT_RELEASE_WS_URLS — the plugin"
-  warn "will not dial it. Add its Tailscale /glasses URL and repack the plugin."
-else
-  say "this Mac appears in the plugin's release URLs"
-fi
-
-# ── 8. Optional launchd service ─────────────────────────────────────────────
+# ── 7. Optional launchd service ─────────────────────────────────────────────
 if [ "$WANT_SERVICE" = 1 ]; then
   mkdir -p "$LOG_DIR" "$HOME/Library/LaunchAgents"
   cat > "$PLIST_PATH" <<PLIST

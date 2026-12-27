@@ -43,13 +43,11 @@ final class EngineControllerIdentityTests: XCTestCase {
         let ordinary = EngineController.engineArguments(
             enginePort: 8_787,
             sttPort: 50_060,
-            g2DiagnosticsEnabled: false,
             privateTailnetGateway: false
         )
         let privateTailnet = EngineController.engineArguments(
             enginePort: 8_787,
             sttPort: 50_060,
-            g2DiagnosticsEnabled: true,
             privateTailnetGateway: true
         )
 
@@ -61,7 +59,6 @@ final class EngineControllerIdentityTests: XCTestCase {
                 "-u", "-m", "joat",
                 "--port", "8787",
                 "--stt-port", "50060",
-                "--g2-diagnostics",
                 "--private-tailnet-gateway",
                 "--messages-endpoint",
             ]

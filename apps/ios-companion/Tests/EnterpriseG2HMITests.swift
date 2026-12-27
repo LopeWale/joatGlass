@@ -1902,13 +1902,6 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertEqual(session.scheduler.pageEpoch, ambientEpoch)
         XCTAssertFalse(mockSDK.sentCommands.dropFirst(ambientStart).contains { $0.name == "updateImage" })
 
-        // IMU control command scheduling
-        enterpriseLink.send(["kind": "imu.control", "open": true, "paceMs": 100])
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        XCTAssertTrue(mockSDK.sentCommands.contains {
-            $0.name == "imuControl" && ($0.parameters["enabled"] as? Bool) == true
-        }, "imu.control must schedule native imuControl command")
-
         // 10. Navigation route/reroute/cancel
 
         enterpriseLink.send([

@@ -60,15 +60,12 @@ struct MacReadiness {
     var phoneConnected: Bool {
         phoneSeen && now.timeIntervalSince1970 - status.phone.lastSeen < Self.phoneWindow
     }
-    /// The older route: the JOAT plugin inside the Even app, dialing this Mac.
-    var relayConnected: Bool { isLive && status.glasses == "connected" }
-    var linked: Bool { phoneConnected || relayConnected }
-    var ready: Bool { linked && status.stt == "ready" && status.llm == "ready" }
+    var ready: Bool { phoneConnected && status.stt == "ready" && status.llm == "ready" }
 
     var title: String {
         if !engineRunning { return "Start JOAT to get connected" }
         if !isLive { return "Waiting for the engine" }
-        if !linked { return phoneSeen ? "Your iPhone is away" : "Connect your iPhone" }
+        if !phoneConnected { return phoneSeen ? "Your iPhone is away" : "Connect your iPhone" }
         if !ready { return "Getting your assistant ready" }
         return "Your Mac is ready"
     }
@@ -76,15 +73,13 @@ struct MacReadiness {
     var detail: String {
         if !engineRunning { return "Start the engine so your iPhone and glasses can use this Mac." }
         if !isLive { return "The engine is running, but a current status update has not arrived." }
-        if !linked {
+        if !phoneConnected {
             return phoneSeen
                 ? "This Mac last heard from JOAT Brain at \(phoneLastSeen). Open it on your iPhone to reconnect."
                 : "Open JOAT Brain on your iPhone. If it isn’t linked to this Mac yet, scan the pairing code in Glasses."
         }
         if !ready { return "Your iPhone is linked. Speech or the language model on this Mac is still getting ready." }
-        return phoneConnected
-            ? "Your iPhone is linked. Messages and your agents are available from the glasses."
-            : "The JOAT plugin in the Even app is connected to this Mac."
+        return "Your iPhone is linked. Messages and your agents are available from the glasses."
     }
 
     private var phoneLastSeen: String {
