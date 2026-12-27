@@ -101,7 +101,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var activeReaderCuesEnabled = true
     private var activeReaderCanCreateReminders = true
     private var activeListHint = "2x tap: back"
-    private var awaitingListRender = false
+    private(set) var awaitingListRender = false
     private var activeQuickNotesPage: (index: Int, count: Int)?
     private var activePageControls: (newerIndex: Int?, olderIndex: Int?)?
     private var pendingLongPressStartedAt: Date?
@@ -210,6 +210,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var notificationCardLockedLines = 1
     private var reminderStatusTimer: DispatchWorkItem?
     private var failedPageRecoveryWork: DispatchWorkItem?
+    private var refusedPageRedrawWork: DispatchWorkItem?
     private var activeReminderDue: (id: String, attemptId: String, generation: Int)?
 
     // List state
@@ -413,6 +414,9 @@ final class EnterpriseGlassesLink: PluginLink {
             }
         }
 
+        self.session.scheduler.onPageRefused = { [weak self] inARow, error in
+            self?.redrawAfterRefusedPage(inARow: inARow, error: error)
+        }
         self.session.scheduler.onAudioRefused = { [weak self] in
             guard let self, self.activeMicSource == "glasses" else { return }
             self.reportRefusedTerminalMic()
@@ -483,6 +487,8 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.offMainRasterGeneration &+= 1
             self?.failedPageRecoveryWork?.cancel()
             self?.failedPageRecoveryWork = nil
+            self?.refusedPageRedrawWork?.cancel()
+            self?.refusedPageRedrawWork = nil
             self?.consecutiveFailedRecoveries = 0
             self?.activeNotificationPopup = nil
             self?.glassesMicRequested = false
@@ -4643,6 +4649,15 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private func recreateCurrentSurface() {
         presenter.reset()
+        redrawCurrentSurface()
+        let micMode = JOATSettings.currentMicModeRaw()
+        if micMode == "glasses" || micMode == "phone" || activePrompt != nil || lastQuickNotesMode || pendingPttHold {
+            let targetSource = (micMode == "phone" && !pendingPttHold) ? "phone" : activeMicSource
+            setMicOpen(true, source: targetSource, force: true)
+        }
+    }
+
+    private func redrawCurrentSurface() {
         restoreCurrentBaseSurface()
         if activeConfirm != nil {
             renderActiveConfirmModal()
@@ -4658,11 +4673,6 @@ final class EnterpriseGlassesLink: PluginLink {
             renderAssistantConversationOverlay()
         } else if activeAssistantOverlay != nil {
             renderActiveAssistantOverlay()
-        }
-        let micMode = JOATSettings.currentMicModeRaw()
-        if micMode == "glasses" || micMode == "phone" || activePrompt != nil || lastQuickNotesMode || pendingPttHold {
-            let targetSource = (micMode == "phone" && !pendingPttHold) ? "phone" : activeMicSource
-            setMicOpen(true, source: targetSource, force: true)
         }
     }
 
@@ -4887,6 +4897,29 @@ final class EnterpriseGlassesLink: PluginLink {
             }
         }
         failedPageRecoveryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Even: "A `failure` of `busy` means the SDK did not accept the request. The page that was already
+    /// open stays open." No page event follows, so without this the old screen stays up and every press
+    /// on it is dropped.
+    private func redrawAfterRefusedPage(inARow: Int, error: EnterpriseCommandError) {
+        refusedPageRedrawWork?.cancel()
+        let delay = Self.recoveryDelay(after: inARow, reason: error.rawValue)
+        Log.recordMetric("g2 page refused error=\(error.rawValue) inARow=\(inARow) redrawMs=\(Int(delay * 1000))")
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.refusedPageRedrawWork = nil
+            // A page the SDK ended has its own recovery, and a newer page needs no help.
+            guard self.session.isReady, self.session.scheduler.newestPageWasRefused, self.failedPageRecoveryWork == nil,
+                  !self.session.hasActiveOtaOperation, !self.session.restartingControls else { return }
+            if self.session.scheduler.hasPageLease {
+                self.redrawCurrentSurface()
+            } else {
+                self.recreateCurrentSurface()
+            }
+        }
+        refusedPageRedrawWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 

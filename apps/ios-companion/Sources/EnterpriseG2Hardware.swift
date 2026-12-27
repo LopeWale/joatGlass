@@ -1063,6 +1063,8 @@ final class G2CommandScheduler {
     var onAudioStateChanged: ((Bool) -> Void)?
     /// The glasses refused to open the microphone.
     var onAudioRefused: (() -> Void)?
+    /// The newest page was not accepted. Carries how many in a row, and why.
+    var onPageRefused: ((_ inARow: Int, _ error: EnterpriseCommandError) -> Void)?
 
     private(set) var pageEpoch: UInt64 = 0
     /// `requested` is JOAT's own queued or unanswered page. Only the SDK makes it `active`.
@@ -1085,6 +1087,8 @@ final class G2CommandScheduler {
     var needsPageCreation: Bool {
         !hasPageLease || (!isPageActive && pendingLifecycle.contains { $0.name == "createPage" })
     }
+    /// The newest page never reached the glasses and nothing newer has been queued.
+    var newestPageWasRefused: Bool { failedPageEpoch == pageEpoch }
     var pageTransitionPending: Bool {
         !pendingLifecycle.isEmpty || failedPageEpoch == pageEpoch ||
             inFlightCommand == "createPage" || inFlightCommand == "rebuildPage" || inFlightCommand == "shutdownPage"
@@ -1097,6 +1101,7 @@ final class G2CommandScheduler {
 
     private var ready = false
     private var failedPageEpoch: UInt64?
+    private var pagesRefusedInARow = 0
     private var lastSentImages: [Int: Data] = [:]
     private var inFlightImages: [Int: Data] = [:]
     private var consecutiveTextDispatches = 0
@@ -1191,6 +1196,7 @@ final class G2CommandScheduler {
         ready = isReady
         if !isReady {
             pageOwnership = .ended
+            pagesRefusedInARow = 0
             inFlightCommand = nil
             inFlightPlainImage = false
             let wasAudioEnabled = audioEnabled
@@ -1456,6 +1462,7 @@ final class G2CommandScheduler {
                 case .success(let info):
                     if op.name == "createPage" || op.name == "rebuildPage" {
                         self.pageOwnership = .active
+                        self.pagesRefusedInARow = 0
                     } else if op.name == "shutdownPage" {
                         // `G2EvenHubSession.swift:290-298`: exitMode=1 returns `awaitingExit: true`
                         // and keeps the page lease + 5 s heartbeat alive until scoped `exit`.
@@ -1494,6 +1501,10 @@ final class G2CommandScheduler {
                     self.drainCloseWaiters()
                 }
                 op.onDone?(result)
+                if case .failure(let error) = result, op.name != "shutdownPage", self.ready, self.newestPageWasRefused {
+                    self.pagesRefusedInARow += 1
+                    self.onPageRefused?(self.pagesRefusedInARow, error)
+                }
             }
             return
         }

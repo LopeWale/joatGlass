@@ -73,6 +73,8 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
     var connectedSerials: [String] = []
     var sentCommands: [(name: String, parameters: [String: Any])] = []
     var busyTriggerOnceForCommand: String?
+    /// The SDK turns these down before sending them, so the page that was open stays open and no page event follows.
+    var refuse: (command: String, error: EnterpriseCommandError, times: Int)?
     var failNextAudioWithNotReadyCount = 0
     /// Hardware rule from the Dec 22 log: a picture sent while the 4-mic stream runs times out.
     var audioStreaming = false
@@ -109,6 +111,11 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
            failNextAudioWithNotReadyCount > 0 {
             failNextAudioWithNotReadyCount -= 1
             completion(.failure(.notReady))
+            return
+        }
+        if let refusal = refuse, refusal.command == name, refusal.times > 0 {
+            refuse?.times -= 1
+            completion(.failure(refusal.error))
             return
         }
         if busyTriggerOnceForCommand == name {
@@ -793,6 +800,106 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
     }
 
+    /// Even: "A `failure` of `busy` means the SDK did not accept the request. The page that was already
+    /// open stays open." No page event follows, so JOAT has to draw its screen again by itself. Until
+    /// it does, the glasses show the old screen and every press is dropped.
+    func testPressesComeBackAfterThePageChangeIsRefused() async throws {
+        for command in ["rebuildPage", "createPage"] {
+            try await withControls { h in
+                var chosen: [String] = []
+                h.link.onUplink = { kind, body, _ in
+                    guard kind == "input", let event = body["event"] as? [String: Any],
+                          event["containerName"] as? String == "capdata",
+                          let id = event["requestId"] as? String else { return }
+                    chosen.append(id)
+                }
+                for _ in 0..<200 where h.session.scheduler.hasPendingWork { try await Task.sleep(nanoseconds: 10_000_000) }
+                if command == "createPage" { h.emit("exit", phase: "closed") }
+                h.sdk.refuse = (command, .invalidArguments, 1)
+                h.link.send(["kind": "hud.list", "title": "MAIL", "requestId": "mail-1",
+                             "items": ["First", "Second"], "selectable": true, "hint": "tap"])
+                for _ in 0..<300 where h.sdk.refuse?.times != 0 || h.session.scheduler.pageTransitionPending {
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                }
+                XCTAssertEqual(h.sdk.refuse?.times, 0, "\(command) was never refused")
+                XCTAssertFalse(h.session.scheduler.pageTransitionPending, "\(command): the screen was not drawn again")
+                h.emit("click", "ring")
+                XCTAssertEqual(chosen, ["mail-1"], "\(command): the ring tap was dropped")
+                XCTAssertEqual(h.session.scheduler.checkInvariants(), [])
+            }
+        }
+    }
+
+    /// Even: `isEventCapture` is for "Text and list containers; at most one per page", and only system
+    /// input names the ring. A page therefore needs exactly one such container, and a press has to do the
+    /// same thing whether it arrives as system input from the ring or a temple, or as the container's own.
+    func testRingPressesDoWhatTemplePressesDoOnEveryScreen() async throws {
+        let screens: [(name: String, show: @MainActor (ControlFixture) async throws -> Void)] = [
+            ("empty Home", { _ in }),
+            ("Home", { h in try await self.listNotifications(h.link, ["one", "two", "three"]) }),
+            ("notification", { h in
+                try await self.listNotifications(h.link, ["one", "two", "three"])
+                h.emit("click", "leftGlasses")
+            }),
+            ("list", { h in h.link.send(["kind": "hud.list", "title": "MAIL", "requestId": "r",
+                "items": ["First", "Second"], "selectable": true, "hint": "tap"]) }),
+            ("reader", { h in h.link.send(["kind": "hud.list", "title": "NEWS · ARTICLE", "requestId": "r",
+                "items": [], "body": String(repeating: "A long article line. ", count: 90), "hint": "2x tap: back"]) }),
+            ("destination", { h in h.link.send(["kind": "navigation.view", "sessionId": "s", "requestId": "r", "generation": 1,
+                "navigation": ["view": "destination", "primary": "Library", "secondary": "1 Main St"]]) }),
+            ("conversation", { h in h.link.send(["kind": "assistant.conversation", "operation": "replace",
+                "conversationId": "c", "revision": 1, "state": "ready",
+                "turns": [["role": "user", "text": "Hi"], ["role": "assistant", "text": "Hello"]]]) }),
+            ("prompt", { h in h.link.send(["kind": "prompt.present", "promptId": "p", "question": "What next?"]) }),
+        ]
+        @MainActor func settle(_ h: ControlFixture) async throws {
+            try await Task.sleep(nanoseconds: 60_000_000)
+            for _ in 0..<200 where h.session.scheduler.hasPendingWork || h.session.scheduler.pageTransitionPending {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+        for screen in screens {
+            for press in ["click", "doubleClick", "scrollDown", "scrollUp"] {
+                var outcomes: [String: [String]] = [:]
+                for form in ["leftGlasses", "ring", "container"] {
+                    try await withControls { h in
+                        try await screen.show(h)
+                        try await settle(h)
+                        let page = try XCTUnwrap(h.sdk.sentCommands.last { ["createPage", "rebuildPage"].contains($0.name) })
+                        let texts = page.parameters["textObjects"] as? [[String: Any]] ?? []
+                        let lists = page.parameters["listObjects"] as? [[String: Any]] ?? []
+                        let capturing = (texts + lists).filter { $0["isEventCapture"] as? Bool == true }
+                        XCTAssertEqual(capturing.count, 1, "\(screen.name) must have one container that takes input")
+                        var did: [String] = []
+                        h.link.onUplink = { kind, body, _ in
+                            let event = body["event"] as? [String: Any]
+                            did.append("\(kind) \(event?["containerName"] ?? body["action"] ?? "") \(event?["selectedName"] ?? "") \(event?["selectedIndex"] ?? "")")
+                        }
+                        let before = h.sdk.sentCommands.count
+                        if form == "container", let box = capturing.first {
+                            var details: [String: Any] = ["pageSessionId": 42, "containerId": box["containerId"] ?? 0,
+                                "containerName": box["containerName"] ?? "", "kind": lists.isEmpty ? "text" : "list"]
+                            if !lists.isEmpty { details["selectedItemIndex"] = press == "scrollDown" ? 1 : 0; details["selectedItemName"] = "First" }
+                            h.sdk.onEvenHubEvent?(EnterpriseHubEvent(namespace: EnterpriseG2SessionManager.namespace,
+                                serialNumber: h.serial, endpointID: h.left, side: "left", sessionGeneration: 7, attemptGeneration: 1,
+                                operation: 42, phase: "input", event: press, failure: nil, heartbeatCount: 1, details: details))
+                        } else {
+                            h.emit(press, form)
+                        }
+                        try await settle(h)
+                        did += h.sdk.sentCommands.dropFirst(before).filter { $0.name != "updateImage" && $0.name != "audioControl" }.map {
+                            "\($0.name) \($0.parameters["containerName"] ?? "")"
+                        }
+                        outcomes[form] = did
+                    }
+                }
+                XCTAssertEqual(outcomes["ring"], outcomes["leftGlasses"], "\(screen.name) \(press): ring and temple differ")
+                XCTAssertEqual(outcomes["container"], outcomes["leftGlasses"], "\(screen.name) \(press): container and temple differ")
+                print("PRESS \(screen.name) \(press): \(outcomes["ring"] ?? [])")
+            }
+        }
+    }
+
     func testUnseenConfirmationCannotConsumeInputDuringRebuild() async throws {
         try await withControls { h in
             let gate = ConfirmGate(link: h.link)
@@ -1415,6 +1522,10 @@ final class EnterpriseG2HMITests: XCTestCase {
             (104, "Navigation"), (105, "Agent Terminal"), (106, "QuickNotes")
         ]
         for (mid, expectedName) in menuChecks {
+            // Presses are ignored until a new list is drawn. Its heading is stored per clock minute, so that can take a moment.
+            for _ in 0..<300 where enterpriseLink.awaitingListRender || session.scheduler.pageTransitionPending {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
             mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 3, event: "menuItemClick", details: ["itemId": UInt64(mid)]))
             func isMatched() -> Bool { uplinks.contains { kind, obj in
                 guard kind == "input",
