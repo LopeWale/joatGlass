@@ -111,7 +111,7 @@ final class Permissions: ObservableObject {
         items = [
             Item(id: "bluetooth", name: "Bluetooth", why: "Connects directly to your Even G2 temples.", state: bluetooth),
             Item(id: "speech", name: "Speech recognition", why: "Hears what you say to the glasses.", state: speech),
-            Item(id: "location", name: "Location", why: "Streams GPS and street maps to your glasses during navigation.", state: locationState),
+            Item(id: "location", name: "Location", why: "Shows your position and route on your glasses during navigation.", state: locationState),
             Item(id: "notifications", name: "Notifications", why: "Alerts and reminders while JOAT Brain runs in the background.", state: notifications),
             Item(id: "reminders", name: "Reminders", why: "Adds, lists and completes your reminders.", state: reminders),
             Item(id: "calendar", name: "Calendar", why: "Reads your calendar events when you ask about your schedule.", state: calendar),
@@ -1038,7 +1038,7 @@ struct HomeNavigationCard: View {
     private var idleCard: some View {
         let placesCount = navigation.places.count
         let summaryText = placesCount == 0
-            ? "Apple Maps search, saved places & G2 street maps"
+            ? "Apple Maps search, saved places & route map on your glasses"
             : "\(placesCount) saved \(placesCount == 1 ? "place" : "places") · Walk, Cycle, or Drive"
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -1407,31 +1407,6 @@ private struct OnPhoneAISettingsSheet: View {
             }
         }
         .tint(JoatTheme.accent)
-    }
-}
-
-struct StatusRow: View {
-    let ok: Bool
-    let title: String
-    let detail: String
-    var actionTitle: String? = nil
-    var perform: () -> Void = {}
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .foregroundStyle(ok ? JoatTheme.accent : JoatTheme.amber)
-                .font(.title3)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.body.weight(.semibold))
-                Text(detail).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            if let actionTitle {
-                Button(actionTitle, action: perform).buttonStyle(.bordered)
-            }
-        }
-        .padding(.vertical, 2)
     }
 }
 
@@ -2986,59 +2961,6 @@ struct ReminderReviewSheet: View {
 }
 
 // MARK: - Prep
-
-/// Standalone Prep view kept accessible for compatibility; inline Prep lives inside `NotesView`.
-struct PrepView: View {
-    @ObservedObject private var prep = JOATRuntime.shared.prep
-    @ObservedObject private var notesSettings = JOATSettings.shared.notes
-    @State private var path: [String] = []
-
-    var body: some View {
-        NavigationStack(path: $path) {
-            List {
-                Section {
-                    Button { path = [prep.create()] } label: { Label("New prep note", systemImage: "folder.badge.plus") }
-                    if !prep.status.isEmpty {
-                        Text(prep.status).font(.caption).foregroundStyle(.secondary)
-                    }
-                } footer: {
-                    Text("A prep note holds everything for one conversation: typed notes, files, links and notebook pages. "
-                         + "Share a PDF or text file to JOAT Brain from any app to add it to one.")
-                }
-                if !prep.notes.isEmpty {
-                    Section {
-                        ForEach(prep.notes) { note in
-                            HStack(alignment: .top, spacing: 12) {
-                                Button { prep.select(note.id) } label: {
-                                    Image(systemName: note.id == prep.active?.id ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(note.id == prep.active?.id ? JoatTheme.accent : .secondary)
-                                        .font(.title3)
-                                }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel(note.id == prep.active?.id ? "In use" : "Use \(note.title)")
-                                NavigationLink(value: note.id) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Label(note.title, systemImage: "folder").foregroundStyle(.primary)
-                                        Text(note.summary).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                        .onDelete { offsets in offsets.map { prep.notes[$0].id }.forEach { prep.remove($0) } }
-                    } header: {
-                        Text("In use: the ticked one")
-                    } footer: {
-                        Text("On the glasses, + Create new note asks which prep note to use, or Skip & start. "
-                             + "On an open QuickNote, new AI cues pop up for a few seconds; tap the note to see the prep and every cue.")
-                    }
-                }
-                Section { Toggle("AI cues during QuickNotes", isOn: $notesSettings.aiCuesEnabled) }
-            }
-            .navigationTitle("Prep")
-            .navigationDestination(for: String.self) { id in PrepNoteView(noteId: id) }
-        }
-    }
-}
 
 /// One prep note: its name, what's in it, and its talking points.
 struct PrepNoteView: View {

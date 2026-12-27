@@ -15,7 +15,6 @@ import Foundation
 ///   WAV per note, to listen to and to run through the speech engine again.
 /// Called on the main queue.
 final class AudioCheck {
-    static let keepKey = "joat.diagnostics.keepNoteAudio"
     static var keepAudio: Bool { JOATSettings.keepNoteAudioEnabled() }
     var onFileOpened: ((_ noteId: String, _ fileName: String) -> Void)?
 

@@ -3462,14 +3462,6 @@ extension QuickNotes {
         renameNote(id, to: title)
     }
 
-    func setPaperTemplate(_ id: String, template: String) {
-        guard let i = stored.voice.firstIndex(where: { $0.id == id }) else { return }
-        guard stored.voice[i].paperTemplate != template else { return }
-        stored.voice[i].paperTemplate = template
-        stored.voice[i].updated = Date()
-        persist()
-    }
-
     @discardableResult
     func createBlankPage(paperTemplate: String = "ruled") -> String {
         let now = Date()

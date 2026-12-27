@@ -28,7 +28,7 @@ Always consult this rule and the bundled skill `.agents/skills/even-enterprise-i
   - Quantize dynamic graphics (e.g., `nav-map` schematic `12m/25m/50m` + `10°`) and invalidate presenter image cache on `.failure` so failed tiles always retry.
   - Send every image with `compressMode: 0`, the SDK default (https://github.com/even-realities/enterprise_sdk/blob/0.1.0-beta.17/docs/enterprise/enterprise-ios-sdk.md?plain=1#L317). Do not add compression guesses or fallbacks.
 
-- **Never rebuild a failing image page forever:** One unrecovered `updateImage` retires the page and the microphone. After 2 such failures within 180 s, `G2CommandScheduler` switches to text-only pages (`imagesSuspended`) until the user taps Refresh Glasses Display. Every page must stay usable without its images.
+- **Space out rebuilds of a failing page:** One unrecovered `updateImage` retires the page and the microphone. `EnterpriseGlassesLink.scheduleFailedPageRecovery` rebuilds the complete page, pictures included, after 0.25, 0.9, 3.24, 10, 20 and then 45 s; only a heartbeat with no picture waiting resets that count. Never switch to a different, text-only layout. Every page must stay usable while its images are missing.
 
 ## 4. Strict Mutual Exclusion: EvenHub Page vs `syncTime` & `startOta`
 - **Nothing may interrupt a running OTA except Cancel OTA:** `EvenDevicesG2SDK.disconnect()` cancels an update, so `connect`, `forceReconnect`, `disconnect` and SDK re-creation must all check for an active OTA first.

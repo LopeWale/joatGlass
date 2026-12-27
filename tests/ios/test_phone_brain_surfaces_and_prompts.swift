@@ -1667,7 +1667,7 @@ private func testReplyListeningSettleEarlyTapRetryAndThinkingState() async {
     let msgPrompts = Prompts(link: msgLink)
     messages.link = msgLink
     messages.prompts = msgPrompts
-    messages.arrived(from: "+13125550199", body: "Hey man", fromMac: true, quiet: true)
+    messages.arrived(from: "+13125550199", body: "Hey man", quiet: true)
     _ = messages.thread("+13125550199", requestId: "req-retry-1", traceId: "trace-retry-1")
     msgLink.clear()
     messages.beginReply()
@@ -3050,6 +3050,15 @@ private func testGlassesRemindersNativeSpeedConfigSelectiveQuickNotePickerAndCon
         config: .init(url: "https://mac-mini.example.ts.net/agent", token: "tok-qn-pick"),
         session: mockSession
     )
+    // Assistant Engine = Mac: cues, prep and mail helpers ask the Mac, never another engine.
+    OnPhoneAI.shared.setMacLink(brain.quickNotes.macLink)
+    var macCue: Result<String, MacLink.Failure>?
+    OnPhoneAI.shared.cue(system: [["type": "text", "text": "system"]], text: "hello") { macCue = $0 }
+    var macHelper: Result<String, MacLink.Failure>?
+    OnPhoneAI.shared.complete(instructions: "do", text: "this") { macHelper = $0 }
+    for _ in 0..<100 where macCue == nil || macHelper == nil { try? await Task.sleep(nanoseconds: 15_000_000) }
+    expect(((try? macCue?.get()) ?? "").contains("Westside Clinic"), "AI cues follow Assistant Engine = Mac")
+    expect(((try? macHelper?.get()) ?? "").contains("Westside Clinic"), "Helpers with no Mac link of their own follow Assistant Engine = Mac")
     let pageId = brain.quickNotes.savePage(
         id: nil,
         typed: "Clinic prep: bring insurance card and fasting bloodwork order. I need to go to Westside Clinic at 10:00.\nI will call the supplier tomorrow at 2:30 PM about spare relays (part R-204).\nI have to send the quarterly deck on Friday to Maya with Q2 margin chart.",

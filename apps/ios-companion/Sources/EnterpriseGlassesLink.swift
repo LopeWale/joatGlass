@@ -58,7 +58,6 @@ final class EnterpriseGlassesLink: PluginLink {
     // Live stream / cue / tool pod state
     private var activeToolTitle: String?
     private var activeToolStep: String?
-    private var cueBannerText: String?
     private var activeAssistantOverlay: (text: String, presentation: String, pages: [String], pageIndex: Int)?
     private var lastVoiceText = "Tap or say 'JOAT' to ask anything."
     private var lastVoiceStatus = "JOAT · Ready"
@@ -197,6 +196,8 @@ final class EnterpriseGlassesLink: PluginLink {
         let messageUIActionId: String?
         let isTerminalInput: Bool
         let canRetry: Bool
+        /// How long the gate really waits (`ConfirmGate.ask` sends the deadline).
+        let windowSeconds: Int
     }
     private var pendingRingApproval: DispatchWorkItem?
     private var activeConfirm: ActiveConfirmState? {
@@ -233,7 +234,7 @@ final class EnterpriseGlassesLink: PluginLink {
     // Navigation state
     private var navViewTitle = "Navigation"
     private var navViewSecondary = "Preparing route…"
-    private var navViewHint = "2x tap: menu"
+    private var navViewHint = "2x tap: stop"
     private var navSessionId: String?
     private var navRequestId: String?
     private var navGeneration: Int = 0
@@ -269,7 +270,6 @@ final class EnterpriseGlassesLink: PluginLink {
     private var navPolicyWrongWayBacktrackM: Double = 25.0
     private var navPolicyWrongWaySamples: Int = 3
     private var navPolicyMaxAccuracyM: Double = 45.0
-    private var navLastMapCenter: NavPoint?
     private var navLastFixPoint: NavPoint?
     /// When the last position arrived. Past `navFixStaleAfter` the page says so instead of
     /// showing the old speed as if it were live.
@@ -280,13 +280,11 @@ final class EnterpriseGlassesLink: PluginLink {
         guard navGeometry.count >= 2, let at = navLastFixAt else { return false }
         return Date().timeIntervalSince(at) >= navFixStaleAfter
     }
-    private var navLatestBMP4: Data?
     private var navLastTurnBadgeBMP4: Data?
     private var navLastSchematicBMP4: Data?
     private var navLastSchematicPoint: NavPoint?
     private var navLastSchematicUpdatedAt: Date = .distantPast
     private var navLastSchematicManeuver: String = ""
-    private var navMapTask: Task<Void, Never>?
 
     // Agent Terminal state (`NativeTerminalSurface.ts` 1:1)
     private var terminalFocus = "Agent Terminal"
@@ -310,7 +308,6 @@ final class EnterpriseGlassesLink: PluginLink {
     private var terminalSpinnerIndex = 1
     private var terminalInlinePrompt: (id: String, question: String, partial: String, transcribing: Bool, binding: String, gen: String)?
     private var terminalRoster = "● CLAUDE · ready"
-    private var terminalPod = "Ready"
     private var terminalPodDim = "● READY"
     private var terminalPodBright = " "
     private var terminalStreamDim = " "
@@ -1204,6 +1201,9 @@ final class EnterpriseGlassesLink: PluginLink {
             let msgUIActionId = object["messageUIActionId"] as? String
             let isTerminalInput = (purpose == "terminal_input" || diagKind == "terminal" || diagKind == "terminal_input")
             let canRetry = (object["allowRetry"] as? Bool) ?? (diagKind == "messages" || diagKind == "mail" || msgUIActionId != nil)
+            let deadlineMs = (object["expiresAtMs"] as? NSNumber)?.doubleValue
+            let secondsLeft = deadlineMs.map { ($0 / 1000 - Date().timeIntervalSince1970).rounded() } ?? 0
+            let windowSeconds = Int(secondsLeft > 0 ? secondsLeft : ConfirmGate.windowSeconds(for: diagKind))
             activeConfirm = ActiveConfirmState(
                 actionId: actionId,
                 challengeId: challengeId,
@@ -1214,7 +1214,8 @@ final class EnterpriseGlassesLink: PluginLink {
                 diagnosticKind: isTerminalInput ? "terminal_input" : diagKind,
                 messageUIActionId: msgUIActionId,
                 isTerminalInput: isTerminalInput,
-                canRetry: canRetry
+                canRetry: canRetry,
+                windowSeconds: windowSeconds
             )
             renderActiveConfirmModal()
 
@@ -1311,12 +1312,9 @@ final class EnterpriseGlassesLink: PluginLink {
             navMapRasterGeneration &+= 1
             navMapRasterInFlight = false
             navHeaderRasterInFlight = false
-            navMapTask?.cancel()
-            navMapTask = nil
             navRouteId = nil
             navGeometry.removeAll()
             navSteps.removeAll()
-            navLatestBMP4 = nil
             navLastTurnBadgeBMP4 = nil
             navLastSchematicBMP4 = nil
             navLastSchematicPoint = nil
@@ -1376,7 +1374,7 @@ final class EnterpriseGlassesLink: PluginLink {
                                 }
                             }
                             overlaySettleWork = work
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + Reminders.receiptSeconds, execute: work)
                         }
                     } else {
                         // Exact `HudPresenter.renderNativeProductivityPage` (`HudPresenter.ts:3388-3443`):
@@ -1426,19 +1424,6 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     // MARK: - Rendering Templates
-
-    private func formattedNotificationHeader(_ card: [String: Any]) -> String {
-        let sender = (card["sender"] as? String) ?? ""
-        let app = (card["app"] as? String) ?? ""
-        let rawTitle = (card["title"] as? String) ?? ""
-        if !sender.isEmpty && !app.isEmpty && sender.lowercased() != app.lowercased() {
-            return "\(sender) · \(app)"
-        }
-        if !sender.isEmpty { return sender }
-        if !rawTitle.isEmpty { return rawTitle }
-        if !app.isEmpty { return app }
-        return "Alert"
-    }
 
     // MARK: - Spine, Surface Helpers & Text-Page Classification (`CapabilityMenu.ts` / `HudPresenter.ts`)
 
@@ -1819,8 +1804,11 @@ final class EnterpriseGlassesLink: PluginLink {
         if running, let endsAt = (pomo["endsAtUnixMs"] as? NSNumber)?.doubleValue {
             return max(0, endsAt - nowMs)
         }
-        return max(0, (pomo["remainingMs"] as? NSNumber)?.doubleValue ?? ((pomo["lengthMs"] as? NSNumber)?.doubleValue ?? 25 * 60_000))
+        return max(0, (pomo["remainingMs"] as? NSNumber)?.doubleValue ?? ((pomo["lengthMs"] as? NSNumber)?.doubleValue ?? focusLengthMs))
     }
+
+    /// The focus length set in JOAT Brain › Home.
+    private static var focusLengthMs: Double { Double(JOATSettings.shared.pomodoro.focusMinutes * 60_000) }
 
     private static func timerRemainingMs(_ timer: [String: Any], nowMs: Double) -> Double {
         let running = (timer["running"] as? Bool) ?? false
@@ -2593,18 +2581,9 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     /// Exact 1:1 port of `TimekeepingCard.ts` (`pomodoro`, `timer`, and `stopwatch` modes) with live wall-clock.
-    private func composeTimekeepingCard(from pomo: [String: Any]?) -> (dim: String, bright: String) {
+    private func composeTimekeepingCard(from pomo: [String: Any]) -> (dim: String, bright: String) {
         let w = 240
         let nowMs = (clockNowProviderForTesting?() ?? Date()).timeIntervalSince1970 * 1000.0
-        guard let pomo else {
-            return (
-                [
-                    G2FirmwareText.fitOneLine("● Pomo ○ Timer ○ Watch", maxWidth: w),
-                    "READY · 25M FOCUS", "", "", "○ ○ ○ ○", "",
-                ].joined(separator: "\n"),
-                "25:00\n\(G2FirmwareText.progressBar(fraction: 0, width: w))"
-            )
-        }
         let phase = (pomo["phase"] as? String) ?? "idle"
         let mode = (pomo["mode"] as? String) ?? (phase == "timer" ? "timer" : "pomodoro")
         let topMode = G2FirmwareText.fitOneLine(
@@ -2673,14 +2652,14 @@ final class EnterpriseGlassesLink: PluginLink {
 
         // Pomodoro mode
         let running = (pomo["running"] as? Bool) ?? false
-        let lengthMs = (pomo["lengthMs"] as? NSNumber)?.doubleValue ?? (25 * 60_000)
+        let lengthMs = (pomo["lengthMs"] as? NSNumber)?.doubleValue ?? Self.focusLengthMs
         let idle = (phase == "idle" || phase == "timer")
         let remainingMs = idle ? lengthMs : Self.pomodoroRemainingMs(pomo, nowMs: nowMs)
         let clock = G2FirmwareText.fitOneLine(Self.formatClockDuration(remainingMs), maxWidth: w)
         let fraction = (!idle && lengthMs > 0) ? max(0, min(1, 1.0 - remainingMs / lengthMs)) : 0
         let bar = G2FirmwareText.progressBar(fraction: fraction, width: w)
         let completed = (pomo["completed"] as? Int) ?? 0
-        let blocksPerSet = (pomo["blocksPerSet"] as? Int) ?? 4
+        let blocksPerSet = (pomo["blocksPerSet"] as? Int) ?? JOATSettings.shared.pomodoro.blocksPerSet
         let dots = (0..<blocksPerSet).map { $0 < completed ? "●" : "○" }.joined(separator: blocksPerSet > 6 ? "" : " ")
         let subhead: String = {
             if idle { return "READY · \(max(1, Int((lengthMs / 60_000.0).rounded())))M FOCUS" }
@@ -2816,14 +2795,14 @@ final class EnterpriseGlassesLink: PluginLink {
         case "repair": return "swipe: choose · tap: confirm"
         case "mode": return "swipe: choose · tap: continue"
         case "preview": return "tap: start · up: mode · down: place"
-        case "guidance": return "2x tap: menu"
+        case "guidance": return "2x tap: stop"
         case "uncertain": return "Pause safely · route held"
         case "wrong_way": return "Route resumes automatically"
         case "off_route": return "Checking a new route…"
         case "rerouting": return "Old directions paused"
         case "arrived": return "tap: finish"
         case "error": return "tap: retry · swipe: cancel"
-        default: return "2x tap: menu"
+        default: return "2x tap: stop"
         }
     }
 
@@ -3073,7 +3052,7 @@ final class EnterpriseGlassesLink: PluginLink {
             let quantumM: Double = (navMode == "driving") ? 45.0 : (navMode == "cycling" ? 25.0 : 12.0)
             let movedSinceMapM: Double = {
                 guard let cur = navLastFixPoint, let prev = navLastSchematicPoint else { return .greatestFiniteMagnitude }
-                return NavigationMapTiles.moveMeters(prev, cur)
+                return prev.meters(to: cur)
             }()
             let now = Date()
             let reuseCachedMap = navLastSchematicBMP4 != nil
@@ -3943,7 +3922,7 @@ final class EnterpriseGlassesLink: PluginLink {
         guard pts.count >= 2 else { return 0 }
         var total = 0.0
         for i in 1..<pts.count {
-            total += NavigationMapTiles.moveMeters(pts[i - 1], pts[i])
+            total += pts[i - 1].meters(to: pts[i])
         }
         return total
     }
@@ -4162,7 +4141,7 @@ final class EnterpriseGlassesLink: PluginLink {
         } else if let prev = navLastSpeedSample {
             let dt = (nowMs - prev.atMs) / 1000.0
             if dt >= 0.4 && dt <= 30.0 {
-                let moved = NavigationMapTiles.moveMeters(prev.point, current)
+                let moved = prev.point.meters(to: current)
                 navSpeedMps = moved < 1.5 ? 0 : min(65.0, moved / dt)
                 navHasSpeed = true
             } else if dt > 30.0 {
@@ -4384,26 +4363,6 @@ final class EnterpriseGlassesLink: PluginLink {
                 "remainingDistanceM": Int(remainingM.rounded()),
                 "etaMinutes": Int(computedEta),
             ])
-        }
-    }
-
-    private func refreshNavigationBMP4Map(at center: NavPoint, heading: Double?) {
-        navLastMapCenter = center
-        let geom = navGeometry
-        let z = NavigationMapTiles.zoom(for: navMode)
-        navMapTask?.cancel()
-        navMapTask = Task { @MainActor [weak self] in
-            if let bmp = await NavigationMapTiles.shared.renderNavigationBMP4Tile(
-                center: center,
-                zoom: z,
-                routeGeometry: geom,
-                wearerHeadingDegrees: heading
-            ), !Task.isCancelled {
-                self?.navLatestBMP4 = bmp
-                if case .navigation = self?.surfaceMode {
-                    self?.renderNavigation()
-                }
-            }
         }
     }
 
@@ -4676,7 +4635,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 title: modalTitle,
                 question: c.prompt,
                 choices: choices,
-                hint: "8 seconds · timeout cancels",
+                hint: "\(c.windowSeconds) seconds · timeout cancels",
                 menuItems: modalMenu
             ))
         }

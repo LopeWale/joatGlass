@@ -85,14 +85,6 @@ enum DebugSeed {
         DispatchQueue.main.asyncAfter(deadline: .now() + 14) {
             brain.messages.arrived(from: "+13125550123", body: "Running late, start without me.", group: "Book Club")
         }
-        // Text-first shortcut: the text arrives, then its group from "Add Group to Text" a second later.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 16) {
-            brain.messages.arrived(from: "+13125550123", body: "Bringing the pie tonight.")
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 17) {
-            brain.messages.conversation(group: "Weekend Crew")
-        }
-        // Find Conversation failed: no group step. The text still shows.
         DispatchQueue.main.asyncAfter(deadline: .now() + 21) {
             brain.messages.arrived(from: "Jordan", body: "Call me when you can.")
         }

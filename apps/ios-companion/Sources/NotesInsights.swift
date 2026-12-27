@@ -5,9 +5,6 @@ import Foundation
 /// handwriting first, and what the page / list shows while that happens.
 /// Foundation only, so tests/ios/test_notes_insights.swift can compile it alone.
 enum NotesInsights {
-    /// Handwriting OCR and AI summary run only after closing/leaving a modified
-    /// page — never on a timer while the wearer is actively editing it.
-    static let summarizesWhileEditing = false
 
     /// In the open page editor, only show the inline AI card when a previous
     /// summary already exists or the user explicitly started OCR/summary from

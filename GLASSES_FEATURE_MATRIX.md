@@ -6,7 +6,7 @@ This source trace covers the iPhone target at c154bae plus the reliability workt
 |---|---|---|---|
 | Home | Cards.publish, PanelPublisher.publishAll and Brain.connectOverview | Time, date, weather, Mac status, running things and notifications. Every feature opens from the menu | None, implemented |
 | Notifications | Cards.persist, publish, acknowledge and dismiss JOAT-originated cards | Popup, browse, dismiss or open cue | Source dependent, partially wired. No general phone notification mirror found |
-| Messages | Messages.confirmDraft, MacMessages.threads/history/send, Intents.ShowTextIntent, NextTextIntent and TextSentIntent | Select conversation, dictate, pick contact, review before sending | Requires Mac service for Mac history and delivery. Shortcut-based routes require setup |
+| Messages | Messages.confirmDraft, MacMessages.threads/history/send | Select conversation, dictate, pick contact, review before sending | Requires Mac service for texts in, history and delivery |
 | Mail | Mail, GmailTransport, GmailKeychain and MIMEParser | Unified Gmail list, thread, reply or new draft with confirmation | None, implemented with configured accounts and network |
 | Contacts | Contacts access in AppScreens, Recipients and contacts_lookup | Resolve a spoken recipient, select ambiguous matches or ask assistant | None for local contacts, partially wired. No standalone directory |
 | Phone calls | No call control tool or lens action found | No demonstrated call route | Missing |
@@ -14,7 +14,7 @@ This source trace covers the iPhone target at c154bae plus the reliability workt
 | Reminders and tasks | Reminders.listPage, selectPageRow and RemindersStore | Inspect, create, complete, snooze or edit. Voice planning and tasks now open this page | None, implemented subject to EventKit access |
 | Weather | Cards.refreshWeather and get_weather using network forecast | Ambient data or spoken query with place or location | None, implemented |
 | News | PanelPublisher.select, News and NewsFeed | Select story, read or refresh with hold | None, implemented with network |
-| Navigation and maps | Navigation.startRoute, sendRoute, sendPhoneFix, NavigationMapTiles, PhoneLocation | Choose destination and mode, preview, start, reroute, finish or cancel | None, implemented with location and relevant routing data. Locked GPS unverified |
+| Navigation and maps | Navigation.startRoute, sendRoute, sendPhoneFix, G2HudRasterizer, PhoneLocation | Choose destination and mode, preview, start, reroute, finish or cancel | None, implemented with location and relevant routing data. Locked GPS unverified |
 | Music and media | No dedicated playback transport found | No verified controls | Missing |
 | Focus, countdown, stopwatch | Pomodoro checkpoint, setMode, Commands and PanelPublisher | Select mode, start, pause or reset, use laps or extend timer. Explicit voice opens now select the named mode | None, implemented |
 | QuickNotes, prep, cues | QuickNotes, Notebook, Prep, NotesInsights | Browse saved notes, record, append, review and extract reminders | Local storage, generated insights depend on provider. Implemented |
@@ -31,7 +31,7 @@ This source trace covers the iPhone target at c154bae plus the reliability workt
 
 Brain registers CapabilityMenu before PomodoroCommands. The previous timer alias activated a common panel without selecting the countdown. An isolated Swift handler test reproduced “open my timer” leaving Stopwatch active and “open planning” failing to match the advertised AssistantTools.glasses_command example. After correction the same handler selected all three clock modes and routed both planning and tasks to Reminders. The full Brain regressions live in tests/ios/test_assistant_omnifunction.swift. CapabilityMenu also stopped storing the unused hello handoff flag and unused reminder row ID mirror. Reminders.selectPageRow retains ownership of row actions.
 
-CapabilityMenu.retire releases the current visit. Its request checks suppress outdated responses, whereas Cards and clocks have persisted state and a new hello can restore active notes. A screen switch does not promise persistence of a draft or selection. Validate cancel and return on a mock account before attempting transactions. Apple permission prompts and account setup belong on the phone. Intents.swift also exposes StartBrainIntent, TextGroupIntent, NavigateOnGlassesIntent and SavePlaceIntent for Shortcuts. Missing entries describe this build's interface or backend, without claiming an Apple or Enterprise restriction.
+CapabilityMenu.retire releases the current visit. Its request checks suppress outdated responses, whereas Cards and clocks have persisted state and a new hello can restore active notes. A screen switch does not promise persistence of a draft or selection. Validate cancel and return on a mock account before attempting transactions. Apple permission prompts and account setup belong on the phone. Intents.swift also exposes StartBrainIntent, NavigateOnGlassesIntent and SavePlaceIntent for Shortcuts. Missing entries describe this build's interface or backend, without claiming an Apple or Enterprise restriction.
 
 ## Follow-up verification
 

@@ -333,12 +333,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         scheduler.setReady(true)
 
         let presenter = GlassWorkspacePresenter(scheduler: scheduler)
-        let bmp = NavigationMapTiles.renderSchematicRouteBMP4(
-            center: NavPoint(41.8826, -87.6226),
-            routeGeometry: [NavPoint(41.8826, -87.6226), NavPoint(41.8842, -87.6211)],
-            width: 280,
-            height: 144
-        )
+        let bmp = G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 13, count: 264 * 144), width: 264, height: 144)
         let blank = Data()
         let templates: [G2PageSpec] = [
             GlassTemplates.joatReaderPage(spineLeft: blank, spineRight: blank, body: String(repeating: "Z", count: 1_400), hint: "tap", inset: true, menuItems: []),
@@ -1090,6 +1085,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         var brain: Brain?
         try await withControls(prepare: {
             brain = Brain(stt: Transcriber(), shadow: nil, voice: Voice(), cardDefaults: defaults, enterprise: $0)
+            brain?.macMessages.stop() // A simulator paired with a Mac would show its real new texts.
         }) { h in
             try await Task.sleep(nanoseconds: 500_000_000)
             for _ in 0..<200 where h.session.scheduler.hasPendingWork { try await Task.sleep(nanoseconds: 10_000_000) }
@@ -1126,6 +1122,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         var brain: Brain?
         try await withControls(prepare: {
             brain = Brain(stt: Transcriber(), shadow: nil, voice: Voice(), cardDefaults: defaults, enterprise: $0)
+            brain?.macMessages.stop() // A simulator paired with a Mac would show its real new texts.
         }) { h in
             try await Task.sleep(nanoseconds: 500_000_000)
             for _ in 0..<200 where h.session.scheduler.hasPendingWork { try await Task.sleep(nanoseconds: 10_000_000) }
@@ -1419,15 +1416,16 @@ final class EnterpriseG2HMITests: XCTestCase {
         ]
         for (mid, expectedName) in menuChecks {
             mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 3, event: "menuItemClick", details: ["itemId": UInt64(mid)]))
-            try? await Task.sleep(nanoseconds: 20_000_000)
-            let matched = uplinks.contains { kind, obj in
+            func isMatched() -> Bool { uplinks.contains { kind, obj in
                 guard kind == "input",
                       let ev = obj["event"] as? [String: Any],
                       (ev["containerName"] as? String) == "capmenu",
                       (ev["selectedName"] as? String) == expectedName,
                       let req = ev["requestId"] as? String, !req.isEmpty else { return false }
                 return true
-            }
+            } }
+            for _ in 0..<300 where !isMatched() { try? await Task.sleep(nanoseconds: 10_000_000) }
+            let matched = isMatched()
             XCTAssertTrue(matched, "menuItemClick \(mid) should emit capmenu \(expectedName) with requestId")
         }
 
@@ -1602,7 +1600,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         audioLock.unlock()
         XCTAssertEqual(countAfterWarmup, 0)
         session.onAudioPCM?(Data([0xFE, 0xFF]), "other", nil)
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        await waitForDisplay { audioLock.withLock { !capturedSamples.isEmpty } }
         audioLock.lock()
         let capturedSnapshot = capturedSamples
         audioLock.unlock()
@@ -1942,7 +1940,7 @@ final class EnterpriseG2HMITests: XCTestCase {
                     title: "CONFIRM ACTION",
                     question: widePhrase(4, 30),
                     choices: "TAP · confirm   2X TAP · cancel",
-                    hint: "8 seconds · timeout cancels"
+                    hint: "20 seconds · timeout cancels"
                 )
             case 3:
                 spec = GlassTemplates.joatListPage(
@@ -2332,6 +2330,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         session.bootIfPossible()
         let link = EnterpriseGlassesLink(session: session)
         let brain = Brain(stt: Transcriber(), shadow: nil, voice: Voice(), enterprise: link)
+        brain.macMessages.stop() // A simulator paired with a Mac would show its real new texts.
 
         let leftID = UUID(), rightID = UUID()
         for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, leftID), (.right, rightID), (nil, nil)] {

@@ -1350,6 +1350,7 @@ final class OnPhoneAI: ObservableObject {
         private var choice: AssistantEngineChoice
         private var gemini: Bool
         private var claude: Bool
+        private weak var mac: MacLink?
 
         init(choice: AssistantEngineChoice, gemini: Bool, claude: Bool) {
             self.choice = choice
@@ -1361,6 +1362,18 @@ final class OnPhoneAI: ObservableObject {
             lock.lock()
             defer { lock.unlock() }
             return (choice, gemini, claude)
+        }
+
+        func readMac() -> MacLink? {
+            lock.lock()
+            defer { lock.unlock() }
+            return mac
+        }
+
+        func setMac(_ link: MacLink?) {
+            lock.lock()
+            mac = link
+            lock.unlock()
         }
 
         func update(choice: AssistantEngineChoice? = nil, gemini: Bool? = nil, claude: Bool? = nil) {
@@ -1510,6 +1523,10 @@ final class OnPhoneAI: ObservableObject {
         claude.area = provider
     }
 
+    /// The paired Mac, for features that hand over no link of their own
+    /// (cues, prep, mail) when the Assistant Engine is the Mac.
+    nonisolated func setMacLink(_ link: MacLink?) { box.setMac(link) }
+
     nonisolated var visionConfigured: Bool {
         let s = box.read()
         return s.gemini || s.claude || gemini.configured || claude.configured
@@ -1518,6 +1535,7 @@ final class OnPhoneAI: ObservableObject {
     nonisolated var anyConfigured: Bool {
         let s = box.read()
         return AppleOnDeviceLink.isAvailable || s.gemini || s.claude || gemini.configured || claude.configured
+            || (s.choice == .mac && box.readMac()?.macConfigured == true)
     }
 
     nonisolated private init() {
@@ -1917,7 +1935,7 @@ final class OnPhoneAI: ObservableObject {
                 DispatchQueue.main.async { completion(.failure(.notConfigured)) }
             }
         case .mac:
-            if let macLink, macLink.macConfigured {
+            if let macLink = macLink ?? box.readMac(), macLink.macConfigured {
                 macLink.askMacDirect(
                     [["role": "user", "text": "\(instructions)\n\n\(text)"]],
                     raw: true,
@@ -1968,58 +1986,50 @@ final class OnPhoneAI: ObservableObject {
         let hasGemini = gemini.configured
         let flatSystem = system.compactMap { $0["text"] as? String }.joined(separator: "\n\n")
 
-        if state.choice == .apple {
+        // A chosen engine is the only one asked, as in `complete`; Auto alone falls back.
+        switch state.choice {
+        case .apple, .mac:
+            complete(instructions: flatSystem, text: text, completion: completion)
+        case .gemini:
+            guard hasGemini else {
+                DispatchQueue.main.async { completion(.failure(.notConfigured)) }
+                return
+            }
+            gemini.cue(system: flatSystem, text: text, completion: completion)
+        case .claude:
+            guard hasClaude else {
+                DispatchQueue.main.async { completion(.failure(.notConfigured)) }
+                return
+            }
+            claude.cue(system: system, text: text, completion: completion)
+        case .auto:
+            let geminiLink = self.gemini
+            let claudeLink = self.claude
             if hasApple {
-                apple.complete(instructions: flatSystem, text: text, completion: completion)
+                apple.complete(instructions: flatSystem, text: text) { res in
+                    if case .success = res { completion(res); return }
+                    if geminiLink.configured {
+                        geminiLink.cue(system: flatSystem, text: text, completion: completion)
+                    } else if claudeLink.configured {
+                        claudeLink.cue(system: system, text: text, completion: completion)
+                    } else {
+                        completion(res)
+                    }
+                }
+            } else if hasClaude {
+                claudeLink.cue(system: system, text: text) { res in
+                    if case .failure = res, geminiLink.configured {
+                        geminiLink.cue(system: flatSystem, text: text, completion: completion)
+                    } else {
+                        completion(res)
+                    }
+                }
+            } else if hasGemini {
+                geminiLink.cue(system: flatSystem, text: text, completion: completion)
             } else {
                 DispatchQueue.main.async { completion(.failure(.notConfigured)) }
             }
-            return
         }
-        if state.choice == .gemini, hasGemini {
-            gemini.cue(system: flatSystem, text: text) { [claude] res in
-                if case .failure = res, claude.configured {
-                    claude.cue(system: system, text: text, completion: completion)
-                } else {
-                    completion(res)
-                }
-            }
-            return
-        }
-        if state.choice == .claude, hasClaude {
-            claude.cue(system: system, text: text, completion: completion)
-            return
-        }
-        if state.choice == .auto, hasApple {
-            let geminiLink = self.gemini
-            let claudeLink = self.claude
-            apple.complete(instructions: flatSystem, text: text) { res in
-                if case .success = res { completion(res); return }
-                if geminiLink.configured {
-                    geminiLink.cue(system: flatSystem, text: text, completion: completion)
-                } else if claudeLink.configured {
-                    claudeLink.cue(system: system, text: text, completion: completion)
-                } else {
-                    completion(res)
-                }
-            }
-            return
-        }
-        if hasClaude {
-            claude.cue(system: system, text: text) { [gemini] res in
-                if case .failure = res, state.choice != .claude, gemini.configured {
-                    gemini.cue(system: flatSystem, text: text, completion: completion)
-                } else {
-                    completion(res)
-                }
-            }
-            return
-        }
-        if hasGemini {
-            gemini.cue(system: flatSystem, text: text, completion: completion)
-            return
-        }
-        DispatchQueue.main.async { completion(.failure(.notConfigured)) }
     }
 
     nonisolated func readHandwriting(

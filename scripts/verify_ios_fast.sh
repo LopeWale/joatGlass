@@ -19,7 +19,7 @@ export no_proxy="127.0.0.1,localhost"
 LOG_DIR="/tmp/joat_ios_fast_gate"
 mkdir -p "$LOG_DIR"
 
-PY="/Users/joatakinwale/Developer/joatGlass/.venv/bin/python3"
+PY="python3"
 [ -x ".venv/bin/python3" ] && PY=".venv/bin/python3"
 
 echo "[gate 0/2] Checking AppIntents metadata against ITMS-90626..."

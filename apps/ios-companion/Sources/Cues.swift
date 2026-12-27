@@ -140,13 +140,6 @@ final class Cues {
         }
     }
 
-    /// Backwards-compatible alias kept as hold-only release helper (no longer freezes `tap: record`).
-    func setRecordingActive(_ active: Bool) {
-        if !active {
-            setHoldSuppression(false)
-        }
-    }
-
     /// The note was saved or discarded.
     func end() {
         generation += 1

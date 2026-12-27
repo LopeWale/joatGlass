@@ -248,7 +248,6 @@ private func makeSampleStroke(from start: CGPoint, to end: CGPoint, color: UICol
 // MARK: - 1. Pure NotesInsights Math & Zoom / Non-Negative Centering Rules
 
 private func testPureNotesInsightsRules() {
-    expectEqual(NotesInsights.summarizesWhileEditing, false, "handwriting OCR and AI summary never run while actively editing a page")
     expectEqual(
         NotesInsights.shouldShowInlineEditorCard(hasSummary: false, hasKeyPoints: false, hasTodos: false, reading: false, summarizing: false),
         false,
@@ -996,6 +995,7 @@ private func testResponsiveSplitLayoutAndPendingNavConsumption() async throws {
     )
     expectEqual(connectedOutcome?.candidate?.label, "Coit Tower", "Fallback query resolver populates NavCandidate when cmd.point is nil")
     expectEqual(connectedOutcome?.mode, "driving", "Connected command sets driving mode")
+    expect(suite.string(forKey: SharedNavConfig.preferredModeKey) == nil, "One shared trip's mode never overwrites the Default Travel Mode setting")
     expectEqual(connectedOutcome?.attemptedGlassesStart, true, "Connected .startOnGlasses command invokes navigation.startFromPhone")
     nav.stopFromPhone()
 }

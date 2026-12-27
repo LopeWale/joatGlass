@@ -1,5 +1,4 @@
 import Foundation
-import UIKit
 import Contacts
 
 /// Channel whose incoming glasses cards should be held while the glasses are
@@ -57,8 +56,7 @@ final class Messages: VoiceCommand, HoldableChannel {
         let queuedAt: Date
         /// The glasses' draft this is (a tap reply): its states go back.
         var uiAction: String? = nil
-        /// A group chat's name ("Family"): the send automation finds that
-        /// conversation (iOS 27 Send Message takes group chats). Nil for one person.
+        /// A group chat's name ("Family"). Nil for one person.
         var group: String? = nil
         /// The Mac's id for the open conversation, so the sent text joins it.
         var threadId: String? = nil
@@ -72,11 +70,6 @@ final class Messages: VoiceCommand, HoldableChannel {
     static let recentSeconds: TimeInterval = 600
     /// message_reply.py REPLY_PROMPT_TTL_SECONDS: "reply …" without the name.
     static let unaddressedSeconds: TimeInterval = 60
-    /// A text the automation has not collected by then is dropped, never
-    /// sent late.
-    static let sendWindow: TimeInterval = 60
-    /// From "Get Text to Send" to "Text Sent on Glasses": seconds in practice.
-    static let reportWindow: TimeInterval = 20
     /// Send Message cannot send to a group conversation without a Mac thread id.
     static let groupRefusal = "Group texts can't be sent from the glasses yet. Reply to one person instead."
     static let macRequiredRefusal = "Connect your Mac over Tailscale to send texts from the glasses."
@@ -105,15 +98,13 @@ final class Messages: VoiceCommand, HoldableChannel {
     var isThreadOpenOnGlass: ((String) -> Bool)?
 
     private(set) var texts: [Text] = []
-    private var outbox: [Outgoing] = []
-    private var inFlight: [Outgoing] = []
     private var selected: (id: String?, from: String, group: Bool, at: Date)?
     private(set) var lastArrival = Date.distantPast
     private(set) var pendingRecipientPicker: RecipientPicker?
     var hasPendingRecipientPicker: Bool { pendingRecipientPicker != nil }
 
     /// The home Mac's route for texts (MacMessages.swift); nil, or not
-    /// configured, on a phone that uses the Shortcuts automations alone.
+    /// configured, on a phone with no paired Mac.
     var mac: MacMessages?
     /// A conversation's name → the Mac's opaque thread id, so a reply goes to
     /// that very chat (a group's too), never to a name looked up again.
@@ -148,9 +139,9 @@ final class Messages: VoiceCommand, HoldableChannel {
         if let data = try? JSONEncoder().encode(texts) { UserDefaults.standard.set(data, forKey: Self.storeKey) }
     }
 
-    // MARK: - In: the Message automation
+    // MARK: - In
 
-    /// The wearer's automation names a group text "Group (Sender)".
+    /// A group text may arrive named "Group (Sender)".
     static let groupRe = try! NSRegularExpression(pattern: #"^(?<group>.+) \((?<person>[^()]+)\)$"#)
 
     static func looksLikeHandle(_ s: String) -> Bool {
@@ -203,19 +194,14 @@ final class Messages: VoiceCommand, HoldableChannel {
         return ""
     }
 
-    /// A text from the Message automation: its sender's saved name, its
-    /// group, then the spam check (SpamCheck: it can never stop a text the
-    /// way a refused Shortcuts step does). Spam stays off the glasses.
-    /// `done` runs once the text is on the glasses or kept off as spam (the
-    /// Shortcuts action waits for it: iOS may suspend JOAT Brain as soon as
-    /// the action returns).
-    /// `group`: the group chat's name, when the automation hands it over on
-    /// its own; else "<Group> (<Sender>)" in `from` still means a group.
-    /// `fromMac`: the home Mac names the group itself, so no wait for the
-    /// shortcut's "Add Group to Text" step. `quiet`: a text that arrived while
-    /// the phone was away is saved to its thread, not shown or spoken.
+    /// A text in: its sender's saved name, its group, then the spam check.
+    /// Spam stays off the glasses. `done` runs once the text is on the
+    /// glasses or kept off as spam.
+    /// `group`: the group chat's name; else "<Group> (<Sender>)" in `from`
+    /// still means a group. `quiet`: a text that arrived while the phone was
+    /// away is saved to its thread, not shown or spoken.
     func arrived(from rawFrom: String, body rawBody: String, group namedGroup: String? = nil,
-                 fromMac: Bool = false, quiet: Bool = false, sentAt: Date? = nil,
+                 quiet: Bool = false, sentAt: Date? = nil,
                  originKey: String? = nil, threadId: String? = nil, isGroupHint: Bool? = nil,
                  done: (() -> Void)? = nil) {
         let cleanOriginKey: String? = {
@@ -244,7 +230,7 @@ final class Messages: VoiceCommand, HoldableChannel {
             group = g
             person = who
         }
-        // A number the automation could not name: Contacts may know it.
+        // A number the Mac could not name: Contacts may know it.
         let rawHandle = Self.looksLikeHandle(person) ? person : nil
         let savedName = rawHandle.flatMap(Recipients.name(forHandle:))
         let name = savedName ?? person
@@ -256,13 +242,13 @@ final class Messages: VoiceCommand, HoldableChannel {
             group = nil
         }
         let handle = rawHandle ?? Self.resolve(person)?.handle
-        // The automation sends a name only when Contacts knows the sender
+        // The Mac sends a name only when Contacts knows the sender
         // (else the number or email), so a name is a saved contact even when
         // two contacts share it and `resolve` cannot pick one.
         let saved = savedName != nil || rawHandle == nil
         let isGroupMsg = (isGroupHint == true) || (group != nil)
         let thread = group ?? name
-        // An automation that fires twice for one text shows it once (the
+        // One text that arrives twice shows once (the
         // first may already carry its group: `speaker` is then the sender).
         // Never collapse a 1-1 message with a group message from the same person!
         if cleanOriginKey == nil, let last = texts.last, !last.outgoing, last.body == body,
@@ -283,11 +269,6 @@ final class Messages: VoiceCommand, HoldableChannel {
         let text = Text(id: textId, from: thread, handle: isGroupMsg ? nil : handle, body: body,
                         at: sentAt ?? Date(), outgoing: false, speaker: isGroupMsg ? name : nil,
                         threadId: threadId, isGroup: isGroupMsg)
-        // No group yet: the shortcut's next steps (Find Conversation, then
-        // "Add Group to Text") may name one. The text is saved now and shown
-        // in a moment, with or without it (2026-11-14: Find Conversation
-        // came first and failed, and the text never reached the glasses).
-        let waitsForGroup = !isGroupMsg && !fromMac
         SpamCheck.check(from: name, saved: saved || isGroupMsg, body: body) { [weak self] spam in
             defer { done?() }
             guard let self else { return }
@@ -301,19 +282,12 @@ final class Messages: VoiceCommand, HoldableChannel {
             self.persist()
             if quiet { self.onChange?(); return }
             self.lastArrival = Date()
-            guard waitsForGroup else { self.present(text.id); return }
-            self.flushAwaiting()
-            let task = UIApplication.shared.beginBackgroundTask(withName: "joat.text.group")
-            let work = DispatchWorkItem { [weak self] in self?.flushAwaiting() }
-            self.awaitingGroup = (text.id, work, task)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.groupWait, execute: work)
+            self.present(text.id)
         }
     }
 
-    /// A text the home Mac read from Messages (MacMessages.swift). It takes
-    /// the same road as the automation's: its sender's name, its group, the
-    /// spam check, then the glasses. The Mac names the group itself, so no
-    /// "Add Group to Text" wait is needed.
+    /// A text the home Mac read from Messages (MacMessages.swift): its sender's
+    /// name, its group, the spam check, then the glasses.
     func arrivedFromMac(_ t: MacMessages.Incoming, quiet: Bool = false, done: @escaping () -> Void) {
         let effectiveLabel: String = {
             if t.group,
@@ -345,10 +319,10 @@ final class Messages: VoiceCommand, HoldableChannel {
         if macHistory[t.thread] != nil { refreshHistory(threadId: t.thread) }
         let stableKey = "mac-\(t.id)"
         if t.group {
-            arrived(from: t.person, body: t.text, group: effectiveLabel, fromMac: true, quiet: quiet,
+            arrived(from: t.person, body: t.text, group: effectiveLabel, quiet: quiet,
                     sentAt: t.at, originKey: stableKey, threadId: t.thread, isGroupHint: true, done: done)
         } else {
-            arrived(from: effectiveLabel, body: t.text, fromMac: true, quiet: quiet,
+            arrived(from: effectiveLabel, body: t.text, quiet: quiet,
                     sentAt: t.at, originKey: stableKey, threadId: t.thread, isGroupHint: false, done: done)
         }
     }
@@ -407,20 +381,6 @@ final class Messages: VoiceCommand, HoldableChannel {
         return Self.looksLikeHandle(recipient) ? .to(recipient) : nil
     }
 
-    /// How long a text waits for the shortcut's "Add Group to Text" step.
-    static let groupWait: TimeInterval = 2.5
-    /// The text saved but not yet on the glasses, waiting for its group.
-    private var awaitingGroup: (id: String, work: DispatchWorkItem, task: UIBackgroundTaskIdentifier)?
-
-    /// The waiting text goes on the glasses as it is.
-    private func flushAwaiting() {
-        guard let waiting = awaitingGroup else { return }
-        awaitingGroup = nil
-        waiting.work.cancel()
-        present(waiting.id)
-        if waiting.task != .invalid { UIApplication.shared.endBackgroundTask(waiting.task) }
-    }
-
     /// A saved text goes on the glasses: its card, and the Messages page.
     /// Whether the glasses can show a text now (worn and connected); set by
     /// MessageHold. Nil: unknown, so show it.
@@ -471,30 +431,6 @@ final class Messages: VoiceCommand, HoldableChannel {
             if fresh { say?("\(t.from) says: \(t.body)") }
         }
         onChange?()
-    }
-
-    /// "Add Group to Text": the conversation the newest text arrived in. A
-    /// group's name makes that text the group's; no name, or the person's
-    /// own, leaves it one person's.
-    func conversation(group raw: String?) {
-        let group = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        defer { flushAwaiting() }
-        // The text this step belongs to: the one waiting, or the newest in.
-        let index = awaitingGroup.flatMap { w in texts.lastIndex(where: { $0.id == w.id }) }
-            ?? texts.lastIndex(where: { !$0.outgoing && Date().timeIntervalSince($0.at) < 15 })
-        guard let i = index else {
-            Log.add("text in: a conversation arrived with no new text to add it to")
-            return
-        }
-        let t = texts[i]
-        guard !group.isEmpty, t.speaker == nil, group.caseInsensitiveCompare(t.from) != .orderedSame else {
-            Log.add("text in: one person's conversation")
-            return
-        }
-        texts[i] = Text(id: t.id, from: group, handle: nil, body: t.body, at: t.at, outgoing: false, speaker: t.from)
-        persist()
-        Log.add("text in: in the group \(group)")
-        if awaitingGroup?.id != t.id { onChange?() }
     }
 
     // MARK: - Voice
@@ -753,8 +689,7 @@ final class Messages: VoiceCommand, HoldableChannel {
         return texts.contains { $0.from == thread && $0.isGroupMessage }
     }
 
-    /// Where a reply to `thread` goes: a group by its name (the send
-    /// automation finds that conversation; looking the name up in Contacts
+    /// Where a reply to `thread` goes: a group by its name (looking the name up in Contacts
     /// could text one person instead), a person by number or email.
     private func replyRecipient(_ thread: String, isGroupOverride: Bool? = nil) -> String {
         if isGroupOverride ?? isGroup(thread) { return thread }
@@ -876,32 +811,6 @@ final class Messages: VoiceCommand, HoldableChannel {
         finish(text)
     }
 
-    /// Legacy Shortcuts intent hook ("Get Text to Send").
-    func nextOutgoing() -> Outgoing? {
-        outbox.removeAll { Date().timeIntervalSince($0.queuedAt) > Self.sendWindow }
-        guard !outbox.isEmpty else {
-            Log.add("text out requested, none waiting")
-            return nil
-        }
-        let item = outbox.removeFirst()
-        inFlight.append(item)
-        return item
-    }
-
-    /// "Text Sent on Glasses": Send Message ran without an error.
-    func sent() {
-        // The shortcut runs Get Text to Send, Send Message, then this, within
-        // seconds: the text it sent is the newest one collected. One whose
-        // Send Message failed never reports, so it expires instead of
-        // taking the next text's confirmation (review, 2026-10-30).
-        inFlight.removeAll { Date().timeIntervalSince($0.queuedAt) > 2 * Self.sendWindow }
-        guard !inFlight.isEmpty else {
-            Log.add("text sent reported, nothing in flight")
-            return
-        }
-        finishSent(inFlight.removeLast())
-    }
-
     /// The Mac's history now holds the sent text: poll immediately and once more
     /// after 2 s so macOS `imagent` -> `chat.db` flush is picked up cleanly.
     private func syncFromMac(_ item: Outgoing) {
@@ -918,9 +827,7 @@ final class Messages: VoiceCommand, HoldableChannel {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: sync)
     }
 
-    /// The home Mac sends it (MacMessages.swift): no Shortcuts automation, so
-    /// no notification, no collection step, no waiting on a Notification
-    /// automation that may not run.
+    /// The home Mac sends it (MacMessages.swift).
     private func sendViaMac(_ item: Outgoing, _ route: MacMessages.Route, threadId: String? = nil) {
         let via: String
         switch route {
@@ -1820,7 +1727,7 @@ final class Messages: VoiceCommand, HoldableChannel {
 
     // MARK: - Contacts
 
-    /// A spoken or Shortcuts name to a number or email. A number or an email
+    /// A spoken name to a number or email. A number or an email
     /// is taken as it is.
     static func resolve(_ raw: String) -> (label: String, handle: String)? {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)

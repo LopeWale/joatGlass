@@ -40,7 +40,7 @@ final class NotebookEditingTests: XCTestCase {
         let view = page(ink: true)
         view.writing = true
         view.setZoomScale(view.fitWidthScale)
-        XCTAssertEqual(view.canvas.drawingPolicy, .anyInput)
+        XCTAssertEqual(view.canvas.drawingPolicy, .default)
         XCTAssertEqual(view.scrollView.panGestureRecognizer.minimumNumberOfTouches, 2)
         view.setZoomScale(view.fitWidthScale * 0.5)
         XCTAssertEqual(view.canvas.drawingPolicy, .pencilOnly)

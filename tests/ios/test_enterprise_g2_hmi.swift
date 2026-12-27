@@ -410,7 +410,7 @@ private func testGlassWorkspacePresenterAndTemplates() async {
     // Push modal -> stage background present without clobbering modal -> popModal restores staged workspace
     let modal = GlassTemplates.joatConfirmationPage(
         spineLeft: Data(), spineRight: Data(), title: "CONFIRM ACTION",
-        question: "Send message to Mom?", choices: "TAP · confirm   2X TAP · cancel", hint: "8 seconds · timeout cancels"
+        question: "Send message to Mom?", choices: "TAP · confirm   2X TAP · cancel", hint: "20 seconds · timeout cancels"
     )
     presenter.pushModal(modal)
     await waitAsync(0.03)
@@ -634,6 +634,13 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     ])
     await waitAsync(0.03)
     expect(enterpriseLink.presenter.modalActive, "confirm.request pushes modal onto GlassWorkspacePresenter")
+    func confirmPageSays(_ hint: String) -> Bool {
+        (enterpriseLink.presenter.activeSpec?.textContainers ?? []).contains { $0.content.contains(hint) }
+    }
+    expect(confirmPageSays("\(Int(ConfirmGate.windowSeconds)) seconds"), "Confirm page shows the gate's real wait")
+    sendFrame("confirm.request", ["actionId": "a1", "expiresAtMs": Int((Date().timeIntervalSince1970 + 45) * 1000)])
+    await waitAsync(0.03)
+    expect(confirmPageSays("45 seconds"), "Confirm page follows the deadline it was sent")
 
     sendFrame("confirm.cancel", ["actionId": "a1"])
     await waitAsync(0.03)
@@ -1345,7 +1352,7 @@ private func testSeededPropertyBasedAndStateMachineInvariants() async {
                 title: "CONFIRM ACTION",
                 question: rng.widePhrase(words: 4, maxW: 30),
                 choices: "TAP · confirm   2X TAP · cancel",
-                hint: "8 seconds · timeout cancels"
+                hint: "20 seconds · timeout cancels"
             )
         case 3:
             spec = GlassTemplates.joatListPage(

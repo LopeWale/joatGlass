@@ -200,34 +200,6 @@ enum G2BMP4Encoder {
         return encode4BitLevels(levels, width: width, height: height)
     }
 
-    /// Render a `CGImage` into a `width x height` 4-bit `BMP4` payload.
-    static func encodeCGImage(_ cgImage: CGImage, width: Int, height: Int) -> Data? {
-        guard (minWidth...maxWidth).contains(width),
-              (minHeight...maxHeight).contains(height) else {
-            return nil
-        }
-        var gray = [UInt8](repeating: 0, count: width * height)
-        let ok = gray.withUnsafeMutableBytes { ptr -> Bool in
-            guard let base = ptr.baseAddress,
-                  let ctx = CGContext(
-                    data: base,
-                    width: width,
-                    height: height,
-                    bitsPerComponent: 8,
-                    bytesPerRow: width,
-                    space: CGColorSpaceCreateDeviceGray(),
-                    bitmapInfo: CGImageAlphaInfo.none.rawValue
-                  ) else {
-                return false
-            }
-            ctx.interpolationQuality = .medium
-            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        guard ok else { return nil }
-        return encodeGray8Pixels(gray, width: width, height: height)
-    }
-
     private static func appendUInt16LE(_ v: UInt16, to data: inout Data) {
         var le = v.littleEndian
         withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }

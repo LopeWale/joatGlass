@@ -219,6 +219,7 @@ final class Brain {
         quickNotes.publishPanel = { [panels] in panels.publish("quicknotes") }
         quickNotes.say = { [voice] text in voice.say(text) }
         quickNotes.macLink = macLink
+        OnPhoneAI.shared.setMacLink(macLink)
         quickNotes.reminders = reminders
         quickNotes.prompts = prompts
         commands.append(quickNotes)

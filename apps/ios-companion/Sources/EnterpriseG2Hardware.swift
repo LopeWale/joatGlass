@@ -849,10 +849,6 @@ final class EnterpriseLicenseStore {
         return summary
     }
 
-    func clearImportedLicense() {
-        try? FileManager.default.removeItem(at: importedFileURL)
-    }
-
     static func maskSerial(_ sn: String) -> String {
         guard sn.count > 6 else { return sn }
         return "\(sn.prefix(3))…\(sn.suffix(4))"

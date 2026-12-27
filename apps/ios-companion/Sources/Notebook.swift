@@ -764,11 +764,6 @@ enum PageStore {
 
     // MARK: Scaling, Previews & 2D Composite Vision OCR Tiles
 
-    /// Vision OCR input JPEG: long edge capped at 1,568 px.
-    static func jpegForClaude(_ image: UIImage) -> Data? {
-        scaled(image, longEdge: 1568).jpegData(compressionQuality: 0.85)
-    }
-
     static func scaled(_ image: UIImage, longEdge: CGFloat) -> UIImage {
         let pixels = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
         let factor = min(1, longEdge / max(pixels.width, pixels.height, 1))
@@ -2515,7 +2510,9 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
         canvas.isScrollEnabled = false
-        canvas.drawingPolicy = .anyInput
+        // `.default` follows iOS's "Only Draw with Apple Pencil" setting while the tool picker shows.
+        // `.anyInput` ignores it.
+        canvas.drawingPolicy = .default
         canvas.delegate = self
         settingDrawing = true
         canvas.drawing = controller.drawing
@@ -2921,7 +2918,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
     private func updateZoomDrawingPolicy() {
         guard fitScale > 0 else { return }
         let zoomedOut = scrollView.zoomScale < (fitScale * 0.75)
-        let desiredPolicy: PKCanvasViewDrawingPolicy = zoomedOut ? .pencilOnly : .anyInput
+        let desiredPolicy: PKCanvasViewDrawingPolicy = zoomedOut ? .pencilOnly : .default
         scrollView.panGestureRecognizer.minimumNumberOfTouches = writing && !zoomedOut ? 2 : 1
         if canvas.drawingPolicy != desiredPolicy {
             canvas.drawingPolicy = desiredPolicy
@@ -4140,7 +4137,9 @@ struct PageEditorView: View {
                 .disabled(controller.draftUnreadable)
 
                 if isZoomedOutPencilOnly && controller.mode == .write {
-                    Text("Zoomed out · Drag to pan. Zoom in to draw with a finger.")
+                    Text(UIPencilInteraction.prefersPencilOnlyDrawing
+                         ? "Zoomed out · Drag to pan."
+                         : "Zoomed out · Drag to pan. Zoom in to draw with a finger.")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 10)

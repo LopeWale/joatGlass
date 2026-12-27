@@ -1040,11 +1040,8 @@ enum Recipients {
     }
 }
 
-/// Is an incoming text spam? (2026-10-30.) The wearer filters spam with
-/// Apple's model in his Shortcuts automation, and when the model refuses a
-/// text the whole automation stops: Shortcuts cannot catch an action's
-/// error (Apple DTS, forums thread 813757), so real texts were lost too.
-/// Here the same check cannot stop anything: Apple's on-device model in its
+/// Is an incoming text spam? (2026-10-30.) The check can never lose a real
+/// text: Apple's on-device model in its
 /// permissive mode (it reads any text and, for a String answer, throws no
 /// guardrail error), Claude when that gives no verdict, and a text nobody
 /// could judge is shown.
@@ -1062,9 +1059,7 @@ enum SpamCheck {
     ///   - A saved contact or a group chat is never checked: spam comes from
     ///     numbers Contacts does not know, and a model's mistake there hid
     ///     real texts (2026-11-09).
-    ///   - No verdict in time shows the text: the automation hands it over
-    ///     in the background, where iOS gives an action about 30 s
-    ///     (LongRunningIntent docs), and Apple's on-device model is rate
+    ///   - No verdict in time shows the text: Apple's on-device model is rate
     ///     limited for a background app on battery (Apple DTS, forums 793787).
     static func check(from: String, saved: Bool, body: String, claude: ClaudeLink? = nil, seconds: Double = 10,
                       completion: @escaping @MainActor (Bool?) -> Void) {

@@ -672,6 +672,7 @@ private func testDirectToolExecutionAndHandoff(brain: Brain, link: RecordingPlug
     var createdPlaceIds: [String] = []
     let tempPrepDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("joat_prep_test_\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: tempPrepDir, withIntermediateDirectories: true)
     let testPrep = Prep(claude: ClaudeLink(config: nil), directory: tempPrepDir)
     brain.quickNotes.prep = testPrep
 
@@ -1354,7 +1355,6 @@ private func testAlwaysOnMacHandoffMessagesAndTerminal(brain: Brain, link: Recor
     brain.messages.arrived(
         from: "StalePhoneLocalOnly",
         body: "Old cached text from an earlier phone session",
-        fromMac: true,
         quiet: true,
         sentAt: Date().addingTimeInterval(-7200)
     )
