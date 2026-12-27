@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import json
 from pathlib import Path
@@ -46,3 +47,47 @@ def test_disconnected_glasses_projection_clears_the_stale_device_identity(tmp_pa
     assert snapshot["glasses"] == "disconnected"
     assert snapshot["device"] == ""
     assert snapshot["mic"] == "off"
+
+
+def test_phone_services_are_fixed_states_without_account_details(tmp_path: Path) -> None:
+    path = tmp_path / "status.json"
+    status = StatusPublisher(path=path)
+    assert json.loads(path.read_text())["phone"] == {
+        "last_seen": 0.0, "messages": "off", "agents": [],
+    }
+
+    status.mark_phone_seen()
+    status.set_phone_services(messages="ready", agents=[
+        {"provider": "claude", "state": "ready", "model": "default"},
+        {"provider": "codex", "state": "signed_out", "model": "someone@example.com private"},
+    ])
+    status.flush()
+
+    phone = json.loads(path.read_text())["phone"]
+    assert phone["last_seen"] > 0
+    assert phone["messages"] == "ready"
+    assert phone["agents"] == [
+        {"provider": "claude", "state": "ready", "model": "default"},
+        {"provider": "codex", "state": "signed_out", "model": ""},
+    ]
+    with pytest.raises(ValueError):
+        status.set_phone_services(messages="text from Sam", agents=[])
+    with pytest.raises(ValueError):
+        status.set_phone_services(messages="ready", agents=[{"provider": "claude", "state": "oops"}])
+    with pytest.raises(ValueError):
+        status.set(phone={"messages": "raw"})
+
+
+async def test_heartbeat_survives_a_failing_refresh(tmp_path: Path) -> None:
+    path = tmp_path / "status.json"
+    status = StatusPublisher(path=path)
+    first = json.loads(path.read_text())["at"]
+
+    def broken() -> None:
+        raise RuntimeError("no")
+
+    beat = asyncio.create_task(status.heartbeat(0.01, refresh=broken))
+    await asyncio.sleep(0.05)
+    assert not beat.done()
+    beat.cancel()
+    assert json.loads(path.read_text())["at"] > first

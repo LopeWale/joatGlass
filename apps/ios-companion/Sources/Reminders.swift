@@ -1104,8 +1104,11 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
 
     // MARK: - Lens and voice
 
+    /// How long a "saved" or "completed" card stays before the glasses go back.
+    static let receiptSeconds: TimeInterval = 5
+
     private func view(_ phase: String, title: String, kind: String, anchor: Int? = nil, monitoringArmed: Bool = false) {
-        let back = "Back to Reminders: left x2 · auto in 5s"
+        let back = "Back to Reminders: left x2 · auto in \(Int(Self.receiptSeconds))s"
         let copy: (String, String, String)
         switch phase {
         case "verifying":
@@ -1477,7 +1480,7 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
         let body = lines.joined(separator: "\n")
         menu?.sendList([
             "title": "REMINDERS · DETAIL",
-            "items": ReaderText.rows(body),
+            "items": [String](),
             "body": body,
             "hint": CapabilityMenu.backHint,
             "selectable": false,
@@ -1665,32 +1668,6 @@ final class Reminders: ObservableObject, BrainFeature, VoiceCommand, PanelProvid
     }
 
     // MARK: - iPhone Inspector Actions (direct user tap in JOAT Brain)
-
-    @MainActor
-    func createFromPhone(title rawTitle: String, due: Date?, listTitle: String? = nil) async -> String {
-        let title = String(rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
-        guard !title.isEmpty else { return "Enter a reminder title." }
-        if !store.authorized {
-            let granted = await store.requestAccess()
-            if !granted { return "Allow Reminders for JOAT Brain in Settings first." }
-        }
-        let rounded = due.map { Date(timeIntervalSince1970: ($0.timeIntervalSince1970 / 60).rounded(.down) * 60) }
-        let comps = rounded.map {
-            Calendar.current.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute], from: $0)
-        }
-        do {
-            let saved = try store.createRecord(title: title, due: comps, listTitle: listTitle, notes: nil)
-            if let rounded {
-                let dueMs = Int(rounded.timeIntervalSince1970 * 1000)
-                arm(DueItem(id: UUID().uuidString.lowercased(), reminderId: saved.id,
-                            title: title, dueMs: dueMs, alerted: false))
-            }
-            await reloadPanel()
-            return "Added “\(title)”."
-        } catch {
-            return "Could not save reminder: \(error.localizedDescription)"
-        }
-    }
 
     @MainActor
     func completeFromPhone(id: String) async {

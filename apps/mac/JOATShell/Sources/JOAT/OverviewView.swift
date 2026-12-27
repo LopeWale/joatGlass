@@ -12,7 +12,7 @@ struct OverviewView: View {
             HStack(alignment: .center, spacing: 24) {
                 Image(systemName: "eyeglasses")
                     .font(.system(size: 46, weight: .light))
-                    .foregroundStyle(readiness.relayConnected ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(readiness.linked ? Color.accentColor : Color.secondary)
                     .frame(width: 92, height: 78)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 10) {
@@ -65,6 +65,13 @@ struct OverviewView: View {
             .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.separator.opacity(0.45)) }
 
             VStack(spacing: 0) {
+                ServiceRow(title: "iPhone", symbol: "iphone", value: readiness.phoneValue,
+                           detail: "JOAT Brain, which runs your glasses", healthy: readiness.phoneConnected)
+                Divider()
+                ServiceRow(title: "Messages", symbol: "message", value: readiness.messagesValue,
+                           detail: readiness.messagesDetail,
+                           healthy: readiness.isLive && status.phone.messages == "ready")
+                Divider()
                 ServiceRow(title: "Speech", symbol: "waveform", value: readiness.value(status.stt),
                            detail: "Transcription on this Mac", healthy: readiness.isLive && status.stt == "ready")
                 Divider()

@@ -13,6 +13,14 @@ struct NavPoint: Equatable, Hashable, Codable {
 
     init(_ c: CLLocationCoordinate2D) { self.init(c.latitude, c.longitude) }
 
+    /// Short-distance approximation in meters, matching `map_image.py` `map_move_meters`.
+    func meters(to other: NavPoint) -> Double {
+        let meanLat = ((latitude + other.latitude) / 2.0) * .pi / 180.0
+        let dx = (other.longitude - longitude) * .pi / 180.0 * cos(meanLat)
+        let dy = (other.latitude - latitude) * .pi / 180.0
+        return hypot(dx, dy) * 6_371_000.0
+    }
+
     var coordinate: CLLocationCoordinate2D { .init(latitude: latitude, longitude: longitude) }
     var wire: [String: Any] { ["latitude": latitude, "longitude": longitude] }
 

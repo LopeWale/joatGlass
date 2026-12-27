@@ -111,7 +111,7 @@ final class Permissions: ObservableObject {
         items = [
             Item(id: "bluetooth", name: "Bluetooth", why: "Connects directly to your Even G2 temples.", state: bluetooth),
             Item(id: "speech", name: "Speech recognition", why: "Hears what you say to the glasses.", state: speech),
-            Item(id: "location", name: "Location", why: "Streams GPS and street maps to your glasses during navigation.", state: locationState),
+            Item(id: "location", name: "Location", why: "Shows your position and route on your glasses during navigation.", state: locationState),
             Item(id: "notifications", name: "Notifications", why: "Alerts and reminders while JOAT Brain runs in the background.", state: notifications),
             Item(id: "reminders", name: "Reminders", why: "Adds, lists and completes your reminders.", state: reminders),
             Item(id: "calendar", name: "Calendar", why: "Reads your calendar events when you ask about your schedule.", state: calendar),
@@ -329,8 +329,7 @@ struct HomeView: View {
 
         let subtitle: String = {
             if let sn = enterpriseSession.readySerialNumber, enterpriseSession.isReady {
-                let comp = enterpriseSettings.imageCompressionMode.shortLabel
-                return "Direct BLE · \(EnterpriseLicenseStore.maskSerial(sn)) · HB \(enterpriseSession.heartbeatCount) · \(comp)"
+                return "Direct BLE · \(EnterpriseLicenseStore.maskSerial(sn)) · HB \(enterpriseSession.heartbeatCount)"
             }
             if let err = enterpriseSession.lastError, !err.isEmpty {
                 return err
@@ -381,6 +380,7 @@ struct HomeView: View {
         let enabledMailCount = gmailStore.enabledAccounts.count
         let agentSummary: String = {
             guard macTerminal.configured else { return "Not linked" }
+            if case .failed = macTerminal.connectionState { return "Mac offline" }
             return "\(readyAgentsCount) \(readyAgentsCount == 1 ? "agent" : "agents") ready"
         }()
 
@@ -430,7 +430,7 @@ struct HomeView: View {
                 JoatMetricTile(
                     title: "Mac Messages",
                     value: "Not linked",
-                    detail: "iMessage relay only · Pair via build_ios.sh",
+                    detail: "iMessage relay only · Agents → Pair Mac",
                     icon: "message.fill",
                     tint: .secondary
                 )
@@ -695,6 +695,20 @@ struct HomeView: View {
                 .foregroundStyle(.secondary)
 
             VStack(spacing: 0) {
+                Toggle(isOn: $notesSettings.autoSavePages) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("Autosave notebook pages", systemImage: "arrow.down.doc")
+                            .font(.subheadline)
+                        Text(notesSettings.autoSavePages
+                             ? "Save changes after two seconds of inactivity and when leaving a page."
+                             : "Tap Save to update the page. Leaving keeps a separate draft on this device.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 10)
+
+                Divider()
+
                 Toggle(isOn: $notesSettings.autoSummarizeOnSave) {
                     Label("AI Summary on note/page save", systemImage: "sparkles.rectangle.stack")
                         .font(.subheadline)
@@ -1024,7 +1038,7 @@ struct HomeNavigationCard: View {
     private var idleCard: some View {
         let placesCount = navigation.places.count
         let summaryText = placesCount == 0
-            ? "Apple Maps search, saved places & G2 street maps"
+            ? "Apple Maps search, saved places & route map on your glasses"
             : "\(placesCount) saved \(placesCount == 1 ? "place" : "places") · Walk, Cycle, or Drive"
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -1150,7 +1164,7 @@ private struct MacMessagesMetricTile: View {
             ? "iMessage Relay · Live"
             : (macMessages.configured ? "iMessage Relay · Standby" : "Not linked")
         let detailText = macMessages.hostLabel.map { "No Shortcuts · \($0)" }
-            ?? (macMessages.configured ? "Direct Mac Relay · No Shortcuts" : "Pair via build_ios.sh")
+            ?? (macMessages.configured ? "Direct Mac Relay · No Shortcuts" : "Agents → Pair Mac")
         let tintColor: Color = macMessages.reachable
             ? JoatTheme.accent
             : (macMessages.configured ? JoatTheme.amber : .secondary)
@@ -1396,31 +1410,6 @@ private struct OnPhoneAISettingsSheet: View {
     }
 }
 
-struct StatusRow: View {
-    let ok: Bool
-    let title: String
-    let detail: String
-    var actionTitle: String? = nil
-    var perform: () -> Void = {}
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .foregroundStyle(ok ? JoatTheme.accent : JoatTheme.amber)
-                .font(.title3)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.body.weight(.semibold))
-                Text(detail).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            if let actionTitle {
-                Button(actionTitle, action: perform).buttonStyle(.bordered)
-            }
-        }
-        .padding(.vertical, 2)
-    }
-}
-
 // MARK: - Notes (Adaptive SplitView + Pages / Voice / Prep)
 
 enum NotesSelection: Hashable, Identifiable {
@@ -1448,11 +1437,11 @@ private enum PageThumbnailCache {
     private static var entries: [String: UIImage] = [:]
 
     static func thumbnail(for note: QuickNotes.VoiceNote) -> UIImage? {
-        let key = "\(note.id)|\(Int(note.updated.timeIntervalSince1970))"
+        let key = "\(note.id)|\(note.updated.timeIntervalSince1970)|\(note.typed?.hashValue ?? 0)"
         if let cached = entries[key] {
             return cached
         }
-        let img = PageStore.preview(PageStore.load(note.id)) ?? PageStore.images(note.id).first
+        let img = PageStore.pagePreview(id: note.id, typed: note.typed ?? "")
         if let img {
             if entries.count > 48 {
                 entries.removeAll(keepingCapacity: true)
@@ -1530,7 +1519,7 @@ struct NotesView: View {
         guard filter == .all || filter == .voice else { return [] }
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return model.text }
-        return model.text.filter { $0.text.lowercased().contains(q) }
+        return model.text.filter { $0.text.lowercased().contains(q) || $0.summary?.lowercased().contains(q) == true }
     }
 
     private var filteredPrepNotes: [Prep.Note] {
@@ -1546,7 +1535,7 @@ struct NotesView: View {
 
     var body: some View {
         Group {
-            if usesSplitLayout {
+            if usesSplitLayout && compactPageTarget == nil {
                 splitLayout
             } else {
                 compactLayout
@@ -1567,8 +1556,10 @@ struct NotesView: View {
         }
         .sheet(item: $editingTextNote) { textNote in
             TextNoteEditorSheet(note: textNote) { updatedText in
-                JOATRuntime.shared.brain?.quickNotes.updateTextNote(textNote.id, text: updatedText)
+                guard let notes = JOATRuntime.shared.brain?.quickNotes else { return "Notes is unavailable. Try again." }
+                if let problem = notes.commitTextEdit(textNote, draft: updatedText) { return problem }
                 model.reload()
+                return nil
             }
         }
         .sheet(isPresented: $showingRecentlyDeleted) {
@@ -1626,6 +1617,9 @@ struct NotesView: View {
         .onReceive(NotificationCenter.default.publisher(for: QuickNotes.insightsChangedNotification)) { _ in model.reload() }
         .onReceive(NotificationCenter.default.publisher(for: Notebook.readingChangedNotification)) { _ in model.reload() }
         .onChange(of: filter) { _, _ in
+            syncRegularSelectionIfNeeded()
+        }
+        .onChange(of: searchQuery) { _, _ in
             syncRegularSelectionIfNeeded()
         }
         .onChange(of: model.voice.count) { _, _ in
@@ -2225,14 +2219,14 @@ private struct QuickTextNoteRowView: View {
 
 private struct TextNoteEditorSheet: View {
     let note: QuickNotes.TextNote
-    let onCommit: (String) -> Void
+    let onCommit: (String) -> String?
 
     @State private var draft: String
     @State private var exportItem: ExportShareItem?
     @State private var copiedBanner: String?
     @Environment(\.dismiss) private var dismiss
 
-    init(note: QuickNotes.TextNote, onCommit: @escaping (String) -> Void) {
+    init(note: QuickNotes.TextNote, onCommit: @escaping (String) -> String?) {
         self.note = note
         self.onCommit = onCommit
         _draft = State(initialValue: note.text)
@@ -2241,9 +2235,9 @@ private struct TextNoteEditorSheet: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 12) {
-                if let summary = note.summary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if draft == note.text, let summary = note.summary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        Label("AI summary · updates on close", systemImage: "sparkles")
+                        Label("AI summary", systemImage: "sparkles")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(JoatTheme.accent)
                         Text(summary)
@@ -2262,6 +2256,7 @@ private struct TextNoteEditorSheet: View {
             }
             .padding(16)
             .background(JoatTheme.surface.ignoresSafeArea())
+            .interactiveDismissDisabled(draft != note.text)
             .navigationTitle("Quick Text Note")
             .navigationBarTitleDisplayMode(.inline)
             .overlay(alignment: .bottom) {
@@ -2290,9 +2285,12 @@ private struct TextNoteEditorSheet: View {
                         ForEach([NoteExportFormat.markdown, .plainText, .pdf]) { fmt in
                             Button {
                                 var current = note
+                                if current.text != draft { current.summary = nil }
                                 current.text = draft
                                 if let url = try? NoteExporter.exportTextNote(current, format: fmt) {
                                     exportItem = ExportShareItem(url: url)
+                                } else {
+                                    showCopied("Export failed. Check available storage and try again.")
                                 }
                             } label: {
                                 Label(fmt.menuTitle, systemImage: fmt.icon)
@@ -2303,8 +2301,8 @@ private struct TextNoteEditorSheet: View {
                     }
 
                     Button("Done") {
-                        onCommit(draft)
-                        dismiss()
+                        if let problem = onCommit(draft) { showCopied(problem) }
+                        else { dismiss() }
                     }
                     .fontWeight(.semibold)
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -2358,7 +2356,10 @@ private struct NotebookPageCardView: View {
         let cueCount = cuesOn ? (note.cues?.count ?? 0) : 0
 
         VStack(alignment: .leading, spacing: 10) {
-            // Warm `#FAF8F4` stationery preview window
+            if PageStore.hasPendingDraft(note.id) {
+                Label("Unsaved draft", systemImage: "pencil").font(.caption).foregroundStyle(.secondary)
+            }
+            // Stationery preview
             ZStack(alignment: .topTrailing) {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(JoatTheme.paper)
@@ -2858,12 +2859,12 @@ struct NoteDetailView: View {
 
     private func addToPrep(_ n: QuickNotes.VoiceNote, _ target: String?) {
         let prep = JOATRuntime.shared.prep
-        prep.addText(
+        guard prep.addText(
             n.paragraphs.joined(separator: "\n"),
             title: n.title.isEmpty ? "Note" : n.title,
             source: n.page == true ? "Notebook page" : "Voice note",
             to: target
-        )
+        ) else { message = prep.status; return }
         let name = target.flatMap { id in prep.notes.first { $0.id == id }?.title } ?? "a new prep note"
         message = "Added to \(name): the AI cues use it when that prep note is in use."
     }
@@ -2883,6 +2884,7 @@ struct NoteDetailView: View {
 struct ReminderReviewSheet: View {
     @State private var offer: QuickNotes.ReminderOffer
     @State private var include: [Bool]
+    @State private var addProblem: String?
     @State private var adding = false
     @Environment(\.dismiss) private var dismiss
     let done: (String) -> Void
@@ -2894,6 +2896,9 @@ struct ReminderReviewSheet: View {
     }
 
     private var chosen: Int { include.filter { $0 }.count }
+    private var hasEmptyTitle: Bool {
+        offer.items.indices.contains { include[$0] && offer.items[$0].title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
 
     var body: some View {
         NavigationStack {
@@ -2902,6 +2907,7 @@ struct ReminderReviewSheet: View {
                     Text("From “\(offer.title)”. Untick any you don't want; change the words or the time.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                if let addProblem { Text(addProblem).foregroundStyle(.red) }
                 ForEach(offer.items.indices, id: \.self) { i in
                     Section {
                         Toggle(isOn: $include[i]) {
@@ -2918,13 +2924,15 @@ struct ReminderReviewSheet: View {
                     }
                 }
             }
+            .disabled(adding)
+            .interactiveDismissDisabled(adding)
             .navigationTitle("Reminders")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(adding) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(adding ? "Adding…" : "Add \(chosen)") { add() }
-                        .disabled(chosen == 0 || adding)
+                        .disabled(chosen == 0 || adding || hasEmptyTitle)
                 }
             }
         }
@@ -2932,12 +2940,20 @@ struct ReminderReviewSheet: View {
     }
 
     private func add() {
-        guard let quickNotes = JOATRuntime.shared.brain?.quickNotes else { return }
+        guard !adding, !hasEmptyTitle, chosen > 0, let quickNotes = JOATRuntime.shared.brain?.quickNotes else { return }
         adding = true
         var picked = offer
         picked.items = offer.items.indices.filter { include[$0] }.map { offer.items[$0] }
-        quickNotes.addReminders(picked) { result in
+        addProblem = nil
+        quickNotes.addReviewedReminders(picked) { result, complete in
             adding = false
+            guard complete else {
+                addProblem = result
+                for i in offer.items.indices where quickNotes.reminders?.isCreated(origin: offer.items[i].origin) == true {
+                    include[i] = false
+                }
+                return
+            }
             done(result)
             dismiss()
         }
@@ -2945,59 +2961,6 @@ struct ReminderReviewSheet: View {
 }
 
 // MARK: - Prep
-
-/// Standalone Prep view kept accessible for compatibility; inline Prep lives inside `NotesView`.
-struct PrepView: View {
-    @ObservedObject private var prep = JOATRuntime.shared.prep
-    @ObservedObject private var notesSettings = JOATSettings.shared.notes
-    @State private var path: [String] = []
-
-    var body: some View {
-        NavigationStack(path: $path) {
-            List {
-                Section {
-                    Button { path = [prep.create()] } label: { Label("New prep note", systemImage: "folder.badge.plus") }
-                    if !prep.status.isEmpty {
-                        Text(prep.status).font(.caption).foregroundStyle(.secondary)
-                    }
-                } footer: {
-                    Text("A prep note holds everything for one conversation: typed notes, files, links and notebook pages. "
-                         + "Share a PDF or text file to JOAT Brain from any app to add it to one.")
-                }
-                if !prep.notes.isEmpty {
-                    Section {
-                        ForEach(prep.notes) { note in
-                            HStack(alignment: .top, spacing: 12) {
-                                Button { prep.select(note.id) } label: {
-                                    Image(systemName: note.id == prep.active?.id ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(note.id == prep.active?.id ? JoatTheme.accent : .secondary)
-                                        .font(.title3)
-                                }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel(note.id == prep.active?.id ? "In use" : "Use \(note.title)")
-                                NavigationLink(value: note.id) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Label(note.title, systemImage: "folder").foregroundStyle(.primary)
-                                        Text(note.summary).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                        .onDelete { offsets in offsets.map { prep.notes[$0].id }.forEach { prep.remove($0) } }
-                    } header: {
-                        Text("In use: the ticked one")
-                    } footer: {
-                        Text("On the glasses, + Create new note asks which prep note to use, or Skip & start. "
-                             + "On an open QuickNote, new AI cues pop up for a few seconds; tap the note to see the prep and every cue.")
-                    }
-                }
-                Section { Toggle("AI cues during QuickNotes", isOn: $notesSettings.aiCuesEnabled) }
-            }
-            .navigationTitle("Prep")
-            .navigationDestination(for: String.self) { id in PrepNoteView(noteId: id) }
-        }
-    }
-}
 
 /// One prep note: its name, what's in it, and its talking points.
 struct PrepNoteView: View {
@@ -3101,6 +3064,8 @@ struct PrepNoteView: View {
                             Button {
                                 if let url = try? NoteExporter.exportPrepNote(note, format: fmt) {
                                     exportItem = ExportShareItem(url: url)
+                                } else {
+                                    showCopied("Export failed. Check available storage and try again.")
                                 }
                             } label: {
                                 Label(fmt.menuTitle, systemImage: fmt.icon)
@@ -3136,7 +3101,11 @@ struct PrepNoteView: View {
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { typing = false } }
                             ToolbarItem(placement: .confirmationAction) {
-                                Button("Add") { prep.addText(typed, to: noteId); typed = ""; typing = false }
+                                Button("Add") {
+                                    guard prep.addText(typed, to: noteId) else { return }
+                                    typed = ""
+                                    typing = false
+                                }
                                     .disabled(typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
                         }
@@ -3484,9 +3453,8 @@ struct DiagnosticsView: View {
                 LabeledContent("G2 Connection", value: enterpriseSession.overallPhase.rawValue)
                 LabeledContent("Temples", value: "L: \(enterpriseSession.leftPhase.rawValue) · R: \(enterpriseSession.rightPhase.rawValue)")
                 LabeledContent("Heartbeats Confirmed", value: "\(enterpriseSession.heartbeatCount)")
-                LabeledContent("Image Compression", value: enterpriseSettings.imageCompressionMode.shortLabel)
                 if let metric = enterpriseSession.lastImageMetric {
-                    LabeledContent("Last Image Tile", value: "\(metric.containerName) · \(metric.wireBytes)B (\(metric.chunks)ch) · \(metric.durationMs)ms")
+                    LabeledContent("Last Image Tile", value: "\(metric.containerName) · \(metric.bytes)B (\(metric.blocks) blocks) · \(metric.durationMs)ms")
                 }
                 LabeledContent("Clock Sync") {
                     if let synced = enterpriseSession.lastClockSyncAt {
@@ -3580,6 +3548,7 @@ struct AgentsView: View {
         NavigationStack {
             List {
                 connectionSection
+                MacPairingSection(model: model)
                 sharedConnectorsSection
                 if let login = model.state.login {
                     loginSection(login)
@@ -3664,7 +3633,7 @@ struct AgentsView: View {
                     JoatHeroCard(
                         eyebrow: "Tailscale Terminal",
                         title: "Agent Terminal not linked",
-                        subtitle: "Rebuild JOAT Brain from your Mac with scripts/build_ios.sh while JOAT and Tailscale are running.",
+                        subtitle: "Use Pair Mac below to connect Messages and Agent Terminal.",
                         icon: "terminal",
                         statusColor: JoatTheme.amber
                     ) {
@@ -3688,7 +3657,7 @@ struct AgentsView: View {
                             }
                         }
 
-                    case .failed(let message) where model.state.agents.isEmpty:
+                    case .failed(let message):
                         JoatHeroCard(
                             eyebrow: "Tailscale Terminal",
                             title: "Mac unreachable",
@@ -3766,8 +3735,8 @@ struct AgentsView: View {
             .listRowSeparator(.hidden)
         } footer: {
             if !model.configured {
-                Text("build_ios.sh pairs this iPhone with your Mac's /terminal endpoint over Tailscale automatically—no manual hostnames or tokens needed.")
-            } else if let host = model.hostLabel {
+                Text("Pairing stays on this iPhone across TestFlight updates.")
+            } else if case .connected = model.connectionState, let host = model.hostLabel {
                 Text("Connected via \(host). Open Agent Terminal from the glasses menu to pick a session and talk hands-free.")
             }
         }
@@ -3964,7 +3933,7 @@ struct AgentsView: View {
                 } label: {
                     Label(agent.loggedIn ? "Rotate Gemini API key…" : "Set Gemini API key…", systemImage: "key.fill")
                 }
-            } else if agent.installed && !agent.loggedIn {
+            } else if agent.installed && (!agent.loggedIn || agent.signIn == "unknown") {
                 Button {
                     Task { await model.startLogin(provider: agent.provider) }
                 } label: {
@@ -4165,6 +4134,9 @@ struct AgentsView: View {
         }
         if agent.busy {
             return ("Working", "bolt.horizontal.circle.fill", JoatTheme.accent)
+        }
+        if agent.signIn == "unknown" {
+            return ("Checking sign-in", "questionmark.circle.fill", .secondary)
         }
         return ("Ready", "checkmark.circle.fill", JoatTheme.accent)
     }

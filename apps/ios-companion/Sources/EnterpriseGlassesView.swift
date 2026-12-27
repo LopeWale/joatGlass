@@ -3,6 +3,16 @@ import UniformTypeIdentifiers
 
 // MARK: - Home Card
 
+private extension EnterpriseG2SessionManager {
+    var displaySummary: String {
+        guard isReady else { return "Waiting for pair" }
+        guard scheduler.isPageActive else {
+            return scheduler.hasPageLease ? "Opening display" : "No active page"
+        }
+        return "Page active"
+    }
+}
+
 struct EnterpriseGlassesCard: View {
     @ObservedObject var session: EnterpriseG2SessionManager
     @ObservedObject private var settings = JOATSettings.shared
@@ -26,7 +36,7 @@ struct EnterpriseGlassesCard: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                         if session.isReady {
-                            Text("READY")
+                            Text("PAIR READY")
                                 .font(.caption2.weight(.bold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -58,7 +68,7 @@ struct EnterpriseGlassesCard: View {
 
     private var statusSubtitle: String {
         if let sn = session.readySerialNumber {
-            return "Connected to \(EnterpriseLicenseStore.maskSerial(sn)) · HB \(session.heartbeatCount) · Role \(session.lastSpeakerRole)"
+            return "Connected to \(EnterpriseLicenseStore.maskSerial(sn)) · HB \(session.heartbeatCount) · \(session.displaySummary)"
         }
         if let summary = session.licenseSummary {
             return "Direct BLE · \(summary.count) licensed G2 (\(summary.appID))"
@@ -85,6 +95,7 @@ struct EnterpriseGlassesSheet: View {
     @State private var pendingOtaMeta: G2OtaPackageMetadata?
     @State private var otaValidationError: String?
     @State private var showOtaConfirm = false
+    @AppStorage(G2CommandScheduler.picturesBeforeMicKey) private var picturesBeforeMic = true
 
     var body: some View {
         NavigationStack {
@@ -92,6 +103,7 @@ struct EnterpriseGlassesSheet: View {
                 behaviorSection
                 licenseSection
                 scannerSection
+                if session.isReady { controlsSection }
                 savedPairsSection
                 clockAndSessionSection
                 otaSection
@@ -171,6 +183,42 @@ struct EnterpriseGlassesSheet: View {
             }
         }
         .tint(JoatTheme.accent)
+        .onAppear {
+            session.refreshSystemBluetoothSnapshot()
+            session.searchForRing()
+        }
+    }
+
+    /// What this iPhone itself sees of the ring. Presses have their own rows.
+    private var ringLinkSummary: String {
+        switch session.ringLink {
+        case .notSeen: return "Not seen by this iPhone"
+        case .nearby(let at): return "Nearby, seen \(at.formatted(date: .omitted, time: .shortened))"
+        case .connected: return "Connected to this iPhone"
+        case .disconnected(let at): return "Disconnected from this iPhone at \(at.formatted(date: .omitted, time: .shortened))"
+        }
+    }
+
+    private var controlsSection: some View {
+        Section {
+            LabeledContent("R1 link", value: ringLinkSummary)
+            LabeledContent("Last input", value: session.lastControlInput ?? "None this session")
+            LabeledContent("R1 gestures", value: String(session.ringGestureCount))
+            if let at = session.lastRingEventAt {
+                LabeledContent("Last R1 input", value: at.formatted(date: .omitted, time: .standard))
+            }
+            Button {
+                session.restartControls()
+            } label: {
+                Label(session.restartingControls ? "Restarting…" : "Restart JOAT Controls",
+                      systemImage: "arrow.clockwise")
+            }
+            .disabled(session.hasActiveOtaOperation || session.restartingControls)
+        } header: {
+            Text("R1 & temple controls")
+        } footer: {
+            Text("Ring presses reach JOAT through the glasses. “R1 link” only shows what this iPhone sees of the ring over Bluetooth.")
+        }
     }
 
     private var behaviorSection: some View {
@@ -229,13 +277,11 @@ struct EnterpriseGlassesSheet: View {
             } label: {
                 Label("Paste License JSON", systemImage: "doc.on.clipboard")
             }
-
-            if let err = session.lastError {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
         }
+    }
+
+    private var connectDisabled: Bool {
+        session.hasActiveOtaOperation || session.hasAuthenticatedPair || session.isConnectInProgressOrRetrying
     }
 
     private var scannerSection: some View {
@@ -257,7 +303,7 @@ struct EnterpriseGlassesSheet: View {
                 }
             }
             HStack {
-                Text("Connection State")
+                Text("Pair connection")
                 Spacer()
                 let displayedPhase: String = session.hasAuthenticatedPair
                     ? (session.isReady ? EnterpriseConnectionPhase.ready.rawValue : "syncing clock…")
@@ -278,17 +324,36 @@ struct EnterpriseGlassesSheet: View {
                     .foregroundStyle(phaseColor)
             }
             HStack {
-                Text("Temples")
+                Text("Left temple")
                 Spacer()
-                Text("L: \(session.leftPhase.rawValue) · R: \(session.rightPhase.rawValue)")
+                let leftIOS = session.systemBluetooth.leftConnectedInIOS ? "iOS BT · " : ""
+                Text("\(leftIOS)\(session.leftPhase.rawValue)")
                     .font(.caption.monospaced())
+                    .foregroundStyle(session.leftPhase == .ready ? JoatTheme.accent : .secondary)
+            }
+            HStack {
+                Text("Right temple")
+                Spacer()
+                let rightIOS = session.systemBluetooth.rightConnectedInIOS ? "iOS BT · " : ""
+                Text("\(rightIOS)\(session.rightPhase.rawValue)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(session.rightPhase == .ready ? JoatTheme.accent : .secondary)
+            }
+            LabeledContent("Even R1 Ring", value: ringLinkSummary)
+
+            LabeledContent("Display", value: session.displaySummary)
+            LabeledContent("Glasses mic", value: session.scheduler.audioEnabled ? "Enabled" : "Off")
+
+            if session.isFirstPairing {
+                Text(EnterpriseG2SessionManager.firstPairingHint)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            if session.textOnlyMode {
-                Text("Pictures kept failing to reach your glasses, so JOAT is showing text only. Tap Refresh Glasses Display to try pictures again.")
+            if let err = session.lastError {
+                Text(err)
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.red)
             }
 
             if let primarySN = session.primaryKnownSerialNumber {
@@ -299,25 +364,19 @@ struct EnterpriseGlassesSheet: View {
                         Label("Refresh Glasses Display", systemImage: "eyeglasses")
                     }
                     .disabled(session.hasActiveOtaOperation)
+                } else if !session.hasAuthenticatedPair {
                     Button {
-                        session.forceReconnect(serialNumber: primarySN)
-                    } label: {
-                        Label("Reconnect \(EnterpriseLicenseStore.maskSerial(primarySN))", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .disabled(session.hasActiveOtaOperation)
-                } else {
-                    Button {
-                        session.forceReconnect(serialNumber: primarySN)
+                        session.connect(serialNumber: primarySN)
                     } label: {
                         Label(
                             session.isConnectInProgressOrRetrying
-                                ? "Retry Connect (\(EnterpriseLicenseStore.maskSerial(primarySN)))"
+                                ? "Connecting…"
                                 : "Connect \(EnterpriseLicenseStore.maskSerial(primarySN))",
                             systemImage: "bolt.horizontal.circle.fill"
                         )
                     }
                     .tint(JoatTheme.accent)
-                    .disabled(session.hasActiveOtaOperation)
+                    .disabled(connectDisabled)
                 }
             }
 
@@ -354,18 +413,21 @@ struct EnterpriseGlassesSheet: View {
                                     .clipShape(Capsule())
                             }
                         }
-                        Text("Left: \(c.leftEndpoint != nil ? "●" : "○")   Right: \(c.rightEndpoint != nil ? "●" : "○")")
+                        let isActiveCandidate = (session.readySerialNumber == c.serialNumber)
+                        let hasLeft = c.leftEndpoint != nil || (isActiveCandidate && session.leftPhase == .ready)
+                        let hasRight = c.rightEndpoint != nil || (isActiveCandidate && session.rightPhase == .ready)
+                        Text("Left: \(hasLeft ? "●" : "○")   Right: \(hasRight ? "●" : "○")")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle((hasLeft && hasRight) ? JoatTheme.accent : .secondary)
                     }
                     Spacer()
                     let isActiveCandidate = (session.readySerialNumber == c.serialNumber)
-                    Button(isActiveCandidate ? "Reconnect" : "Connect") {
-                        session.forceReconnect(serialNumber: c.serialNumber)
+                    Button(isActiveCandidate ? "Connected" : "Connect") {
+                        session.connect(serialNumber: c.serialNumber)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(JoatTheme.accent)
-                    .disabled(!c.hasBothSides || !c.isLicensed || session.hasActiveOtaOperation)
+                    .disabled((!c.hasBothSides && !isActiveCandidate) || !c.isLicensed || connectDisabled)
                 }
             }
         }
@@ -388,12 +450,12 @@ struct EnterpriseGlassesSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Reconnect") {
-                            session.forceReconnect(serialNumber: pair.serialNumber)
+                        Button(session.readySerialNumber == pair.serialNumber ? "Connected" : "Connect") {
+                            session.connectSavedPair(pair)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(JoatTheme.accent)
-                        .disabled(session.hasActiveOtaOperation)
+                        .disabled(connectDisabled)
                     }
                     .swipeActions(edge: .trailing) {
                         Button("Forget", role: .destructive) {
@@ -459,7 +521,8 @@ struct EnterpriseGlassesSheet: View {
     }
 
     private var otaSection: some View {
-        Section("Advanced") {
+        Section {
+            Toggle("Send pictures before glasses mic", isOn: $picturesBeforeMic)
             DisclosureGroup("Manual Firmware Update (.evenota)", isExpanded: $showAdvancedOta) {
                 Text("Most people don't need this. To update your glasses, use the Even Realities app; Enterprise connections need firmware 2.5.0 or later. Only use this if Even Realities sends you an official .evenota file for your G2.")
                     .font(.caption)
@@ -503,6 +566,10 @@ struct EnterpriseGlassesSheet: View {
                 }
                 .disabled(!session.isReady || session.hasActiveOtaOperation)
             }
+        } header: {
+            Text("Advanced")
+        } footer: {
+            Text("Leave on. When on, the glasses mic waits for page pictures and pauses briefly while a picture is sent. Turn off only to compare against the Dec 22 behaviour on the same glasses, then export diagnostics.")
         }
     }
 

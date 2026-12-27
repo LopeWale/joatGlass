@@ -1319,6 +1319,13 @@ async def main() -> None:
     async def check_messages_automation() -> None:
         state = await messages_sender.check_permission(timeout_s=180.0)
         status.set(messages_send=state)
+        # A busy Mac can leave Messages silent for one check. That is not a
+        # missing permission, and it must not last until the next restart.
+        while state == "unavailable":
+            log.warning("Messages did not answer the send check; trying again")
+            await asyncio.sleep(120.0)
+            state = await messages_sender.check_permission(timeout_s=180.0)
+            status.set(messages_send=state)
         if state == "granted":
             log.info("messages automation granted — replies from the glasses can send")
         else:
@@ -2184,6 +2191,7 @@ async def main() -> None:
             port=args.messages_port,
             read_state_path=MESSAGES_READ_STATE_PATH,
             read_marker=ShortcutsMessagesReadMarker().mark_read,
+            on_request=status.mark_phone_seen,
         )
         try:
             await messages_endpoint.start()
@@ -2201,6 +2209,7 @@ async def main() -> None:
             token=terminal_token(),
             port=args.terminal_port,
             connectors=mcp_connector_store,
+            on_request=status.mark_phone_seen,
         )
         try:
             await terminal_endpoint.probe_all()
@@ -2219,7 +2228,26 @@ async def main() -> None:
     # like a slow model in the logs unless it is measured directly.
     lag_task = asyncio.get_running_loop().create_task(orchestrator.watch_loop_lag())
     # Prove liveness between events, or the shell blanks the dashboard.
-    beat_task = asyncio.get_running_loop().create_task(status.heartbeat())
+    def publish_phone_services() -> None:
+        if messages_endpoint is None:
+            messages_state = "off"
+        elif not imessage.readable:
+            messages_state = "unreadable"
+        elif messages_sender.last_permission is None:
+            messages_state = "checking"
+        else:
+            messages_state = {
+                "granted": "ready", "unavailable": "not_responding",
+            }.get(messages_sender.last_permission, "read_only")
+        if terminal_endpoint is not None:
+            terminal_endpoint.reprobe_unknown()
+        status.set_phone_services(
+            messages=messages_state,
+            agents=terminal_endpoint.agent_states() if terminal_endpoint is not None else [],
+        )
+
+    beat_task = asyncio.get_running_loop().create_task(
+        status.heartbeat(refresh=publish_phone_services))
     try:
         await shutdown.wait()
     finally:

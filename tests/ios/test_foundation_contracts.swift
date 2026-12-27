@@ -361,6 +361,12 @@ private func testJOATSettingsAndOOPConsolidation() async {
     expectEqual(countObservedInsideOnChange, 2, "Inside mail.onChange, mail.pageList().threadIds.count is already 2")
     expectEqual(mail.pageList().threadIds.count, 2, "With directOnly == false, pageList shows both direct and bulk threads")
 
+    JOATSettings.shared.mail.directOnly = false
+    expectEqual(mailOnChangeCount, 1, "A repeated filter value does not redraw the inbox")
+    JOATSettings.shared.mail.directOnly = true
+    expectEqual(mailOnChangeCount, 2, "Restoring direct mail refreshes the inbox once")
+    expectEqual(countObservedInsideOnChange, 1, "Restoring direct mail hides bulk mail before notifying")
+
     // 5. OnPhoneAI.shared area provider + AssistantRuntimeHooks idempotent registration in JOATRuntime.start
     var areaQueried = false
     OnPhoneAI.shared.setAreaProvider {

@@ -43,31 +43,100 @@ enum MacDestination: String, CaseIterable, Identifiable {
 }
 
 /// Presentation of the existing engine snapshot. A fresh file alone cannot
-/// prove that this shell owns a running engine, or that the phone reaches G2.
+/// prove that this shell owns a running engine, or that the iPhone reaches it.
+/// The glasses connect to JOAT Brain on the iPhone, never to this Mac, so
+/// nothing here claims to know whether they are connected.
 struct MacReadiness {
     let status: EngineStatus
     let engineRunning: Bool
+    var now = Date()
+
+    /// The phone keeps a request open for up to 25 seconds, so a linked,
+    /// running JOAT Brain is heard from well inside this.
+    static let phoneWindow: TimeInterval = 90
 
     var isLive: Bool { engineRunning && status.isFresh }
+    var phoneSeen: Bool { isLive && status.phone.lastSeen > 0 }
+    var phoneConnected: Bool {
+        phoneSeen && now.timeIntervalSince1970 - status.phone.lastSeen < Self.phoneWindow
+    }
+    /// The older route: the JOAT plugin inside the Even app, dialing this Mac.
     var relayConnected: Bool { isLive && status.glasses == "connected" }
-    var ready: Bool { relayConnected && status.stt == "ready" && status.llm == "ready" }
+    var linked: Bool { phoneConnected || relayConnected }
+    var ready: Bool { linked && status.stt == "ready" && status.llm == "ready" }
 
     var title: String {
         if !engineRunning { return "Start JOAT to get connected" }
         if !isLive { return "Waiting for the engine" }
-        if !relayConnected { return "Connect your glasses" }
+        if !linked { return phoneSeen ? "Your iPhone is away" : "Connect your iPhone" }
         if !ready { return "Getting your assistant ready" }
-        return "Your assistant is ready"
+        return "Your Mac is ready"
     }
 
     var detail: String {
-        if !engineRunning { return "Start the engine to bring your assistant and glasses services online." }
+        if !engineRunning { return "Start the engine so your iPhone and glasses can use this Mac." }
         if !isLive { return "The engine is running, but a current status update has not arrived." }
-        if !relayConnected { return "Open JOAT in the Even app on your phone to connect to this Mac." }
-        if !ready { return "The phone relay is connected. Speech or the language model is still getting ready." }
-        return status.mic == "streaming"
-            ? "The microphone is streaming through the phone relay."
-            : "The phone relay is connected. Use the glasses to begin speaking."
+        if !linked {
+            return phoneSeen
+                ? "This Mac last heard from JOAT Brain at \(phoneLastSeen). Open it on your iPhone to reconnect."
+                : "Open JOAT Brain on your iPhone. If it isn’t linked to this Mac yet, scan the pairing code in Glasses."
+        }
+        if !ready { return "Your iPhone is linked. Speech or the language model on this Mac is still getting ready." }
+        return phoneConnected
+            ? "Your iPhone is linked. Messages and your agents are available from the glasses."
+            : "The JOAT plugin in the Even app is connected to this Mac."
+    }
+
+    private var phoneLastSeen: String {
+        Date(timeIntervalSince1970: status.phone.lastSeen).formatted(date: .omitted, time: .shortened)
+    }
+
+    var phoneValue: String {
+        guard isLive else { return "Not reporting" }
+        if phoneConnected { return "Connected" }
+        return phoneSeen ? "Last seen \(phoneLastSeen)" : "Not seen yet"
+    }
+
+    var messagesValue: String {
+        guard isLive else { return "Not reporting" }
+        return ["ready": "Ready", "read_only": "Read only", "checking": "Checking",
+                "not_responding": "Not responding", "unreadable": "Needs access"][status.phone.messages] ?? "Off"
+    }
+
+    var messagesDetail: String {
+        guard isLive else { return "Reads and sends through Messages on this Mac" }
+        switch status.phone.messages {
+        case "read_only":
+            return "To send, allow JOAT to control Messages in System Settings › Privacy & Security › Automation."
+        case "not_responding":
+            return "Messages on this Mac didn’t answer. JOAT is checking again."
+        case "unreadable":
+            return "Allow JOAT in System Settings › Privacy & Security › Full Disk Access."
+        default:
+            return "Reads and sends through Messages on this Mac"
+        }
+    }
+
+    static func agentTitle(_ provider: String) -> String {
+        ["claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"][provider] ?? provider.capitalized
+    }
+
+    func agentValue(_ agent: EngineStatus.Phone.Agent) -> String {
+        guard isLive else { return "Not reporting" }
+        return ["ready": "Ready", "running": "Working", "approval_required": "Needs approval",
+                "signed_out": "Signed out", "not_installed": "Not installed"][agent.state] ?? "Checking"
+    }
+
+    func agentDetail(_ agent: EngineStatus.Phone.Agent) -> String {
+        switch agent.state {
+        case "not_installed": return "Install it on this Mac to use it from the glasses."
+        case "signed_out": return "Sign in from Agents in JOAT Brain on your iPhone."
+        default: return agent.model.isEmpty || agent.model == "default" ? "Default model" : "Model: \(agent.model)"
+        }
+    }
+
+    func agentHealthy(_ agent: EngineStatus.Phone.Agent) -> Bool {
+        isLive && ["ready", "running", "approval_required"].contains(agent.state)
     }
 
     func value(_ value: String) -> String {
@@ -124,6 +193,26 @@ struct ServiceRow: View {
         }
         .padding(.vertical, 10)
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// Claude, Codex and Antigravity as the glasses' Agent Terminal sees them.
+struct AgentStatusRows: View {
+    let readiness: MacReadiness
+
+    var body: some View {
+        if readiness.isLive && !readiness.status.phone.agents.isEmpty {
+            ForEach(Array(readiness.status.phone.agents.enumerated()), id: \.offset) { index, agent in
+                if index > 0 { Divider() }
+                ServiceRow(title: MacReadiness.agentTitle(agent.provider), symbol: "terminal",
+                           value: readiness.agentValue(agent), detail: readiness.agentDetail(agent),
+                           healthy: readiness.agentHealthy(agent))
+            }
+        } else {
+            WorkspaceNotice(text: readiness.isLive ? "No agents are set up on this Mac."
+                                                  : "Agent status appears when the engine is running.")
+                .padding(.vertical, 10)
+        }
     }
 }
 

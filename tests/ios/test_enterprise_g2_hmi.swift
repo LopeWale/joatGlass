@@ -146,6 +146,17 @@ func runEntry() {
 private var failures = 0
 private var assertions = 0
 
+/// Boxes that share space with the JOAT conversation or with the header.
+private func boxesUnderConversation(_ page: [String: Any]) -> [String] {
+    let boxes = ["textObjects", "listObjects", "imageObjects"].flatMap { page[$0] as? [[String: Any]] ?? [] }.map { box -> (name: String, frame: CGRect) in
+        func n(_ key: String) -> Int { box[key] as? Int ?? 0 }
+        return (box["containerName"] as? String ?? "", CGRect(x: n("xPosition"), y: n("yPosition"), width: n("width"), height: n("height")))
+    }
+    func isOnTop(_ name: String) -> Bool { name == "conversation" || name.hasPrefix("hdr-") }
+    let onTop = boxes.filter { isOnTop($0.name) }
+    return boxes.filter { box in !isOnTop(box.name) && onTop.contains { $0.frame.intersects(box.frame) } }.map(\.name)
+}
+
 private func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
     assertions += 1
     if !condition() {
@@ -346,8 +357,7 @@ private func testCommandSchedulerCoalescingDedupeAndBusyRetry() async {
     let retryContents = executed.filter { $0.name == "updateText" }.compactMap { $0.params["content"] as? String }
     expect(retryContents.filter { $0 == "retry-ok" }.count == 2, "Retries .busy once and succeeds")
 
-    // Test image hash dedupe and official 100ms image-path pacing floor (`https://hub.evenrealities.com/docs/build/display`:
-    // "Each updateImageRawData holds the image path for 100ms... Treat 100ms as a floor").
+    // Identical pictures are sent once. The next picture goes as soon as the SDK answers for the last.
     let bmpA = G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 3, count: 200 * 100), width: 200, height: 100)!
     let bmpB = G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 9, count: 200 * 100), width: 200, height: 100)!
     let countBeforeImg = executed.count
@@ -356,12 +366,9 @@ private func testCommandSchedulerCoalescingDedupeAndBusyRetry() async {
     await waitAsync(0.01)
     expectEqual(executed.count - countBeforeImg, 1, "Deduplicates identical BMP4 image hash")
 
-    expect(G2CommandScheduler.imageGapSeconds >= 0.100, "Respects official >=100ms image-path pacing floor")
     scheduler.enqueueImageUpdate(containerId: 20, containerName: "navmap", bmp4Data: bmpB)
     await waitAsync(0.02)
-    expectEqual(executed.count - countBeforeImg, 1, "Holds burst second image inside 100ms pacing window")
-    await waitAsync(0.14)
-    expectEqual(executed.count - countBeforeImg, 2, "Flushes second distinct image cleanly once 110ms pacing floor elapses")
+    expectEqual(executed.count - countBeforeImg, 2, "A new picture follows the last one without a host-made gap")
 
     scheduler.enqueueAudioControl(enabled: true)
     await waitAsync(0.03)
@@ -379,87 +386,58 @@ private func testGlassWorkspacePresenterAndTemplates() async {
     scheduler.setReady(true)
 
     let presenter = GlassWorkspacePresenter(scheduler: scheduler)
+    func reader(_ body: String, hint: String = "2x tap: home") -> G2PageSpec {
+        GlassTemplates.joatReaderPage(spineLeft: Data(), spineRight: Data(), body: body, hint: hint)
+    }
     let longText = String(repeating: "A", count: 1_250)
-    let page1 = GlassTemplates.liveVoiceAndNotes(
-        status: "JOAT · Ready",
-        cueOrToolBand: "Tool running",
-        mainText: longText,
-        hint: "tap: menu"
-    )
-    presenter.present(page1)
+    presenter.present(reader(longText))
     await waitAsync(0.05)
 
     expectEqual(sent.first?.name, "createPage", "First present emits createPage")
     let textObjs = sent.first?.params["textObjects"] as? [[String: Any]] ?? []
-    let streamInit = textObjs.first(where: { ($0["containerId"] as? Int) == 3 })?["content"] as? String ?? ""
-    expect(streamInit.utf8.count <= G2DisplayLimits.maxCreateTextBytes, "createPage caps text <= 999B")
-    let followUpUpdate = sent.dropFirst().first { $0.name == "updateText" && ($0.params["containerId"] as? Int) == 3 }
+    let streamInit = textObjs.first(where: { ($0["containerId"] as? Int) == 1 })?["content"] as? String ?? ""
+    expect(!streamInit.isEmpty && streamInit.utf8.count <= G2DisplayLimits.maxCreateTextBytes, "createPage caps text <= 999B")
+    let followUpUpdate = sent.dropFirst().first { $0.name == "updateText" && ($0.params["containerId"] as? Int) == 1 }
     expect((followUpUpdate?.params["content"] as? String)?.utf8.count == 1_250, "Follow-up updateText delivers full >999B text")
 
     // Same layout diff -> updateText, NOT rebuildPage
     let beforeUpdateCount = sent.count
-    let page1Updated = GlassTemplates.liveVoiceAndNotes(
-        status: "JOAT · Ready",
-        cueOrToolBand: "Tool running",
-        mainText: "Updated short reply",
-        hint: "tap: menu"
-    )
-    presenter.present(page1Updated)
+    presenter.present(reader("Updated short reply"))
     await waitAsync(0.03)
     expectEqual(sent.last?.name, "updateText", "Same layout uses updateText instead of rebuildPage")
     expect(sent.count > beforeUpdateCount, "Emitted diff updateText")
 
     // Push modal -> stage background present without clobbering modal -> popModal restores staged workspace
-    let modal = GlassTemplates.approvalModal(
-        title: "Confirm Send",
-        body: "Send message to Mom?",
-        hint: "tap: confirm · double: cancel"
+    let modal = GlassTemplates.joatConfirmationPage(
+        spineLeft: Data(), spineRight: Data(), title: "CONFIRM ACTION",
+        question: "Send message to Mom?", choices: "TAP · confirm   2X TAP · cancel", hint: "20 seconds · timeout cancels"
     )
     presenter.pushModal(modal)
     await waitAsync(0.03)
     expect(presenter.modalActive, "modalActive == true after pushModal")
     expectEqual(sent.last?.name, "rebuildPage", "pushModal rebuilds screen for modal")
 
-    let backgroundUpdate = GlassTemplates.detailCard(
-        title: "Background Card",
-        subtitle: "Staged",
-        body: "Should appear after modal pops",
-        hint: "tap: ok"
-    )
     let sentDuringModal = sent.count
-    presenter.present(backgroundUpdate)
+    presenter.present(reader("Should appear after modal pops"))
     await waitAsync(0.03)
     expectEqual(sent.count, sentDuringModal, "Background present does not clobber active modal")
 
     presenter.popModal()
     await waitAsync(0.03)
     expect(!presenter.modalActive, "modalActive == false after popModal")
-    expectEqual(presenter.activeSpec?.textContainers.first?.content, "Background Card", "popModal restores staged workspace")
+    expectEqual(presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content,
+                "Should appear after modal pops", "popModal restores staged workspace")
 
-    // Exercise remaining templates & bounds enforcement
+    // Published limits: 1-10 menu items of 1-31 bytes, 1-20 list rows of at most 63 bytes.
     let oversetMenu = (1...14).map { G2MenuItemSpec(itemId: $0, itemName: String(repeating: "M", count: 45)) }
-    let home = GlassTemplates.homeDashboard(
-        status: "JOAT", tabs: ["Planner", "News"], activeTabLabel: "Planner", body: "No events", hint: "tap", menuItems: oversetMenu
+    let listPage = GlassTemplates.joatListPage(
+        spineLeft: Data(), spineRight: Data(),
+        items: (1...25).map { "Row \($0) " + String(repeating: "x", count: 80) }, hint: "swipe: pick", menuItems: oversetMenu
     ).validated()
-    expect(home.menuItems.count <= G2DisplayLimits.maxMenuItems, "Menu capped <= 10 items")
-    expect((home.menuItems.first?.itemName.utf8.count ?? 99) <= G2DisplayLimits.maxMenuLabelBytes, "Menu label capped <= 31B")
-
-    let listPage = GlassTemplates.listOrSplitInspector(
-        title: "Inbox", previewCard: "From: Alice", items: (1...25).map { "Row \($0) " + String(repeating: "x", count: 80) }, hint: "scroll"
-    ).validated()
+    expect(listPage.menuItems.count <= G2DisplayLimits.maxMenuItems, "Menu capped <= 10 items")
+    expect((listPage.menuItems.first?.itemName.utf8.count ?? 99) <= G2DisplayLimits.maxMenuLabelBytes, "Menu label capped <= 31B")
     expectEqual(listPage.listContainers.first?.items.count, G2DisplayLimits.maxListItems, "List capped <= 20 items")
     expect((listPage.listContainers.first?.items.first?.utf8.count ?? 99) <= G2DisplayLimits.maxListItemBytes, "List item capped <= 63B")
-
-    let bmp = G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 4, count: 200 * 100), width: 200, height: 100)
-    let navPage = GlassTemplates.navigationGuidance(
-        status: "Walking", primary: "Turn right", secondary: "120 m", etaFooter: "4 min", mapBMP4: bmp
-    ).validated()
-    expectEqual(navPage.imageContainers.count, 1, "navigationGuidance attaches BMP4 image container")
-
-    let termPage = GlassTemplates.agentTerminalDeck(
-        header: "Claude", rosterBar: "[Claude] Codex", podText: "Running tests", streamDim: "old", streamBright: "new", footer: "tap", menuItems: []
-    ).validated()
-    expectEqual(termPage.textContainers.count, 6, "agentTerminalDeck builds 6 text containers")
 }
 
 @MainActor
@@ -557,7 +535,7 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
         "rows": ["Standup at 10am"],
         "activate": true,
     ])
-    await waitAsync(0.85)
+    for _ in 0..<200 where !session.scheduler.isPageActive { await waitAsync(0.01) }
     expect(mockSDK.sentHubCommands.contains { $0.name == "createPage" },
            "EnterpriseGlassesLink routes home.state to createPage (cmds=\(mockSDK.sentHubCommands.map(\.name)) ready=\(session.isReady) lease=\(session.scheduler.hasPageLease))")
 
@@ -629,11 +607,11 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
         sessionGeneration: 1,
         attemptGeneration: 1,
         operation: 3,
-        phase: "completed",
-        event: "clickEvent",
+        phase: "input",
+        event: "click",
         failure: nil,
         heartbeatCount: 3,
-        details: ["source": "ring"]
+        details: ["source": "ring", "kind": "system", "pageSessionId": 1]
     ))
     await waitAsync(0.02)
     expect(BleDiagnostics.shared.enterpriseBusinessFrames - bizBefore >= 2, "Records 0x04 and 0x80 business frames")
@@ -656,6 +634,13 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     ])
     await waitAsync(0.03)
     expect(enterpriseLink.presenter.modalActive, "confirm.request pushes modal onto GlassWorkspacePresenter")
+    func confirmPageSays(_ hint: String) -> Bool {
+        (enterpriseLink.presenter.activeSpec?.textContainers ?? []).contains { $0.content.contains(hint) }
+    }
+    expect(confirmPageSays("\(Int(ConfirmGate.windowSeconds)) seconds"), "Confirm page shows the gate's real wait")
+    sendFrame("confirm.request", ["actionId": "a1", "expiresAtMs": Int((Date().timeIntervalSince1970 + 45) * 1000)])
+    await waitAsync(0.03)
+    expect(confirmPageSays("45 seconds"), "Confirm page follows the deadline it was sent")
 
     sendFrame("confirm.cancel", ["actionId": "a1"])
     await waitAsync(0.03)
@@ -758,16 +743,26 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     expectEqual(createCountAtBoot, 1, "E2E boot emits exactly 1 createPage")
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 1, event: "doubleClick"))
     await waitAsync(0.35)
+    // Let artwork already queued by Home drain before counting new uploads.
+    // The held-image XCTest covers swiping while that writer is occupied.
+    for _ in 0..<150 where session.scheduler.hasPendingWork { await waitAsync(0.01) }
+    expect(!session.scheduler.hasPendingWork, "Home artwork drained before measuring cursor updates")
+    enterpriseLink.send(["kind": "hud.notifications", "cards": (0..<3).map { i -> [String: Any] in
+        ["id": "swipe-\(i)", "app": "Mail", "sender": "Sender \(i)", "body": "Text", "at": Date().timeIntervalSince1970 * 1000]
+    }])
+    await waitAsync(0.15)
     let imagesBeforeSwipe = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 2, event: "scrollDown"))
     await waitAsync(0.15)
     let imagesAfterSwipe = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
-    expectEqual(imagesAfterSwipe, imagesBeforeSwipe, "5-tab swipe emits ZERO updateImage commands")
+    expectEqual(imagesAfterSwipe, imagesBeforeSwipe, "A swipe on the overview sends no picture")
     let tabUpdates = mockSDK.sentHubCommands.filter {
-        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "tab-cursor"
+        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane-l"
     }
     let lastCursor = (tabUpdates.last?.parameters["content"] as? String) ?? ""
-    expectEqual(lastCursor, " \n \n>\n \n ", "5-tab swipe from Reminders moves 'tab-cursor' '>' to row 2 (News)")
+    expectEqual(lastCursor, "   Mail\n> Mail\n   Mail", "A swipe moves the '>' one notification down")
+    enterpriseLink.send(["kind": "hud.notifications", "cards": [[String: Any]]()])
+    await waitAsync(0.15)
 
     let origBrainUplink = enterpriseLink.onUplink
     enterpriseLink.onUplink = { kind, obj, raw in
@@ -789,16 +784,20 @@ private func testSessionManagerLinkMultiplexerAndToolBelt() async {
     let createsBeforeSleep = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 4, event: "timeoutPageExit"))
     await waitAsync(0.02)
-    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 5, event: "menuStartup"))
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "input", heartbeatCount: 5, event: "menuStartup", details: ["widgetId": UInt64(1)]))
     for _ in 0..<100 where !(mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count > createsBeforeSleep) { await waitAsync(0.01) }
     let createsAfterWake = mockSDK.sentHubCommands.filter { $0.name == "createPage" }.count
-    expect(createsAfterWake > createsBeforeSleep, "menuStartup after timeoutPageExit re-creates JOAT Home page")
+    expect(createsAfterWake > createsBeforeSleep, "menuStartup after synthetic closed phase re-creates JOAT Home page")
 
     _ = connectedCallbackCount
 }
 
 @MainActor
 private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
+    // The audio retry assertion requires a glasses mic request on pair ready.
+    let previousMic = JOATSettings.shared.mic.mode
+    JOATSettings.shared.mic.mode = .glasses
+    defer { JOATSettings.shared.mic.mode = previousMic }
     let tmpDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("joat-contracts-\(UUID().uuidString)", isDirectory: true)
     try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -857,7 +856,8 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expect(audioOnAttempts >= 3, "audioControl(enabled: true) retries .notReady until 6402 streamTX is notifying (attempts: \(audioOnAttempts))")
     expect(uplinks.contains { $0.0 == "device" }, "onPairReady emits device uplink")
 
-    // 2. timeoutPageEnter preserves lease; timeoutPageExit retires lease; failed recovers
+    // 2. Adversarial composite events. The synthetic closed phase below retires the lease.
+    // Native timeoutPageExit alone is nonterminal, as covered by EnterpriseG2HMITests.
     func makeHubEvent(phase: String, heartbeatCount: UInt32, event: String?, details: [String: Any] = [:]) -> EnterpriseHubEvent {
         EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
@@ -879,8 +879,8 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     expect(session.scheduler.hasPageLease, "timeoutPageEnter with pageSessionId preserves page lease")
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 3, event: "timeoutPageExit"))
     await waitAsync(0.02)
-    expect(!session.scheduler.hasPageLease, "timeoutPageExit retires page lease")
-    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 4, event: "menuStartup"))
+    expect(!session.scheduler.hasPageLease, "explicit closed phase supersedes the synthetic timeout event")
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "input", heartbeatCount: 4, event: "menuStartup", details: ["widgetId": UInt64(1)]))
     for _ in 0..<100 where !(session.scheduler.hasPageLease) { await waitAsync(0.01) }
     expect(session.scheduler.hasPageLease, "menuStartup restores page lease")
 
@@ -1036,8 +1036,8 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     await waitAsync(0.02)
     expect(uplinks.contains { $0.0 == "reminder_due.complete" && ($0.1["reminderDueId"] as? String) == "rem-123" }, "Reminder due complete emits reminder_due.complete")
 
-    // 9. Real Cards 1:1 floating NotificationCard + ZERO bleed into News + static home-bot (0 updateImage on swipe)
-    //    + 1:1 JOAT overlay (no gesture footer, cut Home underlay, working glyph on JOAT row) + reply draft
+    // 9. Real Cards 1:1 floating NotificationCard + News from the menu
+    //    + 1:1 JOAT overlay (no gesture footer, overview back after it, working glyph on JOAT row) + reply draft
     enterpriseLink.send([
         "kind": "hud.panel",
         "tab": "news",
@@ -1052,35 +1052,47 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     let notifCmd = mockSDK.sentHubCommands.last { cmd in
         guard cmd.name == "rebuildPage" || cmd.name == "createPage",
               let texts = cmd.parameters["textObjects"] as? [[String: Any]] else { return false }
-        return texts.contains { ($0["containerName"] as? String) == "note-frame" }
+        return texts.contains { ($0["containerName"] as? String) == "note-body" }
     }
-    expect(notifCmd != nil, "Cards.post pops 1:1 floating NotificationCard (note-frame)")
+    expect(notifCmd != nil, "Cards.post pops 1:1 floating NotificationCard (note-body)")
     let notifTexts = (notifCmd?.parameters["textObjects"] as? [[String: Any]]) ?? []
-    expect(notifTexts.contains { ($0["containerName"] as? String) == "note-head" }, "NotificationCard includes note-head")
-    expect(notifTexts.contains { ($0["containerName"] as? String) == "note-meta" }, "NotificationCard includes right-aligned note-meta")
+    let noteLines = ((notifTexts.first { ($0["containerName"] as? String) == "note-body" }?["content"] as? String) ?? "").components(separatedBy: "\n")
+    expect(noteLines.count == 2 && noteLines[0].hasPrefix("dm") && noteLines[1].contains("Slack: Ping"),
+           "NotificationCard shows the app and age on its first line, then sender and text: \(noteLines)")
     expect(notifTexts.contains { ($0["containerName"] as? String) == "note-body" && ($0["isEventCapture"] as? Bool) == true }, "NotificationCard note-body owns input capture")
-    let noteFrameH = (notifTexts.first { ($0["containerName"] as? String) == "note-frame" }?["height"] as? Int) ?? 999
+    let noteFrameH = (notifTexts.first { ($0["containerName"] as? String) == "note-body" }?["height"] as? Int) ?? 999
     expect(noteFrameH < 120, "1-line NotificationCard hugs content height (~70px), got \(noteFrameH)")
-    // Close notification popup and swipe to News -> must show ONLY News, zero notification bleed & zero image uploads!
+    // Clear it with a double tap, then open News from the menu.
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "doubleClick"))
     await waitAsync(0.35)
-    let imgsBeforeNews = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
-    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "scrollDown"))
-    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "scrollDown"))
-    await waitAsync(0.12)
-    let imgsAfterNews = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
-    expectEqual(imgsAfterNews, imgsBeforeNews, "Swiping Notifications -> Reminders -> News sends ZERO image uploads")
-    let lastPaneOnNews = (mockSDK.sentHubCommands.last {
-        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane"
-    }?.parameters["content"] as? String) ?? ""
-    let lastLabelsOnNews = (mockSDK.sentHubCommands.last {
-        $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane-l"
-    }?.parameters["content"] as? String) ?? ""
-    expect(lastPaneOnNews.contains("Reuters"), "News tab shows News headlines (got: \(lastPaneOnNews))")
-    expect(!lastPaneOnNews.contains("Slack"), "Notification NEVER bleeds into News pane (got: \(lastPaneOnNews))")
-    expect(!lastLabelsOnNews.contains("NOTICE"), "NOTICE NEVER bleeds into News pane labels (got: \(lastLabelsOnNews))")
+    expectEqual(enterpriseLink.presenter.activeSpec?.textContainers.first { $0.name == "pane" }?.content, "No new notifications",
+                "A double tap on the card clears the overview's list")
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "menuItemClick", details: ["itemId": UInt64(108)]))
+    await waitAsync(0.35)
+    let newsRows = enterpriseLink.presenter.activeSpec?.listContainers.first?.items ?? []
+    expect(newsRows.contains { $0.contains("Reuters") }, "News opens from the menu (got: \(newsRows))")
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "doubleClick"))
+    await waitAsync(0.35)
 
-    // Verify 1:1 JOAT Assistant Conversation Overlay: floats over cut Home, ZERO gesture footer, working glyph on JOAT row
+    // A full overview for the conversation to cover: a tile and three notifications, the second marked.
+    let fixedNow = Date()
+    enterpriseLink.clockNowProviderForTesting = { fixedNow }
+    enterpriseLink.send(["kind": "hud.panel", "tab": "pomodoro", "pomodoro": [
+        "phase": "focus", "running": true, "lengthMs": 1_500_000,
+        "endsAtUnixMs": fixedNow.timeIntervalSince1970 * 1000 + 1_080_000,
+    ] as [String: Any]])
+    enterpriseLink.send(["kind": "hud.notifications", "cards": (0..<3).map { i -> [String: Any] in
+        ["id": "cover-\(i)", "app": "Messages", "sender": "Sender \(i)", "body": "Text \(i)", "at": fixedNow.timeIntervalSince1970 * 1000]
+    }])
+    await waitAsync(0.35)
+    mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "scrollDown"))
+    await waitAsync(0.35)
+    let covered = enterpriseLink.presenter.activeSpec
+    expect(covered?.textContainers.contains { $0.name == "run-1" } == true
+        && covered?.textContainers.first { $0.name == "hint" }?.content.hasPrefix("2 of 3") == true,
+           "The overview shows a tile and three notifications, the second marked")
+
+    // Verify 1:1 JOAT Assistant Conversation Overlay: ZERO gesture footer, working glyph on JOAT row
     enterpriseLink.send([
         "kind": "assistant.conversation",
         "operation": "replace",
@@ -1095,12 +1107,20 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     }
     expect(convCmd != nil, "assistant.conversation renders floating conversation card")
     let convTexts = (convCmd?.parameters["textObjects"] as? [[String: Any]]) ?? []
-    let convJoat = (convTexts.first { ($0["containerName"] as? String) == "joat-turns" }?["content"] as? String) ?? ""
-    let convGen = (convTexts.first { ($0["containerName"] as? String) == "generation" }?["content"] as? String) ?? ""
+    let convJoat = (convTexts.first { ($0["containerName"] as? String) == "conversation" }?["content"] as? String) ?? ""
     expect(convJoat.contains("■ □"), "Working glyph ■ □ renders on JOAT turn row, not footer")
-    expectEqual(convGen.trimmingCharacters(in: .whitespaces), "", "Normal JOAT conversation card has ZERO gesture footer")
-    expect(convTexts.contains { ($0["containerName"] as? String) == "pane" }, "JOAT conversation preserves cut Home underlay above card")
+    expect(!convJoat.contains("tap:"), "Normal JOAT conversation card has ZERO gesture footer")
+    expectEqual(boxesUnderConversation(convCmd?.parameters ?? [:]), [], "Nothing of the overview lies under the JOAT conversation or its header")
+    expectEqual(Set((convCmd?.parameters["imageObjects"] as? [[String: Any]] ?? []).compactMap { $0["containerName"] as? String }),
+                ["hdr-left", "hdr-right"], "JOAT conversation keeps its header")
     mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 11, event: "doubleClick"))
+    await waitAsync(0.35)
+    expectEqual(enterpriseLink.presenter.activeSpec?.textContainers, covered?.textContainers,
+                "Same rows, marker, tile and hint after the conversation")
+    expectEqual(enterpriseLink.presenter.activeSpec?.imageContainers, covered?.imageContainers, "Same picture after the conversation")
+    enterpriseLink.send(["kind": "hud.panel", "tab": "pomodoro", "pomodoro": ["phase": "idle", "running": false] as [String: Any]])
+    enterpriseLink.send(["kind": "hud.notifications", "cards": [[String: Any]]()])
+    enterpriseLink.clockNowProviderForTesting = nil
     await waitAsync(0.35)
 
     // Verify parseMessageDraft matches Stage 2 Messages/Mail reply draft contract
@@ -1132,12 +1152,6 @@ private func testFullSDKAndBrainFeatureContractsEndToEnd() async {
     let (hdrL, hdrR) = G2HudRasterizer.shared.renderHeaderSpine(clock: "9:41", label: "JOAT", activities: ["Focus 12m"], micOpen: true, battery: nil, charging: false)
     expect(hdrL.count > G2BMP4Encoder.headerByteCount && hdrL[0] == 0x42 && hdrL[1] == 0x4D, "Header left BMP4 valid")
     expect(hdrR.count > G2BMP4Encoder.headerByteCount && hdrR[0] == 0x42 && hdrR[1] == 0x4D, "Header right BMP4 valid")
-    let topTrimmed = G2HudRasterizer.shared.renderHomeTop(date: "Sat, Dec 12", weather: "72°F Clear", unread: 2)
-    expectEqual(
-        topTrimmed.count,
-        G2BMP4Encoder.headerByteCount + G2BMP4Encoder.rowStrideBytes(width: G2HudRasterizer.homeTopWidth) * G2HudRasterizer.homeTopHeight,
-        "home-top \(G2HudRasterizer.homeTopWidth)x\(G2HudRasterizer.homeTopHeight) BMP4 exact byte size (5878 B)"
-    )
     let remBMP = G2HudRasterizer.shared.renderReminderCard(from: ["title": "Call Mom", "dueUnixMs": Date().timeIntervalSince1970 * 1000 + 600_000, "late": 1, "today": 2, "tomorrow": 0, "later": 0, "undated": 0])
     expect(remBMP.count > G2BMP4Encoder.headerByteCount && remBMP.dropFirst(G2BMP4Encoder.headerByteCount).contains(where: { $0 != 0 }), "Reminder card BMP4 has lit pixels")
 
@@ -1208,18 +1222,26 @@ private func checkWirePageInvariants(_ cmdName: String, _ params: [String: Any],
     if texts.count + lists.count > 8 {
         expect(false, "[\(context)] text+list count \(texts.count + lists.count) > 8")
     }
-    // All-or-nothing unique zOrderIndex
+    // Even's guide gives no meaning for zOrderIndex or for containers that overlap, so JOAT uses neither.
     let allObjs: [[String: Any]] = texts + lists + images
-    var zVals: [Int] = []
-    for o in allObjs {
-        if let z = o["zOrderIndex"] as? Int { zVals.append(z) }
-    }
     invariantChecks += 1
-    if !(zVals.isEmpty || (zVals.count == allObjs.count && Set(zVals).count == zVals.count)) {
-        expect(false, "[\(context)] invalid zOrderIndex set \(zVals) across \(allObjs.count) containers")
+    if allObjs.contains(where: { $0["zOrderIndex"] != nil }) {
+        expect(false, "[\(context)] page sets zOrderIndex")
+    }
+    func box(_ o: [String: Any]) -> (Int, Int, Int, Int) {
+        (o["xPosition"] as? Int ?? 0, o["yPosition"] as? Int ?? 0, o["width"] as? Int ?? 0, o["height"] as? Int ?? 0)
+    }
+    for (n, first) in allObjs.enumerated() {
+        for second in allObjs.dropFirst(n + 1) {
+            let a = box(first), b = box(second)
+            invariantChecks += 1
+            if a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3 {
+                expect(false, "[\(context)] \(first["containerName"] ?? "") overlaps \(second["containerName"] ?? "")")
+            }
+        }
     }
     // Check LVGL non-scrolling text container line capacity
-    let hasNavPod = texts.contains { ($0["containerName"] as? String) == "nav-pod" }
+    let hasNavPod = texts.contains { ($0["containerName"] as? String) == "nav-val" }
     let hasConfirmCtx = texts.contains { ($0["containerName"] as? String) == "context" }
     for t in texts {
         let cname = (t["containerName"] as? String) ?? ""
@@ -1294,18 +1316,10 @@ private func testSeededPropertyBasedAndStateMachineInvariants() async {
 
     // Property 1: 150 seeded randomized production `joat*` template fuzz cases
     let (hdrL, hdrR) = G2HudRasterizer.shared.renderHeaderSpine(clock: "9:41", label: "JOAT", micOpen: true)
-    let homeTabs: [(key: String, label: String)] = [
-        ("notifications", "Notifications"), ("planner", "Reminders"),
-        ("news", "News"), ("pomodoro", "Pomodoro"), ("quicknotes", "QuickNotes"),
-    ]
-    let hBot = G2HudRasterizer.shared.renderHomeTabsTile(tabs: homeTabs)
     let baseHome = GlassTemplates.joatHomeOverview(
-        spineLeft: hdrL, spineRight: hdrR,
-        infoLines: ["Sat, Dec 12", "72° Clear", "2 unread"],
-        homeBot: hBot,
-        activeTabIndex: 2, paneLabels: ["5m", "12m", "20m", "1h", "2h", "3h", "4h"],
-        paneValues: (1...7).map { "Row \($0) headline summary" },
-        hint: "tap: open · swipe: tabs", menuItems: []
+        time: "9:41 AM", day: "Sat, Dec 12  ·  72° Clear  ·  Mac online", micPicture: hdrR,
+        running: [G2RunningWork(name: "Focus", value: "18 min left", fraction: 0.28), G2RunningWork(name: "Claude", value: "working")],
+        notifications: (1...7).map { G2OverviewRow(app: "Mail", sender: "Sender \($0)", body: "headline summary") }
     )
 
     for iter in 0..<150 {
@@ -1338,7 +1352,7 @@ private func testSeededPropertyBasedAndStateMachineInvariants() async {
                 title: "CONFIRM ACTION",
                 question: rng.widePhrase(words: 4, maxW: 30),
                 choices: "TAP · confirm   2X TAP · cancel",
-                hint: "8 seconds · timeout cancels"
+                hint: "20 seconds · timeout cancels"
             )
         case 3:
             spec = GlassTemplates.joatListPage(
@@ -1352,8 +1366,7 @@ private func testSeededPropertyBasedAndStateMachineInvariants() async {
                 rosterBar: "[Claude]  Codex  Antigravity",
                 podDim: rng.pick(["", "■ ■ □", "[APPROVAL REQUIRED]"]),
                 podBright: rng.widePhrase(words: 2, maxW: 16),
-                podTall: rng.int(0...1) == 1,
-                podApproval: rng.int(0...1) == 1,
+                podTier: rng.pick(["compact", "working", "expanded"]),
                 streamDim: "> \(rng.widePhrase(words: 2, maxW: 10))",
                 streamBright: "\n\(rng.widePhrase(words: 2, maxW: 12))",
                 footer: "tap: action · menu: switch agent",
@@ -1365,57 +1378,47 @@ private func testSeededPropertyBasedAndStateMachineInvariants() async {
         checkWirePageInvariants(cmd, validated.toWireParameters(includeWidgetId: cmd == "createPage"), context: "prop1-iter-\(iter)", invariantChecks: &invariantChecks)
     }
 
-    // Property 2: 60-step randomized Home swipe walk — ZERO updateImage, ZERO rebuildPage, ZERO notification bleed!
-    let secretMarker = "UNIQUE_NOTIF_SECRET_XYZ"
+    // Property 2: 60-step randomized walk through the overview's list: no picture, no rebuild
     link.send([
         "kind": "hud.notifications",
-        "cards": [["id": "n-prop-1", "app": "Messages", "sender": "Boss", "body": secretMarker, "at": Date().timeIntervalSince1970 * 1000]],
+        "cards": (0..<20).map { i -> [String: Any] in
+            ["id": "n-prop-\(i)", "app": rng.widePhrase(words: 1, maxW: 2), "sender": rng.widePhrase(words: 1, maxW: 4),
+             "body": "\(rng.widePhrase(words: 3, maxW: 30)) #\(i)", "at": Date().timeIntervalSince1970 * 1000]
+        },
     ])
-    for tab in ["planner", "news", "quicknotes"] {
-        link.send([
-            "kind": "hud.panel",
-            "tab": tab,
-            "rows": (0..<7).map { "[\(rng.widePhrase(words: 1, maxW: 2))] \(rng.widePhrase(words: 3, maxW: 10)) #\($0)" },
-        ])
-    }
     link.send(["kind": "hud.rebuild"])
     await waitAsync(0.35)
 
-    var expectedTab = 0
+    var expectedMark = 0
     for step in 0..<60 {
-        let dir = rng.pick(["scrollDown", "scrollUp"])
+        let dir = rng.pick(["scrollDown", "scrollDown", "scrollUp"])
         let imgsBefore = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
         let rebuildsBefore = mockSDK.sentHubCommands.filter { $0.name == "rebuildPage" || $0.name == "createPage" }.count
         hubEv(dir)
         await waitAsync(0.015)
-        expectedTab = dir == "scrollDown" ? (expectedTab + 1) % 5 : (expectedTab + 4) % 5
+        expectedMark = max(0, min(19, expectedMark + (dir == "scrollDown" ? 1 : -1)))
         let imgsAfter = mockSDK.sentHubCommands.filter { $0.name == "updateImage" }.count
         let rebuildsAfter = mockSDK.sentHubCommands.filter { $0.name == "rebuildPage" || $0.name == "createPage" }.count
-        invariantChecks += 2
+        invariantChecks += 3
         if imgsAfter != imgsBefore {
             expect(false, "[prop2-step-\(step)] Home swipe emitted \(imgsAfter - imgsBefore) updateImage commands")
         }
         if rebuildsAfter != rebuildsBefore {
             expect(false, "[prop2-step-\(step)] Home swipe emitted \(rebuildsAfter - rebuildsBefore) rebuildPage commands")
         }
-        if expectedTab != 0 {
-            let lastPane = (mockSDK.sentHubCommands.last {
-                $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane"
-            }?.parameters["content"] as? String) ?? ""
-            invariantChecks += 1
-            if lastPane.contains(secretMarker) {
-                expect(false, "[prop2-step-\(step)] Notification leaked into Home tab \(expectedTab)")
-            }
+        let hint = link.presenter.activeSpec?.textContainers.first { $0.name == "hint" }?.content ?? ""
+        if !hint.hasPrefix("\(expectedMark + 1) of 20 ") {
+            expect(false, "[prop2-step-\(step)] The marker is lost: expected \(expectedMark + 1), hint=\(hint)")
         }
-        // Check pane-l and pane never overflow their 92px / 318px widths!
-        for tName in [("pane-l", 92), ("pane", 318)] {
+        // Check pane-l and pane never overflow their widths!
+        for tName in [("pane-l", 114), ("pane", 418)] {
             if let lastTxt = mockSDK.sentHubCommands.last(where: {
                 $0.name == "updateText" && ($0.parameters["containerName"] as? String) == tName.0
             })?.parameters["content"] as? String {
                 let wrapped = G2FirmwareText.wrapParagraphs(lastTxt, maxWidth: tName.1)
                 invariantChecks += 1
-                if wrapped.count > 8 {
-                    expect(false, "[prop2-step-\(step)] '\(tName.0)' overflowed 8 lines -> \(wrapped.count)L: \(lastTxt.prefix(60))")
+                if wrapped.count > 7 {
+                    expect(false, "[prop2-step-\(step)] '\(tName.0)' overflowed 7 lines -> \(wrapped.count)L: \(lastTxt.prefix(60))")
                 }
             }
         }
@@ -1474,7 +1477,7 @@ private func testSeededPropertyBasedAndStateMachineInvariants() async {
     invariantChecks += 2
     expect(!link.presenter.modalActive, "[prop3-teardown] modalActive must be false after cleanup")
     let finalNames = Set((link.presenter.activeSpec?.textContainers ?? []).map(\.name))
-    expect(!finalNames.contains("note-frame") && !finalNames.contains("conversation") && finalNames.contains("tab-cursor"),
+    expect(!finalNames.contains("note-body") && !finalNames.contains("conversation") && finalNames.contains("time"),
            "[prop3-teardown] Home restored cleanly without leaked overlays (active=\(finalNames))")
 
     print("Property-based & state-machine invariant checks executed: \(invariantChecks)")
@@ -1549,7 +1552,11 @@ private func testAllSurfacesHubPluginParityAndRealWireSchemas() async {
         "kind": "navigation.fix", "sessionId": "nav-p1",
         "latitude": 41.92490, "longitude": -87.64620, "accuracy": 8.0, "heading": 0.0, "speed": 1.34,
     ])
-    await waitAsync(0.05)
+    // The first guidance page waits for its map picture, which is drawn off the main queue.
+    for _ in 0..<200 {
+        if link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "nav-val" }) == true { break }
+        await waitAsync(0.01)
+    }
     let navSpec = link.presenter.activeSpec
     let navVal = navSpec?.textContainers.first(where: { $0.name == "nav-val" })?.content ?? ""
     let navHint = navSpec?.textContainers.first(where: { $0.name == "hint" })
@@ -1615,9 +1622,14 @@ private func testAllSurfacesHubPluginParityAndRealWireSchemas() async {
         "items": ["● Claude · Ready", "○ Codex · Ready"], "hint": "tap: sessions · left x2: home",
         "terminalCard": ["mode": "fleet", "bright": "MAC FLEET · 2 LIVE\n \n \n \n \n ", "dim": " \n● 0 Working · ○ 2 Ready\n \n \n \n "],
     ])
-    await waitAsync(0.03)
-    expect(link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "tp-frame" }) == true,
-           "AGENT TERMINAL fleet picker must render TerminalPickerCard (tp-frame)")
+    // A cold header is rasterized off the main queue. Observe the actual
+    // picker before advancing to the session list, even on a busy simulator.
+    for _ in 0..<100 {
+        if link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "tp-1" }) == true { break }
+        await waitAsync(0.01)
+    }
+    expect(link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "tp-1" }) == true,
+           "AGENT TERMINAL fleet picker must render TerminalPickerCard (tp-1)")
     link.send([
         "kind": "hud.list", "title": "AGENT TERMINAL · CLAUDE", "requestId": "ts-1",
         "items": ["+ New session", "Active · audit"], "hint": "tap: open · left x2: agents",
@@ -1634,9 +1646,9 @@ private func testAllSurfacesHubPluginParityAndRealWireSchemas() async {
         ],
     ])
     await waitAsync(0.04)
-    let apprPod = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "terminal-pod-dm" })
-    expectEqual(apprPod?.height, 87, "Approval (approvals: 1 Int) must expand pod to height 87 (bw=2, bc=15)")
-    expectEqual(apprPod?.borderColor, 15, "Approval pod borderColor must be 15")
+    let apprPod = (link.presenter.activeSpec?.textContainers ?? []).filter { $0.name.hasPrefix("terminal-pod-") }
+    expect(apprPod.contains { $0.content.contains("APPROVE TOOL") } && apprPod.contains { $0.content.contains("git push") },
+           "Approval (approvals: 1 Int) must show the request and the tool: \(apprPod.map(\.content))")
     hubEv("doubleClick") // Live -> Session Picker (`terminal-sessions`)
     await waitAsync(0.03)
     hubEv("doubleClick") // Session Picker -> Fleet Picker (`terminal-agents`)
@@ -1647,7 +1659,7 @@ private func testAllSurfacesHubPluginParityAndRealWireSchemas() async {
     expect(termBackNames.contains("terminal-sessions") && termBackNames.contains("terminal-agents") && termBackNames.contains("terminal-home"),
            "3x doubleClick from Agent Terminal must emit terminal-sessions -> terminal-agents -> terminal-home: \(termBackNames)")
 
-    // 3. Reminders without card (NO empty rem-card!), REMINDERS DETAIL, MESSAGES ScrollBox, MAIL SETUP, GesturePolicy
+    // 3. Reminders without card (NO empty rem-card!), REMINDERS DETAIL, MESSAGES reader, MAIL SETUP, GesturePolicy
     link.send([
         "kind": "hud.list", "title": "REMINDERS · 2 OPEN", "requestId": "rem-plain",
         "items": ["Task A", "Task B"], "hint": "tap: actions · left x2: home",
@@ -1668,7 +1680,24 @@ private func testAllSurfacesHubPluginParityAndRealWireSchemas() async {
     ])
     await waitAsync(0.03)
     let msgMain = link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })
-    expectEqual(msgMain?.height, 197, "MESSAGES · CONVERSATION must use 7-line ScrollBox height 197")
+    expect(msgMain?.content.contains("Alex: Hello") == true, "MESSAGES · CONVERSATION shows the messages")
+    // A long conversation goes out seven lines at a time, and a swipe moves by those seven lines.
+    link.send([
+        "kind": "hud.list", "title": "MESSAGES · CONVERSATION", "requestId": "msg-long", "items": [String](),
+        "body": (1...20).map { "Alex: Line \($0)." }.joined(separator: "\n"), "hint": "tap: reply · left x2: back",
+    ])
+    await waitAsync(0.03)
+    func shown() -> [String] {
+        (link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? "").components(separatedBy: "\n")
+    }
+    expectEqual(shown().count, 7, "A reader page holds only the lines that fit its container")
+    expect(shown().first?.contains("Line 1.") == true && shown().last?.contains("Line 7.") == true, "First page is lines 1-7: \(shown())")
+    hubEv("scrollDown")
+    await waitAsync(0.03)
+    expect(shown().first?.contains("Line 8.") == true, "One swipe shows the next page with nothing skipped: \(shown())")
+    hubEv("scrollUp")
+    await waitAsync(0.03)
+    expect(shown().first?.contains("Line 1.") == true, "Swiping back returns to the first page")
     expect(!(msgMain?.content.contains("MESSAGES · Alex") ?? true), "MESSAGES · CONVERSATION must not duplicate contextLabel into body")
     expectEqual(G2FirmwareText.formatHint("swipe: scroll · tap: reply · left x2: back"), "tap: reply · swipe: scroll · 2x tap: back",
                 "GesturePolicy.formatHint must canonicalize names & order")

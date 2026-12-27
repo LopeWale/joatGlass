@@ -212,8 +212,19 @@ async def test_close_kills_and_reaps_child_that_ignores_termination(tmp_path: Pa
 
 
 async def test_shutdown_after_foreground_timeout_reaps_child_and_stops_retries(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The child may be reaped before Python finishes importing the stub.
+    # Count actual process creation, including any retry, in the parent.
+    spawn = asyncio.create_subprocess_exec
+    spawned = []
+
+    async def record_spawn(*args, **kwargs):
+        proc = await spawn(*args, **kwargs)
+        spawned.append(proc.pid)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record_spawn)
     engine = cold_engine(tmp_path)
     engine._ready_timeout_s = 0.1
     shutdown = asyncio.Event()
@@ -229,6 +240,6 @@ async def test_shutdown_after_foreground_timeout_reaps_child_and_stops_retries(
         assert engine._proc is None
         assert not engine._ready
         assert not await engine.start()
-        assert len([row for row in events(tmp_path) if row["kind"] == "spawn"]) == 1
+        assert spawned == [child.pid]
     finally:
         await engine.close()

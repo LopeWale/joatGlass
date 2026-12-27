@@ -21,8 +21,6 @@ final class ConfirmGate: BrainFeature {
     }
     /// protocol.py CONFIRM_PROMPT_MAX_UTF16_UNITS
     static let promptMaxUnits = 120
-    /// 7-row message/mail review card ceiling (< 280 UTF-16 units in HudPresenter).
-    static let messagePromptMaxUnits = 270
 
     private struct Pending {
         let challengeId: String

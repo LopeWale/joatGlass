@@ -178,7 +178,24 @@ enum NoteExporter {
 
     // MARK: Voice Note & 2D Notebook Page Formatting
 
-    static func markdown(for voiceNote: QuickNotes.VoiceNote, includeCues: Bool) -> String {
+    // Never export superseded model output or repeat the page body as its own transcript.
+    private static func exportSnapshot(_ original: QuickNotes.VoiceNote) -> QuickNotes.VoiceNote {
+        var note = original
+        if note.summaryStale == true || note.needsOCR == true {
+            note.summary = nil
+            note.todos = []
+            note.keyPoints = []
+        }
+        if note.page == true {
+            let page = QuickNotes.pageParagraphs(typed: note.typed ?? "", handwriting: note.handwriting)
+            if note.paragraphs == page { note.paragraphs = [] }
+            if note.needsOCR == true { note.handwriting = nil }
+        }
+        return note
+    }
+
+    static func markdown(for original: QuickNotes.VoiceNote, includeCues: Bool) -> String {
+        let voiceNote = exportSnapshot(original)
         let title = voiceNote.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayTitle = title.isEmpty ? "Untitled" : title
         var lines: [String] = [
@@ -209,7 +226,7 @@ enum NoteExporter {
             }
         }
         if voiceNote.page == true {
-            if let typed = voiceNote.typed?.trimmingCharacters(in: .whitespacesAndNewlines), !typed.isEmpty {
+            if let typed = voiceNote.typed, !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 lines += ["", "## Typed Notes", "", typed]
             }
             if let hw = voiceNote.handwriting?.trimmingCharacters(in: .whitespacesAndNewlines), !hw.isEmpty {
@@ -231,7 +248,8 @@ enum NoteExporter {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    static func plainText(for voiceNote: QuickNotes.VoiceNote, includeCues: Bool) -> String {
+    static func plainText(for original: QuickNotes.VoiceNote, includeCues: Bool) -> String {
+        let voiceNote = exportSnapshot(original)
         let title = voiceNote.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayTitle = title.isEmpty ? "Untitled" : title
         var lines: [String] = [
@@ -261,7 +279,7 @@ enum NoteExporter {
             }
         }
         if voiceNote.page == true {
-            if let typed = voiceNote.typed?.trimmingCharacters(in: .whitespacesAndNewlines), !typed.isEmpty {
+            if let typed = voiceNote.typed, !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 lines += ["", "TYPED NOTES", typed]
             }
             if let hw = voiceNote.handwriting?.trimmingCharacters(in: .whitespacesAndNewlines), !hw.isEmpty {
@@ -370,29 +388,33 @@ enum NoteExporter {
     // MARK: File Export Entry Points
 
     static func exportVoiceNote(
-        _ note: QuickNotes.VoiceNote,
+        _ original: QuickNotes.VoiceNote,
         format: NoteExportFormat,
         includeCues: Bool = true,
-        audioFolder: URL = AudioCheck.folder
+        audioFolder: URL = AudioCheck.folder,
+        pageSnapshot: (drawing: PKDrawing, layout: CanvasPageLayout)? = nil
     ) throws -> URL {
-        try FileManager.default.createDirectory(at: exportDirectory, withIntermediateDirectories: true)
+        let destination = exportDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let note = exportSnapshot(original)
         let title = note.title.isEmpty ? "Voice-Note" : note.title
 
         switch format {
         case .markdown:
-            let outURL = exportDirectory.appendingPathComponent(sanitizeFilename(title, date: note.created, ext: "md"))
+            let outURL = destination.appendingPathComponent(sanitizeFilename(title, date: note.created, ext: "md"))
             try writeUTF8(markdown(for: note, includeCues: includeCues), to: outURL)
             return outURL
 
         case .plainText:
-            let outURL = exportDirectory.appendingPathComponent(sanitizeFilename(title, date: note.created, ext: "txt"))
+            let outURL = destination.appendingPathComponent(sanitizeFilename(title, date: note.created, ext: "txt"))
             try writeUTF8(plainText(for: note, includeCues: includeCues), to: outURL)
             return outURL
 
         case .pdf:
-            let outURL = exportDirectory.appendingPathComponent(sanitizeFilename(title, date: note.created, ext: "pdf"))
+            let outURL = destination.appendingPathComponent(sanitizeFilename(title, date: note.created, ext: "pdf"))
             if note.page == true {
-                let pdfData = render2DNotebookPagePDF(note: note)
+                let pdfData = render2DNotebookPagePDF(note: note, snapshot: pageSnapshot)
+                guard !pdfData.isEmpty else { throw ExportError.writeFailed("The notebook PDF is empty.") }
                 try pdfData.write(to: outURL, options: .atomic)
             } else {
                 let pdfData = renderPaginatedLetterPDF(
@@ -411,21 +433,22 @@ enum NoteExporter {
     }
 
     static func exportTextNote(_ note: QuickNotes.TextNote, format: NoteExportFormat) throws -> URL {
-        try FileManager.default.createDirectory(at: exportDirectory, withIntermediateDirectories: true)
+        let destination = exportDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
         let title = firstLineTitle(from: note.text, fallback: "Text-Note")
         switch format {
         case .markdown:
-            let outURL = exportDirectory.appendingPathComponent(sanitizeFilename(title, date: note.created, ext: "md"))
+            let outURL = destination.appendingPathComponent(sanitizeFilename(title, date: note.created, ext: "md"))
             try writeUTF8(markdown(for: note), to: outURL)
             return outURL
 
         case .plainText:
-            let outURL = exportDirectory.appendingPathComponent(sanitizeFilename(title, date: note.created, ext: "txt"))
+            let outURL = destination.appendingPathComponent(sanitizeFilename(title, date: note.created, ext: "txt"))
             try writeUTF8(plainText(for: note), to: outURL)
             return outURL
 
         case .pdf:
-            let outURL = exportDirectory.appendingPathComponent(sanitizeFilename(title, date: note.created, ext: "pdf"))
+            let outURL = destination.appendingPathComponent(sanitizeFilename(title, date: note.created, ext: "pdf"))
             var sections: [String] = []
             if let summary = note.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
                 sections.append("OVERVIEW\n\(summary)")
@@ -445,21 +468,22 @@ enum NoteExporter {
     }
 
     static func exportPrepNote(_ note: Prep.Note, format: NoteExportFormat) throws -> URL {
-        try FileManager.default.createDirectory(at: exportDirectory, withIntermediateDirectories: true)
+        let destination = exportDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
         let title = note.title.isEmpty ? "Prep-Note" : note.title
         switch format {
         case .markdown:
-            let outURL = exportDirectory.appendingPathComponent(sanitizeFilename(title, date: note.updated, ext: "md"))
+            let outURL = destination.appendingPathComponent(sanitizeFilename(title, date: note.updated, ext: "md"))
             try writeUTF8(markdown(for: note), to: outURL)
             return outURL
 
         case .plainText:
-            let outURL = exportDirectory.appendingPathComponent(sanitizeFilename(title, date: note.updated, ext: "txt"))
+            let outURL = destination.appendingPathComponent(sanitizeFilename(title, date: note.updated, ext: "txt"))
             try writeUTF8(plainText(for: note), to: outURL)
             return outURL
 
         case .pdf:
-            let outURL = exportDirectory.appendingPathComponent(sanitizeFilename(title, date: note.updated, ext: "pdf"))
+            let outURL = destination.appendingPathComponent(sanitizeFilename(title, date: note.updated, ext: "pdf"))
             var sections: [String] = []
             if !note.points.isEmpty {
                 sections.append("TALKING POINTS\n" + note.points.map { "• \($0)" }.joined(separator: "\n"))
@@ -483,14 +507,16 @@ enum NoteExporter {
     /// Concatenates 16 kHz s16le mono WAV segment files under a single valid 44-byte RIFF `WAVE`
     /// header, resiliently skipping any missing or `< 44`-byte truncated segment files.
     static func exportConcatenatedWAV(from urls: [URL], title: String, date: Date = Date()) throws -> URL {
-        try FileManager.default.createDirectory(at: exportDirectory, withIntermediateDirectories: true)
+        let destination = exportDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
 
         var combinedPCM = Data()
         var validSegments = 0
         for url in urls {
             guard FileManager.default.fileExists(atPath: url.path),
                   let raw = try? Data(contentsOf: url),
-                  raw.count >= 44 else {
+                  raw.count >= 46,
+                  raw.prefix(44) == AudioCheck.header(dataBytes: raw.count - 44) else {
                 continue
             }
             validSegments += 1
@@ -507,7 +533,7 @@ enum NoteExporter {
         var output = AudioCheck.header(dataBytes: combinedPCM.count)
         output.append(combinedPCM)
 
-        let outURL = exportDirectory.appendingPathComponent(sanitizeFilename(title, date: date, ext: "wav"))
+        let outURL = destination.appendingPathComponent(sanitizeFilename(title, date: date, ext: "wav"))
         do {
             try output.write(to: outURL, options: .atomic)
             return outURL
@@ -625,19 +651,28 @@ enum NoteExporter {
         }
     }
 
-    private static func render2DNotebookPagePDF(note: QuickNotes.VoiceNote) -> Data {
-        let drawing = PageStore.load(note.id)
-        let migrated = PageStore.loadOrMigrateCanvasLayout(
-            id: note.id,
-            drawing: drawing,
-            fallbackTyped: note.typed ?? ""
-        )
-        let layout = migrated.layout
+    private static func render2DNotebookPagePDF(
+        note: QuickNotes.VoiceNote, snapshot: (drawing: PKDrawing, layout: CanvasPageLayout)?
+    ) -> Data {
+        let drawing = snapshot?.drawing ?? PageStore.load(note.id)
+        let layout: CanvasPageLayout
+        let text: String
+        if let snapshot {
+            layout = snapshot.layout
+            text = note.typed ?? ""
+        } else {
+            let migrated = PageStore.loadOrMigrateCanvasLayout(id: note.id, drawing: drawing, fallbackTyped: note.typed ?? "")
+            layout = migrated.layout
+            text = migrated.cleanedTyped
+        }
+        let scene = PageTextScene(blocks: layout.blocks(for: text, drawing: drawing),
+                                  drawing: drawing, images: layout.images)
+        let textBounds = scene.bounds.isNull ? CGRect.zero : scene.bounds
         let canvasBounds = CGRect(
             origin: .zero,
             size: CGSize(
-                width: max(PageStore.unitWidth, layout.canvasSize.width),
-                height: max(PageStore.unitHeight, layout.canvasSize.height)
+                width: max(PageStore.unitWidth, layout.canvasSize.width, textBounds.maxX),
+                height: max(PageStore.unitHeight, layout.canvasSize.height, textBounds.maxY + 20)
             )
         )
         let template = PaperTemplate.resolve(
@@ -659,12 +694,6 @@ enum NoteExporter {
         if hasSummaryCover {
             var letterBounds = CGRect(x: 0, y: 0, width: 612, height: 792)
             let boxData = Data(bytes: &letterBounds, count: MemoryLayout<CGRect>.size) as CFData
-            cg.beginPDFPage([kCGPDFContextMediaBox: boxData] as CFDictionary)
-
-            cg.saveGState()
-            cg.setFillColor(UIColor.white.cgColor)
-            cg.fill(letterBounds)
-
             var coverLines: [String] = []
             if let s = note.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
                 coverLines.append("OVERVIEW\n\(s)")
@@ -702,13 +731,23 @@ enum NoteExporter {
                 ]
             ))
 
-            cg.textMatrix = .identity
             let framesetter = CTFramesetterCreateWithAttributedString(attr as CFAttributedString)
             let path = CGPath(rect: letterBounds.insetBy(dx: 48, dy: 48), transform: nil)
-            let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
-            CTFrameDraw(frame, cg)
-            cg.restoreGState()
-            cg.endPDFPage()
+            var offset = 0
+            while offset < attr.length {
+                let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: offset, length: 0), path, nil)
+                let count = CTFrameGetVisibleStringRange(frame).length
+                guard count > 0 else { break }
+                cg.beginPDFPage([kCGPDFContextMediaBox: boxData] as CFDictionary)
+                cg.saveGState()
+                cg.setFillColor(UIColor.white.cgColor)
+                cg.fill(letterBounds)
+                cg.textMatrix = .identity
+                CTFrameDraw(frame, cg)
+                cg.restoreGState()
+                cg.endPDFPage()
+                offset += count
+            }
         }
 
         // Full 2D Freeform Stationery + Floating Images + Typed Text + Ink Sheet
@@ -725,44 +764,23 @@ enum NoteExporter {
         cg.fill(canvasBounds)
         drawVectorStationery(in: cg, bounds: canvasBounds, template: template)
 
-        // 2. Floating CanvasImageItems in zIndex order
-        let sortedImages = layout.images.sorted { ($0.zIndex, $0.id) < ($1.zIndex, $1.id) }
-        for item in sortedImages {
-            let imgPath = PageStore.directory.appendingPathComponent(item.filename).path
-            guard let ui = UIImage(contentsOfFile: imgPath) else { continue }
-            if abs(item.rotation) > 0.0001 {
-                cg.saveGState()
-                cg.translateBy(x: item.frame.midX, y: item.frame.midY)
-                cg.rotate(by: CGFloat(item.rotation))
-                ui.draw(in: CGRect(
-                    x: -item.frame.width * 0.5,
-                    y: -item.frame.height * 0.5,
-                    width: item.frame.width,
-                    height: item.frame.height
-                ))
-                cg.restoreGState()
-            } else {
-                ui.draw(in: item.frame)
-            }
-        }
-
-        // 3. Typed text layer
-        let cleanTyped = migrated.cleanedTyped.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanTyped.isEmpty {
-            let textBox = canvasBounds.insetBy(dx: 20, dy: 20)
-            (cleanTyped as NSString).draw(
-                in: textBox,
-                withAttributes: PageStore.textAttributes
-            )
-        }
+        PageStore.drawPhotos(layout, in: cg, clip: canvasBounds)
+        scene.draw()
 
         // 4. Light-trait PKDrawing strokes
         if !drawing.strokes.isEmpty {
-            var inkImage: UIImage?
+            // At most one letter-sized raster per tile, even on a 6 x 20 canvas.
             UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-                inkImage = drawing.image(from: canvasBounds, scale: 2.0)
+                for y in stride(from: CGFloat.zero, to: canvasBounds.height, by: PageStore.unitHeight) {
+                    for x in stride(from: CGFloat.zero, to: canvasBounds.width, by: PageStore.unitWidth) {
+                        let tile = CGRect(x: x, y: y, width: PageStore.unitWidth, height: PageStore.unitHeight)
+                            .intersection(canvasBounds)
+                        if drawing.bounds.intersects(tile) {
+                            autoreleasepool { drawing.image(from: tile, scale: 2).draw(in: tile) }
+                        }
+                    }
+                }
             }
-            inkImage?.draw(in: canvasBounds)
         }
 
         UIGraphicsPopContext()
@@ -884,9 +902,13 @@ final class NoteAudioPlayerModel: NSObject, ObservableObject, AVAudioPlayerDeleg
 
     func prepareIfNeeded(urls: [URL], title: String, date: Date) {
         let key = urls.map(\.path).joined(separator: "|")
-        guard key != loadedSourceKey else { return }
+        guard key != loadedSourceKey || player == nil else { return }
         stop()
-        loadedSourceKey = key
+        player = nil
+        duration = 0
+        currentTime = 0
+        preparedShareURL = nil
+        loadedSourceKey = nil
         errorMessage = nil
 
         guard !urls.isEmpty else { return }
@@ -894,16 +916,16 @@ final class NoteAudioPlayerModel: NSObject, ObservableObject, AVAudioPlayerDeleg
             let playURL: URL
             if urls.count == 1, let single = urls.first {
                 playURL = single
-                preparedShareURL = single
             } else {
                 let joined = try NoteExporter.exportConcatenatedWAV(from: urls, title: title, date: date)
                 playURL = joined
-                preparedShareURL = joined
             }
             let p = try AVAudioPlayer(contentsOf: playURL)
             p.delegate = self
-            p.prepareToPlay()
+            guard p.prepareToPlay(), p.duration > 0 else { throw NoteExporter.ExportError.noValidAudioSegments }
             player = p
+            loadedSourceKey = key
+            preparedShareURL = playURL
             duration = max(0, p.duration)
             currentTime = 0
         } catch {

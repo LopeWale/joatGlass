@@ -14,20 +14,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 DEFAULT_PATH = Path(
     "~/Library/Application Support/JOAT/status.json"
 ).expanduser()
 
 _RESERVED_SAFE_PROJECTIONS = frozenset({
-    "openclaw", "agent_terminal", "personal_data", "a2a_connections",
+    "openclaw", "agent_terminal", "personal_data", "a2a_connections", "phone",
 })
 _OPENCLAW_STATES = frozenset({
     "not_configured",
@@ -72,6 +75,14 @@ _SAFE_REASONS = frozenset({
     "protocol_rejected",
     "native_credentials_unavailable",
 })
+_PHONE_MESSAGES_STATES = frozenset({
+    "off", "unreadable", "checking", "not_responding", "read_only", "ready",
+})
+_AGENT_PROVIDERS = frozenset({"claude", "codex", "antigravity"})
+_AGENT_STATES = frozenset({
+    "not_installed", "signed_out", "checking", "ready", "running", "approval_required",
+})
+_MODEL_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,80}")
 _HOST_PATTERN = re.compile(
     r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$"
 )
@@ -105,6 +116,10 @@ class StatusPublisher:
             # socket path, error string, calendar/list identity, or content.
             "personal_data": {"state": "checking"},
             "a2a_connections": {},
+            # JOAT Brain on the wearer's iPhone, which owns the glasses. The
+            # Mac knows only when that phone last asked it for something, and
+            # what it can offer; never addresses, accounts or content.
+            "phone": {"last_seen": 0.0, "messages": "off", "agents": []},
             "last_transcript": "",
             "last_reply": "",
             "last_card": "",
@@ -203,6 +218,34 @@ class StatusPublisher:
         self._state["personal_data"] = {"state": state}
         self.flush()
 
+    def mark_phone_seen(self) -> None:
+        """The paired iPhone just made an authorized request. The heartbeat
+        writes it out, so a polling phone never costs a file write each time."""
+        self._state["phone"] = {**self._state["phone"], "last_seen": time.time()}
+
+    def set_phone_services(
+        self, *, messages: str, agents: Sequence[Mapping[str, str]],
+    ) -> None:
+        """What this Mac can do for the iPhone, as fixed states only."""
+        if messages not in _PHONE_MESSAGES_STATES:
+            raise ValueError("invalid phone Messages state")
+        safe_agents: list[dict[str, str]] = []
+        for agent in agents:
+            provider, state = agent["provider"], agent["state"]
+            if provider not in _AGENT_PROVIDERS:
+                raise ValueError("invalid agent provider")
+            if state not in _AGENT_STATES:
+                raise ValueError("invalid agent state")
+            model = agent.get("model", "")
+            safe_agents.append({
+                "provider": provider,
+                "state": state,
+                "model": model if _MODEL_PATTERN.fullmatch(model) else "",
+            })
+        self._state["phone"] = {
+            **self._state["phone"], "messages": messages, "agents": safe_agents,
+        }
+
     def agent_terminal_projection(self) -> dict[str, str | bool]:
         """The only terminal data permitted to leave the Mac status model."""
         terminal = dict(self._state["agent_terminal"])
@@ -224,7 +267,9 @@ class StatusPublisher:
         self._state["counts"] = counts
         self.flush()
 
-    async def heartbeat(self, interval_s: float = 5.0) -> None:
+    async def heartbeat(
+        self, interval_s: float = 5.0, refresh: Callable[[], None] | None = None,
+    ) -> None:
         """Re-stamp the snapshot on a timer.
 
         set()/bump() fire only on EVENTS, but the shell declares a snapshot
@@ -234,8 +279,14 @@ class StatusPublisher:
         stay well under that window.
         """
         while True:
-            await asyncio.sleep(interval_s)
+            if refresh is not None:
+                try:
+                    refresh()
+                except Exception:
+                    # Liveness must outlast one bad projection.
+                    log.exception("status refresh failed")
             self.flush()
+            await asyncio.sleep(interval_s)
 
     def flush(self) -> None:
         self._state["at"] = time.time()

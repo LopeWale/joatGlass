@@ -10,6 +10,10 @@ struct JOATBrainApp: App {
     init() {
         // Started at process launch, not when the screen appears: an AppIntent
         // launch can start JOAT Brain in the background with no screen.
+        #if DEBUG && !targetEnvironment(simulator)
+        SavedMacConnection.seedLocalInstall()
+        AIKeychain.seedLocalGemini()
+        #endif
         JOATRuntime.shared.start(reason: "launch")
     }
 
@@ -67,7 +71,8 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
             guard hasAppBundle else { return "headless" }
             return UIApplication.shared.applicationState == .background ? "background" : "foreground"
         }()
-        Log.add("app launched (\(reason), \(stateLabel))")
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
+        Log.recordMetric("g2 launch build=\(build) app=\(stateLabel)")
         if hasAppBundle {
             UNUserNotificationCenter.current().delegate = self
             registerBackgroundRefreshIfNeeded()

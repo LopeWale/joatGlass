@@ -17,6 +17,7 @@ struct EngineStatus: Decodable {
     var agentTerminal: AgentTerminal = .init()
     var a2aConnections: [String: A2AConnection] = [:]
     var personalData: PersonalData = .init()
+    var phone: Phone = .init()
     var lastTranscript = ""
     var lastReply = ""
     var lastCard = ""
@@ -79,6 +80,50 @@ struct EngineStatus: Decodable {
         }
     }
 
+    /// JOAT Brain on the iPhone, which runs the glasses. The Mac knows only
+    /// when that phone last asked it for something, and what it can offer.
+    struct Phone: Decodable {
+        var lastSeen: Double = 0
+        var messages = "off"
+        var agents: [Agent] = []
+
+        struct Agent: Decodable, Identifiable {
+            var provider = ""
+            var state = "checking"
+            var model = ""
+            var id: String { provider }
+
+            enum CodingKeys: String, CodingKey { case provider, state, model }
+
+            init(provider: String, state: String, model: String = "") {
+                self.provider = provider
+                self.state = state
+                self.model = model
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                provider = (try? c.decodeIfPresent(String.self, forKey: .provider)) ?? ""
+                state = (try? c.decodeIfPresent(String.self, forKey: .state)) ?? "checking"
+                model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? ""
+            }
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case messages, agents
+            case lastSeen = "last_seen"
+        }
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            lastSeen = (try? c.decodeIfPresent(Double.self, forKey: .lastSeen)) ?? 0
+            messages = (try? c.decodeIfPresent(String.self, forKey: .messages)) ?? "off"
+            agents = (try? c.decodeIfPresent([Agent].self, forKey: .agents)) ?? []
+        }
+    }
+
     /// The engine's fixed-state proof of access to the app-owned EventKit
     /// bridge. This is deliberately separate from the Mac app's TCC snapshot.
     struct PersonalData: Decodable {
@@ -95,7 +140,7 @@ struct EngineStatus: Decodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case at, glasses, device, mic, notifications, stt, llm
+        case at, glasses, device, mic, notifications, stt, llm, phone
         case openClaw = "openclaw"
         case agentTerminal = "agent_terminal"
         case a2aConnections = "a2a_connections"
@@ -124,6 +169,7 @@ struct EngineStatus: Decodable {
         agentTerminal = (try? c.decodeIfPresent(AgentTerminal.self, forKey: .agentTerminal)) ?? .init()
         a2aConnections = (try? c.decodeIfPresent([String: A2AConnection].self, forKey: .a2aConnections)) ?? [:]
         personalData = (try? c.decodeIfPresent(PersonalData.self, forKey: .personalData)) ?? .init()
+        phone = (try? c.decodeIfPresent(Phone.self, forKey: .phone)) ?? .init()
         lastTranscript = s(.lastTranscript, "")
         lastReply = s(.lastReply, "")
         lastCard = s(.lastCard, "")

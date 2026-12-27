@@ -1,12 +1,13 @@
 import Foundation
 import os
+import OSLog
 
 /// In-memory log mirrored to the unified log (subsystem com.joatlabs.joatbrain, category spike).
 /// Stream it from the Mac with:  log stream --device --predicate 'subsystem == "com.joatlabs.joatbrain"'
 @MainActor
 final class Log: ObservableObject {
     static let shared = Log()
-    static let os = Logger(subsystem: "com.joatlabs.joatbrain", category: "spike")
+    nonisolated static let os = Logger(subsystem: "com.joatlabs.joatbrain", category: "spike")
 
     @Published private(set) var lines: [String] = []
     private let stamp: DateFormatter = {
@@ -15,11 +16,11 @@ final class Log: ObservableObject {
         return f
     }()
 
-    /// Documents/brain.log on the phone. Pull it with
+    /// Documents/brain-g2.log on the phone. Pull it with
     /// `xcrun devicectl device copy from --domain-type appDataContainer
-    ///  --domain-identifier com.joat.brain --source Documents/brain.log ...`
+    ///  --domain-identifier com.joat.brain --source Documents/brain-g2.log ...`
     nonisolated static let fileURL = FileManager.default
-        .urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("brain.log")
+        .urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("brain-g2.log")
     nonisolated private static let fileQueue = DispatchQueue(label: "com.joatlabs.joatbrain.logfile")
     nonisolated private static let fileStamp: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -46,7 +47,14 @@ final class Log: ObservableObject {
         }
     }
 
-    nonisolated static func add(_ message: String) {
+    // Free-form legacy messages can contain transcripts, names and service responses.
+    // Keep call sites identifiable without forwarding their arguments to any sink.
+    nonisolated static func add(_ message: String, file: String = #fileID, line: Int = #line) {
+        recordMetric("\(file):\(line)")
+    }
+
+    /// Only for audited Enterprise metrics. Never pass content or identifiers here.
+    nonisolated static func recordMetric(_ message: String) {
         os.info("\(message, privacy: .public)")
         appendToFile(message)
         // stderr is unbuffered: `xcrun devicectl device process launch --console`
@@ -64,23 +72,47 @@ final class Log: ObservableObject {
         await withCheckedContinuation { cont in
             fileQueue.async {
                 let outURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("joat-brain-diagnostics.txt")
+                    .appendingPathComponent("joat-g2-diagnostics.txt")
                 let diskText = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
                 let body = !diskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? diskText
                     : (fallbackLines.joined(separator: "\n") + "\n")
-                try? Data(body.utf8).write(to: outURL, options: .atomic)
+                let export = body + sdkLogSection()
+                try? Data(export.utf8).write(to: outURL, options: .atomic)
                 cont.resume(returning: outURL)
             }
         }
     }
 
-    /// Exports a `.txt` snapshot of `brain.log` (and in-memory lines) so iOS Share Sheet,
+    /// EvenDevicesSDK's own entries from this launch, so page failures can be read next to the
+    /// SDK's business and heartbeat diagnostics. The SDK marks these public and states it never
+    /// logs payloads, page text or licenses. Its per-write `EvenHubATT` trace is debug level, which
+    /// iOS does not keep; stream it live in Console.app with debug messages enabled.
+    nonisolated static func sdkLogSection(maxEntries: Int = 1_500) -> String {
+        var out = "\n=== EvenDevicesSDK log (this launch, notice level and above) ===\n"
+        do {
+            let store = try OSLogStore(scope: .currentProcessIdentifier)
+            let start = store.position(date: Date().addingTimeInterval(-6 * 3600))
+            let predicate = NSPredicate(format: "subsystem == %@ OR composedMessage BEGINSWITH %@",
+                                        "com.evenrealities.devices", "[EvenDevicesSDK]")
+            var rows: [String] = []
+            for case let entry as OSLogEntryLog in try store.getEntries(at: start, matching: predicate) {
+                rows.append("\(fileStamp.string(from: entry.date)) sdk \(entry.category) \(entry.composedMessage)")
+                if rows.count > maxEntries { rows.removeFirst(rows.count - maxEntries) }
+            }
+            out += rows.isEmpty ? "(no SDK entries retained)\n" : rows.joined(separator: "\n") + "\n"
+        } catch {
+            out += "(SDK log unavailable: \((error as NSError).code))\n"
+        }
+        return out
+    }
+
+    /// Exports a `.txt` snapshot of `brain-g2.log` (and in-memory lines) so iOS Share Sheet,
     /// AirDrop, and chat file pickers never reject the `.log` extension as "Invalid Media".
     static func exportShareURL() -> URL {
         fileQueue.sync {}
         let outURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("joat-brain-diagnostics.txt")
+            .appendingPathComponent("joat-g2-diagnostics.txt")
         let diskText = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
         let body: String
         if !diskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

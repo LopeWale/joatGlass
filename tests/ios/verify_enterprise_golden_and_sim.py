@@ -4,17 +4,18 @@ Full Golden + Pretext + Live-Seam EnterpriseGlassesLink -> evenhub-simulator Ver
 
 1. Compiles and runs `tests/ios/run_enterprise_live_seam.swift` against the REAL
    `EnterpriseG2SessionManager` + `EnterpriseGlassesLink` + `GlassWorkspacePresenter` +
-   `G2CommandScheduler` sources to capture a 29-checkpoint wire trace.
+   `G2CommandScheduler` sources to capture a mocked command trace.
 2. Runs `tests/ios/hub_plugin_golden.mjs --verify-trace` to enforce:
    - Real `@evenrealities/pretext` parity vs Swift `G2FirmwareText` (100+ probes)
    - Zero LVGL wrap overflow / scrollbars on EVERY emitted wire command (using real pretext)
-   - 1:1 Golden geometry diff against `apps/hub-plugin/src/` (Single Source of Truth)
+   - Layout regression comparisons using legacy screen fixtures
    - Zero illegal bounding-box overlaps, zero updateImage on Home swipe, zero notification bleed,
      idempotency, scroll-clamp behavior, and overlay state restoration
-3. Replays EVERY checkpoint's exact `EnterpriseGlassesLink` page + BMP4 tiles inside REAL
+3. Replays each rendered checkpoint's `EnterpriseGlassesLink` page + BMP4 tiles inside REAL
    `evenhub-simulator`, captures every 576x288 optical PNG, and runs non-vacuous automated
    pixel checks (LVGL scrollbar bar detector, spine integrity, Home 5-tab cursor/pane optical
-   verification, and overlay dimming/underlay pixel checks).
+   verification, and overlay dimming/underlay pixel checks). This is a visual proxy only.
+   It cannot validate native SDK behavior, radio timing or actual lens output.
 
 Usage:
   NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost" \
@@ -384,6 +385,7 @@ def audit_optical_screenshots(checkpoints: list[dict], png_map: dict[str, Image.
     counts = {
         "opticalScreensChecked": 0,
         "spinePixelChecks": 0,
+        "liveHeaderPixelChecks": 0,
         "scrollbarPixelChecks": 0,
         "overlayPixelChecks": 0,
         "homeOpticalChecks": 0,
@@ -416,6 +418,23 @@ def audit_optical_screenshots(checkpoints: list[dict], png_map: dict[str, Image.
             lit_r = count_lit(alpha, (288, 0, 576, 24))
             if lit_l < 40 or lit_r < 15:
                 failures.append(f"[OPTICAL:{name}] Header spine blank/missing: left={lit_l}px, right={lit_r}px")
+            # Test each distinct native header region. A lit clock alone could mask
+            # a missing title, and activity text could mask a missing mic icon.
+            fields = {t.get("containerName"): t for t in texts}
+            if name in home_tab_rows or "hdr-clock" in fields:
+                counts["liveHeaderPixelChecks"] += 1
+                if not {"hdr-clock", "hdr-activity"}.issubset(fields):
+                    failures.append(f"[OPTICAL:{name}] Incomplete live header")
+                for label, bounds in [
+                    ("clock", (24, 0, 88, 27)),
+                    ("title", (88, 0, 288, 24)),
+                    ("mic", (480, 0, 504, 24)),
+                ]:
+                    if count_lit(alpha, bounds) == 0:
+                        failures.append(f"[OPTICAL:{name}] Missing {label} in live header")
+                activity = fields.get("hdr-activity", {}).get("content", "").strip()
+                if activity and not count_lit(alpha, (296, 0, 476, 27)):
+                    failures.append(f"[OPTICAL:{name}] Activity text missing")
 
         # 2. LVGL scrollbar bar detector on every non-scrolling text container
         has_nav_pod = any(t.get("containerName") == "nav-pod" for t in texts)
@@ -656,7 +675,7 @@ def run_simulator_replay(
         gap = 8
         canvas = Image.new("RGB", (w * 2 + gap, h + header_h), (8, 12, 8))
         draw = ImageDraw.Draw(canvas)
-        draw.text((8, 7), f"HUB-PLUGIN (AUTHORITATIVE) · {base_name}", fill=(120, 255, 120))
+        draw.text((8, 7), f"LAYOUT REFERENCE · {base_name}", fill=(120, 255, 120))
         draw.text((w + gap + 8, 7), f"ENTERPRISE BLE · {base_name} (diffPx={diff_px})", fill=(120, 255, 120))
         draw.line([(w + gap // 2, 0), (w + gap // 2, h + header_h)], fill=(60, 140, 60), width=2)
         draw.line([(0, header_h - 1), (w * 2 + gap, header_h - 1)], fill=(40, 90, 40), width=1)
@@ -668,7 +687,7 @@ def run_simulator_replay(
             canvas.save(copy_to_dir / f"compare_{base_name}.png")
         if diff_px > 64:
             rebuild_failures.append(
-                f"Side-by-side optical drift vs authoritative hub-plugin on '{base_name}': diffPx={diff_px} (> 64 px limit)"
+                f"Side-by-side optical drift vs layout reference on '{base_name}': diffPx={diff_px} (> 64 px limit)"
             )
     if hub_keys:
         print(f"  [COMPARE] Wrote {len(hub_keys)} side-by-side hub-plugin vs Enterprise PNGs -> {compare_dir}", flush=True)

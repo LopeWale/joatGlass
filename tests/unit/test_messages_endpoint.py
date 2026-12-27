@@ -474,3 +474,14 @@ async def test_mark_thread_read_clears_unread_across_restarts_until_newer_messag
         assert [m["unread"] for m in newer_hist["messages"]] == [True, False, False]
     finally:
         await restarted.stop()
+
+
+async def test_only_an_authorized_request_counts_as_the_phone(relay) -> None:
+    endpoint, *_ = relay
+    seen: list[int] = []
+    endpoint._on_request = lambda: seen.append(1)
+    await _call(endpoint, "GET", "/health", token=None)
+    await _call(endpoint, "GET", "/v1/threads", token="wrong")
+    assert seen == []
+    await _call(endpoint, "GET", "/v1/threads")
+    assert seen == [1]

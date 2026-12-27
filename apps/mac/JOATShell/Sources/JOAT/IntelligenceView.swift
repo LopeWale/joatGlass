@@ -17,6 +17,9 @@ struct IntelligenceView: View {
                            value: readiness.value(status.llm), detail: "Produces JOAT’s answers",
                            healthy: readiness.isLive && status.llm == "ready")
             }
+            GroupBox("Agent Terminal") {
+                VStack(spacing: 0) { AgentStatusRows(readiness: readiness) }.padding(8)
+            }
             GroupBox("Agents") {
                 A2AConnectionSettings(engine: engine).padding(10)
             }
@@ -25,7 +28,7 @@ struct IntelligenceView: View {
                     ServiceRow(title: "Gateway", symbol: "network", value: gatewayValue,
                                healthy: readiness.isLive && ["connected_read_only", "connected_operator"].contains(status.openClaw.state))
                     Divider()
-                    ServiceRow(title: "Agent Terminal", symbol: "terminal", value: terminalValue,
+                    ServiceRow(title: "Gateway sessions", symbol: "terminal", value: terminalValue,
                                healthy: readiness.isLive && ["ready", "running"].contains(status.agentTerminal.state))
                     if readiness.isLive && !status.openClaw.endpointHost.isEmpty {
                         Text(status.openClaw.endpointHost).font(.caption.monospaced())

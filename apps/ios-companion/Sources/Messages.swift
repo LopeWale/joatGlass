@@ -1,5 +1,4 @@
 import Foundation
-import UIKit
 import Contacts
 
 /// Channel whose incoming glasses cards should be held while the glasses are
@@ -57,9 +56,10 @@ final class Messages: VoiceCommand, HoldableChannel {
         let queuedAt: Date
         /// The glasses' draft this is (a tap reply): its states go back.
         var uiAction: String? = nil
-        /// A group chat's name ("Family"): the send automation finds that
-        /// conversation (iOS 27 Send Message takes group chats). Nil for one person.
+        /// A group chat's name ("Family"). Nil for one person.
         var group: String? = nil
+        /// The Mac's id for the open conversation, so the sent text joins it.
+        var threadId: String? = nil
     }
 
     static let storeKey = "joat.messages.v1"
@@ -70,11 +70,6 @@ final class Messages: VoiceCommand, HoldableChannel {
     static let recentSeconds: TimeInterval = 600
     /// message_reply.py REPLY_PROMPT_TTL_SECONDS: "reply …" without the name.
     static let unaddressedSeconds: TimeInterval = 60
-    /// A text the automation has not collected by then is dropped, never
-    /// sent late.
-    static let sendWindow: TimeInterval = 60
-    /// From "Get Text to Send" to "Text Sent on Glasses": seconds in practice.
-    static let reportWindow: TimeInterval = 20
     /// Send Message cannot send to a group conversation without a Mac thread id.
     static let groupRefusal = "Group texts can't be sent from the glasses yet. Reply to one person instead."
     static let macRequiredRefusal = "Connect your Mac over Tailscale to send texts from the glasses."
@@ -103,15 +98,13 @@ final class Messages: VoiceCommand, HoldableChannel {
     var isThreadOpenOnGlass: ((String) -> Bool)?
 
     private(set) var texts: [Text] = []
-    private var outbox: [Outgoing] = []
-    private var inFlight: [Outgoing] = []
     private var selected: (id: String?, from: String, group: Bool, at: Date)?
     private(set) var lastArrival = Date.distantPast
     private(set) var pendingRecipientPicker: RecipientPicker?
     var hasPendingRecipientPicker: Bool { pendingRecipientPicker != nil }
 
     /// The home Mac's route for texts (MacMessages.swift); nil, or not
-    /// configured, on a phone that uses the Shortcuts automations alone.
+    /// configured, on a phone with no paired Mac.
     var mac: MacMessages?
     /// A conversation's name → the Mac's opaque thread id, so a reply goes to
     /// that very chat (a group's too), never to a name looked up again.
@@ -146,9 +139,9 @@ final class Messages: VoiceCommand, HoldableChannel {
         if let data = try? JSONEncoder().encode(texts) { UserDefaults.standard.set(data, forKey: Self.storeKey) }
     }
 
-    // MARK: - In: the Message automation
+    // MARK: - In
 
-    /// The wearer's automation names a group text "Group (Sender)".
+    /// A group text may arrive named "Group (Sender)".
     static let groupRe = try! NSRegularExpression(pattern: #"^(?<group>.+) \((?<person>[^()]+)\)$"#)
 
     static func looksLikeHandle(_ s: String) -> Bool {
@@ -201,19 +194,14 @@ final class Messages: VoiceCommand, HoldableChannel {
         return ""
     }
 
-    /// A text from the Message automation: its sender's saved name, its
-    /// group, then the spam check (SpamCheck: it can never stop a text the
-    /// way a refused Shortcuts step does). Spam stays off the glasses.
-    /// `done` runs once the text is on the glasses or kept off as spam (the
-    /// Shortcuts action waits for it: iOS may suspend JOAT Brain as soon as
-    /// the action returns).
-    /// `group`: the group chat's name, when the automation hands it over on
-    /// its own; else "<Group> (<Sender>)" in `from` still means a group.
-    /// `fromMac`: the home Mac names the group itself, so no wait for the
-    /// shortcut's "Add Group to Text" step. `quiet`: a text that arrived while
-    /// the phone was away is saved to its thread, not shown or spoken.
+    /// A text in: its sender's saved name, its group, then the spam check.
+    /// Spam stays off the glasses. `done` runs once the text is on the
+    /// glasses or kept off as spam.
+    /// `group`: the group chat's name; else "<Group> (<Sender>)" in `from`
+    /// still means a group. `quiet`: a text that arrived while the phone was
+    /// away is saved to its thread, not shown or spoken.
     func arrived(from rawFrom: String, body rawBody: String, group namedGroup: String? = nil,
-                 fromMac: Bool = false, quiet: Bool = false, sentAt: Date? = nil,
+                 quiet: Bool = false, sentAt: Date? = nil,
                  originKey: String? = nil, threadId: String? = nil, isGroupHint: Bool? = nil,
                  done: (() -> Void)? = nil) {
         let cleanOriginKey: String? = {
@@ -242,7 +230,7 @@ final class Messages: VoiceCommand, HoldableChannel {
             group = g
             person = who
         }
-        // A number the automation could not name: Contacts may know it.
+        // A number the Mac could not name: Contacts may know it.
         let rawHandle = Self.looksLikeHandle(person) ? person : nil
         let savedName = rawHandle.flatMap(Recipients.name(forHandle:))
         let name = savedName ?? person
@@ -254,13 +242,13 @@ final class Messages: VoiceCommand, HoldableChannel {
             group = nil
         }
         let handle = rawHandle ?? Self.resolve(person)?.handle
-        // The automation sends a name only when Contacts knows the sender
+        // The Mac sends a name only when Contacts knows the sender
         // (else the number or email), so a name is a saved contact even when
         // two contacts share it and `resolve` cannot pick one.
         let saved = savedName != nil || rawHandle == nil
         let isGroupMsg = (isGroupHint == true) || (group != nil)
         let thread = group ?? name
-        // An automation that fires twice for one text shows it once (the
+        // One text that arrives twice shows once (the
         // first may already carry its group: `speaker` is then the sender).
         // Never collapse a 1-1 message with a group message from the same person!
         if cleanOriginKey == nil, let last = texts.last, !last.outgoing, last.body == body,
@@ -281,11 +269,6 @@ final class Messages: VoiceCommand, HoldableChannel {
         let text = Text(id: textId, from: thread, handle: isGroupMsg ? nil : handle, body: body,
                         at: sentAt ?? Date(), outgoing: false, speaker: isGroupMsg ? name : nil,
                         threadId: threadId, isGroup: isGroupMsg)
-        // No group yet: the shortcut's next steps (Find Conversation, then
-        // "Add Group to Text") may name one. The text is saved now and shown
-        // in a moment, with or without it (2026-11-14: Find Conversation
-        // came first and failed, and the text never reached the glasses).
-        let waitsForGroup = !isGroupMsg && !fromMac
         SpamCheck.check(from: name, saved: saved || isGroupMsg, body: body) { [weak self] spam in
             defer { done?() }
             guard let self else { return }
@@ -299,19 +282,12 @@ final class Messages: VoiceCommand, HoldableChannel {
             self.persist()
             if quiet { self.onChange?(); return }
             self.lastArrival = Date()
-            guard waitsForGroup else { self.present(text.id); return }
-            self.flushAwaiting()
-            let task = UIApplication.shared.beginBackgroundTask(withName: "joat.text.group")
-            let work = DispatchWorkItem { [weak self] in self?.flushAwaiting() }
-            self.awaitingGroup = (text.id, work, task)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.groupWait, execute: work)
+            self.present(text.id)
         }
     }
 
-    /// A text the home Mac read from Messages (MacMessages.swift). It takes
-    /// the same road as the automation's: its sender's name, its group, the
-    /// spam check, then the glasses. The Mac names the group itself, so no
-    /// "Add Group to Text" wait is needed.
+    /// A text the home Mac read from Messages (MacMessages.swift): its sender's
+    /// name, its group, the spam check, then the glasses.
     func arrivedFromMac(_ t: MacMessages.Incoming, quiet: Bool = false, done: @escaping () -> Void) {
         let effectiveLabel: String = {
             if t.group,
@@ -343,10 +319,10 @@ final class Messages: VoiceCommand, HoldableChannel {
         if macHistory[t.thread] != nil { refreshHistory(threadId: t.thread) }
         let stableKey = "mac-\(t.id)"
         if t.group {
-            arrived(from: t.person, body: t.text, group: effectiveLabel, fromMac: true, quiet: quiet,
+            arrived(from: t.person, body: t.text, group: effectiveLabel, quiet: quiet,
                     sentAt: t.at, originKey: stableKey, threadId: t.thread, isGroupHint: true, done: done)
         } else {
-            arrived(from: effectiveLabel, body: t.text, fromMac: true, quiet: quiet,
+            arrived(from: effectiveLabel, body: t.text, quiet: quiet,
                     sentAt: t.at, originKey: stableKey, threadId: t.thread, isGroupHint: false, done: done)
         }
     }
@@ -405,20 +381,6 @@ final class Messages: VoiceCommand, HoldableChannel {
         return Self.looksLikeHandle(recipient) ? .to(recipient) : nil
     }
 
-    /// How long a text waits for the shortcut's "Add Group to Text" step.
-    static let groupWait: TimeInterval = 2.5
-    /// The text saved but not yet on the glasses, waiting for its group.
-    private var awaitingGroup: (id: String, work: DispatchWorkItem, task: UIBackgroundTaskIdentifier)?
-
-    /// The waiting text goes on the glasses as it is.
-    private func flushAwaiting() {
-        guard let waiting = awaitingGroup else { return }
-        awaitingGroup = nil
-        waiting.work.cancel()
-        present(waiting.id)
-        if waiting.task != .invalid { UIApplication.shared.endBackgroundTask(waiting.task) }
-    }
-
     /// A saved text goes on the glasses: its card, and the Messages page.
     /// Whether the glasses can show a text now (worn and connected); set by
     /// MessageHold. Nil: unknown, so show it.
@@ -469,30 +431,6 @@ final class Messages: VoiceCommand, HoldableChannel {
             if fresh { say?("\(t.from) says: \(t.body)") }
         }
         onChange?()
-    }
-
-    /// "Add Group to Text": the conversation the newest text arrived in. A
-    /// group's name makes that text the group's; no name, or the person's
-    /// own, leaves it one person's.
-    func conversation(group raw: String?) {
-        let group = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        defer { flushAwaiting() }
-        // The text this step belongs to: the one waiting, or the newest in.
-        let index = awaitingGroup.flatMap { w in texts.lastIndex(where: { $0.id == w.id }) }
-            ?? texts.lastIndex(where: { !$0.outgoing && Date().timeIntervalSince($0.at) < 15 })
-        guard let i = index else {
-            Log.add("text in: a conversation arrived with no new text to add it to")
-            return
-        }
-        let t = texts[i]
-        guard !group.isEmpty, t.speaker == nil, group.caseInsensitiveCompare(t.from) != .orderedSame else {
-            Log.add("text in: one person's conversation")
-            return
-        }
-        texts[i] = Text(id: t.id, from: group, handle: nil, body: t.body, at: t.at, outgoing: false, speaker: t.from)
-        persist()
-        Log.add("text in: in the group \(group)")
-        if awaitingGroup?.id != t.id { onChange?() }
     }
 
     // MARK: - Voice
@@ -664,16 +602,14 @@ final class Messages: VoiceCommand, HoldableChannel {
             Task { @MainActor in completion(.notFound) }
             return
         }
-        if let exactThread = fallbackMatchForKnownThread(trimmed),
-           exactThread.label.caseInsensitiveCompare(trimmed) == .orderedSame {
-            Task { @MainActor in completion(.exact(exactThread)) }
-            return
-        }
         Recipients.resolveAll(rawName, seconds: seconds) { [weak self] result in
             guard let self else {
                 completion(result)
                 return
             }
+            // A cached conversation labelled "Alex" cannot disambiguate a new
+            // message between several contacts named Alex. Explicit replies
+            // already have their own selected thread and bypass this lookup.
             switch result {
             case .exact, .ambiguous:
                 completion(result)
@@ -688,11 +624,6 @@ final class Messages: VoiceCommand, HoldableChannel {
                 }
             }
         }
-    }
-
-    private func fallbackMatchForKnownThread(_ rawName: String) -> Recipients.Match? {
-        let matches = fallbackMatchesForKnownThreads(rawName)
-        return matches.count == 1 ? matches[0] : nil
     }
 
     private func fallbackMatchesForKnownThreads(_ rawName: String) -> [Recipients.Match] {
@@ -758,8 +689,7 @@ final class Messages: VoiceCommand, HoldableChannel {
         return texts.contains { $0.from == thread && $0.isGroupMessage }
     }
 
-    /// Where a reply to `thread` goes: a group by its name (the send
-    /// automation finds that conversation; looking the name up in Contacts
+    /// Where a reply to `thread` goes: a group by its name (looking the name up in Contacts
     /// could text one person instead), a person by number or email.
     private func replyRecipient(_ thread: String, isGroupOverride: Bool? = nil) -> String {
         if isGroupOverride ?? isGroup(thread) { return thread }
@@ -837,44 +767,67 @@ final class Messages: VoiceCommand, HoldableChannel {
             finish(Self.macRequiredRefusal)
             return
         }
-        let item = Outgoing(id: ConfirmGate.hex(8), label: label, recipient: recipient, body: body, queuedAt: Date(),
-                            uiAction: uiAction, group: group)
         let resolvedTid: String? = {
             if case .thread(let tid) = route { return tid }
             return threadId
         }()
+        let item = Outgoing(id: ConfirmGate.hex(8), label: label, recipient: recipient, body: body, queuedAt: Date(),
+                            uiAction: uiAction, group: group, threadId: resolvedTid)
         sendViaMac(item, route, threadId: resolvedTid)
     }
 
-    /// Legacy Shortcuts intent hook ("Get Text to Send").
-    func nextOutgoing() -> Outgoing? {
-        outbox.removeAll { Date().timeIntervalSince($0.queuedAt) > Self.sendWindow }
-        guard !outbox.isEmpty else {
-            Log.add("text out requested, none waiting")
-            return nil
-        }
-        let item = outbox.removeFirst()
-        inFlight.append(item)
-        return item
+    private func isOnOpenThread(_ item: Outgoing) -> Bool {
+        (item.threadId != nil && activeThread?.id == item.threadId)
+            || (threadSender?.caseInsensitiveCompare(item.label) == .orderedSame)
     }
 
-    /// "Text Sent on Glasses": Send Message ran without an error.
-    func sent() {
-        // The shortcut runs Get Text to Send, Send Message, then this, within
-        // seconds: the text it sent is the newest one collected. One whose
-        // Send Message failed never reports, so it expires instead of
-        // taking the next text's confirmation (review, 2026-10-30).
-        inFlight.removeAll { Date().timeIntervalSince($0.queuedAt) > 2 * Self.sendWindow }
-        guard !inFlight.isEmpty else {
-            Log.add("text sent reported, nothing in flight")
-            return
+    /// The text joins its conversation as `▷` while it goes out.
+    private func showSending(_ item: Outgoing) {
+        texts.removeAll { $0.id == item.id }
+        texts.append(Text(id: item.id, from: item.label, handle: item.recipient, body: item.body,
+                          at: Date(), outgoing: true, threadId: item.threadId, isGroup: item.group != nil))
+        lastSendGlyph[item.id] = "▷"
+        if isOnOpenThread(item) {
+            onThreadChange?()
+        } else {
+            hud.receipt("Sending to \(item.label)…")
         }
-        finishSent(inFlight.removeLast())
+        onChange?()
     }
 
-    /// The home Mac sends it (MacMessages.swift): no Shortcuts automation, so
-    /// no notification, no collection step, no waiting on a Notification
-    /// automation that may not run.
+    private func sendFailed(_ item: Outgoing, _ text: String, possiblySent: Bool) {
+        if possiblySent {
+            lastSendGlyph[item.id] = "?"
+            persist()
+        } else {
+            texts.removeAll { $0.id == item.id }
+            lastSendGlyph.removeValue(forKey: item.id)
+        }
+        if isOnOpenThread(item) { onThreadChange?() }
+        onChange?()
+        if let a = item.uiAction, let d = draftUI, d.id == a {
+            ui(d, possiblySent ? "uncertain" : "failed", text)
+        }
+        finish(text)
+    }
+
+    /// The Mac's history now holds the sent text: poll immediately and once more
+    /// after 2 s so macOS `imagent` -> `chat.db` flush is picked up cleanly.
+    private func syncFromMac(_ item: Outgoing) {
+        let sync = { [weak self] in
+            guard let self else { return }
+            if let tid = item.threadId, !tid.isEmpty {
+                self.refreshHistory(threadId: tid)
+            } else {
+                self.refreshHistory(item.label)
+            }
+            self.refreshFromMac()
+        }
+        sync()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: sync)
+    }
+
+    /// The home Mac sends it (MacMessages.swift).
     private func sendViaMac(_ item: Outgoing, _ route: MacMessages.Route, threadId: String? = nil) {
         let via: String
         switch route {
@@ -882,58 +835,23 @@ final class Messages: VoiceCommand, HoldableChannel {
         case .to: via = "handle"
         }
         Log.add("text out via the Mac (\(via)): to=\(item.label) (\(item.body.count) chars)")
-        let onThisThread = (threadId != nil && activeThread?.id == threadId)
-            || (threadSender?.caseInsensitiveCompare(item.label) == .orderedSame)
-        // Record provisional in-flight row (`▷`) immediately so `MESSAGES · CONVERSATION`
-        // and `MESSAGES` update on the lens at once instead of staying frozen while
+        // The `▷` row shows at once instead of staying frozen while
         // Tailscale + AppleScript + macOS `imagent` (`chat.db`) run.
-        texts.removeAll { $0.id == item.id }
-        texts.append(Text(id: item.id, from: item.label, handle: item.recipient, body: item.body,
-                          at: Date(), outgoing: true, threadId: threadId, isGroup: item.group != nil))
-        lastSendGlyph[item.id] = "▷"
-        if onThisThread {
-            onThreadChange?()
-        } else {
-            hud.receipt("Sending to \(item.label)…")
-        }
-        onChange?()
+        showSending(item)
 
-        mac?.send(route, text: item.body, clientId: item.id) { [weak self] result in
+        // An older conversation may be gone from the Mac's list: one person's
+        // text then goes to the number Contacts confirms, never a group's.
+        let number = item.group == nil && Self.looksLikeHandle(item.recipient)
+            && Self.refusal(label: item.label, recipient: item.recipient) == nil ? item.recipient : nil
+        mac?.send(route, text: item.body, clientId: item.id, name: item.label, number: number) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success:
                 self.finishSent(item, threadId: threadId)
-                // The Mac's history now holds the sent text: poll immediately and once more
-                // after 2 s so macOS `imagent` -> `chat.db` flush is picked up cleanly.
-                let syncMac = { [weak self] in
-                    guard let self else { return }
-                    if let tid = threadId, !tid.isEmpty {
-                        self.refreshHistory(threadId: tid)
-                    } else {
-                        self.refreshHistory(item.label)
-                    }
-                    self.refreshFromMac()
-                }
-                syncMac()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: syncMac)
+                self.syncFromMac(item)
             case .failure(let failure):
                 Log.add("text out via the Mac failed: \(failure.possiblySent ? "maybe sent" : "not sent")")
-                if failure.possiblySent {
-                    self.lastSendGlyph[item.id] = "?"
-                    self.persist()
-                } else {
-                    self.texts.removeAll { $0.id == item.id }
-                    self.lastSendGlyph.removeValue(forKey: item.id)
-                }
-                if (threadId != nil && self.activeThread?.id == threadId)
-                    || (self.threadSender?.caseInsensitiveCompare(item.label) == .orderedSame) {
-                    self.onThreadChange?()
-                }
-                self.onChange?()
-                if let a = item.uiAction, let d = self.draftUI, d.id == a {
-                    self.ui(d, failure.possiblySent ? "uncertain" : "failed", failure.text)
-                }
-                self.finish(failure.text)
+                self.sendFailed(item, failure.text, possiblySent: failure.possiblySent)
             }
         }
     }
@@ -963,11 +881,6 @@ final class Messages: VoiceCommand, HoldableChannel {
             finish("Sent to \(item.label).")
         }
         onChange?()
-    }
-
-    private func uiFailed(_ item: Outgoing, _ text: String) {
-        guard let a = item.uiAction, let d = draftUI, d.id == a else { return }
-        ui(d, "failed", text)
     }
 
     private func finish(_ text: String) {
@@ -1448,6 +1361,13 @@ final class Messages: VoiceCommand, HoldableChannel {
 
     private static let finishedStates: Set<String> = ["cancelled", "sent", "failed", "uncertain"]
 
+    /// A question or a review is open. A text already confirmed is on its way and must
+    /// not stop the wearer from starting the next one.
+    private var isDrafting: Bool {
+        guard let d = draftUI else { return false }
+        return d.state != "sending" && !Self.finishedStates.contains(d.state)
+    }
+
     /// message.ui: exactly these six keys, or the plugin drops it.
     private func ui(_ d: Draft, _ state: String, _ text: String) {
         d.state = state
@@ -1463,7 +1383,7 @@ final class Messages: VoiceCommand, HoldableChannel {
             finish("Open Messages and choose a conversation first.")
             return
         }
-        if let d = draftUI, !Self.finishedStates.contains(d.state) { return }
+        if isDrafting { return }
         let macTid: String? = active.id.hasPrefix("local-") ? nil : active.id
         let d = Draft(requestId: v.requestId, selectionId: v.selectionId, label: active.label,
                       recipient: replyRecipient(active.label, isGroupOverride: active.group),
@@ -1486,7 +1406,7 @@ final class Messages: VoiceCommand, HoldableChannel {
         clearRecipientPicker()
         visit = (requestId, traceId)
         activeThread = nil
-        if let d = draftUI, !Self.finishedStates.contains(d.state) { return }
+        if isDrafting { return }
         let d = Draft(requestId: requestId, selectionId: traceId, label: "", recipient: "")
         draftUI = d
         ui(d, "preparing", "Preparing your message…")
@@ -1807,7 +1727,7 @@ final class Messages: VoiceCommand, HoldableChannel {
 
     // MARK: - Contacts
 
-    /// A spoken or Shortcuts name to a number or email. A number or an email
+    /// A spoken name to a number or email. A number or an email
     /// is taken as it is.
     static func resolve(_ raw: String) -> (label: String, handle: String)? {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)

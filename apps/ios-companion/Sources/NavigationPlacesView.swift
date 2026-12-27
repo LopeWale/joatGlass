@@ -343,9 +343,15 @@ struct NavigationPlacesView: View {
     }
 
     private var selectedMode: String {
-        get { navSettings.preferredMode }
-        nonmutating set { navSettings.preferredMode = newValue }
+        get { trip?.mode ?? navSettings.preferredMode }
+        nonmutating set {
+            trip = nil
+            navSettings.preferredMode = newValue
+        }
     }
+    /// The mode a shared place, link or voice request asked for: that trip
+    /// only, so the Default Travel Mode setting stays as the wearer set it.
+    @State private var trip: (mode: String, place: String?)?
 
     @State private var searchText = ""
     @State private var suppressSearchUpdate = false
@@ -437,6 +443,12 @@ struct NavigationPlacesView: View {
         .onReceive(NotificationCenter.default.publisher(for: .joatNavigationConsumeInbox)) { _ in
             consumePendingCommand()
         }
+        .onChange(of: selectedCandidate?.choiceId) { _, next in
+            guard let current = trip, current.place != next else { return }
+            // A trip with no place yet takes the first one found for it.
+            trip = current.place == nil && next != nil ? (current.mode, next) : nil
+        }
+        .onChange(of: navSettings.preferredMode) { _, _ in trip = nil }
         .onChange(of: navigation.activeSummary?.sessionId) { _, _ in
             syncInitialCamera(animated: true)
         }
@@ -1406,7 +1418,6 @@ struct NavigationPlacesView: View {
         }
 
         let normalizedMode = JOATSettings.NavigationSettings.normalizeMode(cmd.mode)
-        defaults.set(normalizedMode, forKey: SharedNavConfig.preferredModeKey)
 
         var candidate: NavCandidate?
         if let pt = cmd.point, pt.isValid {
@@ -1478,7 +1489,7 @@ struct NavigationPlacesView: View {
                 return
             }
 
-            selectedMode = outcome.mode
+            trip = (outcome.mode, outcome.candidate?.choiceId)
             if let candidate = outcome.candidate {
                 suppressSearchUpdate = true
                 searchText = candidate.label

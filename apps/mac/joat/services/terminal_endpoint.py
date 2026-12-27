@@ -29,6 +29,7 @@ import os
 import re
 import secrets
 import stat
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,15 @@ MAX_SESSION_KEY_CHARS = 256
 MAX_RECENT_MESSAGES = 6
 MAX_RECENT_MESSAGE_CHARS = 600
 MAX_APPROVAL_SUMMARY_CHARS = 240
+
+_CONFIG_ACTIONS = frozenset({
+    "refresh", "connectors.sync", "set_model", "set_cwd", "set_gemini_key",
+    "new_session", "resume_session", "send_instruction", "cancel_run",
+    "decide_approval", "set_assistant_seat", "account.select", "account.activate",
+    "account.add", "account.remove", "login.start", "login.code", "login.cancel",
+    "login.dismiss",
+})
+"""Names safe to log. Anything else a request sends is logged as "unknown"."""
 
 _MODEL_ID = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 _CLAUDE_MODEL_OPTIONS = ("default", "sonnet", "opus", "fable")
@@ -160,6 +170,8 @@ class TerminalEndpoint:
         gemini_key_path: Path = DEFAULT_GEMINI_KEY_PATH,
         antigravity_installed: Callable[[], bool] = _default_antigravity_installed,
         connectors: McpConnectorStore | None = None,
+        on_request: Callable[[], None] | None = None,
+        reprobe_s: float = 30.0,
     ) -> None:
         self._roster = roster
         self._models = models
@@ -176,6 +188,9 @@ class TerminalEndpoint:
         self._statuses: dict[tuple[Provider, str], AccountStatus] = {}
         self._probe_tasks: set[asyncio.Task[Any]] = set()
         self._notice: str | None = None
+        self._on_request = on_request
+        self._reprobe_s = reprobe_s
+        self._reprobe_at = 0.0
 
     @property
     def port(self) -> int:
@@ -228,6 +243,64 @@ class TerminalEndpoint:
                 self._statuses[(profile.provider, profile.profile_id)] = item
             else:
                 self._statuses[(profile.provider, profile.profile_id)] = AccountStatus("unknown")
+
+    def reprobe_unknown(self) -> None:
+        """Ask again about a sign-in nobody could read.
+
+        The first check runs while the whole engine starts, and a busy Mac can
+        time it out. Left alone, "unknown" reads as signed out on the glasses
+        and blocks an agent that is ready to work.
+        """
+        now = time.monotonic()
+        if now < self._reprobe_at:
+            return
+        unknown = [
+            profile
+            for provider in PROVIDERS
+            if self._signin.binary(provider) is not None
+            for profile in (self._registry.active(provider),)
+            if self._statuses.get(
+                (provider, profile.profile_id), AccountStatus("unknown"),
+            ).state == "unknown"
+        ]
+        if not unknown:
+            return
+        self._reprobe_at = now + self._reprobe_s
+        for profile in unknown:
+            task = asyncio.get_running_loop().create_task(self._reprobe(profile))
+            self._probe_tasks.add(task)
+            task.add_done_callback(self._probe_tasks.discard)
+
+    async def _reprobe(self, profile: AccountProfile) -> None:
+        try:
+            await self.probe(profile)
+        except Exception:
+            log.warning("%s sign-in check failed; trying again later", profile.provider)
+
+    def agent_states(self) -> list[dict[str, str]]:
+        """Provider, fixed state and model for the Mac app. No account details."""
+        out: list[dict[str, str]] = []
+        for name in self._roster.names():
+            lane = self._roster.lane(name)
+            if lane is None:
+                continue
+            provider = _normalize_provider(getattr(lane.agent, "provider", None) or lane.name)
+            # The app shows one row per agent: its built-in lane, not extra ones.
+            if provider not in ("claude", "codex", "antigravity") or lane.name != provider:
+                continue
+            item = self._agent_item(lane.key, lane, provider)
+            if not item["installed"]:
+                state = "not_installed"
+            elif item["pendingApprovals"]:
+                state = "approval_required"
+            elif item["busy"]:
+                state = "running"
+            elif item["signIn"] == "unknown":
+                state = "checking"
+            else:
+                state = "ready" if item["loggedIn"] else "signed_out"
+            out.append({"provider": provider, "state": state, "model": item["currentModel"]})
+        return out
 
     # ── HTTP transport ───────────────────────────────────────────────────
 
@@ -299,6 +372,8 @@ class TerminalEndpoint:
 
         if not self._authorized(request.headers):
             return 401, {"ok": False, "error": "unauthorized"}
+        if self._on_request is not None:
+            self._on_request()
 
         if path == "/v1/state":
             if request.method != "GET":
@@ -314,20 +389,45 @@ class TerminalEndpoint:
                 return 400, {"ok": False, "error": "invalid JSON body"}
             if not isinstance(body, dict):
                 return 400, {"ok": False, "error": "JSON body must be an object"}
+            started = time.monotonic()
+            status = 500
             try:
-                notice = await self._apply_config(body)
-            except BadRequest as exc:
-                return exc.status, {"ok": False, "error": exc.message}
-            except AccountError as exc:
-                return 400, {"ok": False, "error": str(exc)}
-            snapshot = await self._state_snapshot(notice=notice)
-            return 200, snapshot
+                status, payload = await self._config_response(body)
+            finally:
+                self._log_config(body, status, time.monotonic() - started)
+            return status, payload
 
         return 404, {"ok": False, "error": "not found"}
+
+    async def _config_response(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            notice = await self._apply_config(body)
+        except BadRequest as exc:
+            return exc.status, {"ok": False, "error": exc.message}
+        except AccountError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        return 200, await self._state_snapshot(notice=notice)
+
+    @staticmethod
+    def _log_config(body: Mapping[str, Any], status: int, seconds: float) -> None:
+        """One line per request, from fixed names only.
+
+        The body can hold an instruction, a sign-in code or a key, and an
+        error can quote it, so neither is ever written here.
+        """
+        action = str(body.get("action") or "").strip()
+        target = _normalize_provider(body.get("provider") or body.get("lane"))
+        log.info(
+            "terminal request action=%s agent=%s status=%d ms=%d",
+            action if action in _CONFIG_ACTIONS else "unknown",
+            target if target in ("claude", "codex", "antigravity") else ("other" if target else "-"),
+            status, round(seconds * 1000),
+        )
 
     # ── State projection (secret-free) ───────────────────────────────────
 
     async def _state_snapshot(self, *, notice: str | None = None) -> dict[str, Any]:
+        self.reprobe_unknown()
         assistant_slot = self._models.slot("assistant")
         assistant_seat = (
             (assistant_slot.current.id or assistant_slot.current.label)
@@ -462,6 +562,7 @@ class TerminalEndpoint:
                     with contextlib.suppress(Exception):
                         has_key = bool(key_probe())
             logged_in = installed and has_key
+            sign_in = "missing" if not installed else ("logged_in" if has_key else "logged_out")
             if not installed:
                 detail = "Antigravity SDK missing"
             elif has_key:
@@ -477,7 +578,11 @@ class TerminalEndpoint:
             installed = self._signin.binary(cli_prov) is not None
             active_profile = self._registry.active(cli_prov)
             acct_status = self._statuses.get((cli_prov, active_profile.profile_id), AccountStatus("unknown"))
-            logged_in = installed and acct_status.state == "logged_in"
+            sign_in = acct_status.state if installed else "missing"
+            # Only a sign-out the CLI reported blocks an agent. When nobody could
+            # read the sign-in, the instruction goes through and the CLI answers.
+            # Older phone builds read just `loggedIn`, so it says "usable" too.
+            logged_in = sign_in in ("logged_in", "unknown")
             if not installed:
                 detail = f"Install {PROVIDER_TITLES[cli_prov]} on this Mac"
             elif acct_status.state == "logged_in":
@@ -490,7 +595,7 @@ class TerminalEndpoint:
             elif acct_status.state == "logged_out":
                 detail = f"Signed out ({active_profile.label})"
             else:
-                detail = active_profile.label
+                detail = "Checking sign-in"
             slot = self._models.slot(cli_prov)
             slot_model = (slot.current.id or "default") if slot is not None else "default"
             current_model = str(model_val or slot_model or "default")
@@ -512,6 +617,7 @@ class TerminalEndpoint:
             "provider": provider,
             "installed": installed,
             "loggedIn": logged_in,
+            "signIn": sign_in,
             "statusDetail": detail,
             "cwd": cwd,
             "currentModel": current_model,

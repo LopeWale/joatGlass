@@ -100,6 +100,17 @@ func runEntry() {
     let mainSwift = tempDir.appendingPathComponent("main.swift")
     let outBinary = tempDir.appendingPathComponent("live_seam_runner")
     try? FileManager.default.copyItem(at: harnessFile, to: mainSwift)
+    // Match the app's bundled assets. A simulator process reading the checkout
+    // under Documents directly can block in loadAtlas during the first render.
+    for asset in ["even-font.json", "even-font.png"] {
+        let source = repoRoot.appendingPathComponent("apps/hub-plugin/src/assets/\(asset)")
+        do {
+            try FileManager.default.copyItem(at: source, to: tempDir.appendingPathComponent(asset))
+        } catch {
+            fputs("Failed to stage \(asset): \(error)\n", stderr)
+            exit(1)
+        }
+    }
 
     let compile = Process()
     compile.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
@@ -805,13 +816,14 @@ private func runLiveSeamJourney(outPath: String) async {
         ]
 
         let names = Set(sdk.activeTexts.values.compactMap { $0["containerName"] as? String })
-        let genText = (sdk.activeTexts[15]?["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cardText = sdk.activeTexts.values.first { $0["containerName"] as? String == "conversation" }?["content"] as? String
+        let genText = (cardText?.components(separatedBy: "\n").last ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let hintText = (sdk.activeTexts[4]?["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let mainBox = sdk.activeTexts[1]
         let isAssistantOverlay = (mainBox?["xPosition"] as? Int) == 0 && (mainBox?["width"] as? Int) == 576 && hintText.contains("tap: dismiss")
         let stateInfo: [String: Any] = [
             "modalActive": link.presenter.modalActive,
-            "hasActiveNotificationPopup": names.contains("note-frame"),
+            "hasActiveNotificationPopup": names.contains("note-body"),
             "activeConversationOverlay": names.contains("conversation") && !link.presenter.modalActive && genText != "tap: review · 2x tap: cancel",
             "hasActivePrompt": names.contains("conversation") && genText == "tap: review · 2x tap: cancel",
             "hasActiveConfirm": link.presenter.modalActive,

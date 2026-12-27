@@ -15,7 +15,6 @@ import Foundation
 ///   WAV per note, to listen to and to run through the speech engine again.
 /// Called on the main queue.
 final class AudioCheck {
-    static let keepKey = "joat.diagnostics.keepNoteAudio"
     static var keepAudio: Bool { JOATSettings.keepNoteAudioEnabled() }
     var onFileOpened: ((_ noteId: String, _ fileName: String) -> Void)?
 
@@ -109,7 +108,7 @@ final class AudioCheck {
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd_HH.mm.ss"
         let prefix = String(note.prefix(6))
-        let url = Self.folder.appendingPathComponent("Note-\(f.string(from: Date()))-\(prefix).wav")
+        let url = Self.folder.appendingPathComponent("Note-\(f.string(from: Date()))-\(prefix)-\(UUID().uuidString).wav")
         fm.createFile(atPath: url.path, contents: Self.header(dataBytes: 0))
         guard let h = try? FileHandle(forWritingTo: url) else { return }
         _ = try? h.seekToEnd()
@@ -166,6 +165,8 @@ final class AudioCheck {
             }
         }
 
+        // A notebook page can span months. A time match alone is never ownership of its audio.
+        guard note.page != true else { return [] }
         let windowStart = note.created.addingTimeInterval(-5)
         let windowEnd = note.updated.addingTimeInterval(15)
         guard windowEnd >= windowStart else { return [] }
@@ -179,6 +180,11 @@ final class AudioCheck {
         for url in urls where url.pathExtension.lowercased() == "wav" {
             let name = url.lastPathComponent
             guard name.hasPrefix("Note") else { continue }
+            // Current files carry the owning note prefix after the timestamp.
+            if name.hasPrefix("Note-"), name.count > 31 {
+                let suffix = name.dropFirst(24)
+                if suffix.hasPrefix("-") && !suffix.dropFirst().hasPrefix(String(note.id.prefix(6))) { continue }
+            }
             let attrDate = ((try? fm.attributesOfItem(atPath: url.path))?[.creationDate] as? Date)
                 ?? (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
             if let attrDate, attrDate >= windowStart && attrDate <= windowEnd {

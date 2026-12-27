@@ -117,7 +117,8 @@ func runEntry() {
     }
 
     let mainSwift = tempDir.appendingPathComponent("main.swift")
-    let outBinary = tempDir.appendingPathComponent("omnifunction_runner")
+    // A previous run can leave read watermarks in the simulator defaults domain.
+    let outBinary = tempDir.appendingPathComponent("omnifunction_\(UUID().uuidString)")
     do {
         try FileManager.default.copyItem(at: testFile, to: mainSwift)
     } catch {
@@ -438,6 +439,16 @@ private func testStripPoliteLeadInAndDeterministicRouting(brain: Brain, link: Re
 
     // 1a. Capabilities: polite "open Mail", "open Antigravity", "open Claude", "go home"
     link.clear()
+    for (phrase, mode) in [("open stopwatch", "stopwatch"), ("open my timer", "timer"),
+                           ("show Pomodoro", "pomodoro"), ("switch to timers", "timer")] {
+        expectEqual(brain.routeCommand(phrase)?.activated, true, "\(phrase) activates the timekeeping panel")
+        expectEqual(brain.pomodoro.activeMode, mode, "\(phrase) selects its own mode after a different clock")
+    }
+    brain.pomodoro.setMode("pomodoro")
+    for phrase in ["open planning", "switch to my tasks"] {
+        expectEqual(brain.routeCommand(phrase)?.text, "Opening Reminders.", "Planning aliases open Reminders")
+        expectEqual(brain.capabilities.activeCapability, "TASKS", "Planning aliases own the task surface")
+    }
     let openMailReply = brain.routeCommand("can you open my mail?")
     expectEqual(openMailReply?.text, "Opening Mail.", "Polite 'can you open my mail?' routes to CapabilityMenu")
     expectEqual(openMailReply?.activated, true, "Mail capability activates lens")
@@ -661,6 +672,7 @@ private func testDirectToolExecutionAndHandoff(brain: Brain, link: RecordingPlug
     var createdPlaceIds: [String] = []
     let tempPrepDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("joat_prep_test_\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: tempPrepDir, withIntermediateDirectories: true)
     let testPrep = Prep(claude: ClaudeLink(config: nil), directory: tempPrepDir)
     brain.quickNotes.prep = testPrep
 
@@ -1343,7 +1355,6 @@ private func testAlwaysOnMacHandoffMessagesAndTerminal(brain: Brain, link: Recor
     brain.messages.arrived(
         from: "StalePhoneLocalOnly",
         body: "Old cached text from an earlier phone session",
-        fromMac: true,
         quiet: true,
         sentAt: Date().addingTimeInterval(-7200)
     )
@@ -1851,7 +1862,10 @@ private func testMessagesSummarySuggestRepliesAndLensContext(brain: Brain, link:
     expect(brain.activeGlassesContextSummary()?.contains("Messages") == true,
            "activeGlassesContextSummary reports Messages list when open")
 
-    // Select row 1 ("Alex Rivera") to open `MESSAGES · CONVERSATION`
+    // A recent local outgoing overlay can sort ahead of the mocked Mac rows.
+    let renderedRows = link.sent.last { $0.string("title") == "MESSAGES" }?["items"] as? [String] ?? []
+    let alexIndex = renderedRows.firstIndex { $0.contains("Alex Rivera") } ?? -1
+    expect(alexIndex > 0, "Alex Rivera is selectable after the New message row")
     brain.capabilities.handle(
         kind: "input",
         message: [
@@ -1859,7 +1873,7 @@ private func testMessagesSummarySuggestRepliesAndLensContext(brain: Brain, link:
             "event": [
                 "containerName": "capdata",
                 "selectedName": "MESSAGES",
-                "selectedIndex": 1,
+                "selectedIndex": alexIndex,
                 "requestId": "msg-ai-1",
                 "traceId": "sel-alex-1",
             ],

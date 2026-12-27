@@ -117,6 +117,10 @@ private final class StaleChatDbMacStub: @unchecked Sendable {
     var sendDelaySeconds: Double = 0.14
     var failNextSend = false
     var sentBodies: [String] = []
+    /// JOAT restarted on the Mac: it knows no conversation until it is asked to list them.
+    var forgotThreads = false
+    /// A conversation older than the Mac's recent list: only asking for its name (or nothing, if nil) brings it back.
+    var olderThread: (id: String, foundBy: String?)?
     private let seededAt: Double = Date().addingTimeInterval(-300).timeIntervalSince1970
 
     func start() -> String? {
@@ -144,13 +148,29 @@ private final class StaleChatDbMacStub: @unchecked Sendable {
         listener = nil
     }
 
-    private func handle(_ conn: NWConnection) {
-        conn.start(queue: queue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
+    private func handle(_ conn: NWConnection, _ sofar: Data = Data()) {
+        if sofar.isEmpty { conn.start(queue: queue) }
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, done, error in
             guard let self else { conn.cancel(); return }
-            let req = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let all = sofar + (data ?? Data())
+            let req = String(data: all, encoding: .utf8) ?? ""
+            // The body can arrive after the headers: wait for all of it.
+            let parts = req.components(separatedBy: "\r\n\r\n")
+            let length = parts[0].components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("content-length:") }
+                .flatMap { Int($0.dropFirst(15).trimmingCharacters(in: .whitespaces)) } ?? 0
+            if !done, error == nil, !all.isEmpty,
+               parts.count < 2 || parts.dropFirst().joined(separator: "\r\n\r\n").utf8.count < length {
+                self.handle(conn, all)
+                return
+            }
             let firstLine = req.components(separatedBy: "\r\n").first ?? ""
-            if firstLine.contains("POST /v1/send") {
+            let named = firstLine.contains("GET /v1/threads/") || (firstLine.contains("POST /v1/") && req.contains("\"thread\""))
+            if let older = self.olderThread, let by = older.foundBy, firstLine.contains("GET /v1/threads?"), firstLine.contains("q=\(by)") {
+                self.olderThread = nil
+                Self.reply(conn, status: "200 OK", json: "{\"threads\":[{\"id\":\"\(older.id)\",\"label\":\"\(by)\",\"group\":false,\"preview\":\"\",\"at\":1,\"unread\":false}]}")
+            } else if named && (self.forgotThreads || self.olderThread.map { req.contains($0.id) } == true) {
+                Self.reply(conn, status: "404 Not Found", json: "{\"error\":{\"type\":\"unknown_thread\",\"message\":\"list the threads again\"}}")
+            } else if firstLine.contains("POST /v1/send") {
                 self.lock.lock()
                 let delay = self.sendDelaySeconds
                 let shouldFail = self.failNextSend
@@ -169,6 +189,7 @@ private final class StaleChatDbMacStub: @unchecked Sendable {
                 let json = "{\"messages\":[{\"person\":\"Tunde Bakare\",\"from_me\":false,\"text\":\"Are you free at 4?\",\"at\":\(self.seededAt)}]}"
                 Self.reply(conn, status: "200 OK", json: json)
             } else if firstLine.contains("GET /v1/threads") {
+                self.forgotThreads = false
                 // Intentionally STALE chat.db threads list
                 let json = "{\"threads\":[{\"id\":\"chat-tunde\",\"label\":\"Tunde Bakare\",\"group\":false,\"preview\":\"Are you free at 4?\",\"at\":\(self.seededAt),\"unread\":false}]}"
                 Self.reply(conn, status: "200 OK", json: json)
@@ -264,8 +285,6 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
     var failNextCommandName: String?
     var failNextImageContainerId: Int?
     var failNextError: EnterpriseCommandError = .deviceRejected
-    var rejectCompressMode2 = false
-    var rejectCompressMode2KillsPage = false
     var holdNextImageContainerId: Int?
     var heldImageCompletion: (() -> Void)?
     var holdNextTextContainerId: Int?
@@ -279,6 +298,7 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
     var failNextAudioEnableNotReadyCount = 0
     /// Next N image sends retire the page exactly as `G2EvenHubSession.fail(page)` does.
     var imageFailuresThatRetirePage = 0
+    var onNativeDisconnect: (() -> Void)?
     var disconnectCalls = 0
     var otaCounter: Int64 = 0
     var otaFailsInsideStart = false
@@ -368,6 +388,7 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
     }
     func disconnect() {
         disconnectCalls += 1
+        onNativeDisconnect?()
         hasLiveNativeSession = false
         hasActivePage = false
         activeContainers.removeAll()
@@ -446,32 +467,6 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
                 failure: "timedOut", heartbeatCount: 1, details: ["pageSessionId": 1]
             ))
             deliver(.failure(.transportFailed))
-            return
-        }
-        if name == "updateImage", rejectCompressMode2, (parameters["compressMode"] as? Int) == 2 {
-            commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .failure(.deviceRejected), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
-            if rejectCompressMode2KillsPage {
-                // Exact `G2EvenHubSession.swift:272-274, 415-419`: fail(page) retires the page
-                // and emits `phase: "failed"` immediately BEFORE calling command completion!
-                hasActivePage = false
-                simulatedAudioStreaming = false
-                activeContainers.removeAll()
-                onEvenHubEvent?(EnterpriseHubEvent(
-                    namespace: EnterpriseG2SessionManager.namespace,
-                    serialNumber: "S200G2TEST0279",
-                    endpointID: UUID(),
-                    side: "right",
-                    sessionGeneration: 1,
-                    attemptGeneration: 1,
-                    operation: 1,
-                    phase: "failed",
-                    event: nil,
-                    failure: "deviceRejected",
-                    heartbeatCount: 1,
-                    details: [:]
-                ))
-            }
-            deliver(.failure(.deviceRejected))
             return
         }
         if name == "updateText",
@@ -625,6 +620,9 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
     }
 }
 
+// All events emitted on behalf of makeHarness must match its authenticated pair.
+private let harnessSerial = "G2SN0012345678"
+
 @MainActor
 private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0, foreground: (() -> Bool)? = nil) async -> (
     sdk: HostileEvenHubMockSDK,
@@ -643,9 +641,7 @@ private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0, 
     _ = try? store.saveImportedLicense(jsonData: lic)
 
     let prevMic = JOATSettings.shared.mic.mode
-    let prevComp = JOATSettings.shared.enterprise.imageCompressionMode
     JOATSettings.shared.mic.mode = (micMode == "on_demand") ? .onDemand : .glasses
-    JOATSettings.shared.enterprise.imageCompressionMode = .uncompressed
 
     let sdk = HostileEvenHubMockSDK()
     sdk.asyncCommandDelayMs = asyncDelayMs
@@ -668,7 +664,7 @@ private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0, 
     let leftID = UUID(), rightID = UUID()
     for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, leftID), (.right, rightID), (nil, nil)] {
         sdk.onEvent?(EnterpriseConnectionEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             side: side, endpointID: ep, sessionGeneration: 1, attemptGeneration: 1, phase: .ready, failure: nil
         ))
     }
@@ -682,10 +678,17 @@ private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0, 
     let cleanup = {
         session.disconnect()
         JOATSettings.shared.mic.mode = prevMic
-        JOATSettings.shared.enterprise.imageCompressionMode = prevComp
         try? FileManager.default.removeItem(at: tmpDir)
     }
     return (sdk, session, link, brain, leftID, cleanup)
+}
+
+@MainActor
+private func listNotifications(_ link: EnterpriseGlassesLink, _ count: Int) async {
+    link.send(["kind": "hud.notifications", "cards": (0..<count).map { i -> [String: Any] in
+        ["id": "fm-\(i)", "app": "Messages", "sender": "Sender \(i)", "body": "Text \(i)", "at": Date().timeIntervalSince1970 * 1000]
+    }])
+    await waitAsync(0.15)
 }
 
 @MainActor
@@ -815,33 +818,18 @@ private func runAllFailureModeTests(repoRoot: String) async {
               "Epoch 2 MUST still upload home-bot (id 20) even when Epoch 1's identical in-flight upload finishes late (got \(epoch2Uploads.count) uploads — 0 means BLANK LEFT PANEL!)")
     }
 
-    print("\n=== TEST 4: Overview left-panel speed, upload priority, chunk budget, and BLE pacing ===")
+    print("\n=== TEST 4: Overview picture budget and BLE pacing ===")
     do {
         let h = await makeHarness()
         defer { h.cleanup() }
         await waitAsync(0.35)
         let bootImages = h.sdk.commands.filter { $0.name == "updateImage" }
         let names = bootImages.compactMap { $0.parameters["containerName"] as? String }
-        let homeBotIdx = names.firstIndex(of: "home-bot") ?? 99
-        let hasHomeTop = names.contains("home-top")
-        let hdrLeftIdx = names.firstIndex(of: "hdr-left") ?? -1
-        let homeBotBytes = (bootImages.first { ($0.parameters["containerName"] as? String) == "home-bot" }?.parameters["data"] as? Data)?.count ?? 999_999
-        let hdrLeftBytes = (bootImages.first { ($0.parameters["containerName"] as? String) == "hdr-left" }?.parameters["data"] as? Data)?.count ?? 999_999
-        let hdrRightBytes = (bootImages.first { ($0.parameters["containerName"] as? String) == "hdr-right" }?.parameters["data"] as? Data)?.count ?? 999_999
-        let totalHomeImgBytes = bootImages.compactMap { ($0.parameters["data"] as? Data)?.count }.reduce(0, +)
-        let hasFirmwareInfo = h.link.presenter.activeSpec?.textContainers.contains { $0.name == "info" && $0.id == 2 } ?? false
-
-        check(!hasHomeTop && hasFirmwareInfo,
-              "Overview top-left (Date/Weather/Unread) MUST use firmware-font 'info' container with ZERO home-top image (names=\(names), hasInfo=\(hasFirmwareInfo))")
-        check(homeBotIdx < hdrLeftIdx,
-              "Left panel tabs (home-bot) must upload BEFORE header spine so tabs appear first (order=\(names))")
-        check(homeBotBytes <= 8_192,
-              "home-bot 120x134 BMP4 must be <= 8,192 B (2 BLE chunks, 8-px aligned), got \(homeBotBytes) B")
-        check(hdrLeftBytes < 2_500 && hdrRightBytes < 1_000,
-              "Trimmed header halves must drop their blank edges (were 3,574 B each, got hdr-left=\(hdrLeftBytes)B, hdr-right=\(hdrRightBytes)B)")
-        check(totalHomeImgBytes <= 10_500 && G2CommandScheduler.maxBusyRetries >= 6,
-              "Total Home boot images in safe compressMode=0 must be <= 10,500 B (15,306 B before trimming) with maxBusyRetries >= 6 (bytes=\(totalHomeImgBytes)B, retries=\(G2CommandScheduler.maxBusyRetries))")
-        print("  [INFO] Home image bytes (compressMode=0): home-bot=\(homeBotBytes)B, hdr-left=\(hdrLeftBytes)B, hdr-right=\(hdrRightBytes)B, total3=\(totalHomeImgBytes)B, order=\(names)")
+        let bytes = bootImages.compactMap { ($0.parameters["data"] as? Data)?.count }.reduce(0, +)
+        let fields = Set(h.link.presenter.activeSpec?.textContainers.map(\.name) ?? [])
+        check(names == ["hdr-right"] && bytes == 406 && fields.isSuperset(of: ["time", "info", "pane", "hint"]),
+              "Overview MUST send one 24x24 mic picture and keep the rest as text (pictures=\(names), bytes=\(bytes), texts=\(fields))")
+        check(G2CommandScheduler.maxBusyRetries >= 6, "maxBusyRetries >= 6 (got \(G2CommandScheduler.maxBusyRetries))")
     }
 
     print("\n=== TEST 5: Repeated phase='failed' must back off exponentially (no 250ms crash loop) ===")
@@ -1139,6 +1127,64 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
     print("\n=== TEST 10: Anti-starvation (text cannot starve nav-map), quiet-radio boot, & failed updateImage MUST retry ===")
     do {
+        let scheduler = G2CommandScheduler()
+        var replies: [() -> Void] = []
+        scheduler.executor = { _, _, done in replies.append { done(.success([:])) } }
+        scheduler.setReady(true)
+        scheduler.enqueuePage(name: "createPage", parameters: [:])
+        scheduler.setReady(false)
+        scheduler.setReady(true)
+        scheduler.enqueuePage(name: "createPage", parameters: [:])
+        check(replies.count == 2, "Both connections submit their own initial page")
+        replies.first?()
+        check(scheduler.inFlightCommand == "createPage" && !scheduler.isPageActive,
+              "Old createPage ACK must not complete the next connection's createPage")
+        replies.last?()
+        check(!scheduler.inFlight && scheduler.isPageActive, "Current connection's ACK activates the new page")
+    }
+    do {
+        let scheduler = G2CommandScheduler()
+        var images: [Data] = []
+        var order: [String] = []
+        var finish: (() -> Void)?
+        scheduler.executor = { _, params, done in
+            order.append(params["containerName"] as? String ?? "")
+            if let data = params["data"] as? Data { images.append(data) }
+            finish = { done(.success([:])) }
+        }
+        scheduler.setReady(true)
+        scheduler.noteHubLifecycleEvent(.active)
+        let a = Data(repeating: 1, count: 120), b = Data(repeating: 2, count: 120)
+        func picture(_ data: Data) {
+            scheduler.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: data)
+        }
+        picture(a)
+        finish?()
+        await waitAsync(0.15)
+        picture(b)
+        picture(a)
+        finish?()
+        await waitAsync(0.15)
+        check(images == [a, b, a], "Restore A after B was already sent, even if A was the last acknowledged image")
+        finish?()
+        scheduler.enqueueTextUpdate(containerId: 1, containerName: "main", content: "1")
+        picture(b)
+        picture(a)
+        finish?()
+        await waitAsync(0.15)
+        check(images == [a, b, a], "Returning to the mounted image cancels the unsent replacement without another upload")
+        scheduler.enqueueTextUpdate(containerId: 1, containerName: "main", content: "2")
+        scheduler.enqueueImageUpdate(containerId: 18, containerName: "hdr-right", bmp4Data: b)
+        scheduler.enqueueTextUpdate(containerId: 1, containerName: "main", content: "3")
+        scheduler.enqueueTextUpdate(containerId: 28, containerName: "nav-val", content: "4")
+        finish?()
+        check(order.last == "nav-val", "Live values get a turn before unsent artwork and repeated low-ID updates")
+        finish?()
+        finish?()
+        check(order.last == "hdr-right", "A waiting initial image gets a turn after two text commands")
+        finish?()
+    }
+    do {
         // 10a: Real ASYNC BLE timing: while each updateText is in flight, fresh 1 Hz GPS text ticks keep arriving.
         // Without anti-starvation, pendingText ALWAYS beats pendingImages so nav-map starves behind ALL 6 text bursts!
         let sdk = HostileEvenHubMockSDK()
@@ -1174,13 +1220,19 @@ private func runAllFailureModeTests(repoRoot: String) async {
         await waitAsync(0.35)
         let navMapIdx = sdk.commands.firstIndex { $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "nav-map" }
         let navTurnIdx = sdk.commands.firstIndex { $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "nav-turn" }
-        let textBeforeMap = navMapIdx.map { idx in sdk.commands[..<idx].filter { $0.name == "updateText" }.count } ?? 999
-        check(navTurnIdx != nil && navMapIdx != nil && navTurnIdx! < navMapIdx! && textBeforeMap <= 2,
-              "Async BLE: Unmounted nav-turn (id 25) & nav-map (id 20) MUST NOT be starved behind continuous 1 Hz updateText bursts (turnIdx=\(String(describing: navTurnIdx)), mapIdx=\(String(describing: navMapIdx)), textsBeforeMap=\(textBeforeMap))")
+        if let turn = navTurnIdx, let map = navMapIdx, turn < map {
+            let early = sdk.commands[..<turn].filter { $0.name == "updateText" }
+            check(early.count == 2 && Set(early.compactMap { $0.parameters["containerId"] as? Int }) == [1, 28],
+                  "Both live fields get one turn before the first picture")
+            check(sdk.commands[(turn+1)..<map].contains { $0.name == "updateText" },
+                  "Use the image pacing gap for live values before nav-map")
+        } else {
+            check(false, "Both images must arrive within 350ms, turn before map")
+        }
 
         // 10b: Real ASYNC BLE boot (`asyncDelayMs: 15`) — under `Always On (Glasses Mic)` (`"glasses"`),
-        // `audioControl(enabled: true)` (`1` packet) MUST fire immediately after `createPage` so first
-        // power-on unmutes all 4 glasses mics immediately without waiting behind multi-second image uploads!
+        // the pictures go first and `audioControl(enabled: true)` follows them, as 26b(ii) also requires:
+        // on Dec 22 hardware a picture that started with the microphone on timed out and ended the page.
         let h = await makeHarness(micMode: "glasses", asyncDelayMs: 15)
         defer { h.cleanup() }
         await waitAsync(0.45)
@@ -1189,8 +1241,8 @@ private func runAllFailureModeTests(repoRoot: String) async {
         } ?? -1
         let firstBootImgIdx = h.sdk.commands.firstIndex { $0.name == "updateImage" } ?? 9999
         let lastBootImgIdx = h.sdk.commands.lastIndex { $0.name == "updateImage" } ?? -1
-        check(audioOnIdx == 1 && audioOnIdx < firstBootImgIdx && lastBootImgIdx > audioOnIdx,
-              "Async BLE: Under Always-On, audioControl(enabled: true) MUST run immediately after createPage before multi-second image uploads (audioOnIdx=\(audioOnIdx), firstImgIdx=\(firstBootImgIdx), lastImgIdx=\(lastBootImgIdx))")
+        check(firstBootImgIdx < 9999 && lastBootImgIdx < audioOnIdx,
+              "Async BLE: Under Always-On, audioControl(enabled: true) MUST run once the first pictures are on the glasses (audioOnIdx=\(audioOnIdx), firstImgIdx=\(firstBootImgIdx), lastImgIdx=\(lastBootImgIdx))")
 
         // 10c: Failed updateImage MUST invalidate GlassWorkspacePresenter's lastImageById cache so next render RETRIES!
         let sdk2 = HostileEvenHubMockSDK()
@@ -1222,126 +1274,33 @@ private func runAllFailureModeTests(repoRoot: String) async {
               "After failed updateImage (.transportFailed), GlassWorkspacePresenter MUST NOT keep optimistic lastImageById — next render MUST retry nav-map (attempts=\(allAttempts.count), succeeded=\(succeeded.count))")
     }
 
-    print("\n=== TEST 11: G2ImageCodec LZ4 ratios, exact round-trip, corruption negative-control, BLE speedup, & .deviceRejected auto-fallback ===")
+    print("\n=== TEST 11: Pictures go to the SDK as they are, in compressMode 0 ===")
     do {
-        // 11a: Canonical XXH32 spec vectors (`XXH32("", 0) == 0x02CC5D05`, `XXH32("abc", 0) == 0x32D153FF`)
-        check(G2ImageCodec.xxHash32([], seed: 0) == 0x02CC_5D05,
-              "XXH32 empty vector matches canonical spec 0x02CC5D05")
-        check(G2ImageCodec.xxHash32(Array("abc".utf8), seed: 0) == 0x32D1_53FF,
-              "XXH32('abc', 0) matches canonical spec 0x32D153FF")
-
-        // 11b: Build REAL rasterized G2 HUD tiles (Overview 4 tiles, Reminders 288x144, Navigation 264x144)
-        let (hdrL, hdrR) = G2HudRasterizer.shared.renderHeaderSpine(clock: "4:20", label: "JOAT", activities: [], micOpen: true, battery: nil, charging: false)
-        let (homeTop, homeBot) = G2HudRasterizer.shared.renderHomeStaticTiles(
-            date: "Sat, Dec 12", weather: "72°F Clear", unread: 2,
-            tabs: [("notifications", "Notifications"), ("planner", "Planner"), ("news", "News"), ("pomodoro", "Pomodoro"), ("quicknotes", "QuickNotes")]
-        )
-        let remCard = G2HudRasterizer.shared.renderReminderCard(from: [
-            "title": "Submit enterprise build", "dueUnixMs": Date().timeIntervalSince1970 * 1000 + 900_000,
-            "late": 1, "today": 2, "tomorrow": 0, "later": 1, "undated": 0,
-        ])
-        let (navTurn, navMap) = G2HudRasterizer.shared.renderNavigationTiles(
+        let (_, navMap) = G2HudRasterizer.shared.renderNavigationTiles(
             maneuver: "turn_right", mode: "walking",
             geometry: [(37.7749, -122.4194), (37.7765, -122.4194), (37.7765, -122.4180)],
             position: (37.7749, -122.4194), heading: 0, speedMps: 1.2, progressM: 0,
             maneuverAlongM: 180, maneuverLabel: "Market St"
         )
-        let realTiles: [(String, Data)] = [
-            ("hdr-left", hdrL), ("hdr-right", hdrR), ("home-top", homeTop), ("home-bot", homeBot),
-            ("rem-card", remCard), ("nav-turn", navTurn), ("nav-map", navMap),
-        ]
-
-        // Every LZ4 mode MUST round-trip byte-for-byte identically AND shrink every single G2 tile to 1 BLE chunk (<= 4,096 B)!
-        var allModesExact = true
-        var allModesSingleChunk = true
-        var frameSummary: [String] = []
-        for mode in [EnterpriseImageCompressionMode.lz4Frame, .lz4SizePrefixed, .lz4RawBlock, .lz4Lvgl] {
-            for (name, raw) in realTiles {
-                let enc = G2ImageCodec.encode(raw, mode: mode)
-                let dec = G2ImageCodec.decode(enc.data, mode: mode, expectedUncompressedSize: raw.count)
-                if dec != raw || enc.compressMode != 2 {
-                    allModesExact = false
-                }
-                if enc.chunkCount != 1 || enc.wireByteCount > 4096 {
-                    allModesSingleChunk = false
-                }
-                if mode == .lz4Frame {
-                    frameSummary.append("\(name):\(raw.count)->\(enc.wireByteCount)B")
-                }
-            }
+        let sdk = HostileEvenHubMockSDK()
+        let sched = G2CommandScheduler()
+        sched.executor = { name, params, done in
+            sdk.executeEvenHubCommand(name: name, parameters: params, completion: done)
         }
-        check(allModesExact, "All 4 LZ4 modes MUST round-trip all 7 real G2 BMP4 tiles byte-for-byte identically")
-        check(allModesSingleChunk, "Every real G2 tile (including 20.8KB rem-card & 19.1KB nav-map) MUST compress to <= 4,096 B (1 single BLE chunk!)")
-        print("  [INFO] LZ4 Frame sizes: \(frameSummary.joined(separator: ", "))")
-
-        // 11c: Negative control — flipping 1 bit in LZ4 Frame header/payload MUST fail decode (no silent pass!)
-        let navEncoded = G2ImageCodec.encode(navMap, mode: .lz4Frame)
-        var corruptedHeader = navEncoded.data
-        corruptedHeader[14] ^= 0xFF // corrupt xxHash32 header checksum byte
-        var corruptedPayload = navEncoded.data
-        corruptedPayload[corruptedPayload.count - 6] ^= 0xFF
-        check(G2ImageCodec.decode(corruptedHeader, mode: .lz4Frame, expectedUncompressedSize: navMap.count) == nil,
-              "Negative control: Corrupting LZ4 Frame header checksum byte MUST fail decode")
-        check(G2ImageCodec.decode(corruptedPayload, mode: .lz4Frame, expectedUncompressedSize: navMap.count) != navMap,
-              "Negative control: Corrupting LZ4 Frame payload byte MUST NOT decode identically to original BMP4")
-
-        // 11d: BLE physics comparison — measure legacy 4-tile 21.2KB Overview vs new firmware-font + cropped 3-tile 8.6KB Overview (safe mode 0) & LZ4 codec speedup!
-        let phys = HostileEvenHubMockSDK()
-        let legacyOverviewRawMs: Double = [Data(repeating: 0, count: 3574), Data(repeating: 0, count: 3574), Data(repeating: 0, count: 5878), Data(repeating: 0, count: 8158)].map {
-            phys.estimateBleTransfer(name: "updateImage", parameters: ["data": $0, "compressMode": 0]).ms
-        }.reduce(0.0, +)
-        let overviewRawMs: Double = [hdrL, hdrR, homeBot].map {
-            phys.estimateBleTransfer(name: "updateImage", parameters: ["data": $0, "compressMode": 0]).ms
-        }.reduce(0.0, +)
-        let overviewLz4Ms: Double = [hdrL, hdrR, homeBot].map {
-            let enc = G2ImageCodec.encode($0, mode: .lz4Frame)
-            return phys.estimateBleTransfer(name: "updateImage", parameters: ["data": enc.data, "compressMode": 2]).ms
-        }.reduce(0.0, +)
-        let navRawMs = phys.estimateBleTransfer(name: "updateImage", parameters: ["data": navMap, "compressMode": 0]).ms
-        let navLz4Ms = phys.estimateBleTransfer(name: "updateImage", parameters: ["data": navEncoded.data, "compressMode": 2]).ms
-        check(overviewRawMs < legacyOverviewRawMs * 0.72 && (legacyOverviewRawMs - overviewRawMs) >= 1800 && overviewLz4Ms < overviewRawMs * 0.65 && navLz4Ms < navRawMs * 0.25,
-              "BLE physics: Firmware-font 'info' 3-tile Overview MUST cut >=1800ms off safe compressMode=0 BLE time vs legacy 4-tile while preserving hardware-proven 288x24 + 120x134 dimensions (legacy: \(Int(legacyOverviewRawMs))ms -> mode0: \(Int(overviewRawMs))ms -> lz4: \(Int(overviewLz4Ms))ms; nav-map: \(Int(navRawMs))ms -> \(Int(navLz4Ms))ms)")
-
-        // 11e: .deviceRejected on compressMode: 2 MUST auto-fallback to compressMode: 0 with ZERO crash loop & valid BMP4!
-        // Also test .busy retry on compressMode: 2 MUST NOT double-compress!
-        let fbSdk = HostileEvenHubMockSDK()
-        let fbSched = G2CommandScheduler()
-        fbSched.imageCompressionModeProvider = { .lz4Frame }
-        var fallbackModes: [EnterpriseImageCompressionMode] = []
-        fbSched.onImageCompressionFallback = { fallbackModes.append($0) }
-        fbSched.executor = { name, params, done in
-            fbSdk.executeEvenHubCommand(name: name, parameters: params, completion: done)
-        }
-        fbSched.setReady(true)
-        fbSched.enqueuePage(name: "createPage", parameters: [
+        sched.setReady(true)
+        sched.enqueuePage(name: "createPage", parameters: [
             "widgetId": 1,
             "textObjects": [["containerId": 1, "containerName": "main", "x": 0, "y": 0, "width": 100, "height": 40, "content": "OK"]],
-            "imageObjects": [["containerId": 20, "containerName": "nav-map", "x": 296, "y": 56, "width": 264, "height": 144]],
+            "imageObjects": [["containerId": 20, "containerName": "nav-map", "x": 296, "y": 38, "width": 264, "height": 144]],
         ])
-        // First trigger a .busy on compressMode: 2, then succeed -> verify retried payload is NOT double-compressed!
-        fbSdk.failNextImageContainerId = 20
-        fbSdk.failNextError = .busy
-        fbSched.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: navMap)
+        sdk.failNextImageContainerId = 20
+        sdk.failNextError = .busy
+        sched.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: navMap)
         await waitAsync(0.20)
-        let busyRetries = fbSdk.commands.filter { $0.name == "updateImage" && ($0.parameters["containerId"] as? Int) == 20 }
-        let busyRetryWire = busyRetries.last?.parameters["data"] as? Data
-        let busyRetryDecoded = busyRetryWire.flatMap { G2ImageCodec.decode($0, mode: .lz4Frame, expectedUncompressedSize: navMap.count) }
-        check(busyRetries.count == 2 && busyRetryDecoded == navMap,
-              ".busy retry on compressMode: 2 MUST NOT double-compress the LZ4 payload (attempts=\(busyRetries.count), exactRoundTrip=\(busyRetryDecoded == navMap))")
-
-        // Now reject compressMode: 2 with .deviceRejected -> MUST auto-fallback to raw BMP4 (compressMode: 0)!
-        fbSdk.rejectCompressMode2 = true
-        let beforeFb = fbSdk.commands.count
-        var fbResult: Result<[String: Any], EnterpriseCommandError>?
-        fbSched.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: remCard) { fbResult = $0 }
-        await waitAsync(0.15)
-        let fbUploads = fbSdk.commands[beforeFb...].filter { $0.name == "updateImage" }
-        let fbFirstMode = fbUploads.first?.parameters["compressMode"] as? Int
-        let fbLastMode = fbUploads.last?.parameters["compressMode"] as? Int
-        let fbLastData = fbUploads.last?.parameters["data"] as? Data
-        let fbSucceeded: Bool = { if case .success = fbResult { return true }; return false }()
-        check(fbUploads.count == 2 && fbFirstMode == 2 && fbLastMode == 0 && fbLastData == remCard && fbSucceeded && fbSched.lz4AutoFallbackActive && fallbackModes == [.lz4Frame],
-              "Firmware .deviceRejected on compressMode: 2 MUST automatically fall back to compressMode: 0 raw BMP4 without breaking delivery (uploads=\(fbUploads.count), modes=\(String(describing: fbFirstMode))->\(String(describing: fbLastMode)), fallback=\(fbSched.lz4AutoFallbackActive))")
+        let sends = sdk.commands.filter { $0.name == "updateImage" }
+        check(sends.count == 2 && sends.allSatisfy {
+            ($0.parameters["data"] as? Data) == navMap && ($0.parameters["compressMode"] as? Int) == 0
+        }, "11: the picture and its retry after busy MUST carry the same bytes in compressMode 0 (sends=\(sends.count))")
     }
 
     print("\n=== TEST 12: Cold-launch bluetoothUnavailable race & default Enterprise transport ===")
@@ -1502,7 +1461,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         for i in 0..<50 {
             h.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: UUID(),
                 side: "right",
                 sessionGeneration: 1,
@@ -1518,24 +1477,36 @@ private func runAllFailureModeTests(repoRoot: String) async {
         check(publishCount <= 2,
               "50 audioEvent frames with steady speakerRole MUST NOT trigger 50-100 SwiftUI objectWillChange storms (publishCount=\(publishCount))")
 
-        // 14b: Burst of 6 simultaneous Home downlinks (ambient + notifications + 4 panel tabs) MUST coalesce
-        // into <= 2 updateText calls (and NOT trigger renders for inactive tabs)!
-        let beforePanels = h.sdk.commands.count
-        h.link.send(["kind": "hud.ambient", "temperature": "71°", "condition": "Sunny", "unread": 2])
-        h.link.send(["kind": "hud.notifications", "cards": [["app": "Mail", "sender": "Sam", "body": "Ready to ship"]]])
-        for (idx, tabName) in ["planner", "news", "pomodoro", "quicknotes"].enumerated() {
-            h.link.send([
-                "kind": "hud.panel",
-                "tab": tabName,
-                "rev": idx + 1,
-                "headline": "Headline \(idx)",
-                "rows": ["Row A \(idx)", "Row B \(idx)"],
-            ])
+        // 14b: Six simultaneous Home downlinks (ambient + notifications + 4 panel tabs) MUST become ONE
+        // refresh: one new page when the empty overview gets its list, text alone once it has one.
+        func burst(_ round: Int) async -> (creates: Int, rebuilds: Int, pictures: Int, texts: [String]) {
+            let before = h.sdk.commands.count
+            h.link.send(["kind": "hud.ambient", "temperature": "\(70 + round)°", "condition": "Sunny", "unread": 2])
+            h.link.send(["kind": "hud.notifications", "cards": [["app": "Mail", "sender": "Sam", "body": "Ready to ship \(round)"]]])
+            for (idx, tabName) in ["planner", "news", "pomodoro", "quicknotes"].enumerated() {
+                h.link.send([
+                    "kind": "hud.panel",
+                    "tab": tabName,
+                    "rev": round * 10 + idx,
+                    "headline": "Headline \(round) \(idx)",
+                    "rows": ["Row A \(round) \(idx)", "Row B \(round) \(idx)"],
+                ])
+            }
+            await waitAsync(0.15)
+            for _ in 0..<40 where h.session.scheduler.hasPendingWork { await waitAsync(0.05) }
+            let sent = h.sdk.commands[before...]
+            func count(_ name: String) -> Int { sent.filter { $0.name == name }.count }
+            return (count("createPage"), count("rebuildPage"), count("updateImage"),
+                    sent.filter { $0.name == "updateText" }.map { $0.parameters["containerName"] as? String ?? "?" })
         }
-        await waitAsync(0.15)
-        let textUpdatesInBurst = h.sdk.commands[beforePanels...].filter { $0.name == "updateText" }.count
-        check(textUpdatesInBurst >= 1 && textUpdatesInBurst <= 3,
-              "Simultaneous 6-downlink Home burst MUST coalesce into a single Home refresh (textUpdates=\(textUpdatesInBurst))")
+        await listNotifications(h.link, 0)
+        let first = await burst(1)
+        check(first.creates == 0 && first.rebuilds == 1 && first.pictures <= 1 && first.texts.isEmpty,
+              "Simultaneous 6-downlink burst on the empty overview MUST coalesce into one rebuildPage with at most one picture (\(first))")
+        let second = await burst(2)
+        check(second.creates == 0 && second.rebuilds == 0 && second.pictures == 0
+                && !second.texts.isEmpty && Set(second.texts).count == second.texts.count,
+              "The same burst on a listed overview MUST only send text, each container once (\(second))")
     }
 
     print("\n=== TEST 15: Contextual Menu Wire Contract (Messages + QuickNotes lead actions NEVER dropped by position=0) ===")
@@ -1697,7 +1668,9 @@ private func runAllFailureModeTests(repoRoot: String) async {
         qn.prep = prep
         let capMenu = CapabilityMenu(link: link, panels: panels, reminders: reminders, cards: cards, quickNotes: qn)
         qn.menu = capMenu
+        var listInputCount = 0
         link.onUplink = { kind, obj, _ in
+            if kind == "input" { listInputCount += 1 }
             capMenu.handle(kind: kind, message: obj)
         }
 
@@ -1737,6 +1710,12 @@ private func runAllFailureModeTests(repoRoot: String) async {
         check(qnRows.first == "+ Create new note" && qnRows.count == 3,
               "Opening QuickNotes MUST show [+ Create new note, ...2 saved notes] (got \(qnRows))")
 
+        let beforeInvalid = listInputCount
+        for invalid in [UInt64(qnRows.count), UInt64.max] {
+            sendHub(sdk, leftID: leftID, event: "click", details: ["selectedItemIndex": invalid, "containerName": "list"], hb: &hb)
+        }
+        check(listInputCount == beforeInvalid, "Out-of-range list events must never select another note")
+
         // 16b: Tap "+ Create new note" (row 0) -> opens QUICKNOTES · PREP NOTE with ["● Q4 Board Prep", "Skip & start"]
         sendHub(sdk, leftID: leftID, event: "click", details: ["selectedItemIndex": 0, "containerName": "list"], hb: &hb)
         await waitAsync(0.10)
@@ -1752,19 +1731,19 @@ private func runAllFailureModeTests(repoRoot: String) async {
         check(qn.active && liveTextsAfterSkip.contains("Tap to record"),
               "Tapping 'Skip & start' on QUICKNOTES · PREP NOTE MUST start a new QuickNote (active=\(qn.active), text=\(liveTextsAfterSkip.prefix(60)))")
 
-        // 16d: Tap live note to start recording, then simulate contextual menu gesture (click + longPress + foregroundEnter + longPressRelease):
+        // 16d: Tap live note to start recording, then simulate contextual menu gesture (click + longPress + foregroundExit + longPressRelease):
         // opening the menu MUST send quicknotes-hold-cancel so recording state does NOT accidentally flip!
         sendHub(sdk, leftID: leftID, event: "click", details: ["containerName": "main"], hb: &hb)
         await waitAsync(0.06)
         let wasRecording = qn.isCapturingNoteAudio
         sendHub(sdk, leftID: leftID, event: "click", details: ["containerName": "main"], hb: &hb)
         sendHub(sdk, leftID: leftID, event: "longPress", details: ["containerName": "main"], hb: &hb)
-        sendHub(sdk, leftID: leftID, event: "foregroundEnter", details: ["kind": "system"], hb: &hb)
-        sendHub(sdk, leftID: leftID, event: "longPressRelease", details: ["containerName": "main"], hb: &hb)
         sendHub(sdk, leftID: leftID, event: "foregroundExit", details: ["kind": "system"], hb: &hb)
+        sendHub(sdk, leftID: leftID, event: "longPressRelease", details: ["containerName": "main"], hb: &hb)
+        sendHub(sdk, leftID: leftID, event: "foregroundEnter", details: ["kind": "system"], hb: &hb)
         await waitAsync(0.08)
         check(wasRecording && qn.isCapturingNoteAudio,
-              "Opening G2 contextual menu (tap + longPress -> foregroundEnter) on live QuickNote MUST undo menu tap and preserve recording state (before=\(wasRecording), after=\(qn.isCapturingNoteAudio))")
+              "Opening G2 contextual menu (tap + longPress -> foregroundExit) on live QuickNote MUST undo menu tap and preserve recording state (before=\(wasRecording), after=\(qn.isCapturingNoteAudio))")
 
         // 16e: Double-tap on live note -> QUICKNOTES · FINISH -> tap Discard -> returns to QUICKNOTES list!
         sendHub(sdk, leftID: leftID, event: "doubleClick", details: ["containerName": "main"], hb: &hb)
@@ -1870,6 +1849,8 @@ private func runAllFailureModeTests(repoRoot: String) async {
         var hb: UInt32 = 900
 
         // Measure Home swipe BLE time & zero-image invariant under MTU 185
+        await listNotifications(h.link, 6)
+        await waitAsync(0.25)
         let beforeSwipeIdx = h.sdk.commands.count
         let swipeWallStart = CFAbsoluteTimeGetCurrent()
         sendHub(h.sdk, leftID: h.leftID, event: "scrollDown", hb: &hb)
@@ -1881,7 +1862,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         let swipeImages = swipeCmds.filter { $0.name == "updateImage" }.count
         print("  [TIMING] Home swipe (MTU185 quiet): cmds=\(swipeCmds.count) attPkts=\(swipeAttPkts) bleEst=\(Int(swipeBleMs.rounded()))ms (10xWall=\(Int(swipeWallMs.rounded()))ms)")
         check(swipeImages == 0 && swipeBleMs > 0 && swipeBleMs <= 450,
-              "Home tab swipe over real MTU185 BLE MUST emit 0 images and complete within 450ms (bleEst=\(Int(swipeBleMs.rounded()))ms, attPkts=\(swipeAttPkts))")
+              "Home swipe over real MTU185 BLE MUST emit 0 images and complete within 450ms (bleEst=\(Int(swipeBleMs.rounded()))ms, attPkts=\(swipeAttPkts))")
 
         // 17c: 5.0 s native SDK heartbeat `.busy` collision recovery with real backoff timing (`G2EvenHubSession.swift:185, 408-413`)
         h.sdk.realBleDelayScale = 0
@@ -1901,15 +1882,6 @@ private func runAllFailureModeTests(repoRoot: String) async {
               "5.0s native SDK heartbeat .busy collision MUST retry and deliver updateText cleanly (sawBusy=\(sawBusyFail), ok=\(succeededAfterBusy))")
 
         // 17d: Measure COLD (cache-miss) `@MainActor` CPU time of `G2HudRasterizer` BMP4 generation (`enterprise-ios-sdk.md:482-483` main-queue warning)
-        let coldTabs: [(key: String, label: String)] = [
-            ("overview", "Overview"), ("schedule", "Schedule"), ("reminders", "Reminders"),
-            ("notifications", "Notifications"), ("news", "News")
-        ]
-        let tHomeRaster0 = CFAbsoluteTimeGetCurrent()
-        let (hTop, hBot) = G2HudRasterizer.shared.renderHomeStaticTiles(
-            date: "Sun Dec 13", weather: "68° ColdProbe", unread: 9, tabs: coldTabs
-        )
-        let homeRasterCpuMs = (CFAbsoluteTimeGetCurrent() - tHomeRaster0) * 1000.0
         let tSpine0 = CFAbsoluteTimeGetCurrent()
         let (spL, spR) = G2HudRasterizer.shared.renderHeaderSpine(
             clock: "7:59", label: "PROBE", activities: ["NAV"], micOpen: true, battery: 77, charging: false
@@ -1923,42 +1895,32 @@ private func runAllFailureModeTests(repoRoot: String) async {
         )
         let navRasterCpuMs = (CFAbsoluteTimeGetCurrent() - tNav0) * 1000.0
 
-        // Compute REAL uncompressed (`compressMode: 0`) vs LZ4 (`compressMode: 2`) BLE transfer times at MTU 185!
+        // Transfer estimates at MTU 185.
         let navRaw = navMap
-        let navLz4 = G2ImageCodec.encode(navRaw, mode: .lz4Frame)
-        let homeAllRawBytes = hTop.count + hBot.count + spL.count + spR.count
-        let homeAllLz4Bytes = [hTop, hBot, spL, spR].reduce(0) { $0 + G2ImageCodec.encode($1, mode: .lz4Frame).wireByteCount }
+        let homeAllRawBytes = spL.count + spR.count
 
         let bleProbe = HostileEvenHubMockSDK()
         bleProbe.singleATTMax = 182
         bleProbe.simulatedAudioStreaming = false
-        let homeTopIdle = bleProbe.estimateBleTransfer(name: "updateImage", parameters: ["containerName": "home-top", "data": hTop])
-        let homeBotIdle = bleProbe.estimateBleTransfer(name: "updateImage", parameters: ["containerName": "home-bot", "data": hBot])
         let spLIdle = bleProbe.estimateBleTransfer(name: "updateImage", parameters: ["containerName": "hdr-left", "data": spL])
         let spRIdle = bleProbe.estimateBleTransfer(name: "updateImage", parameters: ["containerName": "hdr-right", "data": spR])
-        let homeTotalIdleMs = homeTopIdle.ms + homeBotIdle.ms + spLIdle.ms + spRIdle.ms
+        let homeTotalIdleMs = spLIdle.ms + spRIdle.ms
         let navMapIdle = bleProbe.estimateBleTransfer(name: "updateImage", parameters: ["containerName": "nav-map", "data": navRaw])
         let navTurnIdle = bleProbe.estimateBleTransfer(name: "updateImage", parameters: ["containerName": "nav-turn", "data": navTurn])
-        let navLz4Idle = bleProbe.estimateBleTransfer(name: "updateImage", parameters: ["containerName": "nav-map", "data": navLz4.data])
 
         bleProbe.simulatedAudioStreaming = true
         let navMapAudio = bleProbe.estimateBleTransfer(name: "updateImage", parameters: ["containerName": "nav-map", "data": navRaw])
-        let navLz4Audio = bleProbe.estimateBleTransfer(name: "updateImage", parameters: ["containerName": "nav-map", "data": navLz4.data])
         bleProbe.singleATTMax = 147 // SDK admission minimum MTU 150 (`contract.json:31`)
         let navMapAudioMtu150 = bleProbe.estimateBleTransfer(name: "updateImage", parameters: ["containerName": "nav-map", "data": navRaw])
 
-        print(String(format: "  [CPU @MainActor] HomeRaster=%.2fms, SpineRaster=%.2fms, NavRaster=%.2fms", homeRasterCpuMs, spineRasterCpuMs, navRasterCpuMs))
-        print(String(format: "  [BLE MTU185 Home 4 tiles] raw=%dB (%.0fms idle, %d ATT pkts) vs LZ4=%dB (%.1fx smaller)",
-                     homeAllRawBytes, homeTotalIdleMs, homeTopIdle.attPackets + homeBotIdle.attPackets + spLIdle.attPackets + spRIdle.attPackets,
-                     homeAllLz4Bytes, Double(homeAllRawBytes) / Double(max(1, homeAllLz4Bytes))))
+        print(String(format: "  [CPU @MainActor] SpineRaster=%.2fms, NavRaster=%.2fms", spineRasterCpuMs, navRasterCpuMs))
+        print(String(format: "  [BLE MTU185 header pictures] raw=%dB (%.0fms idle, %d ATT pkts)",
+                     homeAllRawBytes, homeTotalIdleMs, spLIdle.attPackets + spRIdle.attPackets))
         print(String(format: "  [BLE MTU185 nav-map 264x144] raw=%dB (%d chunks, %d ATT pkts): idle=%.0fms, audio=%.0fms (maxChunk=%.0fms @MTU185, %.0fms @MTU150 vs 3000ms SDK timeout!)",
                      navRaw.count, navMapIdle.chunks, navMapIdle.attPackets, navMapIdle.ms, navMapAudio.ms, navMapAudio.maxChunkMs, navMapAudioMtu150.maxChunkMs))
-        print(String(format: "  [BLE MTU185 nav-map LZ4] wire=%dB (%d chunk, %d ATT pkts): idle=%.0fms, audio=%.0fms (nav-turn=%dB %.0fms)",
-                     navLz4.wireByteCount, navLz4Idle.chunks, navLz4Idle.attPackets, navLz4Idle.ms, navLz4Audio.ms, navTurn.count, navTurnIdle.ms))
-        check(homeRasterCpuMs < 80 && spineRasterCpuMs < 40 && navRasterCpuMs < 80,
-              "G2HudRasterizer synchronous CPU time must stay bounded (<80ms) while migrating heavy rasterization off MainActor per enterprise-ios-sdk.md:482 (home=\(String(format: "%.1f", homeRasterCpuMs))ms, nav=\(String(format: "%.1f", navRasterCpuMs))ms)")
-        check(navLz4.wireByteCount < navRaw.count / 3 && navLz4Idle.chunks == 1,
-              "LZ4 Frame encoding shrinks 264x144 nav-map into a single 4KB chunk (\(navRaw.count)B -> \(navLz4.wireByteCount)B)")
+        print(String(format: "  [BLE MTU185 nav-turn] %dB %.0fms", navTurn.count, navTurnIdle.ms))
+        check(spineRasterCpuMs < 40 && navRasterCpuMs < 80,
+              "G2HudRasterizer synchronous CPU time must stay bounded (<80ms) while migrating heavy rasterization off MainActor per enterprise-ios-sdk.md:482 (nav=\(String(format: "%.1f", navRasterCpuMs))ms)")
     }
 
     // =========================================================================
@@ -1982,10 +1944,6 @@ private func runAllFailureModeTests(repoRoot: String) async {
             await waitAsync(0.04)
         }
         let afterThinkingIdx = h.sdk.commands.count
-        let thinkingHasHomeBot = h.sdk.activeContainers.values.contains { $0.name == "home-bot" }
-        check(!thinkingHasHomeBot,
-              "JOAT 5-line overlay over Home MUST omit 100%-clipped all-black 'home-bot' (saves 8.2 KB / 48 ATT pkts)")
-
         h.link.send([
             "kind": "assistant.conversation",
             "operation": "replace",
@@ -2150,50 +2108,13 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
     print("\n=== TEST 19: All 6 Full-SDK-Source Contract Fixes + Negative Controls ===")
     do {
-        // 19a (Issue #1): LZ4 compressMode=2 rejection kills active page in real G2EvenHubSession ->
-        // MUST NOT strand orphaned updateImage on dead page AND autoProbeBestImageCompression MUST NOT
-        // race with failedPageRecoveryWork!
         let h = await makeHarness(micMode: "on_demand")
         defer { h.cleanup() }
-        h.sdk.rejectCompressMode2 = true
-        h.sdk.rejectCompressMode2KillsPage = true
-        h.sdk.commands.removeAll()
-        h.sdk.protocolViolations.removeAll()
-        var probeDone = false
-        var detectedMode: EnterpriseImageCompressionMode? = .lz4Frame
-        h.session.autoProbeBestImageCompression { mode in
-            detectedMode = mode
-            probeDone = true
-        }
-        await waitAsync(0.35)
-        check(probeDone && detectedMode == nil,
-              "autoProbeBestImageCompression MUST finish cleanly with nil when firmware rejects all 4 LZ4 modes")
-        check(h.sdk.protocolViolations.isEmpty,
-              "LZ4 rejection killing active page MUST produce 0 orphaned-updateImage protocol violations (got \(h.sdk.protocolViolations))")
-        check(h.sdk.hasActivePage,
-              "After all 4 LZ4 modes fail during probe, normal glasses workspace MUST be restored")
-
-        // Negative control on normal LZ4 auto-fallback when real SDK kills the page:
-        h.session.applyImageCompressionMode(.lz4Frame)
-        h.sdk.commands.removeAll()
-        h.sdk.protocolViolations.removeAll()
-        h.session.restoreWorkspaceOnGlasses()
-        await waitAsync(0.45)
-        check(h.session.scheduler.lz4AutoFallbackActive && JOATSettings.shared.enterprise.imageCompressionMode == .uncompressed,
-              "Normal LZ4 rejection MUST latch lz4AutoFallbackActive = true AND persist .uncompressed back into JOATSettings")
-        check(h.sdk.protocolViolations.isEmpty,
-              "Normal LZ4 rejection killing page MUST NEVER send orphaned updateImage onto retired page (got \(h.sdk.protocolViolations))")
-        let recoveredMode0Imgs = h.sdk.commands.filter { $0.name == "updateImage" && ($0.parameters["compressMode"] as? Int) == 0 }
-        check(!recoveredMode0Imgs.isEmpty,
-              "After LZ4 page failure recovery, workspace MUST rebuild with safe compressMode=0")
-        h.sdk.rejectCompressMode2 = false
-        h.sdk.rejectCompressMode2KillsPage = false
 
         // 19b (Issue #2): Terminal `closed` with `abnormalExit` vs clean `exit`
-        // Simulate a confirmed 5s heartbeat so 19a's intentional LZ4 recovery backoff resets cleanly.
         h.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: "S200G2TEST0279",
+            serialNumber: harnessSerial,
             endpointID: h.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -2218,7 +2139,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         h.sdk.hasActivePage = false
         h.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: "S200G2TEST0279",
+            serialNumber: harnessSerial,
             endpointID: h.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -2246,7 +2167,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         h.sdk.hasActivePage = false
         h.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: "S200G2TEST0279",
+            serialNumber: harnessSerial,
             endpointID: h.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -2351,7 +2272,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         hShut.sdk.hasActivePage = false
         hShut.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: "S200G2TEST0279",
+            serialNumber: harnessSerial,
             endpointID: hShut.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -2371,7 +2292,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         hShut.sdk.protocolViolations.removeAll()
         hShut.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: "S200G2TEST0279",
+            serialNumber: harnessSerial,
             endpointID: hShut.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -2405,7 +2326,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
     print("\n=== TEST 20: All 11 Associated-Logic, Mic, State, UI, & Validator Fixes + Negative Controls ===")
     do {
         // 20a (Issue #7): Hold-to-Talk (on_demand) opens glasses mic on longPress, closes after flush,
-        // AND cancels mic + PTT cleanly when foregroundEnter opens OS contextual menu!
+        // AND cancels mic + PTT cleanly when the page leaves the front (foregroundExit)!
         let hPtt = await makeHarness(micMode: "on_demand")
         defer { hPtt.cleanup() }
         var pttUplinks: [[String: Any]] = []
@@ -2423,25 +2344,25 @@ private func runAllFailureModeTests(repoRoot: String) async {
         check(openedMicOnPtt && sentPttStart,
               "on_demand longPress MUST open glasses mic (audioControl true) AND emit ptt_start (mic=\(openedMicOnPtt), start=\(sentPttStart))")
 
-        // OS menu interrupts PTT via foregroundEnter -> MUST emit ptt_cancel AND close mic!
+        // The page leaves the front during a hold -> MUST emit ptt_cancel AND close mic!
         hPtt.sdk.commands.removeAll()
         pttUplinks.removeAll()
-        sendHub(hPtt.sdk, leftID: hPtt.leftID, event: "foregroundEnter", hb: &hb)
+        sendHub(hPtt.sdk, leftID: hPtt.leftID, event: "foregroundExit", hb: &hb)
         await waitAsync(0.05)
         let closedMicOnMenu = hPtt.sdk.commands.contains(where: { $0.name == "audioControl" && ($0.parameters["enabled"] as? Bool) == false })
         let sentPttCancel = pttUplinks.contains(where: { (($0["obj"] as? [String: Any])?["event"] as? [String: Any])?["selectedName"] as? String == "ptt_cancel" })
         check(closedMicOnMenu && sentPttCancel,
-              "foregroundEnter after on_demand longPress MUST close glasses mic AND emit ptt_cancel (micOff=\(closedMicOnMenu), cancel=\(sentPttCancel))")
+              "foregroundExit after on_demand longPress MUST close glasses mic AND emit ptt_cancel (micOff=\(closedMicOnMenu), cancel=\(sentPttCancel))")
         // Negative control: subsequent longPressRelease belonging to OS menu MUST NOT emit ptt_end!
         pttUplinks.removeAll()
         sendHub(hPtt.sdk, leftID: hPtt.leftID, event: "longPressRelease", hb: &hb)
         await waitAsync(0.05)
         let bogusPttEnd = pttUplinks.contains(where: { (($0["obj"] as? [String: Any])?["event"] as? [String: Any])?["selectedName"] as? String == "ptt_end" })
-        check(!bogusPttEnd, "Negative control: longPressRelease after OS menu foregroundEnter MUST NOT emit ptt_end")
+        check(!bogusPttEnd, "Negative control: longPressRelease after foregroundExit MUST NOT emit ptt_end")
 
         // Normal PTT hold -> release -> empty flush closes mic via Brain!
         hPtt.sdk.commands.removeAll()
-        sendHub(hPtt.sdk, leftID: hPtt.leftID, event: "foregroundExit", hb: &hb)
+        sendHub(hPtt.sdk, leftID: hPtt.leftID, event: "foregroundEnter", hb: &hb)
         sendHub(hPtt.sdk, leftID: hPtt.leftID, event: "longPress", hb: &hb)
         await waitAsync(0.05)
         hPtt.sdk.commands.removeAll()
@@ -2493,7 +2414,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         hPtt.sdk.hasActivePage = false
         hPtt.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: "S200G2TEST0279",
+            serialNumber: harnessSerial,
             endpointID: hPtt.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -2507,19 +2428,21 @@ private func runAllFailureModeTests(repoRoot: String) async {
         ))
         await waitAsync(0.95)
         let recreatedHasConfirmCard = hPtt.link.presenter.modalActive
-            && (hPtt.link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "generation" && $0.content.contains("confirm") }) ?? false)
+            && (hPtt.link.presenter.activeSpec?.textContainers.contains(where: { $0.name == "conversation" && $0.content.contains("tap: confirm") }) ?? false)
         check(recreatedHasConfirmCard,
               "Page failure recovery during confirm.request MUST restore the visible Confirmation modal (modalActive=\(hPtt.link.presenter.modalActive))")
         hPtt.link.send(["kind": "confirm.cancel", "actionId": "act-99"])
         await waitAsync(0.05)
 
-        // 20e (Issue #11): Unpaged input clears scheduler.audioEnabled so mic re-enables cleanly
+        // 20e: Even's guide: menu starts and timeout diagnostics "can arrive without a page" and
+        // "Only exact widget/session-scoped terminal exits retire a page".
         hPtt.link.send(["kind": "audio.control", "open": true, "source": "glasses"])
         await waitAsync(0.05)
         check(hPtt.session.scheduler.audioEnabled, "Precondition: scheduler.audioEnabled must be true")
-        hPtt.session.scheduler.noteHubLifecycleEvent(phase: "input", event: "menuStartup", hasPageSessionId: false)
-        check(!hPtt.session.scheduler.audioEnabled && !hPtt.session.scheduler.hasPageLease,
-              "Unpaged input event MUST clear scheduler.audioEnabled = false so subsequent audioControl(true) is not skipped")
+        sendHub(hPtt.sdk, leftID: hPtt.leftID, phase: "input", event: "menuStartup", details: ["widgetId": 1], hb: &hb)
+        await waitAsync(0.05)
+        check(hPtt.session.scheduler.audioEnabled && hPtt.session.scheduler.isPageActive,
+              "20e: a menu start without a page id MUST NOT end the live page or its microphone")
 
         // 20f (Issue #12): GlassWorkspacePresenter rolls back lastTextById when updateText fails!
         let hTxt = await makeHarness(micMode: "on_demand")
@@ -2556,13 +2479,13 @@ private func runAllFailureModeTests(repoRoot: String) async {
         let leftEp = UUID()
         for _ in 0..<5 {
             hTxt.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
                 endpointID: rightEp, side: "right", sessionGeneration: 1, attemptGeneration: 1,
                 operation: 1, phase: "input", event: "audioEvent", failure: nil, heartbeatCount: 1,
                 details: ["audioPcm": dummyPcm, "speakerRole": "self"]
             ))
             hTxt.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
                 endpointID: leftEp, side: "left", sessionGeneration: 1, attemptGeneration: 2,
                 operation: 1, phase: "input", event: "audioEvent", failure: nil, heartbeatCount: 1,
                 details: ["audioPcm": dummyPcm, "speakerRole": "self"]
@@ -2571,7 +2494,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         check(receivedAudioPackets == 5,
               "Dual-temple audio gating MUST lock to one active endpoint and drop interleaved peer packets (got \(receivedAudioPackets), expected 5)")
 
-        // 20h (Issue #14): Auto-reconnect toggle controls SDK autoReconnect parameter (not hardcoded true)
+        // 20h: the SDK recovers a dropped pair, so it is created once with that on, whatever the switch says.
         let arDefaults = UserDefaults(suiteName: "joat.test.autorec.\(UUID().uuidString)")!
         let arSettings = JOATSettings(defaults: arDefaults)
         arSettings.enterprise.autoConnectSavedPair = false
@@ -2594,8 +2517,8 @@ private func runAllFailureModeTests(repoRoot: String) async {
         arSession.bootIfPossible()
         arSettings.enterprise.autoConnectSavedPair = true
         await waitAsync(0.05)
-        check(seenAutoReconnectFlags == [false, true],
-              "SDK autoReconnect MUST mirror autoConnectSavedPair toggle dynamically (got \(seenAutoReconnectFlags))")
+        check(seenAutoReconnectFlags == [true],
+              "20h: the SDK MUST be created once, with autoReconnect true (got \(seenAutoReconnectFlags))")
 
         // 20i (Issues #15 & #16): UI error surfacing + dead legacy UI removed
         arSession.reportUIError("License import failed: duplicate keys")
@@ -2616,11 +2539,11 @@ private func runAllFailureModeTests(repoRoot: String) async {
             miscUplinks.append(["kind": kind, "obj": obj])
             prevMisc?(kind, obj, raw)
         }
-        // Navigate Home tab to News (index 2: notifications=0, planner=1, news=2)
+        // Open News from the menu
         hTxt.link.send(["kind": "hud.rebuild"])
         await waitAsync(0.05)
-        sendHub(hTxt.sdk, leftID: hTxt.leftID, event: "scrollDown", hb: &hb) // planner
-        sendHub(hTxt.sdk, leftID: hTxt.leftID, event: "scrollDown", hb: &hb) // news
+        sendHub(hTxt.sdk, leftID: hTxt.leftID, event: "menuItemClick", details: ["itemId": UInt64(108)], hb: &hb)
+        await waitAsync(0.1)
         miscUplinks.removeAll()
         sendHub(hTxt.sdk, leftID: hTxt.leftID, event: "longPress", hb: &hb)
         let sentCaprefresh = miscUplinks.contains(where: {
@@ -2631,7 +2554,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
         miscUplinks.removeAll()
         hTxt.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hTxt.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "menuItemClick", failure: nil, heartbeatCount: 5,
             details: ["itemId": 404, "pageSessionId": 1] // MenuID.termBack
@@ -2723,7 +2646,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         seenUplinks.removeAll()
         hMsg.sdk.commands.removeAll()
         hMsg.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hMsg.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "menuItemClick", failure: nil, heartbeatCount: hb,
             details: ["itemId": 101, "pageSessionId": 1] // MenuID.homeMessages
@@ -2738,7 +2661,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         seenUplinks.removeAll()
         hMsg.sdk.commands.removeAll()
         hMsg.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hMsg.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
             details: ["selectedItemIndex": UInt64(0), "pageSessionId": 1]
@@ -2754,8 +2677,8 @@ private func runAllFailureModeTests(repoRoot: String) async {
         let ackGen = (promptAck?["connectionGeneration"] as? String) ?? ""
         check(ackGen.hasPrefix("phone-"),
               "prompt.ack MUST echo verbatim String connectionGeneration ('phone-...'), NOT Int 0 (got '\(ackGen)')")
-        let stage1WhoText = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "joat-turns" })?.content ?? ""
-        let stage1WhoFooter = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "generation" })?.content ?? ""
+        let stage1WhoText = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content ?? ""
+        let stage1WhoFooter = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content ?? ""
         let stage1MicOpened = hMsg.sdk.commands.contains(where: { $0.name == "audioControl" && ($0.parameters["enabled"] as? Bool) == true })
         check(hMsg.brain.prompts.active && stage1WhoText.contains("Who should I text?") && stage1WhoFooter.contains("tap: review") && stage1MicOpened,
               "Tapping Row 0 'New message' MUST open Stage 1 'Who should I text?' + glasses mic (active=\(hMsg.brain.prompts.active), text=\(stage1WhoText), mic=\(stage1MicOpened))")
@@ -2764,7 +2687,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         hMsg.sdk.commands.removeAll()
         sendHub(hMsg.sdk, leftID: hMsg.leftID, event: "scrollDown", hb: &hb)
         await waitAsync(0.05)
-        check(hMsg.brain.prompts.active && (hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "joat-turns" })?.content.contains("Who should I text?") ?? false),
+        check(hMsg.brain.prompts.active && (hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content.contains("Who should I text?") ?? false),
               "Negative control: swipe during Stage 1 MUST NOT dismiss prompt or mutate underlying list")
 
         // Speak recipient number -> live partial MUST update via updateText (0 rebuildPage)
@@ -2772,7 +2695,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         hMsg.brain.prompts.hearing("+15550101234")
         await waitAsync(0.05)
         let partialRebuilds = hMsg.sdk.commands.filter { $0.name == "rebuildPage" }.count
-        let partialWearer = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "wearer-turns" })?.content ?? ""
+        let partialWearer = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content ?? ""
         check(partialRebuilds == 0 && partialWearer.contains("+15550101234"),
               "Stage 1 live prompt.partial MUST update in place via updateText with 0 rebuildPage (rebuilds=\(partialRebuilds), wearer=\(partialWearer))")
 
@@ -2780,7 +2703,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         hMsg.sdk.commands.removeAll()
         sendHub(hMsg.sdk, leftID: hMsg.leftID, event: "click", hb: &hb)
         await waitAsync(0.15)
-        let stage1BodyQ = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "joat-turns" })?.content ?? ""
+        let stage1BodyQ = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content ?? ""
         check(hMsg.brain.prompts.active && stage1BodyQ.contains("What should I say to +15550101234?"),
               "Committing recipient MUST keep held prompt alive through lookup and open Stage 1 body question (got '\(stage1BodyQ)')")
 
@@ -2792,9 +2715,9 @@ private func runAllFailureModeTests(repoRoot: String) async {
         await waitAsync(0.08)
         let stage2Rebuilds = hMsg.sdk.commands.filter { $0.name == "rebuildPage" }
         let flashedBaseList = stage2Rebuilds.contains(where: { ($0.parameters["listObjects"] as? [[String: Any]])?.first?["isEventCapture"] as? Bool == true })
-        let stage2Joat = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "joat-turns" })?.content ?? ""
-        let stage2Wearer = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "wearer-turns" })?.content ?? ""
-        let stage2Footer = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "generation" })?.content ?? ""
+        let stage2Joat = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content ?? ""
+        let stage2Wearer = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content ?? ""
+        let stage2Footer = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content ?? ""
         check(hMsg.link.presenter.modalActive && hMsg.brain.confirm.hasPending
               && stage2Joat.contains("+15550101234") && stage2Wearer.contains("On my way in five minutes")
               && stage2Footer.contains("tap: confirm") && stage2Footer.contains("2x tap: retry") && !flashedBaseList,
@@ -2806,7 +2729,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         await waitAsync(0.08)
         let retryRebuilds = hMsg.sdk.commands.filter { $0.name == "rebuildPage" }
         let retryFlashedList = retryRebuilds.contains(where: { ($0.parameters["listObjects"] as? [[String: Any]])?.first?["isEventCapture"] as? Bool == true })
-        let retryQ = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "joat-turns" })?.content ?? ""
+        let retryQ = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content ?? ""
         check(!hMsg.link.presenter.modalActive && hMsg.brain.prompts.active && retryQ.contains("What should I say to +15550101234?") && !retryFlashedList,
               "2x tap Retry on Stage 2 MUST reopen Stage 1 atomically with 0 list flash (prompts=\(hMsg.brain.prompts.active), flash=\(retryFlashedList), q=\(retryQ))")
 
@@ -2815,7 +2738,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         await waitAsync(0.05)
         sendHub(hMsg.sdk, leftID: hMsg.leftID, event: "click", hb: &hb)
         await waitAsync(0.08)
-        check(hMsg.link.presenter.modalActive && (hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "wearer-turns" })?.content.contains("Make it ten minutes") ?? false),
+        check(hMsg.link.presenter.modalActive && (hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content.contains("Make it ten minutes") ?? false),
               "Revised body MUST appear on Stage 2 Review")
         seenUplinks.removeAll()
         hMsg.sdk.commands.removeAll()
@@ -2823,7 +2746,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         await waitAsync(0.08)
         let sentConfirmAccept = seenUplinks.contains(where: { $0.0 == "confirm" && ($0.1["accepted"] as? Bool) == true })
         let flashedStalePrompt = hMsg.sdk.commands.contains(where: {
-            $0.name == "rebuildPage" && (($0.parameters["textObjects"] as? [[String: Any]])?.contains(where: { ($0["containerName"] as? String) == "generation" && (($0["content"] as? String)?.contains("tap: review") ?? false) }) ?? false)
+            $0.name == "rebuildPage" && (($0.parameters["textObjects"] as? [[String: Any]])?.contains(where: { ($0["containerName"] as? String) == "conversation" && (($0["content"] as? String)?.contains("tap: review") ?? false) }) ?? false)
         })
         check(sentConfirmAccept && !hMsg.link.presenter.modalActive && !hMsg.brain.confirm.hasPending && !flashedStalePrompt,
               "Confirming Stage 2 MUST emit confirm(accepted: true), clear modal, and NEVER flash stale Stage 1 (accept=\(sentConfirmAccept), staleFlash=\(flashedStalePrompt))")
@@ -2836,20 +2759,24 @@ private func runAllFailureModeTests(repoRoot: String) async {
             await waitAsync(0.08)
         }
 
-        // 21b: Conversation Reply — tap Row 1 ("Alex Rivera") -> opens MESSAGES · CONVERSATION -> tap to Reply!
+        // 21b: Conversation Reply — tap "Alex Rivera" -> opens MESSAGES · CONVERSATION -> tap to Reply!
+        // The text just sent has its own conversation at the top of the list, so find the row by name.
+        let rowsAfterSend = hMsg.link.presenter.activeSpec?.listContainers.first?.items ?? []
+        let alexRow = rowsAfterSend.firstIndex { $0.contains("Alex Rivera") } ?? 0
+        check(alexRow > 0, "The MESSAGES list MUST be back after sending, with Alex Rivera on it (got \(rowsAfterSend))")
         seenUplinks.removeAll()
         hMsg.sdk.commands.removeAll()
         hMsg.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hMsg.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
-            details: ["selectedItemIndex": UInt64(1), "pageSessionId": 1]
+            details: ["selectedItemIndex": UInt64(alexRow), "pageSessionId": 1]
         ))
         hb += 1
         await waitAsync(0.10)
         let convBody = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? ""
         check(convBody.contains("Alex Rivera") && convBody.contains("Gate changed from B14 to C22."),
-              "Tapping Row 1 MUST open Alex Rivera conversation reader (got '\(convBody.prefix(80))')")
+              "Tapping the Alex Rivera row MUST open the conversation reader (got '\(convBody.prefix(80))')")
 
         // Tap conversation to Reply -> MUST emit capmessage WITH traceId and open Stage 1 "What should I say to Alex Rivera?"
         seenUplinks.removeAll()
@@ -2859,7 +2786,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         let capMsgEv = seenUplinks.first(where: {
             $0.0 == "input" && (($0.1["event"] as? [String: Any])?["containerName"] as? String) == "capmessage"
         })?.1["event"] as? [String: Any]
-        let replyQ = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "joat-turns" })?.content ?? ""
+        let replyQ = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content ?? ""
         check(!((capMsgEv?["traceId"] as? String) ?? "").isEmpty && hMsg.brain.prompts.active && replyQ.contains("What should I say to Alex Rivera?"),
               "Tapping MESSAGES · CONVERSATION MUST emit capmessage with traceId and open Stage 1 reply prompt (q='\(replyQ)', active=\(hMsg.brain.prompts.active))")
 
@@ -2873,7 +2800,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         // In-flight speech lands 50ms later -> latched tap MUST resolve straight to Stage 2 Review!
         hMsg.brain.prompts.heard("Yes see you at three", spokeUntil: Date())
         await waitAsync(0.08)
-        let replyStage2Wearer = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "wearer-turns" })?.content ?? ""
+        let replyStage2Wearer = hMsg.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content ?? ""
         check(hMsg.link.presenter.modalActive && replyStage2Wearer.contains("Yes see you at three"),
               "In-flight STT after early latched tap MUST advance cleanly to Stage 2 Review (modal=\(hMsg.link.presenter.modalActive), wearer='\(replyStage2Wearer)')")
 
@@ -2905,7 +2832,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         await waitAsync(0.05)
         seenUplinks.removeAll()
         hMsg.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hMsg.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
             details: ["selectedItemIndex": UInt64(0), "pageSessionId": 1]
@@ -2993,7 +2920,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
               "Negative control: navigating to a DIFFERENT surface (MAIL) MUST clear an active receipt overlay")
     }
 
-    print("\n=== TEST 22: Live Outgoing Message HUD Updates (▷ -> ▶), Default LZ4 Compression, & Recipient Precision ===")
+    print("\n=== TEST 22: Live Outgoing Message HUD Updates (▷ -> ▶), & Recipient Precision ===")
     do {
         // 22a (Issue #1): When macHistory & macRows are populated (and chat.db is still stale right after AppleScript send),
         // confirming a Reply MUST immediately show `You: <reply> ▷` while sending, flip to `You: <reply> ▶` on send ACK,
@@ -3025,7 +2952,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "menuItemClick", details: ["itemId": 101, "pageSessionId": 1], hb: &hb)
         await until { hLive.link.presenter.activeSpec?.listContainers.first?.items.contains { $0.contains("Tunde Bakare") } == true }
         hLive.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hLive.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
             details: ["selectedItemIndex": UInt64(1), "pageSessionId": 1]
@@ -3082,7 +3009,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
         // Send New immediate 'Sending to …' -> 'Sent to …' receipt!
         hLive.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hLive.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
             details: ["selectedItemIndex": UInt64(0), "pageSessionId": 1]
@@ -3102,27 +3029,66 @@ private func runAllFailureModeTests(repoRoot: String) async {
         await until(0.20) { mainText().contains("Sending to") } // Mid-flight!
         let midSendNewText = hLive.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? ""
         check(midSendNewText.contains("Sending to +15550199999"),
-              "Send New MUST immediately display 'Sending to +15550199999…' receipt while Mac send is in flight (got '\(midSendNewText.prefix(80))')")
+              "Send New MUST immediately display 'Sending to +15550199999…' receipt while the send is in flight (got '\(midSendNewText.prefix(80))')")
         await until { mainText().contains("Sent to") }
         let doneSendNewText = hLive.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "main" })?.content ?? ""
         check(doneSendNewText.contains("Sent to +15550199999"),
-              "Send New MUST transition receipt to 'Sent to +15550199999.' when Mac send completes (got '\(doneSendNewText.prefix(80))')")
+              "Send New MUST transition receipt to 'Sent to +15550199999.' when the Mac accepts it (got '\(doneSendNewText.prefix(80))')")
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "click", hb: &hb) // dismiss receipt
         await waitAsync(0.08)
 
-        // 22b (Corrective regression guard): EnterpriseGlassesSettings MUST default to safe, stripe-free `.uncompressed` (`compressMode: 0`)
-        // AND automatically revert any install previously migrated to `.lz4Frame` (`compressMode: 2`)!
-        let migSuiteName = "com.joat.test.lz4rev.\(UUID().uuidString)"
-        let migDefaults = UserDefaults(suiteName: migSuiteName)!
-        defer { migDefaults.removePersistentDomain(forName: migSuiteName) }
-        migDefaults.set("lz4_frame", forKey: JOATSettings.EnterpriseGlassesSettings.imageCompressionKey)
-        migDefaults.set(true, forKey: "joat.enterprise.imageCompressionMigratedToLZ4V1")
-        let migSettings = JOATSettings(defaults: migDefaults)
-        check(migSettings.enterprise.imageCompressionMode == .uncompressed,
-              "Install previously migrated to broken 'lz4_frame' MUST auto-revert once to safe '.uncompressed' (compressMode=0) (got \(migSettings.enterprise.imageCompressionMode.rawValue))")
-        let migSettingsReloaded = JOATSettings(defaults: migDefaults)
-        check(migSettingsReloaded.enterprise.imageCompressionMode == .uncompressed,
-              "Reloaded default imageCompressionMode MUST stay '.uncompressed' (compressMode=0)")
+        // Every text goes through the Mac: a reply in its exact conversation, a new one to the number.
+        func body(_ i: Int) -> [String: Any] {
+            guard stub.sentBodies.indices.contains(i), let json = stub.sentBodies[i].components(separatedBy: "\r\n\r\n").last else { return [:] }
+            return (try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]) ?? [:]
+        }
+        check(stub.sentBodies.count == 3, "Two replies and one new text MUST each reach the Mac exactly once (got \(stub.sentBodies.count))")
+        check(body(0)["thread"] as? String == "chat-tunde" && body(0)["to"] == nil && body(0)["text"] as? String == "Yes see you at 4",
+              "A reply to one person MUST go to that exact conversation on the Mac (got \(body(0)))")
+        check(body(2)["to"] as? String == "+15550199999" && body(2)["thread"] == nil && body(2)["text"] as? String == "On my way",
+              "A new text MUST go to the confirmed number through the Mac (got \(body(2)))")
+
+        // JOAT restarted on the Mac and forgot its conversations: each step asks for the list again and still works.
+        if let mac = hLive.brain.messages.mac {
+            stub.forgotThreads = true
+            let reopened = try? await mac.history("chat-tunde")
+            check(reopened?.first?.text == "Are you free at 4?", "Opening a conversation MUST survive a restart of JOAT on the Mac")
+            stub.forgotThreads = true
+            let marked = await mac.markReadAsync("chat-tunde")
+            check(marked, "Marking read MUST survive a restart of JOAT on the Mac")
+            stub.forgotThreads = true
+            let before = stub.sentBodies.count
+            let sent: Bool = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+                mac.send(.thread("chat-tunde"), text: "after a restart", clientId: "restart-1") { r in
+                    if case .success = r { c.resume(returning: true) } else { c.resume(returning: false) }
+                }
+            }
+            check(sent && stub.sentBodies.count == before + 1, "A reply MUST survive a restart of JOAT on the Mac and go out once")
+
+            // A new message to someone last texted long ago: the phone remembers their conversation, but it is
+            // older than the Mac's recent list (Etastic, 2026-12-25: "I lost that conversation").
+            func sendOlder(foundBy: String?, number: String?) async -> (ok: Bool, bodies: [[String: Any]]) {
+                stub.olderThread = (id: "chat-older", foundBy: foundBy)
+                let before = stub.sentBodies.count
+                let ok: Bool = await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
+                    mac.send(.thread("chat-older"), text: "Merry Christmas", clientId: UUID().uuidString, name: "Bisi", number: number) {
+                        if case .success = $0 { done.resume(returning: true) } else { done.resume(returning: false) }
+                    }
+                }
+                stub.olderThread = nil
+                return (ok, (before..<stub.sentBodies.count).map(body))
+            }
+            let byName = await sendOlder(foundBy: "Bisi", number: "+15550100077")
+            check(byName.ok && byName.bodies.count == 1 && byName.bodies[0]["thread"] as? String == "chat-older",
+                  "A text to an older conversation MUST find it by name and go to that exact chat once (got \(byName))")
+            let byNumber = await sendOlder(foundBy: nil, number: "+15550100077")
+            check(byNumber.ok && byNumber.bodies.count == 1 && byNumber.bodies[0]["to"] as? String == "+15550100077"
+                    && byNumber.bodies[0]["thread"] == nil,
+                  "A text to a conversation the Mac no longer has MUST go once to the confirmed number (got \(byNumber))")
+            let neither = await sendOlder(foundBy: nil, number: nil)
+            check(!neither.ok && neither.bodies.isEmpty,
+                  "Without a confirmed number (a group) nothing MUST be sent (got \(neither))")
+        }
 
         // 22c (Issue #3): Recipient precision + negative controls:
         // (i) 2/3-char prefix ("Jo") MUST NOT silently auto-pick "Jonathan Miller";
@@ -3172,13 +3138,9 @@ private func runAllFailureModeTests(repoRoot: String) async {
         check(sttContacts.contains("Oluwatobi") && sttContacts.contains("Oluwatobi Adeyemi"),
               "Recipients.sttContextualContactNames MUST feed saved contact names to Apple STT contextualStrings (got \(sttContacts))")
 
-        check(!ShowTextIntent.isDiscoverable && !TextGroupIntent.isDiscoverable
-              && !NextTextIntent.isDiscoverable && !TextSentIntent.isDiscoverable,
-              "Legacy messaging Shortcuts AppIntents MUST be retired from Shortcuts discovery (isDiscoverable == false)")
-
         // `Messages.beginNew` with "Tunde Bakare" (in `macRows`, NOT in iPhone Contacts) MUST pick "Tunde Bakare", NEVER "Tanya Baker"!
         hLive.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: hLive.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
             details: ["selectedItemIndex": UInt64(0), "pageSessionId": 1]
@@ -3189,13 +3151,13 @@ private func runAllFailureModeTests(repoRoot: String) async {
         await waitAsync(0.05)
         sendHub(hLive.sdk, leftID: hLive.leftID, event: "click", hb: &hb)
         await waitAsync(0.25)
-        let tundeBodyQ = hLive.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "joat-turns" })?.content ?? ""
+        let tundeBodyQ = hLive.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content ?? ""
         check(tundeBodyQ.contains("What should I say to Tunde Bakare?"),
               "Send New MUST resolve active Mac 1-1 correspondent 'Tunde Bakare' instead of wrong Contact 'Tanya Baker' (got '\(tundeBodyQ)')")
 
         // 22d: Negative controls for audit defects:
         // (i) Confirming Send New MUST emit only 1 rebuildPage (no double-rebuild flash of stale underlay before receipt);
-        // (ii) Clipped Reminders card (`clipTop != nil`) MUST omit outer rounded frame (`ReminderCard.ts:214` — no sliced U-border);
+        // (ii) A Reminders picture beside a notification card is whole or left out, never cut;
         // (iii) `G2FirmwareText.fitLinesUnwrapped` MUST leave fitting paragraphs unwrapped for LVGL (`diffPx == 0`).
         hLive.brain.prompts.hearing("Quick ping")
         await waitAsync(0.05)
@@ -3209,27 +3171,27 @@ private func runAllFailureModeTests(repoRoot: String) async {
               "Negative control: confirming a message MUST emit exactly 1 rebuildPage (no stale underlay flash), got \(confirmRebuilds)")
         await waitAsync(0.30)
 
-        let remClipped = G2HudRasterizer.shared.renderReminderCard(
-            from: ["late": 1, "today": 3, "tomorrow": 2, "later": 5, "title": "Review", "dueUnixMs": Date().addingTimeInterval(1800).timeIntervalSince1970 * 1000],
-            clipTop: 140,
-            dim: true
-        )
-        // Inspect BMP4 nibble column x=5 across rows y=110..135 (local y in 288x144 where vertical border would be drawn at x=5):
-        // With frame omitted (`ReminderCard.ts:214`), column x=5 has 0 lit border pixels!
-        let remBytes = [UInt8](remClipped)
-        var leftBorderLitPixels = 0
-        if remBytes.count >= 118 + 144 * 144 {
-            let signedH: Int32 = remBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 22, as: Int32.self) }
-            let topDown = signedH < 0
-            for ly in 110..<135 {
-                let fileRow = topDown ? ly : (143 - ly)
-                let b = remBytes[118 + fileRow * 144 + (5 >> 1)]
-                let nib = b & 0x0F // x=5 is odd nibble
-                if nib > 0 { leftBorderLitPixels += 1 }
-            }
+        hLive.link.send([
+            "kind": "hud.list", "title": "REMINDERS", "items": ["Review"], "selectable": true, "requestId": "rem-22d",
+            "reminderCard": ["late": 1, "today": 3, "tomorrow": 2, "later": 5, "title": "Review",
+                             "dueUnixMs": Date().addingTimeInterval(1800).timeIntervalSince1970 * 1000],
+        ])
+        await waitAsync(0.10)
+        let wholeCard = hLive.link.presenter.activeSpec?.imageContainers.first { $0.name == "rem-card" }?.bmp4Data
+        check(wholeCard != nil, "22d precondition: the Reminders page shows its picture")
+        Cards(link: hLive.link, defaults: UserDefaults(suiteName: "joat.22d.\(UUID().uuidString)")!)
+            .post(source: "Slack", channel: "dm", summary: "Alex", body: "Running late", originId: "card-22d")
+        await waitAsync(0.10)
+        check(hLive.link.presenter.activeSpec?.textContainers.contains { $0.name == "note-body" } == true, "22d precondition: the card is up")
+        let besideCard = hLive.link.presenter.activeSpec?.imageContainers.first { $0.name == "rem-card" }?.bmp4Data
+        check(besideCard != nil && besideCard != wholeCard, "22d(ii): the card MUST show the rest of the picture dimmed")
+        let cardPage = hLive.link.presenter.activeSpec
+        let cardBox = cardPage?.textContainers.first { $0.name == "note-body" }
+        let covered = (cardPage?.imageContainers ?? []).filter { p in
+            guard let c = cardBox else { return true }
+            return p.x < c.x + c.width && c.x < p.x + p.width && p.y < c.y + c.height && c.y < p.y + p.height
         }
-        check(leftBorderLitPixels == 0,
-              "Negative control: clipped Reminders card under Notification overlay MUST omit frame border (got \(leftBorderLitPixels) lit border pixels at x=5)")
+        check(covered.isEmpty, "22d(iii): no picture MUST lie under the card (\(covered.map(\.name)))")
 
         let unwrappedConf = G2FirmwareText.fitLinesUnwrapped(
             "Delete all 14 archived quick notes from March 2026 permanently? This action cannot be undone from the glasses or the iPhone app, and all linked audio recordings will be removed.",
@@ -3242,10 +3204,10 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
     // =========================================================================
     // TEST 23: Adversarial / Negative Hardware Regression Tests for R1 Ring Taps,
-    //          LZ4 `.transportFailed` Timeout Fallback, 8-px BMP4 Scanline Alignment,
+    //          8-px BMP4 Scanline Alignment,
     //          and Firmware-Font Overview Top-Left + Single-Rebuild Return
     // =========================================================================
-    print("\n=== TEST 23: R1 Ring Tap Survival Across Held Prompts, LZ4 Timeout Auto-Fallback, 8-px BMP4 Alignment & Single-Rebuild Return ===")
+    print("\n=== TEST 23: R1 Ring Tap Survival Across Held Prompts, 8-px BMP4 Alignment & Single-Rebuild Return ===")
     do {
         let h = await makeHarness(micMode: "on_demand")
         defer { h.cleanup() }
@@ -3265,16 +3227,16 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
         // 23a (Negative Test — R1 Ring tap on Overview + R1 Ring tap after leaked `hold: true` prompt transitions to `hud.list`!):
         // First verify R1 Ring `scrollDown` + R1 Ring `click` (`kind: "system", source: "ring"`, NO `selectedItemIndex`) on Overview:
-        sendRing("scrollDown") // Notifications (0) -> Reminders (1)
+        await listNotifications(h.link, 3)
+        sendRing("scrollDown") // the ">" moves to the second notification
         await waitAsync(0.04)
-        let beforeRingTabOpen = observedUplinks.count
-        sendRing("click")      // R1 Ring tap opens Reminders!
+        sendRing("click")      // and the tap opens the card there
         await waitAsync(0.05)
-        let openedRemindersViaRing = observedUplinks[beforeRingTabOpen...].contains {
-            $0.kind == "input" && (($0.payload["event"] as? [String: Any])?["containerName"] as? String) == "capmenu"
-        }
-        check(openedRemindersViaRing && h.session.ringGestureCount >= 2,
-              "R1 Ring scrollDown + click (sysEvent source='ring') on Overview MUST step tab rail and open selected capability (opened=\(openedRemindersViaRing), ringCount=\(h.session.ringGestureCount))")
+        let ringCard = h.link.presenter.activeSpec?.textContainers.first { $0.name == "note-body" }?.content ?? ""
+        check(ringCard.contains("Sender 1: Text 1") && h.session.ringGestureCount >= 2,
+              "R1 Ring scrollDown + click (sysEvent source='ring') on Overview MUST open the second notification (card=\(ringCard), ringCount=\(h.session.ringGestureCount))")
+        sendRing("doubleClick")
+        await waitAsync(0.1)
 
         // Now simulate the EXACT tap-swallowing trap from build 202612140644:
         // 1. Stage 1 `prompt.present` opens (`hold: true` recipient lookup).
@@ -3331,9 +3293,9 @@ private func runAllFailureModeTests(repoRoot: String) async {
             "hint": "tap: pick · 2x tap: back",
         ])
         await waitAsync(0.05)
-        // Also simulate firmware opening contextual menu (`longPress` -> `foregroundEnter`) and dropping `foregroundExit`:
+        // Also simulate firmware opening contextual menu (`longPress` -> `foregroundExit`) and dropping `foregroundEnter`:
         sendRing("longPress")
-        sendHub(h.sdk, leftID: h.leftID, event: "foregroundEnter", hb: &hb)
+        sendHub(h.sdk, leftID: h.leftID, event: "foregroundExit", hb: &hb)
         let beforeClampedTap = observedUplinks.count
         sendRing("click")
         await waitAsync(0.05)
@@ -3342,7 +3304,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
             return (ev["containerName"] as? String) == "capdata" && (ev["selectedIndex"] as? Int) == 0
         }
         check(pickedClampedRow0,
-              "Negative control: R1 Ring sysEvent tap after list shrinks (2->1) and dropped foregroundExit MUST clamp selection to 0 and fire `capdata`")
+              "Negative control: R1 Ring sysEvent tap after list shrinks (2->1) and dropped foregroundEnter MUST clamp selection to 0 and fire `capdata`")
 
         // 23c (Negative Test — Returning to Overview via `2x tap` on R1 Ring MUST emit at most 1 `rebuildPage` and 0 `compressMode == 2` images):
         let beforeReturnCmd = h.sdk.commands.count
@@ -3356,37 +3318,6 @@ private func runAllFailureModeTests(repoRoot: String) async {
         let anyHomeTopOnReturn = returnImages.contains { ($0.parameters["containerName"] as? String) == "home-top" }
         check(!anyMode2OnReturn && !anyHomeTopOnReturn,
               "Negative control: returning to Overview via R1 Ring 2x tap MUST send 0 `compressMode != 0` images and 0 `home-top` images (anyMode2=\(anyMode2OnReturn), anyHomeTop=\(anyHomeTopOnReturn))")
-
-        // 23d (Negative Test — `.transportFailed` timeout on `compressMode: 2` MUST trigger `lz4AutoFallbackActive` instead of infinite 6s crash loops!):
-        let toSdk = HostileEvenHubMockSDK()
-        let toSched = G2CommandScheduler()
-        toSched.imageCompressionModeProvider = { .lz4Frame }
-        toSched.executor = { name, params, done in
-            if name == "updateImage", (params["compressMode"] as? Int) == 2 {
-                // Real `G2EvenHubSession.swift:265` emits `.transportFailed` when firmware times out on `compressMode: 2`!
-                done(.failure(.transportFailed))
-                return
-            }
-            toSdk.executeEvenHubCommand(name: name, parameters: params, completion: done)
-        }
-        toSched.setReady(true)
-        toSched.enqueuePage(name: "createPage", parameters: [
-            "widgetId": 11417,
-            "imageObjects": [[
-                "containerId": 20, "containerName": "home-bot",
-                "xPosition": 18, "yPosition": 116, "width": 104, "height": 132,
-            ]],
-        ])
-        let sampleBot = G2HudRasterizer.shared.renderHomeTabsTile(tabs: [
-            ("notifications", "Notifications"), ("planner", "Reminders"), ("news", "News"), ("pomodoro", "Pomodoro"), ("quicknotes", "QuickNotes")
-        ])
-        toSched.enqueueImageUpdate(containerId: 20, containerName: "home-bot", bmp4Data: sampleBot)
-        await waitAsync(0.08)
-        let fellBackToMode0 = toSdk.commands.contains {
-            $0.name == "updateImage" && ($0.parameters["compressMode"] as? Int) == 0
-        }
-        check(toSched.lz4AutoFallbackActive && fellBackToMode0,
-              "Negative control: `.transportFailed` timeout on `compressMode: 2` MUST activate `lz4AutoFallbackActive` and re-send in `compressMode: 0` (active=\(toSched.lz4AutoFallbackActive), sentMode0=\(fellBackToMode0))")
 
         // 23e (Negative Test — Every rasterized BMP4 tile width MUST be an exact multiple of 8 pixels -> 0 scanline padding bytes -> 0 diagonal stride stripes!):
         let labels = ["JOAT", "MESSAGES", "MAIL", "REMINDERS", "NAVIGATION", "QUICKNOTES", "AGENT TERMINAL", "POMODORO", "NEWS"]
@@ -3406,9 +3337,6 @@ private func runAllFailureModeTests(repoRoot: String) async {
                     }
                 }
             }
-        }
-        if let botDim = G2BMP4Encoder.dimensions(of: sampleBot), !botDim.width.isMultiple(of: 8) {
-            misalignedTiles.append("home-bot:\(botDim.width)x\(botDim.height)")
         }
         check(misalignedTiles.isEmpty,
               "Negative control: EVERY BMP4 tile width MUST be 8-px aligned (0 scanline padding bytes, 0 stride stripes), misaligned=\(misalignedTiles)")
@@ -3458,7 +3386,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         sendHub(h.sdk, leftID: h.leftID, event: "menuItemClick", details: ["itemId": 101, "pageSessionId": 1], hb: &hb)
         await waitAsync(0.08)
         h.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-            namespace: EnterpriseG2SessionManager.namespace, serialNumber: "S200G2TEST0279",
+            namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
             endpointID: h.leftID, side: "right", sessionGeneration: 1, attemptGeneration: 1,
             operation: 1, phase: "input", event: "click", failure: nil, heartbeatCount: hb,
             details: ["selectedItemIndex": UInt64(1), "pageSessionId": 1]
@@ -3467,7 +3395,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         await waitAsync(0.08)
 
         func activeWearerText() -> String {
-            h.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "wearer-turns" })?.content ?? ""
+            h.link.presenter.activeSpec?.textContainers.first(where: { $0.name == "conversation" })?.content ?? ""
         }
 
         // 24a: Tap conversation -> Stage 1 opens (epoch1). Speak partial + clause 1, then cancel (`2x tap`) and
@@ -3661,15 +3589,17 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
         // Simulate SDK internal reconnect attempt (gen 2) where left is .ready, right is .enterpriseAuthorizing,
         // and then left drops -> EvenDevicesG2SDK.retireSession ONLY emits whole-pair (side: nil, phase: .disconnected)!
+        d25a.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: .left, endpointID: leftUUID, sessionGeneration: 2, attemptGeneration: 3, phase: .connecting, failure: nil))
         d25a.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: .left, endpointID: leftUUID, sessionGeneration: 2, attemptGeneration: 3, phase: .ready, failure: nil))
         d25a.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: .right, endpointID: rightUUID, sessionGeneration: 2, attemptGeneration: 4, phase: .enterpriseAuthorizing, failure: nil))
         d25a.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 2, attemptGeneration: nil, phase: .disconnected, failure: nil))
-        check(!d25a.session.isConnectInProgressOrRetrying && d25a.session.leftPhase == .disconnected && d25a.session.rightPhase == .disconnected,
-              "25a: Whole-pair .disconnected MUST reset orphaned temple phases (L=\(d25a.session.leftPhase.rawValue), R=\(d25a.session.rightPhase.rawValue)) and clear isConnectInProgressOrRetrying (\(d25a.session.isConnectInProgressOrRetrying))")
+        check(d25a.sdk.connectAttempts.count == 1 && d25a.session.isConnectInProgressOrRetrying && d25a.session.leftPhase == .disconnected && d25a.session.rightPhase == .disconnected,
+              "25a: a dropped pair MUST reset both temples (L=\(d25a.session.leftPhase.rawValue), R=\(d25a.session.rightPhase.rawValue)) and be left to the SDK's own recovery (retrying=\(d25a.session.isConnectInProgressOrRetrying), attempts=\(d25a.sdk.connectAttempts.count))")
 
         // Now simulate EvenDevicesG2SDK's single-shot reconnect failing with .connectionFailed -> retireSession(reconnect: false)
         // (`EvenDevicesG2SDK.swift:581-595`: SDK permanently stops reconnecting after one failed attempt!).
         d25a.sdk.connectAttempts.removeAll()
+        d25a.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: .left, endpointID: leftUUID, sessionGeneration: 3, attemptGeneration: 5, phase: .connecting, failure: nil))
         d25a.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: .left, endpointID: leftUUID, sessionGeneration: 3, attemptGeneration: 5, phase: .failed, failure: "connectionFailed"))
         d25a.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 3, attemptGeneration: nil, phase: .disconnected, failure: nil))
         await waitAsync(2.1)
@@ -3684,6 +3614,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
         // Negative control 25a-neg1: Permanent license signature rejection MUST NEVER auto-reconnect loop!
         d25a.sdk.connectAttempts.removeAll()
+        d25a.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: .left, endpointID: leftUUID, sessionGeneration: 5, attemptGeneration: 8, phase: .connecting, failure: nil))
         d25a.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: .left, endpointID: leftUUID, sessionGeneration: 5, attemptGeneration: 8, phase: .failed, failure: "authorizationSignatureRejected"))
         d25a.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 5, attemptGeneration: nil, phase: .disconnected, failure: nil))
         await waitAsync(2.0)
@@ -3696,10 +3627,33 @@ private func runAllFailureModeTests(repoRoot: String) async {
         d25a.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: .right, endpointID: rightUUID, sessionGeneration: 6, attemptGeneration: 10, phase: .ready, failure: nil))
         d25a.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 6, attemptGeneration: nil, phase: .ready, failure: nil))
         d25a.sdk.connectAttempts.removeAll()
+        // Native retireSession emits a pair event before disconnect() returns.
+        var disconnectNotifications = 0
+        d25a.session.onPairDisconnected = { disconnectNotifications += 1 }
+        d25a.sdk.onNativeDisconnect = { [weak sdk = d25a.sdk] in
+            sdk?.onEvenHubEvent?(EnterpriseHubEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: sn, endpointID: rightUUID, side: "right", sessionGeneration: 6,
+                attemptGeneration: 10, operation: 11, phase: "failed", event: nil,
+                failure: "disconnected", heartbeatCount: 2, details: ["pageSessionId": 11]))
+            sdk?.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 6,
+                attemptGeneration: nil, phase: .disconnected, failure: nil))
+        }
         d25a.session.disconnect()
+        d25a.sdk.onNativeDisconnect = nil
+        check(d25a.session.lastError == nil && d25a.session.heartbeatCount == 0,
+              "25a: expected page retirement during Disconnect must not surface as an error")
+        check(disconnectNotifications == 1 && d25a.session.checkLink(reason: "manual") == .idle,
+              "25a: synchronous disconnect must notify once and leave no watchdog")
+        d25a.session.notifyBluetoothState(.poweredOff)
+        d25a.session.notifyBluetoothState(.poweredOn)
+        d25a.session.handleAppDidBecomeActive()
         await waitAsync(2.0)
         check(d25a.sdk.connectAttempts.isEmpty,
               "Negative control 25a-neg2: Explicit user disconnect() MUST NOT auto-reconnect (got \(d25a.sdk.connectAttempts.count))")
+
+        d25a.session.connect(serialNumber: sn)
+        check(d25a.sdk.connectAttempts.count == 1, "25a: Connect restores intent after Disconnect")
 
         // --- 25b: Locked-iPhone / pocket background .waitingForForeground rescue ---
         var fg25b = true
@@ -3717,16 +3671,18 @@ private func runAllFailureModeTests(repoRoot: String) async {
         d25b.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 1, attemptGeneration: nil, phase: .ready, failure: nil))
         check(d25b.session.isReady && d25b.sdk.syncTimeCalls.count == 1, "25b precondition: initial foreground connect ready + synced clock once")
 
-        // Wearer locks iPhone and puts it in pocket (`fg25b = false`). Transient BLE drop occurs ->
-        // EvenDevicesG2SDK's maybeReconnect passes non-nil reconnectEndpoints and stalls in .waitingForForeground!
+        // The phone is locked in a pocket and Bluetooth drops for a moment.
         fg25b = false
         d25b.sdk.connectAttempts.removeAll()
         d25b.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 1, attemptGeneration: nil, phase: .disconnected, failure: nil))
+        await waitAsync(0.05)
+        check(d25b.sdk.connectAttempts.isEmpty, "25b: JOAT MUST NOT start its own connect while the SDK recovers the pair")
+        // A second later the SDK tries by saved identifiers, which needs the app in front.
         d25b.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 1, attemptGeneration: nil, phase: .waitingForForeground, failure: nil))
-        await waitAsync(0.45)
+        await waitAsync(0.4)
         let bgAttempt = d25b.sdk.connectAttempts.first
         check(d25b.sdk.connectAttempts.count == 1 && bgAttempt?.left == nil && bgAttempt?.right == nil,
-              "25b: Locked-phone .waitingForForeground with cached SDK advertisements MUST rescue in background via connectG2(sn, left: nil, right: nil) (attempts=\(d25b.sdk.connectAttempts))")
+              "25b: with both temples discovered, a locked phone MUST reconnect through connectG2(serialNumber:) (attempts=\(d25b.sdk.connectAttempts))")
 
         // Complete background reconnect while phone is STILL locked (`fg25b == false`) -> skips redundant <30m syncTime!
         d25b.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: .left, endpointID: l25b, sessionGeneration: 2, attemptGeneration: 3, phase: .ready, failure: nil))
@@ -3740,15 +3696,42 @@ private func runAllFailureModeTests(repoRoot: String) async {
         d25b.session.notifyBluetoothState(.poweredOff)
         d25b.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 2, attemptGeneration: nil, phase: .disconnected, failure: nil))
         d25b.session.notifyBluetoothState(.poweredOn)
-        d25b.sdk.connectAttempts.removeAll()
         d25b.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 2, attemptGeneration: nil, phase: .waitingForForeground, failure: nil))
-        await waitAsync(0.45)
+        d25b.sdk.connectAttempts.removeAll()
+        await waitAsync(1.5)
         check(d25b.sdk.connectAttempts.isEmpty,
               "Negative control 25b-neg: After Bluetooth reset clears SDK candidates, background .waitingForForeground MUST NOT spam connectG2(nil, nil) (got \(d25b.sdk.connectAttempts.count))")
         fg25b = true
         d25b.session.handleAppDidBecomeActive()
-        check(d25b.sdk.connectAttempts.count == 1,
-              "25b-neg recovery: Returning to foreground after Bluetooth reset MUST reconnect saved pair immediately (got \(d25b.sdk.connectAttempts.count))")
+        check(d25b.sdk.connectAttempts.isEmpty && d25b.session.isConnectInProgressOrRetrying,
+              "25b-neg recovery: back in front, the SDK continues the call it holds and JOAT MUST NOT send another (got \(d25b.sdk.connectAttempts.count))")
+
+        // --- 25b2: automatic connecting switched off: "Explicit disconnect cancels recovery intent." ---
+        let d25off = makeDropoutSession(autoConnect: false, isForeground: { true })
+        defer { d25off.cleanup() }
+        d25off.session.bootIfPossible()
+        d25off.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 1, attemptGeneration: nil, phase: .ready, failure: nil))
+        let disconnectsBefore = d25off.sdk.disconnectCalls
+        d25off.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 1, attemptGeneration: nil, phase: .disconnected, failure: nil))
+        await waitAsync(1.4)
+        check(d25off.sdk.disconnectCalls == disconnectsBefore + 1 && d25off.sdk.connectAttempts.isEmpty && !d25off.session.isConnectInProgressOrRetrying,
+              "25b2: with automatic connecting off a drop MUST cancel the SDK's recovery and stay disconnected (cancels=\(d25off.sdk.disconnectCalls - disconnectsBefore), attempts=\(d25off.sdk.connectAttempts.count))")
+
+        // --- 25b3: pairing instructions are for glasses that have never connected, not for ones put back on ---
+        let dNew = makeDropoutSession(autoConnect: true, isForeground: { true })
+        defer { dNew.cleanup() }
+        // Another pair is already saved: what matters is this pair.
+        dNew.settings.enterprise.upsertSavedPair(SavedG2EndpointRecord(serialNumber: "S200G2OTHER999", leftUUID: UUID().uuidString, rightUUID: UUID().uuidString, lastConnectedAt: Date()))
+        dNew.session.connect(serialNumber: sn)
+        check(dNew.session.isFirstPairing, "25b3: glasses that have never connected MUST get the pairing instructions")
+        for side in [EnterpriseTempleSide.left, .right] {
+            dNew.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: side, endpointID: UUID(), sessionGeneration: 1, attemptGeneration: 1, phase: .ready, failure: nil))
+        }
+        dNew.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 1, attemptGeneration: nil, phase: .ready, failure: nil))
+        check(!dNew.session.isFirstPairing, "25b3: connected glasses need no pairing instructions")
+        dNew.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 1, attemptGeneration: nil, phase: .disconnected, failure: nil))
+        check(dNew.session.isConnectInProgressOrRetrying && !dNew.session.isFirstPairing,
+              "25b3: paired glasses that drop or are put back on MUST reconnect without pairing instructions")
 
         // --- 25c: "EvenHub failed: busy" ATT writeLedger drain grace window (>= 0.80s) & 7x .busy resilience ---
         let hBusy = await makeHarness(micMode: "glasses")
@@ -3758,7 +3741,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         hBusy.sdk.activeContainers.removeAll()
         hBusy.sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
-            serialNumber: sn,
+            serialNumber: harnessSerial,
             endpointID: hBusy.leftID,
             side: "right",
             sessionGeneration: 1,
@@ -3834,6 +3817,12 @@ private func runAllFailureModeTests(repoRoot: String) async {
             mgrE.bootIfPossible()
             check(sdkE.isScanningNow && sdkE.connectAttempts.isEmpty,
                   "25e: Cold launch with preConnectDiscoveryTimeout>0 MUST start brief discovery scan before connectG2")
+            // There is no native session yet, so no disconnected callback on reset.
+            mgrE.notifyBluetoothState(.resetting)
+            check(!mgrE.isConnectInProgressOrRetrying, "25e: reset cancels the provisional connecting state")
+            mgrE.notifyBluetoothState(.poweredOn)
+            check(mgrE.isConnectInProgressOrRetrying && sdkE.connectAttempts.isEmpty,
+                  "25e: power restoration must start fresh discovery")
             // Both temples advertise within 60ms -> MUST stopScan() BEFORE connectG2(sn, nil, nil) and cache for pocket rescue!
             await waitAsync(0.05)
             sdkE.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: .left, endpointID: savedL, sessionGeneration: 0, attemptGeneration: nil, phase: .discovered, failure: nil))
@@ -3841,6 +3830,10 @@ private func runAllFailureModeTests(repoRoot: String) async {
             check(!sdkE.isScanningNow && !sdkE.connectOccurredWhileScanning && sdkE.connectAttempts.count == 1 && sdkE.connectAttempts.first?.left == nil && sdkE.connectAttempts.first?.right == nil && mgrE.sdkHasCachedPeripherals(for: sn),
                   "25e: Discovering both temples MUST stopScan() BEFORE connectG2(nil, nil) and cache peripherals for background pocket rescue (scanning=\(sdkE.isScanningNow), overlapped=\(sdkE.connectOccurredWhileScanning), attempts=\(sdkE.connectAttempts))")
 
+            mgrE.connect(serialNumber: sn)
+            await waitAsync(0.3)
+            check(sdkE.connectAttempts.count == 1 && sdkE.disconnectCalls == 0,
+                  "25e: neither a duplicate connect nor an old scan deadline may disturb the handshake")
             // Fallback test: when one temple is silent (does not advertise), timeout falls back cleanly to saved UUIDs!
             let sdkSilent = HostileEvenHubMockSDK()
             let mgrSilent = EnterpriseG2SessionManager(
@@ -3863,7 +3856,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
                   "25e fallback: Silent temple past preConnectDiscoveryTimeout MUST stopScan() and fall back to saved UUIDs (attempts=\(sdkSilent.connectAttempts))")
         }
 
-        // --- 25f: timeoutPageEnter display-sleep BLE quiescence + timeoutPageExit spine clock catch-up ---
+        // --- 25f: the header clock changes in place; timeoutPageEnter/Exit are diagnostics and send nothing ---
         do {
             let hSleep = await makeHarness(micMode: "glasses")
             defer { hSleep.cleanup() }
@@ -3871,33 +3864,27 @@ private func runAllFailureModeTests(repoRoot: String) async {
             hSleep.link.clockNowProviderForTesting = { fakeNow }
             hSleep.link.send(["kind": "hud.rebuild"])
             await waitAsync(0.15)
-            // Enter firmware display timeout sleep (`timeoutPageEnter`)
-            hSleep.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-                namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, endpointID: hSleep.leftID,
-                side: "right", sessionGeneration: 1, attemptGeneration: 1, operation: 2,
-                phase: "input", event: "timeoutPageEnter", failure: nil, heartbeatCount: 4,
-                details: ["value": 1, "pageSessionId": 1]
-            ))
-            check(hSleep.link.isDisplayInTimeoutSleep, "25f: timeoutPageEnter MUST mark display in timeout sleep")
-            hSleep.sdk.commands.removeAll()
-            // Advance clock by +2 minutes while display is asleep and fire spine minute tick -> MUST send ZERO BLE commands!
-            fakeNow = fakeNow.addingTimeInterval(120)
-            hSleep.link.runSpineClockMinuteTick()
-            await waitAsync(0.12)
-            let sleepBleImages = hSleep.sdk.commands.filter { $0.name == "updateImage" }.count
-            check(sleepBleImages == 0,
-                  "Negative control 25f: Spine clock minute tick while in timeoutPageEnter display sleep MUST send 0 BLE updateImage writes (got \(sleepBleImages))")
-            // Now wearer wakes lens (`timeoutPageExit`) -> MUST immediately catch up hdr-left clock!
-            hSleep.sdk.onEvenHubEvent?(EnterpriseHubEvent(
-                namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, endpointID: hSleep.leftID,
-                side: "right", sessionGeneration: 1, attemptGeneration: 1, operation: 3,
-                phase: "input", event: "timeoutPageExit", failure: nil, heartbeatCount: 5,
-                details: ["value": 1, "pageSessionId": 1]
-            ))
-            await waitAsync(0.30)
-            let wakeSpineUpdated = hSleep.sdk.commands.contains { $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "hdr-left" }
-            check(!hSleep.link.isDisplayInTimeoutSleep && wakeSpineUpdated,
-                  "25f: timeoutPageExit MUST clear sleep flag and immediately catch up hdr-left clock (sleeping=\(hSleep.link.isDisplayInTimeoutSleep), updated=\(wakeSpineUpdated))")
+            for event in [nil, "timeoutPageEnter", "timeoutPageExit"] as [String?] {
+                if let event {
+                    let quiet = hSleep.sdk.commands.count
+                    hSleep.sdk.onEvenHubEvent?(EnterpriseHubEvent(
+                        namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial, endpointID: hSleep.leftID,
+                        side: "right", sessionGeneration: 1, attemptGeneration: 1, operation: 2,
+                        phase: "input", event: event, failure: nil, heartbeatCount: 4,
+                        details: ["value": 1, "pageSessionId": 1]
+                    ))
+                    await waitAsync(0.30)
+                    check(hSleep.sdk.commands.count == quiet, "25f: \(event) on a live page MUST send nothing")
+                }
+                let start = hSleep.sdk.commands.count
+                fakeNow = fakeNow.addingTimeInterval(60)
+                hSleep.link.runSpineClockMinuteTick()
+                await waitAsync(0.25)
+                let minute = hSleep.sdk.commands.dropFirst(start)
+                check(minute.contains { ($0.parameters["containerName"] as? String) == "time" }
+                      && minute.allSatisfy { $0.name == "updateText" },
+                      "25f: a minute tick MUST change the time in place (after \(event ?? "start"), sent=\(minute.map(\.name)))")
+            }
         }
 
         // --- 25g: KeepAlive transient CallKit/Siri interruption-end failure fast retry (< 1.0s, NOT 15s!) ---
@@ -3950,10 +3937,20 @@ private func runAllFailureModeTests(repoRoot: String) async {
             // Negative/failure control: when phone-mic bring-up fails (e.g. output-only CarPlay/HFP refusal),
             // EnterpriseGlassesLink MUST roll back and emit false so KeepAlive resumes background silence!
             events.removeAll()
+            var micReports: [Bool] = []
+            hPm.link.onUplink = { kind, payload, _ in
+                if kind == "device", let open = payload["micOpen"] as? Bool { micReports.append(open) }
+            }
             hPm.link.phoneMicStarterOverrideForTesting = { false }
             hPm.link.send(["kind": "policy.set", "micMode": "phone"])
             check(events == [true, false],
                   "25h negative control: failed phone-mic start MUST immediately emit onPhoneMicStateChanged(false) so KeepAlive resumes background BLE silence (events=\(events))")
+            check(micReports == [false] && !hPm.link.micIsCurrentlyOpen,
+                  "25h: failed start must never advertise a working phone mic")
+            hPm.link.phoneMicStarterOverrideForTesting = { true }
+            hPm.link.send(["kind": "policy.set", "micMode": "phone"])
+            check(micReports.last == true && hPm.link.micIsCurrentlyOpen,
+                  "25h: a successful phone mic retry reports the running engine")
             hPm.link.phoneMicStarterOverrideForTesting = nil
             hPm.link.send(["kind": "policy.set", "micMode": "on_demand"])
         }
@@ -4058,10 +4055,11 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
             let sdk = HostileEvenHubMockSDK()
             // Simulate cold-power-on:
-            // (i) `home-bot` (`containerId: 20`) takes several seconds / is held while uploading over BLE;
+            // (i) the mic picture (`containerId: 18`) takes several seconds / is held while uploading over BLE;
             // (ii) `6450/6402` `streamTX.isNotifying` takes 10 `.notReady` retries (~2.2s, exceeding old 8-retry cap!) before succeeding.
-            sdk.holdNextImageContainerId = 20
+            sdk.holdNextImageContainerId = 18
             sdk.failNextAudioEnableNotReadyCount = 10
+            sdk.asyncCommandDelayMs = 5 // The real SDK never completes a command inside the call.
 
             let session = EnterpriseG2SessionManager(
                 licenseStore: store,
@@ -4101,8 +4099,8 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
             // Release held image after 0.1s and allow 10 `.notReady` cold-boot retries to complete:
             let audioAttemptedWhileImagePending = sdk.commands.contains { $0.name == "audioControl" && ($0.parameters["enabled"] as? Bool) == true }
-            check(audioAttemptedWhileImagePending,
-                  "26b(ii): audioControl(enabled: true) under Always-On MUST NOT be starved behind unmounted initial images on first power-on (cmds=\(sdk.commands.map(\.name)))")
+            check(!audioAttemptedWhileImagePending,
+                  "26b(ii): audioControl(enabled: true) MUST wait until the initial Home picture is on the glasses; on Dec 22 hardware every picture started under the 4-mic stream timed out and retired the page (cmds=\(sdk.commands.map(\.name)))")
 
             sdk.heldImageCompletion?()
             sdk.heldImageCompletion = nil
@@ -4150,75 +4148,17 @@ private func runAllFailureModeTests(repoRoot: String) async {
                   "26c(ii): KeepAlive MUST resume silence playback cleanly once Safari Dictation interruption ends (startCalls=\(startCalls), active=\(ka.active), mode=\(ka.mode))")
         }
 
-        // --- 26d (Bug 1): Mode 0 proven dimensions + 100ms official pacing + live mode-switch re-upload + non-hanging probe + clean V3 migration ---
+        // --- 26d: picture sizes ---
         do {
-            check(G2CommandScheduler.imageGapSeconds >= 0.100,
-                  "26d(i): G2CommandScheduler.imageGapSeconds MUST respect official Even display 100ms image-path pacing floor (got \(G2CommandScheduler.imageGapSeconds)s)")
 
             let hImg = await makeHarness(micMode: "on_demand")
             defer { hImg.cleanup() }
             let homeImgs = hImg.link.presenter.activeSpec?.imageContainers ?? []
-            let hdrL = homeImgs.first { $0.name == "hdr-left" }
-            let hdrR = homeImgs.first { $0.name == "hdr-right" }
-            let hBot = homeImgs.first { $0.name == "home-bot" }
-            let boxes = [hdrL, hdrR, hBot].compactMap { $0 }
-            check(boxes.count == 3 && boxes.allSatisfy { img in
-                      let dim = G2BMP4Encoder.dimensions(of: img.bmp4Data)
-                      return img.width.isMultiple(of: 8) && dim?.width == img.width && dim?.height == img.height
-                          && (20...288).contains(img.width) && (20...144).contains(img.height)
-                  } && hdrL?.x == 24 && hdrL?.height == 24 && hdrR?.x == 480 && hdrR?.width == 24,
-                  "26d(ii): Overview pictures MUST be 8-px wide steps, match their containers and stay inside 20-288 x 20-144 (hdrL=\(hdrL?.width ?? -1)x\(hdrL?.height ?? -1), hdrR=\(hdrR?.width ?? -1)x\(hdrR?.height ?? -1), homeBot=\(hBot?.width ?? -1)x\(hBot?.height ?? -1))")
-
-            // Switching compression mode in Settings picker MUST immediately re-upload active workspace images!
-            await waitAsync(0.40)
-            let beforeSwitchCount = hImg.sdk.commands.filter { $0.name == "updateImage" }.count
-            hImg.session.applyImageCompressionMode(.uncompressed)
-            await waitAsync(0.45)
-            let afterSwitchCount = hImg.sdk.commands.filter { $0.name == "updateImage" && ($0.parameters["compressMode"] as? Int) == 0 }.count
-            check(afterSwitchCount > beforeSwitchCount,
-                  "26d(iii): applyImageCompressionMode MUST immediately re-upload active workspace images in the newly selected mode (before=\(beforeSwitchCount), afterMode0=\(afterSwitchCount))")
-
-            // Preempting `testImageCompressionOnHardware` BOTH while `probe-img` is queued in `pendingImages`
-            // AND while `probe-img` is in-flight MUST complete callback & reset `imageProbeRunning = false`!
-            var queuedProbeCallbackFired = false
-            // Prime the 110ms image-pacing floor right before starting the probe so `probe-img` is genuinely held in `pendingImages`:
-            let seedBmp = G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 2, count: 288 * 24), width: 288, height: 24)!
-            hImg.session.scheduler.enqueueImageUpdate(containerId: 17, containerName: "hdr-left", bmp4Data: seedBmp, forceUncompressed: true)
-            hImg.session.testImageCompressionOnHardware(mode: .lz4RawBlock) { _ in
-                queuedProbeCallbackFired = true
-            }
-            hImg.session.scheduler.enqueuePage(name: "rebuildPage", parameters: [
-                "textObjects": [["containerId": 1, "containerName": "main", "xPosition": 0, "yPosition": 0, "width": 200, "height": 40, "content": "PreemptQueued", "isEventCapture": true]],
-            ])
-            check(queuedProbeCallbackFired && !hImg.session.imageProbeRunning && JOATSettings.shared.enterprise.imageCompressionMode == .uncompressed,
-                  "26d(iv-a): Preempting queued `probe-img` in `pendingImages` MUST fire completion, clear imageProbeRunning=false, and restore prevMode (fired=\(queuedProbeCallbackFired), probeRunning=\(hImg.session.imageProbeRunning), mode=\(JOATSettings.shared.enterprise.imageCompressionMode.rawValue))")
-
-            await waitAsync(0.15)
-            hImg.sdk.holdNextImageContainerId = 29
-            var probeCallbackFired = false
-            hImg.session.testImageCompressionOnHardware(mode: .uncompressed) { _ in
-                probeCallbackFired = true
-            }
-            await waitAsync(0.15)
-            // Simulate workspace restore / page replacement preempting in-flight probe epoch:
-            hImg.session.scheduler.enqueuePage(name: "rebuildPage", parameters: [
-                "textObjects": [["containerId": 1, "containerName": "main", "xPosition": 0, "yPosition": 0, "width": 200, "height": 40, "content": "Restored", "isEventCapture": true]],
-            ])
-            hImg.sdk.heldImageCompletion?()
-            hImg.sdk.heldImageCompletion = nil
-            await waitAsync(0.15)
-            check(probeCallbackFired && !hImg.session.imageProbeRunning,
-                  "26d(iv-b): Preempted in-flight hardware image probe MUST fire completion and clear imageProbeRunning=false instead of hanging forever (fired=\(probeCallbackFired), probeRunning=\(hImg.session.imageProbeRunning))")
-
-            // V3 migration: an install with `imageCompressionRevertedToBMP4V2 == true` AND leftover `"lz4_lvgl"` MUST clean-reset to `.uncompressed`!
-            let v3Suite = "com.joat.test.v3clean.\(UUID().uuidString)"
-            let v3Defs = UserDefaults(suiteName: v3Suite)!
-            defer { v3Defs.removePersistentDomain(forName: v3Suite) }
-            v3Defs.set("lz4_lvgl", forKey: JOATSettings.EnterpriseGlassesSettings.imageCompressionKey)
-            v3Defs.set(true, forKey: JOATSettings.EnterpriseGlassesSettings.imageCompressionRevertedKey)
-            let v3Settings = JOATSettings(defaults: v3Defs)
-            check(v3Settings.enterprise.imageCompressionMode == .uncompressed,
-                  "26d(v): Leftover unrenderable 'lz4_lvgl' with V2 flag already true MUST migrate cleanly to '.uncompressed' (Mode 0) (got \(v3Settings.enterprise.imageCompressionMode.rawValue))")
+            let mic = homeImgs.first
+            let dim = mic.flatMap { G2BMP4Encoder.dimensions(of: $0.bmp4Data) }
+            check(homeImgs.count == 1 && mic?.name == "hdr-right" && mic?.x == 544 && mic?.width == 24 && mic?.height == 24
+                      && dim?.width == 24 && dim?.height == 24,
+                  "26d(ii): the overview's one picture MUST match its 24x24 container (got \(homeImgs.map { "\($0.name) \($0.x),\($0.y) \($0.width)x\($0.height)" }))")
         }
     }
 
@@ -4227,9 +4167,8 @@ private func runAllFailureModeTests(repoRoot: String) async {
         // =========================================================================
         print("\n=== TEST 27: Idle Ring-Wake-to-EvenOS & BLE Dropout Reproductions ===")
 
-        // --- 27a: R1 Ring double-tap wake after idle display-off (`timeoutPageEnter` -> `timeoutPageExit`)
-        //          while `hasPageLease == true` and `pageSessionId != nil` (`G2EvenHubSession.swift:433`)
-        //          MUST re-assert JOAT's EvenHub page (`rebuildPage` + HUD images) over Even OS! ---
+        // --- 27a: timeoutPageEnter/timeoutPageExit "never change page ownership" (Even's Enterprise
+        //          evenhub_commands.json), so a live page is neither rebuilt nor sent again ---
         do {
             let hWake = await makeHarness(micMode: "glasses")
             defer { hWake.cleanup() }
@@ -4237,7 +4176,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
             hWake.link.clockNowProviderForTesting = { fixedTime }
             hWake.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: hWake.leftID,
                 side: "right",
                 sessionGeneration: 1,
@@ -4249,14 +4188,11 @@ private func runAllFailureModeTests(repoRoot: String) async {
                 heartbeatCount: 4,
                 details: ["value": 0, "pageSessionId": 1]
             ))
-            check(hWake.link.isDisplayInTimeoutSleep, "27a precondition: glasses must enter timeout sleep")
             hWake.sdk.commands.removeAll()
 
-            // Wearer double-taps R1 Ring within the same minute -> G2 firmware wakes display & sends `timeoutPageExit`
-            // with `pageSessionId` attached by `G2EvenHubSession.emit` (`G2EvenHubSession.swift:433`).
             hWake.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: hWake.leftID,
                 side: "right",
                 sessionGeneration: 1,
@@ -4269,10 +4205,8 @@ private func runAllFailureModeTests(repoRoot: String) async {
                 details: ["value": 1, "pageSessionId": 1]
             ))
             await waitAsync(0.35)
-            let remountedOnWake = hWake.sdk.commands.contains { $0.name == "rebuildPage" || $0.name == "createPage" }
-            let reuploadedHomeBot = hWake.sdk.commands.contains { $0.name == "updateImage" && ($0.parameters["containerName"] as? String) == "home-bot" }
-            check(remountedOnWake && reuploadedHomeBot,
-                  "27a: R1 Ring wake from idle display-off (timeoutPageExit) MUST re-assert JOAT's EvenHub page & images over Even OS even within the same minute (remounted=\(remountedOnWake), homeBot=\(reuploadedHomeBot), cmds=\(hWake.sdk.commands.map(\.name)))")
+            check(hWake.sdk.commands.isEmpty,
+                  "27a: timeoutPageEnter/Exit on a live page MUST send nothing (cmds=\(hWake.sdk.commands.map(\.name)))")
         }
 
         // --- 27b: Unsolicited firmware `phase: "closed", event: "exit"` in standalone Direct Enterprise BLE mode
@@ -4287,7 +4221,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
             // Unsolicited firmware `exit` (type 7) during idle standby (JOAT never called `enqueueShutdown`):
             hExit.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: hExit.leftID,
                 side: "right",
                 sessionGeneration: 1,
@@ -4315,7 +4249,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
             hExit.sdk.hasActivePage = false
             hExit.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: hExit.leftID,
                 side: "right",
                 sessionGeneration: 1,
@@ -4344,7 +4278,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
             hMenu.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: hMenu.leftID,
                 side: "right",
                 sessionGeneration: 1,
@@ -4427,8 +4361,8 @@ private func runAllFailureModeTests(repoRoot: String) async {
                   "27d: Reconnect hitting transient SDK `.busy` (`!canceling.isEmpty`) MUST retry after drain instead of dying permanently in failed/busy (emittedBusy=\(emittedBusyOnFirstReconnect), attemptsAfterBusy=\(sdk.connectAttempts.count - countAfterBusy), phase=\(mgr.overallPhase.rawValue), lastError=\(mgr.lastError ?? "nil"))")
         }
 
-        // --- 27e: Real-device default `preConnectDiscoveryTimeout` >= 2.5s (covers >= 2 Apple 1.285s BLE low-power
-        //          advertising intervals) AND foreground `.waitingForForeground` stall self-rescues! ---
+        // --- 27e: preConnectDiscoveryTimeout covers two of Apple's 1.285 s advertising intervals, and a call the
+        //          SDK is holding for the foreground is left to the SDK ---
         do {
             let hwSourcePath = (repoRoot as NSString).appendingPathComponent("apps/ios-companion/Sources/EnterpriseG2Hardware.swift")
             let hwSource = (try? String(contentsOfFile: hwSourcePath, encoding: .utf8)) ?? ""
@@ -4441,7 +4375,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
             check(configuredRealDevicePreConnectSeconds >= 2.5,
                   "27e(i): Real-device preConnectDiscoveryTimeout MUST be >= 2.5s (>= 2x 1.285s Apple low-power BLE advertising interval) so sleeping G2 temples populate candidates[sn] for background reconnect (got \(configuredRealDevicePreConnectSeconds)s)")
 
-            // 27e(ii): Stalled `.waitingForForeground` while `isForegroundActive == true` MUST self-rescue after ~1.0s!
+            // 27e(ii): the SDK continues a held call itself, so JOAT never sends a second one.
             let suite = "com.joat.test.wffstall.\(UUID().uuidString)"
             let defs = UserDefaults(suiteName: suite)!
             defer { defs.removePersistentDomain(forName: suite) }
@@ -4472,11 +4406,19 @@ private func runAllFailureModeTests(repoRoot: String) async {
             defer { mgr.disconnect() }
             mgr.bootIfPossible()
             let beforeStallAttempts = sdk.connectAttempts.count
-            // Simulate transient `.inactive` flicker causing SDK to emit `.waitingForForeground` while app is already `.active`:
             sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 1, attemptGeneration: nil, phase: .waitingForForeground, failure: nil))
+            mgr.handleAppDidBecomeActive()
+            _ = mgr.checkLink(reason: "test")
             await waitAsync(1.35)
-            check(sdk.connectAttempts.count > beforeStallAttempts,
-                  "27e(ii): Stalled .waitingForForeground while app is foreground .active MUST self-rescue after ~1.0s instead of deadlocking forever (before=\(beforeStallAttempts), after=\(sdk.connectAttempts.count), phase=\(mgr.overallPhase.rawValue))")
+            check(sdk.connectAttempts.count == beforeStallAttempts,
+                  "27e(ii): JOAT MUST NOT compete with a call the SDK is holding (before=\(beforeStallAttempts), after=\(sdk.connectAttempts.count))")
+            // The SDK continues it, and that attempt fails: now it is JOAT's turn again.
+            sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: .left, endpointID: UUID(), sessionGeneration: 2, attemptGeneration: 1, phase: .connecting, failure: nil))
+            sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: .left, endpointID: UUID(), sessionGeneration: 2, attemptGeneration: 1, phase: .failed, failure: "connectionFailed"))
+            sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: nil, endpointID: nil, sessionGeneration: 2, attemptGeneration: nil, phase: .disconnected, failure: nil))
+            await waitAsync(1.5)
+            check(sdk.connectAttempts.count == beforeStallAttempts + 1,
+                  "27e(iii): after the SDK's attempt fails JOAT MUST ask once more (after=\(sdk.connectAttempts.count))")
         }
 
         // --- 27f: (i) KeepAlive background interruption without `.ended` MUST self-heal on BLE/timer wake so
@@ -4515,7 +4457,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
             hTo.sdk.hasActivePage = false
             hTo.sdk.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: "S200G2TEST0279",
+                serialNumber: harnessSerial,
                 endpointID: hTo.leftID,
                 side: "right",
                 sessionGeneration: 1,
@@ -4536,36 +4478,88 @@ private func runAllFailureModeTests(repoRoot: String) async {
                   "27f(ii): EvenHub page failure `timedOut` MUST wait >= 0.85s for CoreBluetooth ATT writeLedger drain before recovery createPage (prematureAt400ms=\(prematureCreate), createdAfterDrain=\(drainedCreate))")
         }
 
-    print("\n=== TEST 28: Text-only fallback, protected updates, missing Enterprise service ===")
+    print("\n=== TEST 28: Hybrid page recovery, protected updates, missing Enterprise service ===")
     do {
-        // 28a: images that keep retiring the page must end on a stable text page with the mic on.
+        var recovery = EnterpriseG2SessionManager.AdmissionRecovery()
+        for _ in 0..<8 { _ = recovery.retryDelay() }
+        check(!recovery.claimReplacement(for: "A"), "28: busy alone cannot retire a session")
+        recovery.noteFailure("A")
+        for _ in 0..<5 { _ = recovery.retryDelay() }
+        check(!recovery.claimReplacement(for: "A"), "28: failed leg alone cannot retire a session")
+        recovery.progressed()
+        recovery.noteFailure("A")
+        recovery.noteRetirement("A")
+        let delays = (0..<5).map { _ in recovery.retryDelay() }
+        check(delays == [1.35, 2.5, 5, 10, 20], "28: space repeated admission failures")
+        check(!recovery.claimReplacement(for: "B") && recovery.claimReplacement(for: "A"),
+              "28: only the retired pair can get a fresh owner")
+        recovery.noteFailure("A")
+        recovery.noteRetirement("A")
+        for _ in 0..<8 { _ = recovery.retryDelay() }
+        check(!recovery.claimReplacement(for: "A"), "28: never repeat owner renewal during one outage")
+        check(EnterpriseGlassesLink.recoveryDelay(after: 27, reason: "timedOut") == 45,
+              "28: prolonged page failures must back off")
+    }
+    do {
+        // Recorded sequence: create #1 outstanding, replacement #2 queued, then
+        // SDK failed(timedOut) BEFORE completing create with transportFailed.
+        let scheduler = G2CommandScheduler()
+        scheduler.setReady(true)
+        var sent: [String] = []
+        var finish: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
+        scheduler.executor = { name, _, complete in
+            sent.append(name)
+            finish = complete
+        }
+        let page: [String: Any] = [
+            "widgetId": 11417,
+            "textObjects": [["containerId": 3, "content": "private", "isEventCapture": true]],
+            "imageObjects": [["containerId": 20, "xPosition": 18, "yPosition": 116, "width": 120, "height": 134]],
+        ]
+        let metadata = G2CommandScheduler.pageDiagnostic(page)
+        check(metadata.contains("boxes=20,18,116,120,134") && !metadata.contains("private"),
+              "28: log actual image geometry without wearer content")
+        scheduler.enqueuePage(name: "createPage", parameters: page)
+        var cancelled = false
+        scheduler.enqueuePage(name: "createPage", parameters: page) { result in
+            if case .failure(.cancelled) = result { cancelled = true }
+        }
+        scheduler.noteHubLifecycleEvent(.failed, failure: "timedOut")
+        finish?(.failure(.transportFailed))
+        check(cancelled && sent == ["createPage"] && scheduler.needsPageCreation,
+              "28: no rebuild may reach the SDK after a failed create")
+        scheduler.enqueuePage(name: "createPage", parameters: page)
+        check(sent == ["createPage", "createPage"], "28: recovery must create a fresh page")
+    }
+    do {
+        // The mic, the overview's only picture, survives two failed uploads.
         let h = await makeHarness(micMode: "glasses", asyncDelayMs: 2)
         defer { h.cleanup() }
         h.sdk.commands.removeAll()
         h.sdk.protocolViolations.removeAll()
-        h.sdk.imageFailuresThatRetirePage = 1_000
+        h.sdk.imageFailuresThatRetirePage = 2
         h.session.restoreWorkspaceOnGlasses()
-        for _ in 0..<80 where !(h.session.textOnlyMode && h.sdk.hasActivePage && h.sdk.simulatedAudioStreaming) { await waitAsync(0.1) }
+        for _ in 0..<100 {
+            if h.sdk.imageFailuresThatRetirePage == 0 && h.sdk.hasActivePage &&
+                h.sdk.simulatedAudioStreaming && h.sdk.commands.filter({ $0.name == "updateImage" }).count >= 3 { break }
+            await waitAsync(0.1)
+        }
         let imageSends = h.sdk.commands.filter { $0.name == "updateImage" }.count
+        let records = Log.shared.lines
+        check(records.contains { $0.contains("g2 display phase=failed") && $0.contains("pending=updateImage") && $0.contains("failure=timedOut") },
+              "28a: display failure must record the native cause alongside the pending image")
+        check(records.contains { $0.contains("g2 ble failed seq=") && $0.contains("command=updateImage error=transportFailed") },
+              "28a: command completion must record the SDK's separate generic error")
         let page = h.sdk.commands.last { $0.name == "createPage" || $0.name == "rebuildPage" }?.parameters ?? [:]
-        let texts = page["textObjects"] as? [[String: Any]] ?? []
-        let z = (texts + (page["listObjects"] as? [[String: Any]] ?? [])).compactMap { $0["zOrderIndex"] as? Int }
-        check(h.session.textOnlyMode && imageSends == 2, "28a: two image failures MUST switch to text-only (mode=\(h.session.textOnlyMode), image sends=\(imageSends))")
-        check(h.sdk.hasActivePage && (page["imageObjects"] as? [[String: Any]] ?? []).isEmpty, "28a: recovery page MUST be active with no image containers")
-        check(texts.contains { ($0["containerName"] as? String) == "hdr-text" } && texts.count <= 8, "28a: text header MUST replace the header images within the 8-text limit (texts=\(texts.count))")
-        check(z.isEmpty || (z.count == texts.count + ((page["listObjects"] as? [[String: Any]])?.count ?? 0) && Set(z).count == z.count), "28a: zOrderIndex MUST stay all-or-nothing and unique (\(z))")
-        check(h.sdk.simulatedAudioStreaming, "28a: glasses microphone MUST be streaming again after the fallback")
-        let before = h.sdk.commands.filter { $0.name == "createPage" || $0.name == "updateImage" }.count
-        await waitAsync(1.5)
-        let after = h.sdk.commands.filter { $0.name == "createPage" || $0.name == "updateImage" }.count
-        check(before == after && h.sdk.hasActivePage, "28a: text-only page MUST stay up with no further page or image retries (\(before) -> \(after))")
-        check(h.sdk.protocolViolations.isEmpty, "28a: fallback MUST NOT break SDK rules (\(h.sdk.protocolViolations))")
-
-        // 28b: the user's Refresh button tries images again.
-        h.sdk.imageFailuresThatRetirePage = 0
+        let images = page["imageObjects"] as? [[String: Any]] ?? []
+        let ids = Set(images.compactMap { $0["containerId"] as? Int })
+        check(h.sdk.hasActivePage && ids == [18] && imageSends >= 3,
+              "28a: the mic, the overview's only picture, must survive repeated image failures (ids=\(ids), sends=\(imageSends))")
+        check(h.sdk.simulatedAudioStreaming, "28a: restore the glasses microphone on the hybrid page")
+        check(h.sdk.protocolViolations.isEmpty, "28a: recovery must respect SDK ordering \(h.sdk.protocolViolations)")
         h.session.restoreWorkspaceOnGlasses()
         for _ in 0..<30 where h.sdk.commands.filter({ $0.name == "updateImage" }).count == imageSends { await waitAsync(0.05) }
-        check(!h.session.textOnlyMode && h.sdk.commands.filter { $0.name == "updateImage" }.count > imageSends, "28b: Refresh MUST leave text-only mode and send images again")
+        check(h.sdk.commands.filter { $0.name == "updateImage" }.count > imageSends, "28b: Refresh sends images again")
     }
     do {
         // Negative control 28a-neg: one failure must not give up on images.
@@ -4575,7 +4569,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         h.sdk.imageFailuresThatRetirePage = 1
         h.session.restoreWorkspaceOnGlasses()
         for _ in 0..<40 where !(h.sdk.hasActivePage && h.sdk.commands.filter({ $0.name == "updateImage" }).count >= 2) { await waitAsync(0.1) }
-        check(!h.session.textOnlyMode && h.sdk.commands.filter { $0.name == "updateImage" }.count >= 2, "Negative control 28a-neg: a single image failure MUST keep images on")
+        check(h.sdk.commands.filter { $0.name == "updateImage" }.count >= 2, "Negative control 28a-neg: a single image failure MUST keep images on")
     }
     do {
         // 28c: nothing except Cancel OTA may interrupt an update.
@@ -4583,10 +4577,11 @@ private func runAllFailureModeTests(repoRoot: String) async {
         defer { h.cleanup() }
         let sn = "G2SN0012345678"
         h.session.startFirmwareOTA(firmwareData: Data([1]), targetVersion: "2.5.0")
+        // The page is closed first: "wait for closed" before an update.
+        for _ in 0..<40 where !h.session.hasActiveOtaOperation { await waitAsync(0.05) }
         check(h.session.hasActiveOtaOperation, "28c precondition: update is running")
         let calls = h.sdk.disconnectCalls, connects = h.sdk.connectAttempts.count
         h.session.disconnect()
-        h.session.forceReconnect(serialNumber: sn)
         h.session.connect(serialNumber: sn)
         h.session.handleAppDidBecomeActive()
         await waitAsync(0.6)
@@ -4641,6 +4636,11 @@ private func runAllFailureModeTests(repoRoot: String) async {
         }
         let (fresh, freshSDK) = makeSession(saved: false)
         fresh.connect(serialNumber: sn)
+        // Never paired, so there is nothing saved: both sides have to be found first.
+        check(freshSDK.connectAttempts.isEmpty, "28e: a first connection MUST wait until both sides are found")
+        for side in [EnterpriseTempleSide.left, .right] {
+            freshSDK.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: side, endpointID: UUID(), sessionGeneration: 0, attemptGeneration: nil, phase: .discovered, failure: nil))
+        }
         let first = freshSDK.connectAttempts.count
         fail(freshSDK, 1)
         await waitAsync(2.0)
@@ -4705,16 +4705,9 @@ private func runAllFailureModeTests(repoRoot: String) async {
         check(badBoxes.isEmpty, "29b: every header box MUST be 8-px aligned and on the page (\(badBoxes.prefix(4)))")
         check(clockMoved.isEmpty, "29c: the clock MUST never change a header box (\(clockMoved.prefix(4)))")
 
-        let tabs = [("notifications", "Notifications"), ("planner", "Reminders"), ("news", "News"), ("pomodoro", "Pomodoro"), ("quicknotes", "QuickNotes")].map { (key: $0.0, label: $0.1) }
-        func home(_ clock: String, _ chips: [String] = []) -> G2PageSpec {
-            let (l, r) = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "JOAT", activities: chips, micOpen: true)
-            return GlassTemplates.joatHomeOverview(spineLeft: l, spineRight: r, homeBot: G2HudRasterizer.shared.renderHomeTabsTile(tabs: tabs), activeTabIndex: 0, paneLabels: ["5m"], paneValues: ["Row"], hint: "tap: open", menuItems: [])
-        }
-        let homeImages = home("9:41").imageContainers
-        check(homeImages.count == 3 && canvas(homeImages) == canvas(homeImages.map(untrimmed)), "29d: trimmed Home pictures MUST be pixel-identical")
-
         // Blank-edge negative control: a box one step too narrow MUST be caught by the same comparison.
-        let l = homeImages[0]
+        let wide = G2HudRasterizer.shared.renderHeaderSpine(clock: "9:41", label: "REMINDERS", activities: [], micOpen: true)
+        let l = GlassTemplates.spineImages(left: wide.left, right: wide.right)[0]
         let tooNarrow = l.cut(x: l.x, y: l.y, width: l.width - 32, height: l.height)!
         check(canvas([tooNarrow]) != canvas([untrimmed(l)]), "Negative control 29d-neg: cutting into the artwork MUST be detected")
 
@@ -4727,26 +4720,46 @@ private func runAllFailureModeTests(repoRoot: String) async {
         func pages() -> Int { sdk.commands.filter { $0.name == "createPage" || $0.name == "rebuildPage" }.count }
         func reader(_ clock: String, _ chips: [String], mic: Bool = true) -> G2PageSpec {
             let (l, r) = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "NEWS", activities: chips, micOpen: mic)
-            return G2PageSpec(textContainers: [G2TextContainerSpec(id: 1, name: "main", x: 0, y: 31, width: 576, height: 220, content: "Article", isEventCapture: true)], imageContainers: GlassTemplates.spineImages(left: l, right: r))
+            let page = G2PageSpec(
+                textContainers: [G2TextContainerSpec(id: 1, name: "main", x: 0, y: 31, width: 576, height: 220, content: "Article", isEventCapture: true)],
+                imageContainers: GlassTemplates.spineImages(left: l, right: r)
+            )
+            return GlassTemplates.withLiveHeader(page, clock: clock, activities: chips)
         }
         presenter.present(reader("9:59", []))
         await waitAsync(0.5)
-        let mountedPages = pages(), sentBefore = sdk.commands.filter { $0.name == "updateImage" }.count
+        let beforeTick = sdk.commands.count
         presenter.present(reader("10:00", []))
         await waitAsync(0.3)
-        let afterTick = sdk.commands.filter { $0.name == "updateImage" }
-        check(mountedPages == 1 && pages() == 1 && afterTick.count == sentBefore + 1 && (afterTick.last?.parameters["containerName"] as? String) == "hdr-left",
-              "29e: a minute tick MUST resend only the clock picture, with no page rebuild (pages=\(pages()), pictures=\(afterTick.count - sentBefore))")
+        let tick = sdk.commands.dropFirst(beforeTick)
+        check(pages() == 1 && tick.count == 1 && tick.first?.name == "updateText"
+              && (tick.first?.parameters["containerName"] as? String) == "hdr-clock",
+              "29e: a minute tick updates only the firmware clock")
+        let beforeMic = sdk.commands.count
         presenter.present(reader("10:00", ["Focus 18m"], mic: false))
         await waitAsync(0.3)
-        check(pages() == 1 && (sdk.commands.last?.parameters["containerName"] as? String) == "hdr-right",
-              "29e: a chip appearing while reading MUST NOT rebuild the page, and the mic change MUST still show (pages=\(pages()))")
-        presenter.present(home("10:00"))
-        await waitAsync(0.5)
-        let homePages = pages()
-        presenter.present(home("10:00", ["Focus 18m"]))
-        await waitAsync(0.5)
-        check(pages() == homePages + 1, "29e: on Home a new chip MUST appear straight away (pages=\(pages() - homePages))")
+        let changes = sdk.commands.dropFirst(beforeMic)
+        check(pages() == 1 && changes.map(\.name) == ["updateText", "updateImage"]
+              && (changes.first?.parameters["content"] as? String) == "Focus 18m"
+              && (changes.last?.parameters["containerName"] as? String) == "hdr-right"
+              && (changes.last?.parameters["data"] as? Data)?.count == 406,
+              "29e: show the activity immediately and only upload the 24x24 mic icon")
+        let beforeFocus = sdk.commands.count
+        for chips in [["Focus 17m"], ["Focus 16m"], []] {
+            presenter.present(reader("10:00", chips, mic: false))
+            await waitAsync(0.15)
+        }
+        let updates = sdk.commands.dropFirst(beforeFocus)
+        check(updates.count == 3 && updates.allSatisfy {
+            $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "hdr-activity"
+        } && updates.compactMap { $0.parameters["content"] as? String } == ["Focus 17m", "Focus 16m", " "],
+              "29e: updating and clearing Focus must not rebuild the page or reupload a picture")
+        var crowded = G2PageSpec(imageContainers: GlassTemplates.spineImages(left: wide.left, right: wide.right))
+        crowded.textContainers = (1...7).map {
+            G2TextContainerSpec(id: $0, name: "row\($0)", x: 0, y: 4 + 27 * $0, width: 56, height: 27, content: "1")
+        }
+        check(GlassTemplates.withLiveHeader(crowded, clock: "10:00", activities: []) == crowded,
+              "29e: preserve the complete page when adding both fields would exceed the Enterprise text limit")
         check(sdk.protocolViolations.isEmpty, "29e: no SDK rule broken (\(sdk.protocolViolations))")
     }
 
@@ -4858,14 +4871,14 @@ private func runAllFailureModeTests(repoRoot: String) async {
         // 30c: sections line up.
         let t = texts()
         let images = Dictionary((h.link.presenter.activeSpec?.imageContainers ?? []).map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
-        if let main = t["main"], let lbl = t["nav-lbl"], let val = t["nav-val"], let next = t["nav-next"], let pod = t["nav-pod"],
+        if let main = t["main"], let lbl = t["nav-lbl"], let val = t["nav-val"], let next = t["nav-next"],
            let turn = images["nav-turn"], let map = images["nav-map"] {
             let line = 27
-            check(turn.y == map.y && turn.x == pod.x && next.x == map.x && next.width == map.width, "30c: arrow and map share a top edge; columns share left edges")
+            check(turn.y == map.y && next.x == map.x && next.width == map.width, "30c: arrow and map share a top edge; the next direction sits under the map")
             check(main.x + main.paddingLength == val.x + val.paddingLength && lbl.y == val.y, "30c: direction text and pod values share a left edge")
             check(next.y == val.y + 2 * line, "30c: the next direction MUST sit on the ETA and progress rows (\(next.y) vs \(val.y + 2 * line))")
-            check(576 - (map.x + map.width) == pod.x && map.y + map.height <= next.y && pod.x + pod.width <= map.x && main.x + main.width <= map.x,
-                  "30c: equal side margins and no overlap")
+            check(val.x + val.width <= map.x && lbl.x + lbl.width <= val.x && main.x + main.width <= map.x && map.y + map.height <= next.y,
+                  "30c: no section covers another")
         } else { check(false, "30c: page is missing a section (\(t.keys.sorted()), \(images.keys.sorted()))") }
 
         // 30d: positions stop, then come back.
@@ -4883,9 +4896,9 @@ private func runAllFailureModeTests(repoRoot: String) async {
 
         // 30e: another page stays open while positions arrive, and Navigation returns up to date.
         h.link.presentCustomGlassContainer(GlassContainerSpec(kind: .detailCard(title: "Messages", subtitle: nil, body: "Dinner at 7?", actions: [])))
-        await waitFor { texts()["nav-pod"] == nil }
+        await waitFor { texts()["nav-val"] == nil }
         for along in [500.0, 560.0, 620.0] { fix(along, speed: 1.3); await waitAsync(0.1) }
-        check(texts()["nav-pod"] == nil && text("main").contains("Dinner at 7?"), "30e: a position MUST NOT replace the page being read (\(texts().keys.sorted()))")
+        check(texts()["nav-val"] == nil && text("main").contains("Dinner at 7?"), "30e: a position MUST NOT replace the page being read (\(texts().keys.sorted()))")
         h.link.send(["kind": "navigation.resume", "sessionId": "t30"])
         await waitFor { text("main").contains("Turn left") }
         check(text("main").hasPrefix("600 ft · Turn left"), "30e: returning to Navigation MUST show the newest distance (\(text("main")))")
@@ -4912,7 +4925,8 @@ private func runAllFailureModeTests(repoRoot: String) async {
         conn(nil, .disconnected)
         check(h.session.checkLink(reason: "test") == .idle, "30f: Bluetooth off MUST NOT start a reconnect")
         h.session.notifyBluetoothState(.poweredOn)
-        conn(nil, .waitingForForeground)
+        conn(nil, .waitingForForeground) // The SDK's own recovery needs the app in front.
+        await waitAsync(1.4)
         let first = h.session.checkLink(reason: "test"), again = h.session.checkLink(reason: "test")
         await waitAsync(0.2)
         check(first == .needsForeground && again == .needsForeground && notices == [true] && h.sdk.connectAttempts.isEmpty,
@@ -5051,11 +5065,17 @@ private func runAllFailureModeTests(repoRoot: String) async {
             extra.forEach { t[$0] = $1 }
             h.link.send(["kind": "agent_terminal.view", "terminal": t])
             await waitAsync(0.2)
-            return Dictionary((h.link.presenter.activeSpec?.textContainers ?? []).map { ($0.name, $0.content) }, uniquingKeysWith: { a, _ in a })
+            // Each line of the status card and transcript is its own container ("terminal-pod-1", …).
+            var page: [String: String] = [:]
+            for box in h.link.presenter.activeSpec?.textContainers ?? [] {
+                let part = box.name.last?.isNumber == true ? String(box.name.dropLast(2)) : box.name
+                page[part] = page[part].map { $0 + "\n" + box.content } ?? box.content
+            }
+            return page
         }
         func audit(_ name: String, _ page: [String: String], status: String, words: [String]) {
             let roster = page["terminal-roster"] ?? "", foot = page["terminal-foot"] ?? ""
-            let pod = (page["terminal-pod-br"] ?? "") + " " + (page["terminal-pod-dm"] ?? ""), all = [roster, pod, foot].joined(separator: "\n").lowercased()
+            let pod = page["terminal-pod"] ?? "", all = [roster, pod, foot].joined(separator: "\n").lowercased()
             check(pod.contains(status), "32 \(name): the status card MUST show '\(status)' (\(pod))")
             for w in words {
                 let n = all.components(separatedBy: w).count - 1
@@ -5067,12 +5087,12 @@ private func runAllFailureModeTests(repoRoot: String) async {
         audit("ready", await show([:]), status: "READY", words: ["ready", "tap: speak"])
         let working = await show(["state": "running", "activity": "⏺ Bash(swift test)", "toolCount": 1,
             "lanesDetail": [["key": "claude", "label": "Claude", "state": "running", "approvals": 0], ["key": "codex", "label": "Codex", "state": "running", "approvals": 0]]])
-        check((working["terminal-pod-br"] ?? "").contains("WORKING") && !(working["terminal-foot"] ?? "").lowercased().contains("working"),
+        check((working["terminal-pod"] ?? "").contains("WORKING") && !(working["terminal-foot"] ?? "").lowercased().contains("working"),
               "32 working: only the status card MUST say it is working (\(working))")
         check((working["terminal-roster"] ?? "").contains("Codex · work") && !(working["terminal-roster"] ?? "").contains("CLAUDE ·"),
               "32 working: another agent's state MUST still show, the open agent's MUST NOT repeat (\(working["terminal-roster"] ?? ""))")
-        check((working["terminal-pod-dm"] ?? "").contains("Bash") && !(working["terminal-dim"] ?? "").contains("Bash"),
-              "32 working: the running step MUST NOT also be the last transcript row (\(working["terminal-dim"] ?? ""))")
+        check((working["terminal-pod"] ?? "").contains("Bash") && !(working["terminal-txt"] ?? "").contains("Bash"),
+              "32 working: the running step MUST NOT also be the last transcript row (\(working["terminal-txt"] ?? ""))")
         audit("approval", await show(["approvals": 1, "activity": "[approval] Bash: git push",
             "lanesDetail": [["key": "claude", "label": "Claude", "state": "approval", "approvals": 1]]]), status: "APPROVE TOOL", words: ["approve", "tap: allow", "swipe: deny"])
         audit("failed", await show(["state": "failed", "activity": "", "terminalReason": "Out of usage credits"]), status: "Out of usage credits", words: ["failed", "credits", "tap: speak"])
@@ -5080,48 +5100,41 @@ private func runAllFailureModeTests(repoRoot: String) async {
         check(h.sdk.protocolViolations.isEmpty, "32: no SDK rule broken (\(h.sdk.protocolViolations))")
     }
 
-    print("\n=== TEST 33: Even's screen takes the display — JOAT takes it back, with limits ===")
+    print("\n=== TEST 33: Nonterminal foreground changes preserve a live page ===")
     do {
-        func pages(_ h: HostileEvenHubMockSDK) -> Int { h.commands.filter { $0.name == "createPage" }.count }
+        func pages(_ h: HostileEvenHubMockSDK) -> Int {
+            h.commands.filter { ["createPage", "rebuildPage"].contains($0.name) }.count
+        }
         func closes(_ h: HostileEvenHubMockSDK) -> Int { h.commands.filter { $0.name == "shutdownPage" }.count }
-        let delay = EnterpriseGlassesLink.displayReclaimDelay
-        let h = await makeHarness()
+        let delay = 0.8 // exceed the old automatic shutdown delay
+        let h = await makeHarness(micMode: "glasses")
         defer { h.cleanup() }
         var hb: UInt32 = 1
-        let p0 = pages(h.sdk)
-        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundExit", details: ["kind": "system", "source": "ring", "pageSessionId": 1], hb: &hb)
-        for _ in 0..<150 where pages(h.sdk) == p0 { await waitAsync(0.02) }
-        await waitAsync(0.3)
-        check(closes(h.sdk) == 1 && pages(h.sdk) == p0 + 1 && h.session.scheduler.hasPageLease, "33a: JOAT MUST close and reopen its page (closed=\(closes(h.sdk)), opened=\(pages(h.sdk) - p0))")
-        check(h.link.presenter.activeSpec?.textContainers.contains { $0.name == "tab-cursor" } == true, "33a: JOAT's Home MUST be back")
-        // 33b: Even's screen closes by itself first.
-        let p1 = pages(h.sdk), c1 = closes(h.sdk)
-        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundExit", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
-        await waitAsync(delay / 3)
-        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundEnter", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
-        await waitAsync(delay + 0.5)
-        check(closes(h.sdk) == c1 && pages(h.sdk) == p1, "Negative control 33b: JOAT MUST NOT close its page when the display already came back")
+        let p1 = pages(h.sdk), c1 = closes(h.sdk), d1 = h.sdk.disconnectCalls
+        h.session.connect(serialNumber: "G2SN0012345678")
+        check(h.sdk.disconnectCalls == d1 && h.session.isReady, "33: duplicate Connect must preserve a healthy pair")
+        for pause in [delay + 0.5, delay / 3] {
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundExit", details: ["kind": "system", "source": "ring", "pageSessionId": 1], hb: &hb)
+            await waitAsync(pause)
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundEnter", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
+            await waitAsync(0.3)
+            check(closes(h.sdk) == c1 && pages(h.sdk) == p1 && h.session.scheduler.hasPageLease && h.sdk.simulatedAudioStreaming,
+                  "33a/b: a foreground round trip must preserve the page and mic")
+        }
         // 33c: JOAT's own long-press menu is not Even's screen.
         sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "longPress", details: ["pageSessionId": 1], hb: &hb)
         sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundEnter", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
         sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundExit", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
         await waitAsync(delay + 0.5)
         check(closes(h.sdk) == c1, "Negative control 33c: closing JOAT's own menu MUST NOT close the page")
-        // 33d: the display going to sleep must stay asleep.
-        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "timeoutPageEnter", details: ["value": 0, "pageSessionId": 1], hb: &hb)
-        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundExit", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
-        await waitAsync(delay + 0.5)
-        check(closes(h.sdk) == c1 && h.link.isDisplayInTimeoutSleep, "Negative control 33d: JOAT MUST NOT wake a sleeping display")
-        sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "timeoutPageExit", details: ["value": 0, "pageSessionId": 1], hb: &hb)
-        await waitAsync(0.4)
-        // 33e: Even's screen keeps coming back: at most 3 tries a minute in total.
-        for _ in 0..<5 {
-            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "foregroundExit", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
-            await waitAsync(delay + 0.5)
+        // 33d: the timeout diagnostics never touch the page.
+        for event in ["timeoutPageEnter", "foregroundExit", "timeoutPageExit", "foregroundEnter"] {
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: event, details: ["value": 0, "pageSessionId": 1], hb: &hb)
         }
-        check(closes(h.sdk) == EnterpriseGlassesLink.displayReclaimLimit, "33e: JOAT MUST stop after \(EnterpriseGlassesLink.displayReclaimLimit) tries in a minute (got \(closes(h.sdk)))")
+        await waitAsync(delay + 0.5)
+        check(closes(h.sdk) == c1 && pages(h.sdk) == p1, "33d: timeout and foreground events MUST NOT close or rebuild a page")
         check(h.sdk.protocolViolations.isEmpty, "33: no SDK rule broken (\(h.sdk.protocolViolations))")
-        // 33f: the link drops before the retake.
+        // 33f: the link drops after foreground exit.
         let g = await makeHarness()
         defer { g.cleanup() }
         sendHub(g.sdk, leftID: g.leftID, phase: "input", event: "foregroundExit", details: ["kind": "system", "pageSessionId": 1], hb: &hb)
@@ -5144,25 +5157,31 @@ private func runAllFailureModeTests(repoRoot: String) async {
             let h = await makeHarness(foreground: { front })
             let right = UUID()
             var gen: UInt64 = 1, hb: UInt32 = 1, steps: [String] = [], connectedWhileReady = 0, settled = h.sdk.connectAttempts.count
+            var held = false // the SDK keeps a call until the app is in front
+            var recovering = false, sideFailed = false // the SDK reconnects a pair it lost without a `failed`
             func conn(_ side: EnterpriseTempleSide?, _ phase: EnterpriseConnectionPhase, _ failure: String? = nil) {
                 if phase != .ready && phase != .discovered { h.sdk.hasActivePage = false; h.sdk.activeContainers = [:] }
                 // An event for the whole pair ends whatever connect attempt was in progress.
-                if side == nil { settled = h.sdk.connectAttempts.count }
+                if side == nil {
+                    settled = h.sdk.connectAttempts.count; held = false
+                    recovering = phase == .disconnected && !sideFailed; sideFailed = false
+                } else if phase == .failed { sideFailed = true }
                 h.sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: side,
                     endpointID: side.map { $0 == .left ? h.leftID : right }, sessionGeneration: gen, attemptGeneration: nil, phase: phase, failure: failure))
             }
-            func up() { gen += 1; conn(.left, .ready); conn(.right, .ready); conn(nil, .ready) }
+            // EvenDevicesG2SDK.swift L507-530: every new session starts with `connecting`.
+            func up() { gen += 1; conn(.left, .connecting); conn(.left, .ready); conn(.right, .ready); conn(nil, .ready) }
             h.session.notifyBluetoothState(.poweredOn)
             for _ in 0..<30 {
                 let tries = h.sdk.connectAttempts.count, wasReady = h.session.isReady
                 switch roll(12) {
                 case 0: steps.append("drop"); conn(nil, .disconnected)
-                case 1: steps.append("left only"); gen += 1; conn(.left, .ready); conn(.right, .failed, "connectionFailed"); conn(nil, .disconnected)
-                case 2: steps.append("connect fails"); gen += 1; conn(.left, .failed, "connectionFailed"); conn(nil, .disconnected)
+                case 1: steps.append("left only"); gen += 1; conn(.left, .connecting); conn(.left, .ready); conn(.right, .failed, "connectionFailed"); conn(nil, .disconnected)
+                case 2: steps.append("connect fails"); gen += 1; conn(.left, .connecting); conn(.left, .failed, "connectionFailed"); conn(nil, .disconnected)
                 case 3: steps.append("bt off"); h.session.notifyBluetoothState(.poweredOff); conn(nil, .disconnected)
                 case 4: steps.append("bt on"); h.session.notifyBluetoothState(.poweredOn)
                 case 5: steps.append("lock/unlock"); front.toggle(); if front { h.session.handleAppDidBecomeActive() } else { h.session.checkLink(reason: "test") }
-                case 6: steps.append("needs phone"); conn(nil, .waitingForForeground)
+                case 6: steps.append("needs phone"); conn(nil, .waitingForForeground); held = true
                 case 7: steps.append("seen"); conn(.left, .discovered); conn(.right, .discovered)
                 case 8 where h.session.isReady: steps.append("page fails"); sendHub(h.sdk, leftID: h.leftID, phase: "failed", event: nil, hb: &hb)
                 case 9 where h.session.isReady: steps.append("closed by glasses"); sendHub(h.sdk, leftID: h.leftID, phase: "closed", event: "abnormalExit", hb: &hb)
@@ -5176,6 +5195,8 @@ private func runAllFailureModeTests(repoRoot: String) async {
             front = true
             h.session.notifyBluetoothState(.poweredOn)
             h.session.handleAppDidBecomeActive()
+            // The SDK continues a call it was holding or a recovery it started, and the glasses answer it.
+            if held || recovering, h.sdk.connectAttempts.count == settled { up() }
             let end = Date().addingTimeInterval(9)
             while Date() < end, !(h.session.isReady && h.session.scheduler.hasPageLease && h.link.presenter.activeSpec != nil) {
                 // Only a real attempt is answered: "connecting" with no attempt behind it stays stuck and fails here.
@@ -5193,6 +5214,63 @@ private func runAllFailureModeTests(repoRoot: String) async {
             await waitAsync(0.1)
             check(h.sdk.connectAttempts.count == after, "34 seed \(seed): after Disconnect nothing MUST reconnect")
         }
+    }
+
+    print("\n=== TEST 35: A conversation refreshing itself MUST NOT end a reply being spoken ===")
+    do {
+        let h = await makeHarness(micMode: "on_demand")
+        defer { h.cleanup() }
+        func conversation(_ body: String, request: String = "conv-35") {
+            h.link.send(["kind": "hud.list", "title": "MESSAGES · CONVERSATION", "requestId": request,
+                         "items": [String](), "body": body, "selectable": true, "hint": "tap: reply"])
+        }
+        func card() -> String { h.link.presenter.activeSpec?.textContainers.first { $0.name == "conversation" }?.content ?? "" }
+        func hear(_ words: String) { h.link.send(["kind": "prompt.partial", "promptId": "p35", "text": words]) }
+        func micClosed(since start: Int) -> Bool {
+            h.sdk.commands[start...].contains { $0.name == "audioControl" && ($0.parameters["enabled"] as? Bool) == false }
+        }
+        conversation("Loading messages")
+        await waitAsync(0.10)
+        h.link.send(["kind": "prompt.present", "promptId": "p35", "question": "What should I say to Alex?", "connectionGeneration": "1",
+                     "source": "glasses", "ownerKind": "messages", "ownerId": "m35", "field": "body"])
+        let opened = Date().addingTimeInterval(9)
+        while !h.session.scheduler.audioEnabled && Date() < opened { await waitAsync(0.02) }
+        check(h.session.scheduler.audioEnabled && card().contains("What should I say to Alex?"), "35 precondition: the reply card and mic are open")
+        var start = h.sdk.commands.count
+        conversation("Alex: Are you close?") // the history loads after the tap
+        await waitAsync(0.10)
+        check(h.session.scheduler.audioEnabled && !micClosed(since: start) && card().contains("What should I say to Alex?"),
+              "35a: history loading after the tap MUST keep the reply card and the mic (card='\(card().prefix(60))')")
+        hear("Five minutes")
+        await waitAsync(0.10)
+        start = h.sdk.commands.count
+        conversation("Alex: Are you close?\nYou: Leaving now ▶") // the last text was delivered
+        await waitAsync(0.05)
+        conversation("Alex: Are you close?\nYou: Leaving now ▶\nAlex: ok") // and the same person texts again
+        await waitAsync(0.10)
+        check(h.session.scheduler.audioEnabled && !micClosed(since: start) && card().contains("Five minutes"),
+              "35b: a delivered text or a new one MUST keep the card, the mic and the spoken words (card='\(card().prefix(60))')")
+        hear("Five minutes away")
+        await waitAsync(0.10)
+        check(card().contains("Five minutes away"), "35c: words spoken after the refresh MUST still arrive")
+        conversation("Sam: Hello", request: "conv-other") // the wearer opened another conversation
+        await waitAsync(0.10)
+        check(!card().contains("Five minutes away"), "35 negative control: opening another conversation ends the reply")
+    }
+
+    print("\n=== TEST 36: Display events leave a live page alone; menuStartup opens a missing one ===")
+    do {
+        let h = await makeHarness()
+        defer { h.cleanup() }
+        var hb: UInt32 = 1
+        func pages() -> Int { h.sdk.commands.filter { ["createPage", "rebuildPage", "shutdownPage"].contains($0.name) }.count }
+        let before = pages()
+        for name in ["foregroundEnter", "foregroundExit", "timeoutPageEnter", "timeoutPageExit", "menuStartup"] {
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: name, details: ["pageSessionId": 1, "source": "ring"], hb: &hb)
+            await waitAsync(0.05)
+        }
+        await waitAsync(0.5)
+        check(pages() == before, "36a: no display event MUST rebuild or close a live page (\(pages() - before) page commands)")
     }
 
     print("\n============================================================")

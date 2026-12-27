@@ -92,15 +92,218 @@ struct CanvasPageLayout: Codable, Equatable {
     var version: Int = 1
     var canvasSize: CGSize
     var images: [CanvasImageItem]
+    // Older pages have no anchor. Resolve those from the existing ink and photos.
+    var textOrigin: CGPoint?
+    var textBlocks: [PageTextPlacement]?
 
     init(
         version: Int = 1,
         canvasSize: CGSize = CGSize(width: PageStore.unitWidth, height: PageStore.unitHeight),
-        images: [CanvasImageItem] = []
+        images: [CanvasImageItem] = [],
+        textOrigin: CGPoint? = nil
     ) {
+        self.textOrigin = textOrigin
         self.version = version
         self.canvasSize = canvasSize
         self.images = images
+    }
+}
+
+// Keep one searchable string in the note. Store the positions and UTF-16
+// lengths of its individual blocks in the canvas, alongside ink and photos.
+struct PageTextPlacement: Codable, Equatable {
+    var id: UUID
+    var origin: CGPoint
+    var length: Int
+    var flowOrder: Int
+}
+
+struct PageTextBlock: Equatable {
+    var id = UUID()
+    var origin: CGPoint
+    var text: String
+    var flowOrder = 0
+
+    static func bounded(_ point: CGPoint) -> CGPoint {
+        CGPoint(x: min(max(0, point.x), PageStore.maxCanvasWidth - 48),
+                y: min(max(0, point.y), PageStore.maxCanvasHeight - PageStore.pageFont.lineHeight))
+    }
+
+    var placement: PageTextPlacement {
+        PageTextPlacement(id: id, origin: origin, length: text.utf16.count, flowOrder: flowOrder)
+    }
+}
+
+extension CanvasPageLayout {
+    func automaticOrigin(drawing: PKDrawing) -> CGPoint {
+        let bottom = images.reduce(drawing.bounds.isEmpty ? 0 : drawing.bounds.maxY) { max($0, $1.frame.maxY) }
+        return CGPoint(x: 25, y: max(20, bottom + 16))
+    }
+
+    func blocks(for text: String, drawing: PKDrawing) -> [PageTextBlock] {
+        guard !text.isEmpty else { return [] }
+        func legacy() -> [PageTextBlock] {
+            [PageTextBlock(origin: PageTextBlock.bounded(textOrigin ?? automaticOrigin(drawing: drawing)), text: text)]
+        }
+        guard let placements = textBlocks, !placements.isEmpty else { return legacy() }
+        let source = text as NSString
+        var offset = 0
+        var blocks: [PageTextBlock] = []
+        var seen = Set<UUID>()
+        for (index, placement) in placements.enumerated() {
+            if index > 0 {
+                guard offset < source.length, source.character(at: offset) == 10 else { return legacy() }
+                offset += 1
+            }
+            guard seen.insert(placement.id).inserted, placement.length > 0,
+                  placement.length <= source.length - offset else { return legacy() }
+            // A plain-text append made while the page was closed belongs to its
+            // last block. Never discard words if older metadata is incomplete.
+            let count = index == placements.count - 1 ? source.length - offset : placement.length
+            let range = NSRange(location: offset, length: count)
+            let value = source.substring(with: range)
+            blocks.append(PageTextBlock(id: placement.id, origin: PageTextBlock.bounded(placement.origin),
+                                        text: value, flowOrder: placement.flowOrder))
+            offset += count
+        }
+        guard blocks.map(\.text).joined(separator: "\n").utf16.elementsEqual(text.utf16) else { return legacy() }
+        return blocks
+    }
+}
+
+/// The live text view, inactive text, thumbnail and PDF use the same TextKit
+/// geometry. Exclusions wrap individual lines rather than moving a whole block.
+final class PageTextRun {
+    let block: PageTextBlock
+    let width: CGFloat
+    let exclusions: [CGRect]
+    let lines: [CGRect]
+    private let storage: NSTextStorage
+    private let manager = NSLayoutManager()
+
+    static func width(at x: CGFloat) -> CGFloat {
+        let sheet = PageStore.unitWidth
+        let edge = (floor(x / sheet) + 1) * sheet
+        return min(PageStore.maxCanvasWidth - x, max(48, edge - x - 8))
+    }
+
+    static func exclusions(for block: PageTextBlock, avoiding obstacles: [CGRect]) -> [CGRect] {
+        let origin = block.origin
+        let column = CGRect(x: origin.x, y: origin.y, width: width(at: origin.x), height: PageStore.maxCanvasHeight)
+        return obstacles.compactMap { rect in
+            guard rect.intersects(column) else { return nil }
+            return rect.offsetBy(dx: -origin.x, dy: -origin.y)
+        }
+    }
+
+    init(_ block: PageTextBlock, avoiding obstacles: [CGRect]) {
+        self.block = block
+        let origin = block.origin
+        let width = Self.width(at: origin.x)
+        self.width = width
+        let exclusions = Self.exclusions(for: block, avoiding: obstacles)
+        self.exclusions = exclusions
+        let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.exclusionPaths = exclusions.map { UIBezierPath(rect: $0) }
+        let storage = NSTextStorage(string: block.text, attributes: PageStore.textAttributes)
+        self.storage = storage
+        let manager = self.manager
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
+        manager.ensureLayout(for: container)
+        var lines: [CGRect] = []
+        manager.enumerateLineFragments(forGlyphRange: manager.glyphRange(for: container)) { _, used, _, _, _ in
+            lines.append(CGRect(x: origin.x + used.minX, y: origin.y + used.minY,
+                                width: max(2, used.width), height: used.height))
+        }
+        self.lines = lines
+    }
+
+    func draw() {
+        manager.drawGlyphs(forGlyphRange: NSRange(location: 0, length: manager.numberOfGlyphs), at: block.origin)
+    }
+}
+
+final class PageTextScene {
+    let runs: [PageTextRun]
+    let bounds: CGRect
+
+    let blocks: [PageTextBlock]
+    let ink: [CGRect]
+
+    // A diagonal line, a box or a large loop must leave the blank paper
+    // around its path usable. Follow long curves in short segments, using
+    // PencilKit's transformed bounds directly for small pen marks.
+    static func inkObstacles(_ drawing: PKDrawing) -> [CGRect] {
+        var result: [CGRect] = []
+        for stroke in drawing.strokes {
+            let bounds = stroke.renderBounds
+            guard !bounds.isEmpty else { continue }
+            if min(bounds.width, bounds.height) < 34 {
+                result.append(bounds.insetBy(dx: -3, dy: -3))
+                continue
+            }
+            var previous: CGRect?
+            func add(_ point: PKStrokePoint) {
+                let size = point.size
+                let mark = CGRect(x: point.location.x - size.width / 2, y: point.location.y - size.height / 2,
+                                  width: max(1, size.width), height: max(1, size.height)).applying(stroke.transform)
+                let segment = (previous ?? mark).union(mark).intersection(bounds)
+                if !segment.isEmpty { result.append(segment.insetBy(dx: -4, dy: -4)) }
+                previous = mark
+            }
+            for point in stroke.path.interpolatedPoints(by: .distance(8)) { add(point) }
+            if let last = stroke.path.last { add(last) }
+        }
+        return result
+    }
+
+    init(blocks: [PageTextBlock], drawing: PKDrawing, images: [CanvasImageItem],
+         cachedInk: [CGRect]? = nil, previous: PageTextScene? = nil) {
+        ink = cachedInk ?? (blocks.isEmpty ? [] : Self.inkObstacles(drawing))
+        var obstacles = images.map { $0.frame.insetBy(dx: -4, dy: -4) } + ink
+        var runs: [PageTextRun] = []
+        var bounds = CGRect.null
+        // Keep the note's plain-text order independent of layout priority.
+        // The most recently edited block wraps around previously placed text.
+        let ordered = blocks.sorted { $0.flowOrder < $1.flowOrder }
+        for block in ordered {
+            let run: PageTextRun
+            if let old = previous?.runs.first(where: { $0.block == block }),
+               old.exclusions == PageTextRun.exclusions(for: block, avoiding: obstacles) {
+                run = old
+            } else {
+                run = PageTextRun(block, avoiding: obstacles)
+            }
+            runs.append(run)
+            for line in run.lines {
+                obstacles.append(line.insetBy(dx: -3, dy: -2))
+                bounds = bounds.union(line)
+            }
+        }
+        self.blocks = blocks
+        self.runs = runs
+        self.bounds = bounds
+    }
+
+    func hit(at point: CGPoint) -> PageTextRun? {
+        // Only occupied fragments count. Space to the right of a short line
+        // or in a gap between two lines belongs to the paper.
+        runs.last { run in run.lines.contains { $0.insetBy(dx: -4, dy: -1).contains(point) } }
+    }
+
+    func draw(except active: UUID? = nil) {
+        for run in runs where run.block.id != active { run.draw() }
+    }
+}
+
+private final class PageTextBackground: UIView {
+    var scene: PageTextScene?
+    var activeID: UUID?
+    override func draw(_ rect: CGRect) {
+        UIGraphicsGetCurrentContext()?.translateBy(x: -frame.minX, y: -frame.minY)
+        scene?.draw(except: activeID)
     }
 }
 
@@ -130,6 +333,20 @@ enum PageStore {
                 .appendingPathComponent("pages")
     }
 
+    struct PendingDraft: Codable {
+        let text: String
+        let drawing: Data
+        let layout: CanvasPageLayout
+        let template: PaperTemplate
+        let visualChanged: Bool
+    }
+
+    static func pendingURL(_ id: String) -> URL { directory.appendingPathComponent("\(id).unsaved.plist") }
+
+    static func hasPendingDraft(_ id: String) -> Bool {
+        FileManager.default.fileExists(atPath: pendingURL(id).path)
+    }
+
     static func url(_ id: String) -> URL { directory.appendingPathComponent("\(id).drawing") }
     static func canvasURL(_ id: String) -> URL { directory.appendingPathComponent("\(id).canvas.json") }
     static func richURL(_ id: String) -> URL { directory.appendingPathComponent("\(id).page.json") }
@@ -144,11 +361,13 @@ enum PageStore {
 
     /// Writes `drawing.dataRepresentation()` atomically even when `drawing.strokes.isEmpty`
     /// if `<id>.drawing` already exists on disk — never deleting `<id>.drawing` mid-session!
-    static func save(_ drawing: PKDrawing, _ id: String) {
+    @discardableResult
+    static func save(_ drawing: PKDrawing, _ id: String) -> Bool {
+        ioQueue.sync {} // Finish earlier autosaves before replacing or deleting their files.
         let target = url(id)
         let alreadyExists = FileManager.default.fileExists(atPath: target.path)
         if drawing.strokes.isEmpty && !alreadyExists {
-            return
+            return true
         }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -156,26 +375,33 @@ enum PageStore {
                 to: target,
                 options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
             )
+            return true
         } catch {
             Log.add("notebook: ink not saved: \(error)")
+            return false
         }
     }
 
     /// Non-blocking mid-edit ink persistence so Apple Pencil strokes never stall the main thread.
-    static func saveAsync(_ drawing: PKDrawing, _ id: String) {
+    static func saveAsync(_ drawing: PKDrawing, _ id: String, layout: CanvasPageLayout?,
+                          completion: @escaping @MainActor @Sendable (Bool) -> Void) {
         let targetDir = directory
         ioQueue.async {
-            let target = targetDir.appendingPathComponent("\(id).drawing")
-            let alreadyExists = FileManager.default.fileExists(atPath: target.path)
-            if drawing.strokes.isEmpty && !alreadyExists { return }
             do {
+                let target = targetDir.appendingPathComponent("\(id).drawing")
+                let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
                 try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-                try drawing.dataRepresentation().write(
-                    to: target,
-                    options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-                )
+                if !drawing.strokes.isEmpty || FileManager.default.fileExists(atPath: target.path) {
+                    try drawing.dataRepresentation().write(to: target, options: options)
+                }
+                if let layout {
+                    try JSONEncoder().encode(layout).write(
+                        to: targetDir.appendingPathComponent("\(id).canvas.json"), options: options)
+                }
+                DispatchQueue.main.async { completion(true) }
             } catch {
-                Log.add("notebook: ink not saved: \(error)")
+                Log.add("notebook: autosave failed: \(error)")
+                DispatchQueue.main.async { completion(false) }
             }
         }
     }
@@ -185,7 +411,9 @@ enum PageStore {
     }
 
     static func deleteFiles(_ id: String) {
+        ioQueue.sync {} // Finish earlier autosaves before replacing or deleting their files.
         let fm = FileManager.default
+        try? fm.removeItem(at: pendingURL(id))
         try? fm.removeItem(at: url(id))
         try? fm.removeItem(at: canvasURL(id))
         try? fm.removeItem(at: richURL(id))
@@ -214,9 +442,14 @@ enum PageStore {
         }
     }
 
+    // 612 paper points scale down to about 360 on phones. Match the 28-point rules.
+    static var pageFont: UIFont {
+        UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: 23))
+    }
+
     static var textAttributes: [NSAttributedString.Key: Any] {
         [
-            .font: UIFont.preferredFont(forTextStyle: .body),
+            .font: pageFont,
             .foregroundColor: UIColor(red: 0.11, green: 0.12, blue: 0.14, alpha: 1.0),
         ]
     }
@@ -296,7 +529,9 @@ enum PageStore {
         return CGRect(x: x, y: y, width: w, height: h)
     }
 
-    static func saveCanvasLayout(_ layout: CanvasPageLayout, _ id: String) {
+    @discardableResult
+    static func saveCanvasLayout(_ layout: CanvasPageLayout, _ id: String) -> Bool {
+        ioQueue.sync {} // Finish earlier autosaves before replacing or deleting their files.
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(layout)
@@ -304,24 +539,10 @@ enum PageStore {
                 to: canvasURL(id),
                 options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
             )
+            return true
         } catch {
             Log.add("notebook: canvas layout not saved: \(error)")
-        }
-    }
-
-    static func saveCanvasLayoutAsync(_ layout: CanvasPageLayout, _ id: String) {
-        let targetDir = directory
-        ioQueue.async {
-            do {
-                try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-                let data = try JSONEncoder().encode(layout)
-                try data.write(
-                    to: targetDir.appendingPathComponent("\(id).canvas.json"),
-                    options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-                )
-            } catch {
-                Log.add("notebook: canvas layout not saved: \(error)")
-            }
+            return false
         }
     }
 
@@ -448,21 +669,29 @@ enum PageStore {
 
         var orderedFiles: [String] = []
         var segmentText: String?
-        if let richData = try? Data(contentsOf: richURL(draftId)),
-           let richPage = try? JSONDecoder().decode(RichPage.self, from: richData) {
+        if fm.fileExists(atPath: richURL(draftId).path) {
+            guard let richData = try? Data(contentsOf: richURL(draftId)),
+                  let richPage = try? JSONDecoder().decode(RichPage.self, from: richData) else { return nil }
             let texts = richPage.segments.compactMap(\.text).joined()
             if !texts.isEmpty { segmentText = texts }
             for img in richPage.segments.compactMap(\.image) where !orderedFiles.contains(img) {
                 orderedFiles.append(img)
             }
         }
-        let diskDraftImages = ((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
+        guard let files = try? fm.contentsOfDirectory(atPath: directory.path) else { return nil }
+        let diskDraftImages = files
             .filter { $0.hasPrefix("\(draftId)-") && $0.hasSuffix(".jpg") }
             .sorted()
         for file in diskDraftImages where !orderedFiles.contains(file) {
             orderedFiles.append(file)
         }
-        return (draft, orderedFiles, segmentText, load(draftId))
+        var drawing = PKDrawing()
+        if fm.fileExists(atPath: url(draftId).path) {
+            guard let data = try? Data(contentsOf: url(draftId)),
+                  let decoded = try? PKDrawing(data: data) else { return nil }
+            drawing = decoded
+        }
+        return (draft, orderedFiles, segmentText, drawing)
     }
 
     static func clearDraft() {
@@ -471,7 +700,7 @@ enum PageStore {
             try? fm.removeItem(at: u)
         }
         for file in (try? fm.contentsOfDirectory(atPath: directory.path)) ?? []
-        where file.hasPrefix("\(draftId)-") {
+        where file.hasPrefix("\(draftId)-") && file.hasSuffix(".jpg") {
             try? fm.removeItem(at: directory.appendingPathComponent(file))
         }
     }
@@ -488,37 +717,52 @@ enum PageStore {
         case text(String)
     }
 
-    static func load(_ provider: NSItemProvider, completion: @escaping (Pasted?) -> Void) {
-        let imageTypes = provider.registeredTypeIdentifiers.filter { UTType($0)?.conforms(to: .image) == true }
-        func fromData(_ types: ArraySlice<String>) {
-            guard let type = types.first else { completion(nil); return }
-            _ = provider.loadDataRepresentation(forTypeIdentifier: type) { data, error in
-                if let image = data.flatMap(UIImage.init(data:)) { completion(.image(image)); return }
-                Log.add("notebook: \(type) not pasted: \(error?.localizedDescription ?? "no image in it")")
-                fromData(types.dropFirst())
+    static func load(_ provider: NSItemProvider, preferText: Bool = false, completion: @escaping (Pasted?) -> Void) {
+        // A clipboard item can advertise multiple representations. Try each
+        // at most once, keeping the same provider and insertion request.
+        enum Representation {
+            case string, rtf, image, data(String)
+        }
+        var text: [Representation] = []
+        if provider.canLoadObject(ofClass: String.self) { text.append(.string) }
+        if provider.hasItemConformingToTypeIdentifier(UTType.rtf.identifier) { text.append(.rtf) }
+        var images: [Representation] = []
+        if provider.canLoadObject(ofClass: UIImage.self) { images.append(.image) }
+        for type in provider.registeredTypeIdentifiers where UTType(type)?.conforms(to: .image) == true {
+            images.append(.data(type))
+        }
+        func read(_ choices: ArraySlice<Representation>) {
+            guard let next = choices.first else { completion(nil); return }
+            func accept(_ string: String?) {
+                let value = string?.replacingOccurrences(of: "\u{FFFC}", with: "") ?? ""
+                if value.isEmpty { read(choices.dropFirst()) }
+                else { completion(.text(value)) }
+            }
+            switch next {
+            case .string:
+                _ = provider.loadObject(ofClass: String.self) { string, _ in accept(string) }
+            case .rtf:
+                _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.rtf.identifier) { data, _ in
+                    let rich = data.flatMap { try? NSAttributedString(data: $0,
+                        options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil) }
+                    accept(rich?.string)
+                }
+            case .image:
+                _ = provider.loadObject(ofClass: UIImage.self) { object, _ in
+                    if let image = object as? UIImage { completion(.image(image)) }
+                    else { read(choices.dropFirst()) }
+                }
+            case .data(let type):
+                _ = provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+                    if let image = data.flatMap(UIImage.init(data:)) { completion(.image(image)) }
+                    else { read(choices.dropFirst()) }
+                }
             }
         }
-        if provider.canLoadObject(ofClass: UIImage.self) {
-            _ = provider.loadObject(ofClass: UIImage.self) { object, error in
-                if let image = object as? UIImage { completion(.image(image)); return }
-                Log.add("notebook: image not pasted: \(error?.localizedDescription ?? "none")")
-                fromData(imageTypes[...])
-            }
-        } else if !imageTypes.isEmpty {
-            fromData(imageTypes[...])
-        } else if provider.canLoadObject(ofClass: String.self) {
-            _ = provider.loadObject(ofClass: String.self) { text, _ in completion(text.map(Pasted.text)) }
-        } else {
-            completion(nil)
-        }
+        read((preferText ? text + images : images + text)[...])
     }
 
     // MARK: Scaling, Previews & 2D Composite Vision OCR Tiles
-
-    /// Vision OCR input JPEG: long edge capped at 1,568 px.
-    static func jpegForClaude(_ image: UIImage) -> Data? {
-        scaled(image, longEdge: 1568).jpegData(compressionQuality: 0.85)
-    }
 
     static func scaled(_ image: UIImage, longEdge: CGFloat) -> UIImage {
         let pixels = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
@@ -532,6 +776,61 @@ enum PageStore {
             UIColor.white.setFill()
             context.fill(CGRect(origin: .zero, size: size))
             image.draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+
+    static func drawPhotos(_ layout: CanvasPageLayout, in cg: CGContext, clip: CGRect) {
+        let sortedImages = layout.images.sorted { ($0.zIndex, $0.id) < ($1.zIndex, $1.id) }
+        for item in sortedImages {
+            guard item.frame.intersects(clip) else { continue }
+            let imgPath = PageStore.directory.appendingPathComponent(item.filename).path
+            guard let ui = UIImage(contentsOfFile: imgPath) else { continue }
+            if abs(item.rotation) > 0.0001 {
+                cg.saveGState()
+                cg.translateBy(x: item.frame.midX, y: item.frame.midY)
+                cg.rotate(by: CGFloat(item.rotation))
+                ui.draw(in: CGRect(
+                    x: -item.frame.width * 0.5,
+                    y: -item.frame.height * 0.5,
+                    width: item.frame.width,
+                    height: item.frame.height
+                ))
+                cg.restoreGState()
+            } else {
+                ui.draw(in: item.frame)
+            }
+        }
+    }
+
+    /// Read-only preview. Never run legacy migration or OCR when scrolling the list.
+    static func pagePreview(id: String, typed: String) -> UIImage? {
+        let drawing = load(id)
+        let layout = (try? Data(contentsOf: canvasURL(id))).flatMap {
+            try? JSONDecoder().decode(CanvasPageLayout.self, from: $0)
+        } ?? CanvasPageLayout()
+        let scene = PageTextScene(blocks: layout.blocks(for: typed, drawing: drawing),
+                                  drawing: drawing, images: layout.images)
+        var crop = scene.bounds
+        if !drawing.strokes.isEmpty { crop = crop.union(drawing.bounds) }
+        for image in layout.images { crop = crop.union(image.frame) }
+        guard !crop.isNull else { return images(id).first }
+        crop = crop.insetBy(dx: -12, dy: -12)
+        let scale = min(2, 840 / max(crop.width, crop.height))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: crop.size, format: format).image { context in
+            stationeryColor.setFill()
+            context.fill(CGRect(origin: .zero, size: crop.size))
+            let cg = context.cgContext
+            cg.translateBy(x: -crop.minX, y: -crop.minY)
+            drawPhotos(layout, in: cg, clip: crop)
+            scene.draw()
+            if !drawing.strokes.isEmpty {
+                UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                    drawing.image(from: crop, scale: scale).draw(in: crop)
+                }
+            }
         }
     }
 
@@ -761,19 +1060,33 @@ final class ResponderForwardingUndoManager: UndoManager {
 }
 
 private final class UnifiedInkCanvasView: PKCanvasView {
+    override var canBecomeFirstResponder: Bool { isUserInteractionEnabled && super.canBecomeFirstResponder }
     fileprivate var forwardingUndoManager = ResponderForwardingUndoManager()
     override var undoManager: UndoManager? { forwardingUndoManager }
 }
 
 final class PastingTextView: UITextView, UITextPasteDelegate {
+    override var canBecomeFirstResponder: Bool { isUserInteractionEnabled && super.canBecomeFirstResponder }
     fileprivate var forwardingUndoManager = ResponderForwardingUndoManager()
     override var undoManager: UndoManager? { forwardingUndoManager }
 
+    var acceptsTextTouch: ((CGPoint) -> Bool)?
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard super.point(inside: point, with: event) else { return false }
+        // Leave blank paper to PageView. Otherwise UITextView snaps every touch
+        // on the entire canvas to the nearest character in its current string.
+        guard event?.type == .touches else { return true }
+        return acceptsTextTouch?(point) ?? true
+    }
+
+    var onPasteProviders: (([NSItemProvider]) -> Void)?
     var onPasteImages: (([UIImage]) -> Void)?
+    var onPasteText: ((String) -> Void)?
 
     func acceptImages() {
         let accepted = UIPasteConfiguration(forAccepting: UIImage.self)
         accepted.addTypeIdentifiers(forAccepting: NSString.self)
+        accepted.acceptableTypeIdentifiers.append(UTType.rtf.identifier)
         pasteConfiguration = accepted
         pasteDelegate = self
     }
@@ -800,21 +1113,29 @@ final class PastingTextView: UITextView, UITextPasteDelegate {
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(paste(_:)), UIPasteboard.general.hasImages { return true }
+        guard isUserInteractionEnabled else { return false }
+        if action == #selector(paste(_:)), isEditable {
+            let board = UIPasteboard.general
+            if board.hasStrings || board.hasImages || board.contains(pasteboardTypes: [UTType.rtf.identifier]) {
+                return true
+            }
+        }
         return super.canPerformAction(action, withSender: sender)
     }
 
     override func paste(_ sender: Any?) {
         let board = UIPasteboard.general
-        if board.hasImages, let images = board.images, !images.isEmpty {
-            onPasteImages?(images)
-        } else if board.hasStrings, let words = board.string {
-            let clean = words.replacingOccurrences(of: "\u{FFFC}", with: "")
-            if let range = selectedTextRange {
-                replace(range, withText: clean)
-            } else {
-                insertText(clean)
+        if let onPasteProviders {
+            let providers = board.itemProviders
+            if !providers.isEmpty {
+                onPasteProviders(providers)
+                return
             }
+        }
+        if board.hasStrings, let strings = board.strings, !strings.isEmpty, let onPasteText {
+            onPasteText(strings.joined(separator: "\n"))
+        } else if board.hasImages, let images = board.images, !images.isEmpty {
+            onPasteImages?(images)
         } else {
             super.paste(sender)
         }
@@ -830,7 +1151,14 @@ final class PageEditorController: ObservableObject {
     let responderUndoManager = ResponderForwardingUndoManager()
 
     @Published var drawing: PKDrawing
-    @Published var typedText: String
+    @Published private(set) var typedText: String
+    private(set) var textBlocks: [PageTextBlock] = []
+    private(set) var activeID: UUID?
+    var activeBlock: PageTextBlock? { textBlocks.first { $0.id == activeID } }
+    var activeText: String { activeBlock?.text ?? "" }
+    // Ephemeral UI state belongs to this page, including when SwiftUI rebuilds PageView.
+    fileprivate var restoredSelection: NSRange?
+    fileprivate var emptyTextPoint: CGPoint?
     @Published var images: [CanvasImageItem]
     @Published var canvasSize: CGSize
     @Published var selectedImageId: String? {
@@ -840,7 +1168,13 @@ final class PageEditorController: ObservableObject {
         didSet { if mode != oldValue && !suppressDidApply { notifyDidApply() } }
     }
     @Published var template: PaperTemplate {
-        didSet { if template != oldValue && !suppressDidApply { notifyDidApply() } }
+        didSet {
+            if template != oldValue && !suppressDidApply {
+                localSaveDirty = true
+                settledClose = false
+                notifyDidApply()
+            }
+        }
     }
     @Published var isDirtySinceLastSummary: Bool
     @Published var canUndo: Bool = false
@@ -851,7 +1185,11 @@ final class PageEditorController: ObservableObject {
     fileprivate let didApplyChange = PassthroughSubject<Void, Never>()
     private var suppressDidApply = false
 
-    fileprivate var localSaveDirty: Bool
+    @Published private(set) var saveFailed = false
+    private var writeGeneration: UInt = 0
+    fileprivate(set) var localSaveDirty: Bool {
+        didSet { writeGeneration &+= 1 }
+    }
     fileprivate var visualDirtyForAI: Bool
     fileprivate var settledClose = false
     private var lastSettleResult: String?
@@ -877,6 +1215,7 @@ final class PageEditorController: ObservableObject {
         undoManager.levelsOfUndo = 64
         undoManager.groupsByEvent = false
 
+        var savedLayout: CanvasPageLayout?
         if let explicitImages = images {
             let cleanTyped = typedText.replacingOccurrences(of: "\u{FFFC}", with: "")
             let computedSize = PageStore.enclosingCanvasSize(
@@ -901,6 +1240,7 @@ final class PageEditorController: ObservableObject {
             self.drawing = drawing
             self.typedText = migrated.cleanedTyped
             self.images = migrated.layout.images
+            savedLayout = migrated.layout
             self.canvasSize = canvasSize.map {
                 PageStore.enclosingCanvasSize(drawing: drawing, images: migrated.layout.images, minimumSize: $0, margin: 24)
             } ?? migrated.layout.canvasSize
@@ -920,11 +1260,38 @@ final class PageEditorController: ObservableObject {
                 }
             }
         }
+        if images == nil, PageStore.hasPendingDraft(resolvedId) {
+            do {
+                let data = try Data(contentsOf: PageStore.pendingURL(resolvedId))
+                let draft = try PropertyListDecoder().decode(PageStore.PendingDraft.self, from: data)
+                self.drawing = try PKDrawing(data: draft.drawing)
+                self.typedText = draft.text
+                self.images = draft.layout.images
+                savedLayout = draft.layout
+                self.canvasSize = draft.layout.canvasSize
+                self.template = draft.template
+                self.visualDirtyForAI = draft.visualChanged
+                self.isDirtySinceLastSummary = true
+                self.localSaveDirty = true
+            } catch {
+                draftUnreadable = true
+                saveFailed = true
+            }
+        }
         responderUndoManager.controller = self
+        restoreBlocks(from: savedLayout ?? CanvasPageLayout(canvasSize: self.canvasSize, images: self.images))
+    }
+
+    fileprivate func restoreBlocks(from layout: CanvasPageLayout) {
+        textBlocks = layout.blocks(for: typedText, drawing: drawing)
+        activeID = textBlocks.last?.id
     }
 
     var currentLayout: CanvasPageLayout {
-        CanvasPageLayout(version: 1, canvasSize: canvasSize, images: images)
+        var layout = CanvasPageLayout(version: 2, canvasSize: canvasSize, images: images,
+                                      textOrigin: textBlocks.first?.origin)
+        layout.textBlocks = textBlocks.map(\.placement)
+        return layout
     }
 
     var hasAnyContent: Bool {
@@ -1019,17 +1386,28 @@ final class PageEditorController: ObservableObject {
         notifyDidApply()
     }
 
-    func updateTypedText(_ rawNewText: String, registerUndo: Bool = true) {
-        let cleanNew = rawNewText.replacingOccurrences(of: "\u{FFFC}", with: "")
-        let oldText = typedText
-        guard oldText != cleanNew else { return }
-        suppressDidApply = true
-        typedText = cleanNew
-        markModified(visual: false)
+    private struct TextEdit {
+        var blocks: [PageTextBlock]
+        var active: UUID?
+        var point: CGPoint?
+        var selection: NSRange?
+    }
 
-        if registerUndo && !isApplyingUndoRedo {
+    private func snapshot(selection: NSRange?) -> TextEdit {
+        TextEdit(blocks: textBlocks, active: activeID, point: emptyTextPoint, selection: selection)
+    }
+
+    private func applyText(_ edit: TextEdit, undo previous: TextEdit?) {
+        suppressDidApply = true
+        textBlocks = edit.blocks
+        activeID = edit.active
+        emptyTextPoint = edit.point
+        restoredSelection = edit.selection
+        typedText = textBlocks.map(\.text).joined(separator: "\n")
+        markModified(visual: false)
+        if let previous {
             registerDiscreteUndo("Typing") { target in
-                target.performUndoableTextSwap(to: oldText)
+                target.applyText(previous, undo: edit)
             }
         } else {
             refreshUndoFlags()
@@ -1038,18 +1416,56 @@ final class PageEditorController: ObservableObject {
         notifyDidApply()
     }
 
-    private func performUndoableTextSwap(to restored: String) {
-        let current = typedText
-        suppressDidApply = true
-        isApplyingUndoRedo = true
-        typedText = restored
-        isApplyingUndoRedo = false
-        markModified(visual: false)
-        registerDiscreteUndo("Typing") { target in
-            target.performUndoableTextSwap(to: current)
-        }
-        suppressDidApply = false
+    fileprivate func activateText(_ id: UUID?, at point: CGPoint? = nil) {
+        activeID = id
+        emptyTextPoint = point
+        restoredSelection = nil
         notifyDidApply()
+    }
+
+    func updateTypedText(
+        _ rawNewText: String, registerUndo: Bool = true,
+        origin: CGPoint? = nil, selectionBefore: NSRange? = nil, selectionAfter: NSRange? = nil
+    ) {
+        let clean = rawNewText.replacingOccurrences(of: "\u{FFFC}", with: "")
+        guard activeText != clean else { return }
+        let before = snapshot(selection: selectionBefore)
+        var after = before
+        if let index = after.blocks.firstIndex(where: { $0.id == activeID }) {
+            if clean.isEmpty {
+                after.point = after.blocks.remove(at: index).origin
+                after.active = nil
+            } else {
+                after.blocks[index].text = clean
+            }
+        } else if !clean.isEmpty {
+            let anchor = origin ?? emptyTextPoint ?? currentLayout.automaticOrigin(drawing: drawing)
+            let block = PageTextBlock(origin: PageTextBlock.bounded(anchor), text: clean)
+            after.blocks.append(block)
+            after.active = block.id
+            after.point = nil
+        }
+        if let index = after.blocks.firstIndex(where: { $0.id == after.active }) {
+            after.blocks[index].flowOrder = (before.blocks.map(\.flowOrder).max() ?? -1) &+ 1
+        }
+        after.selection = selectionAfter
+        applyText(after, undo: registerUndo ? before : nil)
+    }
+
+    // External additions target the end of the page without replacing a
+    // different block that the user is editing.
+    fileprivate func appendToPage(_ addition: String, selection: NSRange) {
+        let before = snapshot(selection: selection)
+        var after = before
+        if let last = after.blocks.indices.last {
+            after.blocks[last].text = QuickNotes.appending(addition, to: after.blocks[last].text)
+            after.blocks[last].flowOrder = (before.blocks.map(\.flowOrder).max() ?? -1) &+ 1
+        } else {
+            let block = PageTextBlock(origin: currentLayout.automaticOrigin(drawing: drawing), text: addition)
+            after.blocks.append(block)
+            if after.point == nil { after.active = block.id }
+        }
+        applyText(after, undo: before)
     }
 
     // MARK: Floating Image Mutations
@@ -1234,12 +1650,12 @@ final class PageEditorController: ObservableObject {
 
     // MARK: 2D Expansion & Zero-Burn Persistence
 
-    func expandCanvasIfNeeded(typedHeight: CGFloat = 0) {
+    func expandCanvasIfNeeded(typedHeight: CGFloat = 0, typedWidth: CGFloat = 0) {
         let nextSize = PageStore.enclosingCanvasSize(
             drawing: drawing,
             typedHeight: typedHeight,
             images: images,
-            minimumSize: canvasSize,
+            minimumSize: CGSize(width: max(canvasSize.width, typedWidth), height: canvasSize.height),
             margin: PageStore.edgeExpansionThreshold
         )
         if nextSize != canvasSize {
@@ -1261,37 +1677,64 @@ final class PageEditorController: ObservableObject {
         }
     }
 
+    private(set) var draftUnreadable = false
+    private var checkpointGeneration: UInt?
+
+    /// Keep an interrupted edit independent of the saved page and all AI work.
+    func keepDraft() {
+        guard localSaveDirty, !draftUnreadable, checkpointGeneration != writeGeneration else { return }
+        let draft = PageStore.PendingDraft(text: typedText, drawing: drawing.dataRepresentation(),
+                                           layout: currentLayout, template: template,
+                                           visualChanged: visualDirtyForAI)
+        do {
+            try FileManager.default.createDirectory(at: PageStore.directory, withIntermediateDirectories: true)
+            try PropertyListEncoder().encode(draft).write(to: PageStore.pendingURL(noteId),
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            checkpointGeneration = writeGeneration
+            if saveFailed { saveFailed = false }
+        } catch {
+            settledClose = false
+            saveFailed = true
+        }
+    }
+
     func saveLocalToDisk(quickNotes explicitQuickNotes: QuickNotes? = nil, quiet: Bool = false) {
         let qn = explicitQuickNotes ?? boundQuickNotes ?? JOATRuntime.shared.brain?.quickNotes
-        let cleanTyped = typedText.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if quiet {
-            PageStore.saveAsync(drawing, noteId)
-        } else {
-            PageStore.save(drawing, noteId)
+        guard !draftUnreadable, let qn else {
+            saveFailed = true
+            settledClose = false
+            return
         }
-
-        let shouldWriteCanvas = !images.isEmpty
+        let shouldWriteCanvas = !textBlocks.isEmpty || !images.isEmpty
             || canvasSize != CGSize(width: PageStore.unitWidth, height: PageStore.unitHeight)
             || FileManager.default.fileExists(atPath: PageStore.canvasURL(noteId).path)
-        if shouldWriteCanvas {
-            if quiet {
-                PageStore.saveCanvasLayoutAsync(currentLayout, noteId)
-            } else {
-                PageStore.saveCanvasLayout(currentLayout, noteId)
+        let layout = shouldWriteCanvas ? currentLayout : nil
+        // Backgrounding and teardown must still flush until both file writes complete.
+        localSaveDirty = true
+        let generation = writeGeneration
+        let finish: @MainActor @Sendable (Bool) -> Void = { [self] filesSaved in
+            guard generation == writeGeneration else { return }
+            if filesSaved {
+                qn.savePage(id: noteId, typed: typedText, inkChanged: visualDirtyForAI,
+                            paperTemplate: template.rawValue, quiet: quiet,
+                            artworkCleared: drawing.strokes.isEmpty && images.isEmpty)
             }
+            guard generation == writeGeneration else { return }
+            var failed = !filesSaved || qn.saveFailed
+            if !failed && PageStore.hasPendingDraft(noteId) {
+                do { try FileManager.default.removeItem(at: PageStore.pendingURL(noteId)) }
+                catch { failed = true }
+            }
+            localSaveDirty = failed
+            if failed { settledClose = false }
+            if saveFailed != failed { saveFailed = failed }
         }
-
-        if let qn {
-            qn.savePage(
-                id: noteId,
-                typed: cleanTyped,
-                inkChanged: visualDirtyForAI,
-                paperTemplate: template.rawValue,
-                quiet: quiet
-            )
+        if quiet {
+            PageStore.saveAsync(drawing, noteId, layout: layout, completion: finish)
+        } else {
+            let inkSaved = PageStore.save(drawing, noteId)
+            finish(inkSaved && (layout.map { PageStore.saveCanvasLayout($0, noteId) } ?? true))
         }
-        localSaveDirty = false
     }
 
     /// Explicit `Save` action (and post-close settle when `AI Summary` is enabled):
@@ -1301,7 +1744,7 @@ final class PageEditorController: ObservableObject {
     func saveAndSummarizeIfEnabled(quickNotes explicitQuickNotes: QuickNotes? = nil) {
         let qn = explicitQuickNotes ?? boundQuickNotes ?? JOATRuntime.shared.brain?.quickNotes
         saveLocalToDisk(quickNotes: qn, quiet: false)
-        guard let qn else { return }
+        guard let qn, !saveFailed else { return }
 
         guard JOATSettings.shared.notes.autoSummarizeOnSave else {
             qn.onStoreChange?()
@@ -1322,7 +1765,7 @@ final class PageEditorController: ObservableObject {
             visualDirtyForAI = false
             isDirtySinceLastSummary = false
             if hasVisualContent {
-                Notebook.read(noteId, drawing, quickNotes: qn, offerReminders: false)
+                Notebook.read(noteId, drawing, quickNotes: qn, automatic: true, offerReminders: false)
             } else {
                 qn.pageRead(noteId, handwriting: "NONE", summarize: true, offerReminders: false)
             }
@@ -1347,18 +1790,23 @@ final class PageEditorController: ObservableObject {
         guard !settledClose else { return lastSettleResult }
         settledClose = true
 
-        if !hasAnyContent && shouldCleanupEmpty && !userRenamedTitle {
+        guard !draftUnreadable else { settledClose = false; return nil }
+        if !hasAnyContent && shouldCleanupEmpty && !userRenamedTitle && !PageStore.hasPendingDraft(noteId) {
             localSaveDirty = false
             visualDirtyForAI = false
             isDirtySinceLastSummary = false
-            PageStore.clearDraft()
             qn?.deleteEmptyPageIfUntouched(noteId)
             lastSettleResult = nil
             return nil
         }
 
-        PageStore.clearDraft()
-        saveAndSummarizeIfEnabled(quickNotes: qn)
+        if JOATSettings.shared.notes.autoSavePages {
+            if localSaveDirty || isDirtySinceLastSummary {
+                saveAndSummarizeIfEnabled(quickNotes: qn)
+            }
+        } else {
+            keepDraft()
+        }
         lastSettleResult = noteId
         return noteId
     }
@@ -1382,22 +1830,32 @@ enum Notebook {
 
         let fm = FileManager.default
         let rawText = d.segmentText ?? d.draft.typed
-        let cleanTyped = rawText
-            .replacingOccurrences(of: "\u{FFFC}", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTyped = rawText.replacingOccurrences(of: "\u{FFFC}", with: "")
         let hasInk = !d.drawing.strokes.isEmpty
         let hasImages = !d.imageFiles.isEmpty
-
         if d.draft.noteId == nil && cleanTyped.isEmpty && !hasInk && !hasImages {
             PageStore.clearDraft()
             return
         }
-
-        let resolvedId = quickNotes.savePage(
-            id: d.draft.noteId,
-            typed: cleanTyped,
-            inkChanged: d.draft.inkChanged || hasImages
-        )
+        // Recover separately if there is already a saved version. Persist the new
+        // identity first so a failed copy can be retried without duplicating it.
+        var draft = d.draft
+        if let id = draft.noteId {
+            guard !id.isEmpty, id != ".", id != "..", id != PageStore.draftId, !id.contains("/"),
+                  !quickNotes.isEditingPage(id),
+                  !quickNotes.trashedVoiceNotes.contains(where: { $0.id == id }) else { return }
+            if quickNotes.savedNotes.contains(where: { $0.id == id }) || PageStore.hasPendingDraft(id) {
+                draft.noteId = nil
+            }
+        }
+        if draft.noteId == nil {
+            draft.noteId = UUID().uuidString.lowercased()
+            do {
+                try JSONEncoder().encode(draft).write(to: PageStore.draftURL,
+                    options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            } catch { return }
+        }
+        guard let resolvedId = draft.noteId else { return }
 
         var items: [CanvasImageItem] = []
         var cumulativeHeight: CGFloat = 0
@@ -1407,13 +1865,15 @@ enum Notebook {
             let newName = "\(resolvedId)-\(suffix)"
             let srcURL = PageStore.directory.appendingPathComponent(oldName)
             let dstURL = PageStore.directory.appendingPathComponent(newName)
-            if fm.fileExists(atPath: srcURL.path) {
-                if fm.fileExists(atPath: dstURL.path) {
-                    try? fm.removeItem(at: dstURL)
-                }
-                try? fm.moveItem(at: srcURL, to: dstURL)
+            guard oldName.hasPrefix(prefix), oldName.hasSuffix(".jpg"), !oldName.contains("/"),
+                  let bytes = try? Data(contentsOf: srcURL), let loaded = UIImage(data: bytes) else { return }
+            if fm.fileExists(atPath: dstURL.path) {
+                guard (try? Data(contentsOf: dstURL)) == bytes else { return }
+            } else {
+                do {
+                    try bytes.write(to: dstURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                } catch { return }
             }
-            let loaded = UIImage(contentsOfFile: dstURL.path)
             let size = PageStore.migratedImageSize(for: loaded)
             let frame = PageStore.clampImageFrame(
                 CGRect(x: 24, y: 24 + cumulativeHeight, width: size.width, height: size.height)
@@ -1429,7 +1889,7 @@ enum Notebook {
         }
 
         if hasInk || fm.fileExists(atPath: PageStore.url(PageStore.draftId).path) {
-            PageStore.save(d.drawing, resolvedId)
+            guard PageStore.save(d.drawing, resolvedId) else { return }
         }
         let canvasSize = PageStore.enclosingCanvasSize(
             drawing: d.drawing,
@@ -1437,10 +1897,11 @@ enum Notebook {
             minimumSize: CGSize(width: PageStore.unitWidth, height: PageStore.unitHeight),
             margin: 24
         )
-        PageStore.saveCanvasLayout(
-            CanvasPageLayout(version: 1, canvasSize: canvasSize, images: items),
-            resolvedId
-        )
+        guard PageStore.saveCanvasLayout(
+            CanvasPageLayout(version: 1, canvasSize: canvasSize, images: items), resolvedId
+        ) else { return }
+        quickNotes.savePage(id: resolvedId, typed: cleanTyped, inkChanged: draft.inkChanged || hasImages || hasInk)
+        guard !quickNotes.saveFailed else { return }
         PageStore.clearDraft()
         Log.add("notebook: migrated legacy page draft -> \(resolvedId.prefix(6)).canvas.json (\(items.count) image\(items.count == 1 ? "" : "s"))")
     }
@@ -1450,20 +1911,25 @@ enum Notebook {
     }
 
     /// Newer ink that arrived while the page was being read: read once more after.
-    static private var rereadPending: [String: (drawing: PKDrawing, offerReminders: Bool)] = [:]
+    static private var rereadPending: [String: (drawing: PKDrawing, automatic: Bool, offerReminders: Bool, revision: Int)] = [:]
     /// Why the last reading of a page failed (shown on the page's insight card).
     static private(set) var readProblems: [String: String] = [:]
 
     /// Routes 2D composite vision OCR (`PageStore.compositeOCRTiles`) through
-    /// `OnPhoneAI.shared.readHandwriting`, then triggers 1 summary call.
+    /// OnPhoneAI. An explicit read requests transcription only.
     /// Reminder extraction is strictly opt-in (`offerReminders: Bool = false` default).
     static func read(
         _ id: String,
         _ drawing: PKDrawing,
         quickNotes: QuickNotes,
+        automatic: Bool = false,
         offerReminders: Bool = false,
         completion: ((Result<String, MacLink.Failure>) -> Void)? = nil
     ) {
+        guard !automatic || JOATSettings.shared.notes.autoSummarizeOnSave else {
+            completion?(.failure(.empty))
+            return
+        }
         let fallbackTyped = quickNotes.savedNotes.first(where: { $0.id == id })?.typed ?? ""
         let (layout, _, _) = PageStore.loadOrMigrateCanvasLayout(
             id: id,
@@ -1472,14 +1938,16 @@ enum Notebook {
         )
         let hasStrokes = !drawing.strokes.isEmpty
         let hasImages = !layout.images.isEmpty
+        let revision = quickNotes.artworkRevision[id, default: 0]
         guard hasStrokes || hasImages else {
-            quickNotes.pageRead(id, handwriting: "NONE", offerReminders: offerReminders)
+            rereadPending[id] = nil
+            quickNotes.pageRead(id, handwriting: "NONE", summarize: automatic, offerReminders: offerReminders)
             completion?(.failure(.empty))
             return
         }
         guard !reading.contains(id) else {
             let earlier = rereadPending[id]?.offerReminders ?? false
-            rereadPending[id] = (drawing, offerReminders || earlier)
+            rereadPending[id] = (drawing, automatic, offerReminders || earlier, revision)
             Log.add("notebook: page \(id.prefix(6)) changed while being read; reading again after")
             completion?(.failure(.empty))
             return
@@ -1487,7 +1955,7 @@ enum Notebook {
         guard OnPhoneAI.shared.visionConfigured else {
             Log.add("notebook: handwriting not read: no Gemini or Claude key on this phone")
             readProblems[id] = "Handwriting is not read: no Claude or Gemini key on this phone."
-            quickNotes.pageReady(id, offerReminders: offerReminders)
+            if automatic { quickNotes.pageReady(id, offerReminders: offerReminders) }
             NotificationCenter.default.post(name: readingChangedNotification, object: id)
             completion?(.failure(.notConfigured))
             return
@@ -1505,9 +1973,13 @@ enum Notebook {
                 pagesDirectory: pagesDir
             )
             await MainActor.run {
-                guard !tiles.isEmpty else {
+                guard !tiles.isEmpty, !automatic || JOATSettings.shared.notes.autoSummarizeOnSave,
+                      quickNotes.savedNotes.contains(where: { $0.id == id }), quickNotes.artworkRevision[id, default: 0] == revision else {
                     reading.remove(id)
-                    quickNotes.pageRead(id, handwriting: "NONE", offerReminders: offerReminders)
+                    if let again = rereadPending.removeValue(forKey: id),
+                       again.revision == quickNotes.artworkRevision[id, default: 0] {
+                        read(id, again.drawing, quickNotes: quickNotes, automatic: again.automatic, offerReminders: again.offerReminders)
+                    }
                     NotificationCenter.default.post(name: readingChangedNotification, object: id)
                     completion?(.failure(.empty))
                     hold.end(after: quickNotes.isSummarizing(id) ? 20 : 0)
@@ -1518,26 +1990,42 @@ enum Notebook {
                     Task { @MainActor in
                         reading.remove(id)
                         let again = rereadPending.removeValue(forKey: id)
-                        switch result {
+                        guard quickNotes.savedNotes.contains(where: { $0.id == id }) else {
+                            NotificationCenter.default.post(name: readingChangedNotification, object: id)
+                            completion?(.failure(.empty))
+                            hold.end(after: 0)
+                            return
+                        }
+                        let current = quickNotes.artworkRevision[id, default: 0]
+                        var accepted: Result<String, MacLink.Failure> = current == revision && again == nil ? result : .failure(.empty)
+                        switch accepted {
                         case .success(let text):
                             quickNotes.pageRead(
                                 id,
                                 handwriting: text,
-                                summarize: again == nil,
+                                summarize: automatic && JOATSettings.shared.notes.autoSummarizeOnSave,
                                 offerReminders: offerReminders
                             )
+                            if quickNotes.saveFailed {
+                                readProblems[id] = "Couldn’t save the transcription. Check storage and try again."
+                                accepted = .failure(.empty)
+                            }
+                        case .failure where current != revision || again != nil: break
                         case .failure(let f):
                             Log.add("notebook: handwriting not read: \(MacLink.explain(f))")
                             readProblems[id] = "Handwriting not read: \(MacLink.explain(f))"
-                            if again == nil { quickNotes.pageReady(id, offerReminders: offerReminders) }
+                            if automatic && JOATSettings.shared.notes.autoSummarizeOnSave && again == nil {
+                                quickNotes.pageReady(id, offerReminders: offerReminders)
+                            }
                         }
                         NotificationCenter.default.post(name: readingChangedNotification, object: id)
-                        completion?(result)
-                        if let again {
+                        completion?(accepted)
+                        if let again, again.revision == current {
                             read(
                                 id,
                                 again.drawing,
                                 quickNotes: quickNotes,
+                                automatic: again.automatic,
                                 offerReminders: again.offerReminders || offerReminders
                             )
                         }
@@ -1823,8 +2311,18 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
     let scrollView = UIScrollView()
     let contentContainer = UIView()
     let sheetLines = SheetLines()
-    let textView = PastingTextView()
+    // Use TextKit 1 for matching exclusion and line-fragment geometry in the
+    // editable view and the noninteractive text behind it.
+    let textView = PastingTextView(usingTextLayoutManager: false)
+    private let textBackground = PageTextBackground()
+    private var representedID: UUID?
+    private var appliedExclusions: [CGRect] = []
+    private var sceneDrawing: PKDrawing?
+    private var sceneImages: [CanvasImageItem] = []
+    private var sceneFont: UIFont?
     private let imagesContainer = UIView()
+    private let readOnlyInk = UIImageView()
+    private var inkPresentation: Task<Void, Never>?
     let canvas: PKCanvasView = UnifiedInkCanvasView()
     private let toolPicker = PKToolPicker()
 
@@ -1842,6 +2340,20 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
     private var settingDrawing = false
     private var lastViewportBoundsSize: CGSize = .zero
     private var toolInsetBottom: CGFloat = 0
+    private var appliedMode: PageInputMode?
+    private var pendingTap: CGPoint? {
+        get { controller.emptyTextPoint }
+        set { controller.emptyTextPoint = newValue }
+    }
+    private var paperTouchPoint: CGPoint?
+    private var selectionAtTouchDown: NSRange?
+    private var selectionBeforeTyping: NSRange?
+    private var acceptsPaste = true
+    private var pasteRequest: UUID?
+    var onImportError: ((String) -> Void)?
+    private lazy var paperTap = UITapGestureRecognizer(target: self, action: #selector(handlePaperTap(_:)))
+    private lazy var paperPress = UILongPressGestureRecognizer(target: self, action: #selector(handlePaperPress(_:)))
+    private let paperMenu = UIEditMenuInteraction(delegate: nil)
     private var lastInk: PKToolPickerItem?
     private var cancellables: Set<AnyCancellable> = []
     private var imageViewMap: [String: FloatingImageOverlayView] = [:]
@@ -1932,21 +2444,64 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         sheetLines.template = controller.template
         contentContainer.addSubview(sheetLines)
 
+        textBackground.backgroundColor = .clear
+        textBackground.isOpaque = false
+        textBackground.isUserInteractionEnabled = false
+        textBackground.isHidden = true
+        contentContainer.addSubview(textBackground)
         textView.forwardingUndoManager = controller.responderUndoManager
-        textView.font = .preferredFont(forTextStyle: .body)
+        textView.font = PageStore.pageFont
         textView.adjustsFontForContentSizeCategory = true
-        textView.text = controller.typedText
+        representedID = controller.activeID
+        textView.text = controller.activeText
+        if let selection = controller.restoredSelection, Range(selection, in: controller.activeText) != nil {
+            textView.selectedRange = selection
+        } else {
+            textView.selectedRange = NSRange(location: controller.activeText.utf16.count, length: 0)
+        }
         textView.typingAttributes = PageStore.textAttributes
+        textView.acceptsTextTouch = { [weak self] local in
+            guard let self else { return false }
+            let point = self.textView.convert(local, to: self.contentContainer)
+            if let hit = self.textBackground.scene?.hit(at: point) {
+                return hit.block.id == self.controller.activeID
+            }
+            if let range = self.textView.selectedTextRange, !range.isEmpty {
+                return [range.start, range.end].contains {
+                    self.textView.caretRect(for: $0).insetBy(dx: -18, dy: -18).contains(local)
+                }
+            }
+            return false
+        }
+        textView.onPasteProviders = { [weak self] providers in
+            self?.pasteItems(providers, onFailure: self?.onImportError)
+        }
         textView.onPasteImages = { [weak self] imgs in
             self?.insert(images: imgs)
         }
         textView.acceptImages()
         textView.isScrollEnabled = false
+        textView.contentInsetAdjustmentBehavior = .never
+        textView.scrollsToTop = false
         textView.backgroundColor = .clear
-        textView.textContainerInset = UIEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        textView.onPasteText = { [weak self] in self?.insert(images: [], text: $0) }
+        textView.textContainer.lineFragmentPadding = 0
+        // A hold on blank paper or inactive text must activate the correct
+        // block before asking the responder for the edit menu.
+        textView.addInteraction(paperMenu)
+        paperPress.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        paperPress.minimumPressDuration = 0.35
+        paperPress.delegate = self
+        contentContainer.addGestureRecognizer(paperPress)
+        paperTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        paperTap.cancelsTouchesInView = false
+        paperTap.delegate = self
+        contentContainer.addGestureRecognizer(paperTap)
         textView.delegate = self
         contentContainer.addSubview(textView)
 
+        // The parent handles image gestures. A full-size interactive layer swallows text taps.
+        imagesContainer.isUserInteractionEnabled = false
         imagesContainer.backgroundColor = .clear
         imagesContainer.clipsToBounds = false
         contentContainer.addSubview(imagesContainer)
@@ -1955,14 +2510,16 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
         canvas.isScrollEnabled = false
-        // `.default` natively respects the PencilKit `PKToolPicker` "Draw with Finger" toggle
-        // and `UIPencilInteraction.prefersPencilOnlyDrawing` (`.anyInput` ignores it!).
+        // `.default` follows iOS's "Only Draw with Apple Pencil" setting while the tool picker shows.
+        // `.anyInput` ignores it.
         canvas.drawingPolicy = .default
         canvas.delegate = self
         settingDrawing = true
         canvas.drawing = controller.drawing
         settingDrawing = false
         contentContainer.addSubview(canvas)
+        readOnlyInk.isUserInteractionEnabled = false
+        contentContainer.addSubview(readOnlyInk)
 
         // Finger-only floating image gestures on `contentContainer` so Apple Pencil strokes in
         // `.write` mode pass straight through to `PKCanvasView` with 0 ms delay!
@@ -1983,10 +2540,8 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         canvas.drawingGestureRecognizer.require(toFail: imagePanGesture)
         scrollView.panGestureRecognizer.require(toFail: imagePanGesture)
 
-        toolPicker.showsDrawingPolicyControls = true
         toolPicker.addObserver(canvas)
         toolPicker.addObserver(self)
-        toolPicker.setVisible(true, forFirstResponder: canvas)
         if !(toolPicker.selectedToolItem is PKToolPickerInkingItem),
            let pen = toolPicker.toolItems.first(where: { $0 is PKToolPickerInkingItem }) {
             toolPicker.selectedToolItem = pen
@@ -2015,6 +2570,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         }
 
         bindController()
+        applyMode()
         syncFloatingImageViews(images: controller.images, selectedId: controller.selectedImageId)
         applyCanvasGeometry(size: controller.canvasSize, forceInitialFit: false)
     }
@@ -2085,6 +2641,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
             unsaved: unsaved || migrated.migratedLegacyRich,
             quickNotes: quickNotes
         )
+        ctrl.restoreBlocks(from: migrated.layout)
         self.init(controller: ctrl, quickNotes: quickNotes)
     }
 
@@ -2094,6 +2651,19 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         guard !didAcquireEditingLock else { return }
         if let qn = quickNotesOverride ?? JOATRuntime.shared.brain?.quickNotes {
             qn.beginEditingPage(controller.noteId)
+            qn.editorAppend[controller.noteId] = { [weak self, weak qn] addition in
+                guard Thread.isMainThread else { return false }
+                return MainActor.assumeIsolated {
+                    guard let self, let qn, self.didAcquireEditingLock, !self.controller.settledClose,
+                          !self.controller.draftUnreadable,
+                          JOATSettings.shared.notes.autoSavePages || !self.controller.localSaveDirty,
+                          self.textView.markedTextRange == nil else { return false }
+                    let selection = self.textView.selectedRange
+                    self.controller.appendToPage(addition, selection: selection)
+                    self.controller.saveLocalToDisk(quickNotes: qn)
+                    return !self.controller.saveFailed
+                }
+            }
             didAcquireEditingLock = true
         }
     }
@@ -2120,17 +2690,33 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         if sheetLines.template != controller.template {
             sheetLines.template = controller.template
         }
-        if textView.text != controller.typedText {
-            textView.text = controller.typedText
+        let changedBlock = representedID != controller.activeID
+        let textChanged = textView.text != controller.activeText || changedBlock
+        if textChanged {
+            representedID = controller.activeID
+            textView.text = controller.activeText
+            textView.typingAttributes = PageStore.textAttributes
+            if let range = controller.restoredSelection, Range(range, in: controller.activeText) != nil {
+                textView.selectedRange = range
+            } else {
+                textView.selectedRange = NSRange(location: controller.activeText.utf16.count, length: 0)
+            }
         }
-        if canvas.drawing != controller.drawing {
+        // A mode change is dispatched synchronously by the picker. PencilKit
+        // may already have the last stroke while its delegate is still queued.
+        if appliedMode == .write && !writing {
+            captureInk()
+        } else if canvas.drawing != controller.drawing {
             settingDrawing = true
             canvas.drawing = controller.drawing
             settingDrawing = false
+            if !writing { refreshInkPresentation() }
         }
         syncFloatingImageViews(images: controller.images, selectedId: controller.selectedImageId)
         applyCanvasGeometry(size: controller.canvasSize, forceInitialFit: false)
         applyMode(controller.mode)
+        if !controller.typedText.isEmpty { expandForText() }
+        if textChanged && (!changedBlock || controller.restoredSelection != nil) { revealCaret() }
         if controller.localSaveDirty {
             scheduleQuietAutoSave()
         }
@@ -2139,6 +2725,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        appliedMode = nil
         if window != nil {
             controller.settledClose = false
             acquireEditingLockIfNeeded()
@@ -2170,11 +2757,12 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
     // MARK: - Zero-Burn Backgrounding, Dismantle & Explicit Settle
 
     private func scheduleQuietAutoSave() {
-        guard controller.localSaveDirty else { return }
+        guard controller.localSaveDirty, JOATSettings.shared.notes.autoSavePages else { return }
         controller.settledClose = false
         saveTimer?.invalidate()
         saveTimer = Timer.scheduledTimer(withTimeInterval: Notebook.autoSaveDebounceSeconds, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
+                guard JOATSettings.shared.notes.autoSavePages else { return }
                 _ = self?.flushAutoSave(triggerOCR: false, quiet: true)
             }
         }
@@ -2182,16 +2770,18 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
 
     /// Backgrounding or locking the phone flushes locally ONLY — 0 OCR/LLM token burn!
     @objc private func handleAppBackgrounding() {
+        finishPageInput()
         _ = flushAutoSave(triggerOCR: false, offerReminders: false, quiet: false)
     }
 
     /// Called by `PageCanvas.dismantleUIView` on rotation or view teardown — 0 OCR/LLM calls!
     func flushLocalOnDismantle() {
+        finishPageInput()
+        acceptsPaste = false
+        pasteRequest = nil
         saveTimer?.invalidate()
         saveTimer = nil
-        if controller.localSaveDirty {
-            controller.saveLocalToDisk(quickNotes: quickNotesOverride, quiet: false)
-        }
+        _ = flushAutoSave(triggerOCR: false)
         releaseEditingLockIfNeeded()
     }
 
@@ -2206,7 +2796,9 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         saveTimer = nil
         let qn = explicitQuickNotes ?? quickNotesOverride ?? JOATRuntime.shared.brain?.quickNotes
 
-        if triggerOCR {
+        if !JOATSettings.shared.notes.autoSavePages {
+            controller.keepDraft()
+        } else if triggerOCR {
             controller.saveAndSummarizeIfEnabled(quickNotes: qn)
         } else if controller.localSaveDirty {
             controller.saveLocalToDisk(quickNotes: qn, quiet: quiet)
@@ -2215,23 +2807,26 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
     }
 
     /// Settles the page on explicit close (`Done`, navigating back, or `test_phone_brain_surfaces_and_prompts`):
-    /// removes an untouched brand-new blank page, or saves to disk and runs OCR/summary ONLY
-    /// when `JOATSettings.shared.notes.autoSummarizeOnSave` is enabled.
+    /// Clean up untouched pages or follow the page save and summary preferences.
     @discardableResult
     func closeAndSettle(quickNotes explicitQuickNotes: QuickNotes? = nil) -> String? {
+        finishPageInput()
         let qn = explicitQuickNotes ?? quickNotesOverride ?? JOATRuntime.shared.brain?.quickNotes
-        releaseEditingLockIfNeeded()
         saveTimer?.invalidate()
         saveTimer = nil
-        return controller.settleClose(
+        let result = controller.settleClose(
             shouldCleanupEmpty: shouldCleanupEmptyOnClose,
             userRenamedTitle: userRenamedTitle,
             quickNotes: qn
         )
+        if !controller.saveFailed { releaseEditingLockIfNeeded() }
+        return controller.saveFailed ? nil : result
     }
 
     func save(quickNotes: QuickNotes) -> String? {
-        closeAndSettle(quickNotes: quickNotes)
+        finishPageInput()
+        controller.saveAndSummarizeIfEnabled(quickNotes: quickNotes)
+        return controller.saveFailed ? nil : controller.noteId
     }
 
     func writeDraft() {
@@ -2245,54 +2840,86 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         controller.visualDirtyForAI = false
         controller.isDirtySinceLastSummary = false
         releaseEditingLockIfNeeded()
-        PageStore.clearDraft()
     }
 
     deinit {
         saveTimer?.invalidate()
         let hadLock = didAcquireEditingLock
-        let ctrl = controller
-        let pid = ctrl.noteId
+        let pid = controller.noteId
         let qnRef = quickNotesOverride
-
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                let qn = qnRef ?? JOATRuntime.shared.brain?.quickNotes
-                if hadLock {
-                    qn?.endEditingPage(pid)
-                }
-                // Zero LLM/OCR trigger in deinit: flush local files only!
-                if ctrl.localSaveDirty {
-                    ctrl.saveLocalToDisk(quickNotes: qn, quiet: true)
-                }
+        // Dismantle already flushed synchronously. A delayed write from a
+        // detached editor could replace edits made by its successor.
+        if hadLock {
+            DispatchQueue.main.async {
+                (qnRef ?? JOATRuntime.shared.brain?.quickNotes)?.endEditingPage(pid)
             }
         }
     }
 
     // MARK: - 2D Layout, Non-Clipping Centering (>= 16 pt), & Zoom-Out `.pencilOnly` Guard
 
+    // Keep the editable strokes in the canvas. Type displays the same drawing as a
+    // bounded, noninteractive image, independent of PencilKit responder changes.
+    private func refreshInkPresentation() {
+        inkPresentation?.cancel()
+        readOnlyInk.image = nil
+        canvas.isHidden = false
+        let drawing = controller.drawing
+        guard !writing, !drawing.strokes.isEmpty else { return }
+        let rect = drawing.bounds.integral.insetBy(dx: -2, dy: -2)
+        guard rect.width.isFinite, rect.height.isFinite, !rect.isEmpty else { return }
+        let scale = min(traitCollection.displayScale, 3072 / max(rect.width, rect.height))
+        inkPresentation = Task { [weak self] in
+            let image = await Task.detached(priority: .userInitiated) {
+                var rendered: UIImage?
+                UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                    rendered = drawing.image(from: rect, scale: scale)
+                }
+                return rendered
+            }.value
+            guard !Task.isCancelled, let self, !self.writing, let image else { return }
+            self.readOnlyInk.frame = rect
+            self.readOnlyInk.image = image
+            self.canvas.isHidden = true
+        }
+    }
+
     private func applyMode(_ explicitMode: PageInputMode? = nil) {
         let activeMode = explicitMode ?? controller.mode
-        canvas.isUserInteractionEnabled = (activeMode == .write)
-        updateZoomDrawingPolicy()
-        guard window != nil else { return }
-        if activeMode == .write {
-            textView.resignFirstResponder()
-            canvas.becomeFirstResponder()
-        } else {
+        guard appliedMode != activeMode else { return }
+        if activeMode == .type {
+            toolPicker.setVisible(false, forFirstResponder: canvas)
             canvas.resignFirstResponder()
-            if controller.selectedImageId == nil {
-                textView.becomeFirstResponder()
-            }
+        } else {
+            textView.resignFirstResponder()
+        }
+        canvas.isUserInteractionEnabled = activeMode == .write
+        textView.isUserInteractionEnabled = activeMode == .type
+        scrollView.delaysContentTouches = activeMode == .write
+        paperMenu.dismissMenu()
+        pasteRequest = nil
+        appliedMode = activeMode
+        refreshInkPresentation()
+        if activeMode == .write {
+            selectionBeforeTyping = nil
+        } else {
+            toolInsetBottom = 0
+            centrePage()
+            // Type takes focus on touch. Focusing at the previous selection
+            // here would scroll a panned page away from the visible paper.
+        }
+        updateZoomDrawingPolicy()
+        if window != nil && activeMode == .write {
+            toolPicker.setVisible(true, forFirstResponder: canvas)
+            canvas.becomeFirstResponder()
         }
     }
 
     private func updateZoomDrawingPolicy() {
         guard fitScale > 0 else { return }
         let zoomedOut = scrollView.zoomScale < (fitScale * 0.75)
-        // When zoomed out, force `.pencilOnly` to prevent accidental finger marks; otherwise use
-        // `.default` so turning OFF "Draw with Finger" in `PKToolPicker` is strictly honored.
         let desiredPolicy: PKCanvasViewDrawingPolicy = zoomedOut ? .pencilOnly : .default
+        scrollView.panGestureRecognizer.minimumNumberOfTouches = writing && !zoomedOut ? 2 : 1
         if canvas.drawingPolicy != desiredPolicy {
             canvas.drawingPolicy = desiredPolicy
             onZoomOutPencilOnlyChange?(zoomedOut)
@@ -2314,13 +2941,13 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        scrollView.frame = bounds
         guard bounds.width > 0, bounds.height > 0 else { return }
+        // Capture the old visible paper corner before UIKit changes the scroll bounds.
+        let refitting = fitScale > 0 && lastViewportBoundsSize.width != bounds.width
+        let oldCorner = refitting ? visibleCanvasRect().origin : nil
+        scrollView.frame = bounds
 
-        let textFitHeight = textView.sizeThatFits(
-            CGSize(width: PageStore.unitWidth, height: .greatestFiniteMagnitude)
-        ).height
-        controller.expandCanvasIfNeeded(typedHeight: textFitHeight)
+        expandForText()
 
         let availableWidth = max(64, bounds.width - 32)
         let nextFit = availableWidth / PageStore.unitWidth
@@ -2341,8 +2968,92 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         applyCanvasGeometry(size: controller.canvasSize, forceInitialFit: isInitialFit)
         if viewportChanged {
             centrePage(size: controller.canvasSize)
+            if let corner = oldCorner {
+                let inset = scrollView.contentInset
+                let size = scrollView.contentSize
+                let zoom = scrollView.zoomScale
+                scrollView.contentOffset = CGPoint(
+                    x: max(-inset.left, min(corner.x == 0 ? -inset.left : corner.x * zoom, size.width - bounds.width + inset.right)),
+                    y: max(-inset.top, min(corner.y == 0 ? -inset.top : corner.y * zoom, size.height - bounds.height + inset.bottom))
+                )
+            }
             updateZoomDrawingPolicy()
             sharpenContent()
+            revealCaret()
+        }
+    }
+
+    private var textScene: PageTextScene {
+        let font = PageStore.pageFont
+        let cached = textBackground.scene
+        let sameInk = sceneDrawing == controller.drawing && cached?.blocks.isEmpty == false
+        if let cached, (sameInk || controller.textBlocks.isEmpty),
+           sceneImages == controller.images, sceneFont == font,
+           cached.blocks == controller.textBlocks {
+            return cached
+        }
+        let scene = PageTextScene(blocks: controller.textBlocks, drawing: controller.drawing,
+                                  images: controller.images, cachedInk: sameInk ? cached?.ink : nil,
+                                  previous: sceneFont == font ? cached : nil)
+        sceneDrawing = controller.drawing
+        sceneImages = controller.images
+        sceneFont = font
+        textBackground.scene = scene
+        textBackground.setNeedsDisplay()
+        return scene
+    }
+
+    private var insertionOrigin: CGPoint {
+        controller.activeBlock?.origin ?? pendingTap ?? controller.currentLayout.automaticOrigin(drawing: controller.drawing)
+    }
+
+    private func updateTextInsets() {
+        let scene = textScene
+        let active = scene.runs.first { $0.block.id == controller.activeID }
+        let origin = insertionOrigin
+        let width = active?.width ?? PageTextRun.width(at: origin.x)
+        let inset = UIEdgeInsets(top: origin.y, left: origin.x, bottom: 20,
+                                 right: max(0, controller.canvasSize.width - origin.x - width))
+        if textView.textContainerInset != inset { textView.textContainerInset = inset }
+        let exclusions = active?.exclusions ?? []
+        if appliedExclusions != exclusions {
+            appliedExclusions = exclusions
+            textView.textContainer.exclusionPaths = exclusions.map { UIBezierPath(rect: $0) }
+        }
+        if textBackground.activeID != controller.activeID {
+            textBackground.activeID = controller.activeID
+            textBackground.setNeedsDisplay()
+        }
+        textBackground.isHidden = scene.runs.count == (active == nil ? 0 : 1)
+        positionTextBackground()
+    }
+
+    // Only rasterize the visible portion of the page, even after a long paste.
+    private func positionTextBackground() {
+        guard !textBackground.isHidden, !bounds.isEmpty else { return }
+        let visible = visibleCanvasRect()
+        guard !textBackground.frame.contains(visible) || textBackground.frame.width > visible.width * 3 else { return }
+        textBackground.frame = visible.insetBy(dx: -80, dy: -80).intersection(contentContainer.bounds)
+        textBackground.setNeedsDisplay()
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        positionTextBackground()
+    }
+
+    private func expandForText() {
+        guard !controller.textBlocks.isEmpty else { return }
+        let size = controller.canvasSize
+        let scene = textScene
+        let bottom = scene.bounds.isNull ? 0 : scene.bounds.maxY
+        let right = scene.runs.map { $0.block.origin.x + $0.width }.max() ?? 0
+        // A block starting at the right edge can extend onto the next sheet.
+        // Measuring in the old sliver of space would grow the page vertically.
+        let height = controller.activeID == nil || right > size.width ? 0 : textView.sizeThatFits(
+            CGSize(width: size.width, height: .greatestFiniteMagnitude)).height
+        controller.expandCanvasIfNeeded(typedHeight: max(height, bottom + 20), typedWidth: right)
+        if size != controller.canvasSize {
+            applyCanvasGeometry(size: controller.canvasSize, forceInitialFit: false)
         }
     }
 
@@ -2356,6 +3067,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         let unscaledBounds = CGRect(origin: .zero, size: size)
         sheetLines.frame = unscaledBounds
         textView.frame = unscaledBounds
+        updateTextInsets()
         imagesContainer.frame = unscaledBounds
         canvas.frame = unscaledBounds
 
@@ -2486,11 +3198,30 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         let pt = touch.location(in: contentContainer)
         let zoom = max(0.1, scrollView.zoomScale)
 
+        if gestureRecognizer === paperTap || gestureRecognizer === paperPress {
+            guard !writing, touch.tapCount <= 1,
+                  topmostImageOverlay(at: pt, includeHandlesAndBar: true) == nil else { return false }
+            if let view = touch.view, view === textView || view.isDescendant(of: textView) {
+                guard gestureRecognizer === paperTap, textView.selectedRange.length == 0,
+                      textView.markedTextRange == nil else { return false }
+            }
+            // Focus and keyboard layout can move the scroll view before touch-up.
+            // Keep the original point in unscaled page coordinates.
+            paperTouchPoint = pt
+            selectionAtTouchDown = textView.selectedRange
+            return true
+        }
+
         if gestureRecognizer === imageTapGesture {
             if topmostImageOverlay(at: pt, includeHandlesAndBar: true) != nil {
                 return true
             }
-            // Allow tapping outside a selected image to deselect it cleanly
+            // In Type the same touch must reach UITextView, including the start
+            // of a long press. Deselect without claiming the text gesture.
+            if !writing {
+                if controller.selectedImageId != nil { controller.selectedImageId = nil }
+                return false
+            }
             return controller.selectedImageId != nil
         }
 
@@ -2516,6 +3247,65 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         }
 
         return true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        (gestureRecognizer === paperTap && otherGestureRecognizer is UITapGestureRecognizer)
+            || (otherGestureRecognizer === paperTap && gestureRecognizer is UITapGestureRecognizer)
+    }
+
+    @objc private func handlePaperTap(_ sender: UITapGestureRecognizer) {
+        guard !writing, acceptsPaste else { return }
+        let point = paperTouchPoint ?? sender.location(in: contentContainer)
+        if let hit = textScene.hit(at: point), hit.block.id == controller.activeID {
+            // Keep UIKit's word selection, handles and menu on the active block.
+            guard textView.selectedRange.length == 0,
+                  textView.selectedRange == selectionAtTouchDown || textView.selectedRange.location == 0 else { return }
+        }
+        placeText(at: point)
+    }
+
+    @objc private func handlePaperPress(_ sender: UILongPressGestureRecognizer) {
+        guard sender.state == .began, acceptsPaste, !writing else { return }
+        let point = paperTouchPoint ?? sender.location(in: contentContainer)
+        placeText(at: point)
+        guard textView.isFirstResponder, let caret = textView.selectedTextRange?.start else { return }
+        if !controller.activeText.isEmpty,
+           let word = textView.tokenizer.rangeEnclosingPosition(
+               caret, with: .word, inDirection: UITextDirection.storage(.forward)) {
+            textView.selectedTextRange = word
+        }
+        let rect = textView.caretRect(for: caret)
+        paperMenu.presentEditMenu(with: UIEditMenuConfiguration(
+            identifier: nil, sourcePoint: CGPoint(x: rect.midX, y: rect.midY)))
+    }
+
+    func placeText(at point: CGPoint) {
+        guard !writing, acceptsPaste, !controller.draftUnreadable else { return }
+        finishPageInput()
+        pasteRequest = nil
+        controller.selectedImageId = nil
+        let hit = textScene.hit(at: point)
+        if let hit {
+            if controller.activeID != hit.block.id {
+                controller.activateText(hit.block.id)
+            }
+        } else {
+            let line = textView.font?.lineHeight ?? PageStore.pageFont.lineHeight
+            let anchor = PageTextBlock.bounded(CGPoint(x: point.x, y: point.y - line / 2))
+            // An empty target is transient. Moving it must not add a blank block,
+            // change undo history or dirty a saved note.
+            controller.activateText(nil, at: anchor)
+        }
+        textView.layoutIfNeeded()
+        if window != nil && !textView.isFirstResponder { textView.becomeFirstResponder() }
+        if hit != nil,
+           let position = textView.closestPosition(to: textView.convert(point, from: contentContainer)),
+           textView.offset(from: textView.beginningOfDocument, to: position) != textView.selectedRange.location {
+            textView.selectedTextRange = textView.textRange(from: position, to: position)
+        }
+        revealCaret()
     }
 
     @objc private func handleImageTap(_ recognizer: UITapGestureRecognizer) {
@@ -2667,43 +3457,115 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
 
     // MARK: - Text, Image Paste, Scroll & PencilKit Delegates
 
+    func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+        selectionBeforeTyping = textView.selectedRange
+        return true
+    }
+
     func textViewDidChange(_ textView: UITextView) {
+        guard !syncingFromController else { return }
+        // Locally typed characters are already in UIKit. Avoid reapplying all ink and photos
+        // or changing the marked range during keyboard composition.
         syncingFromController = true
-        controller.updateTypedText(textView.text, registerUndo: true)
+        controller.updateTypedText(textView.text, origin: insertionOrigin,
+                                   selectionBefore: selectionBeforeTyping, selectionAfter: textView.selectedRange)
+        representedID = controller.activeID
         syncingFromController = false
-        let fitH = textView.sizeThatFits(
-            CGSize(width: PageStore.unitWidth, height: .greatestFiniteMagnitude)
-        ).height
-        controller.expandCanvasIfNeeded(typedHeight: fitH)
+        selectionBeforeTyping = nil
+        // Cut All and backspacing the final character leave a live insertion
+        // point. Keep it on the same sheet without adding whitespace to the note.
+        let inset = textView.textContainerInset
+        pendingTap = controller.activeText.isEmpty ? CGPoint(x: inset.left, y: inset.top) : nil
+        if textView.markedTextRange == nil { updateTextInsets() }
         scheduleQuietAutoSave()
         notifyUndoState()
+        expandForText()
+        revealCaret()
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) {
-        guard textView.isFirstResponder, let range = textView.selectedTextRange else { return }
+        // Selection callbacks can precede touch-up and include a transient
+        // offset zero. Scrolling here moves the page under the user's finger.
+        guard !syncingFromController, !writing, textView.markedTextRange == nil,
+              representedID == controller.activeID, textView.text == controller.activeText else { return }
+        controller.restoredSelection = textView.selectedRange
+    }
+
+    private func revealCaret() {
+        // An empty UITextView reports position zero until the user places the first line.
+        // Revealing that placeholder on keyboard presentation scrolls a panned sheet home.
+        guard !writing, !controller.activeText.isEmpty || pendingTap != nil,
+              textView.isFirstResponder, textView.markedTextRange == nil,
+              !scrollView.isDragging, !scrollView.isZooming, !scrollView.isDecelerating,
+              let range = textView.selectedTextRange, range.isEmpty else { return }
         let caret = textView.convert(textView.caretRect(for: range.end), to: scrollView)
-        scrollView.scrollRectToVisible(caret.insetBy(dx: -16, dy: -24), animated: true)
+        scrollView.scrollRectToVisible(caret.insetBy(dx: -16, dy: -24), animated: false)
     }
 
-    func insert(images: [UIImage], text: String = "") {
+    func insert(images: [UIImage], text: String = "", selection: NSRange? = nil) {
+        guard acceptsPaste, !controller.draftUnreadable else { return }
+        paperMenu.dismissMenu()
+        let clean = text.replacingOccurrences(of: "\u{FFFC}", with: "")
+        // Write's toolbar appends to the last block. Type always uses the
+        // selected block or the empty target that the user placed.
+        if writing && !clean.isEmpty {
+            finishPageInput()
+            controller.activateText(controller.textBlocks.last?.id)
+        }
+        let current = controller.activeText
+        let range = writing ? NSRange(location: current.utf16.count, length: 0) : (selection ?? textView.selectedRange)
+        if !clean.isEmpty && (textView.markedTextRange != nil || Range(range, in: current) == nil) {
+            onImportError?("Finish editing and choose an insertion point before pasting.")
+            return
+        }
         if !images.isEmpty {
+            let before = controller.images.count
             controller.insertImages(images, visibleCanvasRect: visibleCanvasRect())
+            if controller.images.count - before != images.count {
+                onImportError?("Some photos couldn’t be stored. Check available storage and try again.")
+            }
         }
-        let cleanText = text.replacingOccurrences(of: "\u{FFFC}", with: "")
-        if !cleanText.isEmpty {
-            let existing = textView.text ?? ""
-            let separator = existing.isEmpty || existing.hasSuffix("\n") ? "" : "\n"
-            let combined = existing + separator + cleanText
-            textView.text = combined
-            syncingFromController = true
-            controller.updateTypedText(combined, registerUndo: true)
-            syncingFromController = false
+        guard !clean.isEmpty, let indices = Range(range, in: current) else { return }
+        let visible = visibleCanvasRect()
+        if writing { pendingTap = nil }
+        if current.isEmpty, pendingTap == nil, !visible.contains(insertionOrigin) {
+            // Toolbar paste after panning in Write must use the visible sheet.
+            pendingTap = CGPoint(x: visible.minX + 25, y: visible.minY + 20)
         }
-        scheduleQuietAutoSave()
-        notifyUndoState()
+        let separator = writing && !current.isEmpty && !current.hasSuffix("\n") ? "\n" : ""
+        let replacement = separator + clean
+        let result = current.replacingCharacters(in: indices, with: replacement)
+        let after = NSRange(location: range.location + replacement.utf16.count, length: 0)
+        let anchor = insertionOrigin
+        controller.selectedImageId = nil
+        writing = false
+        controller.updateTypedText(result, origin: anchor, selectionBefore: range, selectionAfter: after)
+        pendingTap = nil
+        textView.selectedRange = after
+        if window != nil { textView.becomeFirstResponder() }
+        revealCaret()
     }
 
-    func pasteItems(_ providers: [NSItemProvider]) {
+    func pasteItems(_ providers: [NSItemProvider], onFailure: ((String) -> Void)? = nil) {
+        guard acceptsPaste, !controller.draftUnreadable else { return }
+        pasteRequest = nil
+        guard !providers.isEmpty, providers.allSatisfy({ !$0.registeredTypeIdentifiers.isEmpty }) else {
+            onFailure?("Couldn’t read the copied item. Copy text or a photo and try again.")
+            return
+        }
+        let request = UUID()
+        pasteRequest = request
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self, self.pasteRequest == request else { return }
+            self.pasteRequest = nil
+            if !self.controller.settledClose { onFailure?("Paste took too long. Try copying again.") }
+        }
+        if textView.markedTextRange != nil { textView.unmarkText() }
+        let original = controller.typedText
+        let target = controller.activeID
+        let mode = controller.mode
+        let range = textView.selectedRange
+        let tap = pendingTap
         final class Found: @unchecked Sendable {
             let lock = NSLock()
             var items: [PageStore.Pasted?]
@@ -2713,7 +3575,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
         let group = DispatchGroup()
         for (i, provider) in providers.enumerated() {
             group.enter()
-            PageStore.load(provider) { item in
+            PageStore.load(provider, preferText: mode == .type) { item in
                 found.lock.lock()
                 found.items[i] = item
                 found.lock.unlock()
@@ -2731,15 +3593,21 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
                     case nil: break
                     }
                 }
-                if images.isEmpty, words.isEmpty {
-                    let board = UIPasteboard.general
-                    if board.hasImages {
-                        images = board.images ?? []
-                    } else if board.hasStrings, let text = board.string {
-                        words = [text]
-                    }
+                // Never read a newer clipboard or overwrite edits made while providers loaded.
+                guard let self, self.acceptsPaste, self.pasteRequest == request, !self.controller.settledClose else { return }
+                self.pasteRequest = nil
+                guard self.controller.activeID == target, self.controller.typedText == original,
+                      self.controller.mode == mode,
+                      self.pendingTap == tap, mode == .write || self.textView.selectedRange == range else {
+                    onFailure?("The insertion point changed. Tap Paste again.")
+                    return
                 }
-                self?.insert(images: images, text: words.joined(separator: "\n"))
+                guard images.count + words.count == providers.count,
+                      !images.isEmpty || words.contains(where: { !$0.isEmpty }) else {
+                    onFailure?("Couldn’t read the copied item. Copy text or a photo and try again.")
+                    return
+                }
+                self.insert(images: images, text: words.joined(separator: "\n"), selection: range)
             }
         }
     }
@@ -2750,6 +3618,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         centrePage()
+        positionTextBackground()
         updateZoomDrawingPolicy()
     }
 
@@ -2768,20 +3637,35 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
             view.subviews.forEach(apply)
         }
         apply(textView)
+        textBackground.contentScaleFactor = scale
+        textBackground.setNeedsDisplay()
+    }
+
+    fileprivate func finishPageInput() {
+        guard acceptsPaste, !controller.draftUnreadable else { return }
+        if writing {
+            captureInk()
+        } else if textView.markedTextRange != nil {
+            textView.unmarkText()
+        }
+    }
+
+    private func captureInk() {
+        guard acceptsPaste, !controller.draftUnreadable, !settingDrawing,
+              canvas.drawing != controller.drawing else { return }
+        // Use the same layout path as undo and redo. The equality check in
+        // syncFromController keeps the live drawing under PencilKit's control.
+        controller.applyDrawing(canvas.drawing)
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-        guard !settingDrawing else { return }
-        syncingFromController = true
-        controller.applyDrawing(canvasView.drawing, registerUndo: true)
-        syncingFromController = false
-        scheduleQuietAutoSave()
-        notifyUndoState()
+        guard !settingDrawing, canvasView.drawing != controller.drawing else { return }
+        captureInk()
+        if !writing { refreshInkPresentation() }
     }
 
     func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
-        controller.expandCanvasIfNeeded()
-        notifyUndoState()
+        captureInk()
         guard toolPicker.selectedToolItem is PKToolPickerEraserItem, let ink = lastInk else { return }
         toolPicker.selectedToolItem = ink
         Log.add("notebook: eraser lifted, back to \(ink.identifier)")
@@ -2794,6 +3678,7 @@ final class PageView: UIView, UITextViewDelegate, PKCanvasViewDelegate, PKToolPi
     }
 
     func toolPickerFramesObscuredDidChange(_ toolPicker: PKToolPicker) {
+        guard writing else { return }
         let obscured = toolPicker.frameObscured(in: self)
         toolInsetBottom = obscured.isNull ? 0 : max(0, bounds.maxY - obscured.minY)
         centrePage()
@@ -2998,6 +3883,7 @@ struct PageCanvas: UIViewRepresentable {
     let shouldCleanupEmptyOnClose: Bool
     let userRenamedTitle: Bool
     let handle: PageHandle
+    let onImportError: (String) -> Void
     let onZoomOutPencilOnlyChange: (Bool) -> Void
 
     func makeUIView(context: Context) -> PageView {
@@ -3007,6 +3893,7 @@ struct PageCanvas: UIViewRepresentable {
         let view = PageView(controller: controller)
         view.shouldCleanupEmptyOnClose = shouldCleanupEmptyOnClose
         view.userRenamedTitle = userRenamedTitle
+        view.onImportError = onImportError
         view.onZoomOutPencilOnlyChange = onZoomOutPencilOnlyChange
         handle.view = view
         return view
@@ -3015,6 +3902,7 @@ struct PageCanvas: UIViewRepresentable {
     func updateUIView(_ view: PageView, context: Context) {
         view.shouldCleanupEmptyOnClose = shouldCleanupEmptyOnClose
         view.userRenamedTitle = userRenamedTitle
+        view.onImportError = onImportError
         view.onZoomOutPencilOnlyChange = onZoomOutPencilOnlyChange
         handle.view = view
     }
@@ -3048,6 +3936,7 @@ struct PageEditorView: View {
     @State private var showingInspector = false
     @State private var isReadingHandwriting = false
     @State private var isZoomedOutPencilOnly = false
+    @State private var confirmClose = false
     @State private var savedConfirmationFlash = false
     @State private var exportItem: ExportShareItem?
     @State private var copiedBanner: String?
@@ -3136,6 +4025,17 @@ struct PageEditorView: View {
                 }
             }
         }
+        .confirmationDialog("Unsaved page changes", isPresented: $confirmClose, titleVisibility: .visible) {
+            Button("Save and Close") {
+                performExplicitSave()
+                if !controller.saveFailed { closeModal() }
+            }
+            Button("Keep Draft") { closeModal() }
+            Button("Cancel", role: .cancel) {}
+        }
+        .onChange(of: settings.notes.autoSavePages) { _, enabled in
+            if enabled && controller.localSaveDirty { controller.saveLocalToDisk() }
+        }
         .sheet(isPresented: $showingInspector) {
             PageInspectorSheet(noteId: activeNoteId, handle: handle)
         }
@@ -3202,13 +4102,23 @@ struct PageEditorView: View {
                 stationeryControlStrip
             }
             Divider()
+            if controller.draftUnreadable {
+                Text("The draft could not be opened. The saved page is read-only.").foregroundStyle(.red)
+            } else if controller.saveFailed {
+                Button("Page couldn’t be saved. Check storage and tap to retry.") {
+                    performExplicitSave()
+                }
+                .font(.callout).foregroundStyle(.red)
+            }
+            if controller.localSaveDirty && !settings.notes.autoSavePages {
+                Text("Unsaved draft").font(.caption).foregroundStyle(.secondary)
+            }
             PageInsightCard(
                 noteId: activeNoteId,
                 handle: handle,
                 isCompactLandscape: isCompactLandscape
             ) {
-                controller.saveLocalToDisk()
-                showingInspector = true
+                openInspector()
             }
             ZStack(alignment: .top) {
                 PageCanvas(
@@ -3216,6 +4126,7 @@ struct PageEditorView: View {
                     shouldCleanupEmptyOnClose: wasInitiallyEmpty,
                     userRenamedTitle: userRenamedTitle,
                     handle: handle,
+                    onImportError: showCopiedBanner,
                     onZoomOutPencilOnlyChange: { zoomedOut in
                         if isZoomedOutPencilOnly != zoomedOut {
                             isZoomedOutPencilOnly = zoomedOut
@@ -3223,10 +4134,12 @@ struct PageEditorView: View {
                     }
                 )
                 .frame(maxWidth: debugWidth ?? .infinity, maxHeight: .infinity)
-                .ignoresSafeArea(.container, edges: .bottom)
+                .disabled(controller.draftUnreadable)
 
                 if isZoomedOutPencilOnly && controller.mode == .write {
-                    Text("Zoomed out · 1-finger pans, Apple Pencil draws")
+                    Text(UIPencilInteraction.prefersPencilOnlyDrawing
+                         ? "Zoomed out · Drag to pan."
+                         : "Zoomed out · Drag to pan. Zoom in to draw with a finger.")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 10)
@@ -3242,7 +4155,11 @@ struct PageEditorView: View {
         .toolbar {
             if !embedded {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Done") { closeModal() }
+                    Button("Done") {
+                        handle.view?.finishPageInput()
+                        if controller.localSaveDirty && !settings.notes.autoSavePages { confirmClose = true }
+                        else { closeModal() }
+                    }
                         .fontWeight(.semibold)
                 }
             }
@@ -3287,8 +4204,7 @@ struct PageEditorView: View {
                 .disabled(!controller.canRedo)
 
                 Button {
-                    controller.saveLocalToDisk()
-                    showingInspector = true
+                    openInspector()
                 } label: {
                     Label("AI Insights & Prep", systemImage: isReadingHandwriting ? "sparkles.rectangle.stack" : "sparkles")
                         .symbolEffect(.pulse, isActive: isReadingHandwriting)
@@ -3371,8 +4287,8 @@ struct PageEditorView: View {
                 }
                 .accessibilityLabel("Insert photo")
 
-                PasteButton(supportedContentTypes: [.image, .plainText]) { providers in
-                    handle.view?.pasteItems(providers)
+                PasteButton(supportedContentTypes: [.image, .plainText, .rtf]) { providers in
+                    handle.view?.pasteItems(providers, onFailure: showCopiedBanner)
                 }
                 .labelStyle(.iconOnly)
 
@@ -3382,7 +4298,7 @@ struct PageEditorView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "sparkles")
                             .font(.caption2.weight(.bold))
-                        Text("AI Summary")
+                        Text("AI on Save")
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
                     }
@@ -3415,6 +4331,8 @@ struct PageEditorView: View {
                     .background(Capsule().fill(JoatTheme.accent))
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut("s", modifiers: .command)
+                .accessibilityLabel("Save page")
             }
             .padding(.horizontal, 12)
         }
@@ -3441,7 +4359,7 @@ struct PageEditorView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "sparkles")
                         .font(.caption.weight(.bold))
-                    Text("AI Summary")
+                    Text("AI on Save")
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                 }
@@ -3476,6 +4394,7 @@ struct PageEditorView: View {
                 .background(Capsule().fill(JoatTheme.accent))
             }
             .buttonStyle(.plain)
+            .keyboardShortcut("s", modifiers: .command)
             .accessibilityLabel("Save page")
         }
         .padding(.horizontal, 14)
@@ -3528,10 +4447,10 @@ struct PageEditorView: View {
             }
             .accessibilityLabel("Insert photo")
 
-            PasteButton(supportedContentTypes: [.image, .plainText]) { providers in
-                handle.view?.pasteItems(providers)
+            PasteButton(supportedContentTypes: [.image, .plainText, .rtf]) { providers in
+                handle.view?.pasteItems(providers, onFailure: showCopiedBanner)
             }
-            .labelStyle(.iconOnly)
+            .labelStyle(.titleOnly)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
@@ -3564,10 +4483,27 @@ struct PageEditorView: View {
         .padding(14)
     }
 
+    private func openInspector() {
+        if controller.localSaveDirty {
+            guard settings.notes.autoSavePages else {
+                showCopiedBanner("Save the page to use Insights and Prep.")
+                return
+            }
+            controller.saveLocalToDisk()
+        }
+        guard !controller.saveFailed else { return }
+        showingInspector = true
+    }
+
     private func performExplicitSave() {
+        handle.view?.finishPageInput()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         controller.saveAndSummarizeIfEnabled(quickNotes: JOATRuntime.shared.brain?.quickNotes)
         JOATRuntime.shared.notes.reload()
+        guard !controller.saveFailed else {
+            savedConfirmationFlash = false
+            return
+        }
         savedConfirmationFlash = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
             savedConfirmationFlash = false
@@ -3575,9 +4511,12 @@ struct PageEditorView: View {
     }
 
     private func currentVoiceNoteSnapshot() -> QuickNotes.VoiceNote {
-        controller.saveLocalToDisk()
-        JOATRuntime.shared.notes.reload()
-        if let stored = JOATRuntime.shared.brain?.quickNotes.savedNotes.first(where: { $0.id == activeNoteId }) {
+        if var stored = JOATRuntime.shared.brain?.quickNotes.savedNotes.first(where: { $0.id == activeNoteId }) {
+            stored.typed = controller.typedText
+            stored.paperTemplate = controller.template.rawValue
+            if controller.isDirtySinceLastSummary { stored.summaryStale = true }
+            if controller.visualDirtyForAI { stored.needsOCR = true }
+            stored.paragraphs = QuickNotes.pageParagraphs(typed: controller.typedText, handwriting: stored.handwriting)
             return stored
         }
         let now = Date()
@@ -3602,12 +4541,16 @@ struct PageEditorView: View {
 
     private func exportCurrentPage(format: NoteExportFormat) {
         let snap = currentVoiceNoteSnapshot()
+        guard !controller.draftUnreadable else { return }
         if let url = try? NoteExporter.exportVoiceNote(
             snap,
             format: format,
-            includeCues: settings.notes.aiCuesEnabled
+            includeCues: settings.notes.aiCuesEnabled,
+            pageSnapshot: (controller.drawing, controller.currentLayout)
         ) {
             exportItem = ExportShareItem(url: url)
+        } else {
+            showCopiedBanner("Export failed. Check available storage and try again.")
         }
     }
 
@@ -3631,22 +4574,19 @@ struct PageEditorView: View {
             return
         }
         let capped = String(cleaned.prefix(120))
+        guard let qn = JOATRuntime.shared.brain?.quickNotes,
+              qn.renameNote(activeNoteId, to: capped) else {
+            editingTitlePopover = false
+            showCopiedBanner("Couldn’t save the title. Check storage and try again.")
+            return
+        }
         pageTitle = capped
         userRenamedTitle = true
-        if let qn = JOATRuntime.shared.brain?.quickNotes {
-            qn.ensureBlankPage(id: activeNoteId, paperTemplate: controller.template.rawValue)
-            qn.renameNote(activeNoteId, to: capped)
-        }
         editingTitlePopover = false
     }
 
     private func applyTemplate(_ newTemplate: PaperTemplate) {
         controller.template = newTemplate
-        handle.view?.template = newTemplate
-        if let qn = JOATRuntime.shared.brain?.quickNotes {
-            qn.ensureBlankPage(id: activeNoteId, paperTemplate: newTemplate.rawValue)
-            qn.setPaperTemplate(activeNoteId, template: newTemplate.rawValue)
-        }
     }
 
     private func refreshTitleFromStore() {
@@ -3666,7 +4606,9 @@ struct PageEditorView: View {
                     loaded.append(image)
                 }
             }
+            guard !controller.settledClose, pickedPhotos == items else { return }
             pickedPhotos.removeAll()
+            if loaded.count != items.count { showCopiedBanner("Some photos couldn’t be loaded.") }
             if !loaded.isEmpty {
                 if let view = handle.view {
                     view.insert(images: loaded)
@@ -3690,9 +4632,10 @@ struct PageEditorView: View {
                 )
             }
         } else {
-            controller.saveLocalToDisk()
+            controller.keepDraft()
             settledId = activeNoteId
         }
+        guard !controller.saveFailed || controller.draftUnreadable else { return }
         onDone(settledId)
         dismiss()
     }
@@ -4043,6 +4986,8 @@ struct PageInspectorSheet: View {
                                         includeCues: JOATSettings.shared.notes.aiCuesEnabled
                                     ) {
                                         exportItem = ExportShareItem(url: url)
+                                    } else {
+                                        showCopied("Export failed. Check available storage and try again.")
                                     }
                                 } label: {
                                     Label(fmt.menuTitle, systemImage: fmt.icon)
@@ -4312,12 +5257,12 @@ struct PageInspectorSheet: View {
         let text = n.paragraphs.joined(separator: "\n")
         guard !text.isEmpty else { return }
         let prep = JOATRuntime.shared.prep
-        prep.addText(
+        guard prep.addText(
             text,
             title: n.title.isEmpty ? "Page" : n.title,
             source: "Notebook page",
             to: target
-        )
+        ) else { statusMessage = prep.status; return }
         let targetName = target.flatMap { id in prep.notes.first(where: { $0.id == id })?.title } ?? "a new prep note"
         statusMessage = "Added to \(targetName)."
     }

@@ -513,10 +513,13 @@ private func testSplitCallAndBleIsolation(brain: Brain, link: RecordingPluginLin
            "R1/other device status does NOT trigger G2 audio.control")
 
     // Log share export produces a .txt file so chat/AirDrop uploads never fail as 'Invalid Media':
-    Log.add("diagnostic export check")
+    Log.add("diagnostic export check PRIVATE-CANARY")
     let exportURL = Log.exportShareURL()
     expectEqual(exportURL.pathExtension, "txt", "exported diagnostics share file uses .txt extension")
     expect(FileManager.default.fileExists(atPath: exportURL.path), "exported .txt log file exists on disk")
+
+    let exported = (try? String(contentsOf: exportURL, encoding: .utf8)) ?? ""
+    expect(!exported.isEmpty && !exported.contains("PRIVATE-CANARY"), "Free-form text cannot enter diagnostics")
 
     // MicResume tracks 'mic' field from kind: 'device' and reopens mic on wear under 'auto'/'mac',
     // while respecting micMode == 'on_demand' (R1-safe zero idle BLE mic):

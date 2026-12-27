@@ -2,8 +2,9 @@ import Foundation
 import CoreGraphics
 
 /// Encodes 4-bit (0...15) monochrome glass frames into uncompressed 4-bit
-/// Windows BMP (`BMP4`, 118-byte header with 16-entry grayscale RGBQUAD
-/// palette) expected by Even G2 firmware `updateImage` (`compressMode: 0`).
+/// Windows BMP (`BMP4`, 118-byte header with 16-entry grayscale RGBQUAD palette).
+/// JOAT sends these with `compressMode: 0`. Even's Enterprise guide asks for picture data in
+/// the glasses' own format and does not spell that format out, so BMP4 is JOAT's working choice.
 ///
 /// Must import ONLY `Foundation` and `CoreGraphics` so macOS CLI test
 /// runners compile without UIKit/SwiftUI.
@@ -44,59 +45,6 @@ enum G2BMP4Encoder {
             return nil
         }
         return (w, h)
-    }
-
-    /// Slices a bottom-up 4-bit `"BM"` BMP4 tile to the visible vertical band overlapping
-    /// `[clipTop ..< clipBottom]` in page coordinates (clamping slice height to `>= minHeight`
-    /// inside `[pageY ..< pageY + height]` for EvenHub's `20..144` container rule).
-    /// Eliminates transmitting 80-130 all-zero clipped scanlines over serial BLE (`compressMode: 0`)
-    /// while rendering 100% identical pixels on the 576x288 G2 display.
-    static func cropVerticalBand(
-        bmp4Data: Data,
-        pageY: Int,
-        clipTop: Int?,
-        clipBottom: Int?
-    ) -> (y: Int, height: Int, bmp4Data: Data)? {
-        guard let dim = dimensions(of: bmp4Data) else { return nil }
-        let s = bmp4Data.startIndex
-        let rawH = Int(Int32(bitPattern:
-            UInt32(bmp4Data[s + 22])
-            | (UInt32(bmp4Data[s + 23]) << 8)
-            | (UInt32(bmp4Data[s + 24]) << 16)
-            | (UInt32(bmp4Data[s + 25]) << 24)
-        ))
-        guard rawH > 0 else {
-            return (pageY, dim.height, bmp4Data)
-        }
-        let visTop = max(pageY, clipTop ?? pageY)
-        let visBottom = min(pageY + dim.height, clipBottom ?? (pageY + dim.height))
-        guard visBottom > visTop else { return nil }
-
-        let rawSliceH = visBottom - visTop
-        let sliceH = min(dim.height, max(minHeight, rawSliceH))
-        let sliceTop = max(pageY, min(visTop, pageY + dim.height - sliceH))
-        if sliceTop == pageY && sliceH == dim.height {
-            return (pageY, dim.height, bmp4Data)
-        }
-
-        let localTop = sliceTop - pageY
-        let stride = rowStrideBytes(width: dim.width)
-        let firstFileRow = dim.height - (localTop + sliceH)
-        let byteStart = s + headerByteCount + firstFileRow * stride
-        let pixelDataSize = sliceH * stride
-        guard byteStart >= s + headerByteCount,
-              byteStart + pixelDataSize <= bmp4Data.endIndex else {
-            return (pageY, dim.height, bmp4Data)
-        }
-
-        let fileSize = headerByteCount + pixelDataSize
-        var out = Data(capacity: fileSize)
-        out.append(bmp4Data[s ..< (s + headerByteCount)])
-        writeUInt32LE(UInt32(fileSize), into: &out, at: 2)
-        writeInt32LE(Int32(sliceH), into: &out, at: 22)
-        writeUInt32LE(UInt32(pixelDataSize), into: &out, at: 34)
-        out.append(bmp4Data[byteStart ..< (byteStart + pixelDataSize)])
-        return (sliceTop, sliceH, out)
     }
 
     /// Smallest rectangle holding every lit pixel, measured from the top-left. `nil` when blank.
@@ -143,6 +91,29 @@ enum G2BMP4Encoder {
             out.append(contentsOf: bytes[start..<(start + dstStride)])
         }
         return out
+    }
+
+    /// Whether each row of the picture, top to bottom, has anything lit.
+    static func litRows(of bmp4Data: Data) -> [Bool] {
+        guard let dim = dimensions(of: bmp4Data) else { return [] }
+        let bytes = [UInt8](bmp4Data)
+        let stride = rowStrideBytes(width: dim.width)
+        guard bytes.count >= headerByteCount + stride * dim.height else { return [] }
+        return (0..<dim.height).map { y in
+            let start = headerByteCount + (dim.height - 1 - y) * stride
+            return bytes[start..<(start + stride)].contains { $0 != 0 }
+        }
+    }
+
+    /// The same picture with every level scaled by `factor`.
+    static func dimmed(_ bmp4Data: Data, factor: Double) -> Data {
+        guard dimensions(of: bmp4Data) != nil else { return bmp4Data }
+        let level = (0..<16).map { UInt8((Double($0) * factor).rounded()) }
+        var bytes = [UInt8](bmp4Data)
+        for i in headerByteCount..<bytes.count {
+            bytes[i] = level[Int(bytes[i] >> 4)] << 4 | level[Int(bytes[i] & 0x0F)]
+        }
+        return Data(bytes)
     }
 
     private static func writeUInt32LE(_ value: UInt32, into data: inout Data, at offset: Int) {
@@ -227,34 +198,6 @@ enum G2BMP4Encoder {
         guard gray8.count == width * height else { return nil }
         let levels = gray8.map { UInt8(min(15, (Int($0) + 8) / 17)) }
         return encode4BitLevels(levels, width: width, height: height)
-    }
-
-    /// Render a `CGImage` into a `width x height` 4-bit `BMP4` payload.
-    static func encodeCGImage(_ cgImage: CGImage, width: Int, height: Int) -> Data? {
-        guard (minWidth...maxWidth).contains(width),
-              (minHeight...maxHeight).contains(height) else {
-            return nil
-        }
-        var gray = [UInt8](repeating: 0, count: width * height)
-        let ok = gray.withUnsafeMutableBytes { ptr -> Bool in
-            guard let base = ptr.baseAddress,
-                  let ctx = CGContext(
-                    data: base,
-                    width: width,
-                    height: height,
-                    bitsPerComponent: 8,
-                    bytesPerRow: width,
-                    space: CGColorSpaceCreateDeviceGray(),
-                    bitmapInfo: CGImageAlphaInfo.none.rawValue
-                  ) else {
-                return false
-            }
-            ctx.interpolationQuality = .medium
-            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        guard ok else { return nil }
-        return encodeGray8Pixels(gray, width: width, height: height)
     }
 
     private static func appendUInt16LE(_ v: UInt16, to data: inout Data) {

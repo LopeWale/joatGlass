@@ -1,19 +1,12 @@
 import Foundation
 
-/// The glasses' capability menu, answered on the phone: a port of
-/// services/capabilities.py CapabilityRouter.
-///
-/// Every capability — including `Messages`, `Agent Terminal`, and `Activity` —
-/// stays 100% on `JOAT Brain` (`ws://127.0.0.1:8787/glasses`), relaying Mac
-/// Messages (`/messages`) and Mac Agent Terminal (`/terminal`) over Tailscale
-/// in the background so speech recognition and JOAT Assistant never leave the
-/// iPhone.
+/// Routes native glasses input to phone features. Mac-backed requests stay
+/// behind the iPhone brain, which owns speech, commands and the display.
 final class CapabilityMenu: BrainFeature, VoiceCommand {
     let name = "capabilities"
     let uplinkKinds: Set<String> = ["input", "hello"]
-    /// Zero capabilities hand off the WebSocket away from the iPhone brain.
+    /// No capability transfers ownership of the glasses to the Mac.
     static let macPages: Set<String> = []
-    private var pluginHandsOff = false
 
     /// capabilities.py BACK_HINT
     static let backHint = "left x2: back"
@@ -22,8 +15,6 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
     private let link: PluginLink
     private let panels: PanelPublisher
     let reminders: Reminders
-    /// The Reminders page's rows, bound to reminder ids.
-    private var reminderIds: [String?] = []
     private let cards: Cards
     let quickNotes: QuickNotes
     /// The Navigation page's question and saved places (Brain sets it).
@@ -57,9 +48,8 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
         self.quickNotes = quickNotes
     }
 
-    /// A new plugin connection starts with no page open (on_disconnect).
+    /// A new link connection starts with no page open (on_disconnect).
     func pluginConnected() {
-        pluginHandsOff = false
         retire()
     }
 
@@ -70,7 +60,6 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
         if activeCapability == "AGENT TERMINAL" { glassesTerminal?.retireFromMenu() }
         activeCapability = nil
         activeRequestId = nil
-        reminderIds = []
         messagesShowingList = false
         mailShowingList = false
         quickNotes.departed()
@@ -87,19 +76,9 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
 
     func handle(kind: String, message: [String: Any]) {
         if kind == "hello" {
-            if let explicit = message["handoff"] as? Bool {
-                pluginHandsOff = explicit
-            } else if let bridged = message.bool("handoff") {
-                pluginHandsOff = bridged
-            } else {
-                pluginHandsOff = false
-            }
-            Log.add("plugin hello: phone-local capabilities active")
-            // A new plugin page starts on Home: the phone locked and Even
-            // reloaded the plugin in the background, or the link dropped and
-            // came back. A note still open goes back on the glasses.
+            // Restore an active note on a fresh display session.
             if quickNotes.active, activeCapability != "QUICKNOTES" {
-                Log.add("quicknotes: a new plugin page while a note is open; showing the note again")
+                Log.add("quicknotes: a new display session while a note is open; showing the note again")
                 openByVoice("QuickNotes")
             }
             return
@@ -268,7 +247,6 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
         if activeCapability == "AGENT TERMINAL", Self.canonical(name) != "AGENT TERMINAL" {
             glassesTerminal?.retireFromMenu()
         }
-        reminderIds = []
         activeCapability = Self.canonical(name)
         activeRequestId = requestId
         Log.add("capability open \(name) request=\(requestId ?? "nil")")
@@ -277,7 +255,6 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
             Task { @MainActor in
                 let page = await self.reminders.listPage(resetPage: true)
                 guard self.activeRequestId == requestId else { return }
-                self.reminderIds = page.ids
                 self.sendList(page.list, requestId: requestId)
             }
         // Rail tabs are pushed, not drawn on request (capabilities.open).
@@ -311,7 +288,6 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
     func syncTerminalVisit(requestId: String?) {
         if activeCapability == "MESSAGES" { messages?.leaveUI() }
         if activeCapability == "MAIL" { mail?.leaveUI() }
-        reminderIds = []
         messagesShowingList = false
         mailShowingList = false
         quickNotes.departed()
@@ -437,18 +413,18 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
         pattern: #"^(?:go(?:\s+back)?\s+home|(?:open|show|bring\s+up|switch\s+to)(?:\s+me)?(?:\s+(?:my|the))?\s+(?:home(?:\s+screen|\s+page)?|overview|dashboard))$"#,
         options: [.caseInsensitive])
     static let openCapability = try! NSRegularExpression(
-        pattern: #"^(?:open|show|bring\s+up|switch\s+to)(?:\s+me)?(?:\s+(?:my|the))?\s+(?<name>messages|texts|conversations|mail|email|emails|inbox|gmail|quick\s?notes|notes|reminders|agent\s?terminal|terminal|claude(?:\s+code)?|codex|antigravity|navigation|directions|map|news|headlines|pomodoro|timers?|stopwatch)$"#,
+        pattern: #"^(?:open|show|bring\s+up|switch\s+to)(?:\s+me)?(?:\s+(?:my|the))?\s+(?<name>messages|texts|conversations|mail|email|emails|inbox|gmail|quick\s?notes|notes|reminders|planning|tasks|agent\s?terminal|terminal|claude(?:\s+code)?|codex|antigravity|navigation|directions|map|news|headlines|pomodoro|timers?|stopwatch)$"#,
         options: [.caseInsensitive])
     static let spoken: [String: String] = [
         "messages": "Messages", "texts": "Messages", "conversations": "Messages",
         "mail": "Mail", "email": "Mail", "emails": "Mail", "inbox": "Mail", "gmail": "Mail",
         "quicknotes": "QuickNotes", "quick notes": "QuickNotes", "notes": "QuickNotes",
-        "reminders": "Reminders",
+        "reminders": "Reminders", "planning": "Reminders", "tasks": "Reminders",
         "agent terminal": "Agent Terminal", "agentterminal": "Agent Terminal", "terminal": "Agent Terminal",
         "claude": "Agent Terminal", "claude code": "Agent Terminal", "codex": "Agent Terminal", "antigravity": "Agent Terminal",
         "navigation": "Navigation", "directions": "Navigation", "map": "Navigation",
         "news": "News", "headlines": "News",
-        "pomodoro": "Pomodoro", "timer": "Pomodoro", "timers": "Pomodoro",
+        "pomodoro": "Pomodoro", "timer": "Timer", "timers": "Timer",
         "stopwatch": "Stopwatch",
     ]
 
@@ -480,10 +456,13 @@ final class CapabilityMenu: BrainFeature, VoiceCommand {
             return CommandReply(text: "Opening \(agentShown).", activated: true, suppressesHudReceipt: true)
         }
 
-        if name == "Stopwatch" {
-            pomodoro?.setMode("stopwatch")
+        // This handler precedes PomodoroCommands. The shared panel otherwise
+        // reopens whichever clock was used last, even for an explicit request.
+        if ["Pomodoro", "Timer", "Stopwatch"].contains(name) {
+            let mode = name.lowercased()
+            if pomodoro?.activeMode != mode { pomodoro?.setMode(mode) }
             openByVoice("Pomodoro")
-            return CommandReply(text: "Opening Stopwatch.", activated: true)
+            return CommandReply(text: "Opening \(name).", activated: true)
         }
 
         openByVoice(name)

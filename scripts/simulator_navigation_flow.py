@@ -69,7 +69,7 @@ def sha256_hex(text: str) -> str:
 
 
 def mercator_world_pixel(latitude: float, longitude: float, zoom: int) -> tuple[float, float]:
-    """Exact 512*2^zoom Web Mercator pixel matching NavigationMapTiles & HudCanvasRenderer."""
+    """Exact 512*2^zoom Web Mercator pixel matching HudCanvasRenderer."""
     world_pixels = 512.0 * (2.0 ** zoom)
     clamped = max(-MAX_MERCATOR_LATITUDE, min(MAX_MERCATOR_LATITUDE, latitude))
     sin_lat = math.sin(math.radians(clamped))
@@ -87,7 +87,7 @@ def render_real_g2_street_tile(
 ) -> bytes:
     """Stitch real 256x256 Web Mercator dark-gray street tiles at z = min(16, zoom + 1)
     (exact 512 * 2^zoom Web Mercator scale) and apply JOAT's 4-bit G2 tone curve
-    (levels 1..11 * 17), matching NavigationMapTiles on iOS.
+    (levels 1..11 * 17).
     """
     z = min(16, zoom + 1)
     tile_draw_px = 256 * (1 << max(0, (zoom + 1) - z))

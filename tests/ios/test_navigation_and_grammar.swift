@@ -1,15 +1,12 @@
 // Standalone unit test suite for iOS Navigation Completion (Task 2):
-// - Web Mercator MKMapRect & slippy-tile sub-pixel alignment vs HudCanvasRenderer.projectMercatorPanel
-// - 4-bit G2 monochrome tone curve (histogram mode -> 0, strokes -> 17 * 1..11, never >= 12 * 17)
-// - CPU-only slippy tile stitcher orientation & pixel accuracy
-// - routeMapCentres stride (180 m walk/cycle, 360 m drive), 24-tile cap, and 30 m dedupe
+// - NavPoint distance in meters
 // - Mode-aware voice grammar (Navigation.parsedQuery) & driving policy
 // - One-shot non-destructive legacy place migration, phone CRUD, selectable NAVIGATION menu,
 //   clean session replacement, and turn-by-turn spoken headphone cues.
 //
 // Run directly via:
 //   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift \
-//     tests/ios/test_navigation_tiles_and_grammar.swift
+//     tests/ios/test_navigation_and_grammar.swift
 
 import Foundation
 
@@ -52,7 +49,7 @@ func runEntry() {
         "PhoneLocation.swift",
         "NavigationMaps.swift",
         "G2BMP4Encoder.swift",
-        "NavigationMapTiles.swift",
+        "G2ImageCodec.swift",
         "Navigation.swift",
     ].map { sourcesDir.appendingPathComponent($0).path }
 
@@ -72,7 +69,7 @@ func runEntry() {
 
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-    proc.arguments = ["swiftc", "-suppress-warnings", "-DJOAT_COMPILED_WITH_SOURCES"] + sourceFiles + [mainSwift.path, "-o", outBinary.path]
+    proc.arguments = ["--sdk", "iphonesimulator", "swiftc", "-target", "arm64-apple-ios26.0-simulator", "-j", "4", "-suppress-warnings", "-DJOAT_COMPILED_WITH_SOURCES"] + sourceFiles + [mainSwift.path, "-o", outBinary.path]
     proc.environment = ProcessInfo.processInfo.environment
     do {
         try proc.run()
@@ -86,7 +83,8 @@ func runEntry() {
     }
 
     let runProc = Process()
-    runProc.executableURL = outBinary
+    runProc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+    runProc.arguments = ["simctl", "spawn", "booted", outBinary.path]
     runProc.environment = ProcessInfo.processInfo.environment
     do {
         try runProc.run()
@@ -100,9 +98,6 @@ func runEntry() {
 #else
 
 import MapKit
-import CoreGraphics
-import ImageIO
-import UniformTypeIdentifiers
 
 struct CommandReply {
     let text: String
@@ -145,277 +140,15 @@ private func expectEqual<T: Equatable>(_ actual: T, _ expected: T, _ message: St
     passedAssertions += 1
 }
 
-/// Exact port of `HudCanvasRenderer.projectMercatorPanel` in TypeScript.
-private func tsProjectMercatorPanel(
-    point: NavPoint,
-    centre: NavPoint,
-    zoom: Int,
-    width: Double = 284,
-    height: Double = 220
-) -> (Double, Double) {
-    let worldPixels = 512.0 * pow(2.0, Double(zoom))
-    func toWorld(_ lat: Double, _ lon: Double) -> (Double, Double) {
-        let clamped = max(-85.05112878, min(85.05112878, lat))
-        let s = sin(clamped * .pi / 180.0)
-        return (
-            ((lon + 180.0) / 360.0) * worldPixels,
-            (0.5 - log((1.0 + s) / (1.0 - s)) / (4.0 * .pi)) * worldPixels
-        )
-    }
-    let (cx, cy) = toWorld(centre.latitude, centre.longitude)
-    let (px, py) = toWorld(point.latitude, point.longitude)
-    return (width / 2.0 + (px - cx), height / 2.0 + (py - cy))
-}
-
-private func invertMercatorWorldPixel(x: Double, y: Double, zoom: Int) -> NavPoint {
-    let worldPixels = 512.0 * pow(2.0, Double(zoom))
-    let lon = (x / worldPixels) * 360.0 - 180.0
-    let n = .pi - 2.0 * .pi * (y / worldPixels)
-    let lat = (180.0 / .pi) * atan(0.5 * (exp(n) - exp(-n)))
-    return NavPoint(lat, lon)
-}
-
-private func testWebMercatorMapRectAndSlippyAlignment() {
-    let centres = [
-        NavPoint(41.8826, -87.6226),   // Chicago
-        NavPoint(37.7749, -122.4194),  // San Francisco
-        NavPoint(35.6812, 139.7671),   // Tokyo
-        NavPoint(-33.8688, 151.2093),  // Sydney
-    ]
-    let cornerOffsets: [(Double, Double)] = [
-        (-142.0, -110.0),
-        (142.0, -110.0),
-        (-142.0, 110.0),
-        (142.0, 110.0),
-        (0.0, 0.0),
-        (73.25, -48.5),
-    ]
-
-    expectEqual(
-        NavigationMapTiles.backgroundSlippyTileURL(z: 16, x: 16815, y: 24365)?.absoluteString,
-        "https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/16/24365/16815",
-        "Background slippy URL uses key-free ArcGIS World_Dark_Gray_Base with {z}/{y}/{x} order"
-    )
-
-    for zoom in [15, 16] {
-        let expectedSlippyZ = min(16, zoom + 1)
-        let expectedDrawSize = zoom == 15 ? 256.0 : 512.0
-        for centre in centres {
-            let rect = NavigationMapTiles.mercatorMapRect(
-                latitude: centre.latitude,
-                longitude: centre.longitude,
-                zoom: zoom,
-                width: 284,
-                height: 220
-            )
-            let (cwX, cwY) = NavigationMapTiles.mercatorWorldPixel(
-                latitude: centre.latitude,
-                longitude: centre.longitude,
-                zoom: zoom
-            )
-            let placements = NavigationMapTiles.slippyPlacements(
-                latitude: centre.latitude,
-                longitude: centre.longitude,
-                zoom: zoom,
-                width: 284,
-                height: 220
-            )
-            expect(!placements.isEmpty, "Slippy placements non-empty for z=\(zoom)")
-            expectEqual(placements[0].z, expectedSlippyZ, "Slippy zoom clamped to z <= 16")
-            expectEqual(placements[0].tileDrawSize, expectedDrawSize, "Slippy tileDrawSize preserves exact 512*2^zoom parity")
-
-            for (dx, dy) in cornerOffsets {
-                let pt = invertMercatorWorldPixel(x: cwX + dx, y: cwY + dy, zoom: zoom)
-                let (tsX, tsY) = tsProjectMercatorPanel(point: pt, centre: centre, zoom: zoom)
-                let (mkX, mkY) = NavigationMapTiles.pixelInMapRect(point: pt, rect: rect, zoom: zoom)
-                let drift = hypot(tsX - mkX, tsY - mkY)
-                expect(drift < 0.01, "MKMapRect pixel drift < 0.01 px at z=\(zoom) (got \(drift))")
-
-                // Also verify slippy tile screen placement maps the world pixel identically:
-                let (pwX, pwY) = NavigationMapTiles.mercatorWorldPixel(
-                    latitude: pt.latitude,
-                    longitude: pt.longitude,
-                    zoom: zoom
-                )
-                let tileX = Int(floor(pwX / expectedDrawSize))
-                let tileY = Int(floor(pwY / expectedDrawSize))
-                if let placement = placements.first(where: { $0.rawX == tileX && $0.y == tileY }) {
-                    let localX = pwX - Double(tileX) * expectedDrawSize
-                    let localY = pwY - Double(tileY) * expectedDrawSize
-                    let slippyPanelX = placement.screenX + localX
-                    let slippyPanelY = placement.screenY + localY
-                    let slippyDrift = hypot(tsX - slippyPanelX, tsY - slippyPanelY)
-                    expect(slippyDrift < 0.01, "Slippy tile screen placement drift < 0.01 px (got \(slippyDrift))")
-                }
-            }
-        }
-    }
-}
-
-private func makeSyntheticRGBTilePNG(markerX: Int?, markerY: Int?) -> Data? {
-    let w = 256, h = 256
-    var rgba = [UInt8](repeating: 20, count: w * h * 4)
-    for i in 0..<(w * h) { rgba[i * 4 + 3] = 255 }
-    if let mx = markerX, let my = markerY {
-        for dy in -1...1 {
-            for dx in -1...1 {
-                let x = mx + dx, y = my + dy
-                guard (0..<w).contains(x), (0..<h).contains(y) else { continue }
-                let idx = (y * w + x) * 4
-                rgba[idx] = 255
-                rgba[idx + 1] = 255
-                rgba[idx + 2] = 255
-            }
-        }
-    }
-    let data = Data(rgba)
-    guard let provider = CGDataProvider(data: data as CFData),
-          let img = CGImage(
-              width: w, height: h,
-              bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
-              space: CGColorSpaceCreateDeviceRGB(),
-              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-              provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
-          ) else { return nil }
-    let out = NSMutableData()
-    guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else { return nil }
-    CGImageDestinationAddImage(dest, img, nil)
-    guard CGImageDestinationFinalize(dest) else { return nil }
-    return out as Data
-}
-
-private func testCpuSlippyStitchPixelOrientation() async {
-    for zoom in [15, 16] {
-        let centre = NavPoint(41.8826, -87.6226)
-        let (cwX, cwY) = NavigationMapTiles.mercatorWorldPixel(latitude: centre.latitude, longitude: centre.longitude, zoom: zoom)
-        let drawSize = zoom == 15 ? 256.0 : 512.0
-        let scale = drawSize / 256.0
-        // Align snapped centre to `scale` so target marker sits cleanly on source tile pixel grid
-        let baseWorldX = floor(cwX / scale) * scale
-        let baseWorldY = floor(cwY / scale) * scale
-        let targetWorldX = baseWorldX + 60.0
-        let targetWorldY = baseWorldY - 50.0
-        let snappedCentre = invertMercatorWorldPixel(x: baseWorldX, y: baseWorldY, zoom: zoom)
-        let markerPoint = invertMercatorWorldPixel(x: targetWorldX, y: targetWorldY, zoom: zoom)
-        let (expectedX, expectedY) = tsProjectMercatorPanel(point: markerPoint, centre: snappedCentre, zoom: zoom)
-
-        let targetTileX = Int(floor(targetWorldX / drawSize))
-        let targetTileY = Int(floor(targetWorldY / drawSize))
-        let localMarkerX = Int(round((targetWorldX - Double(targetTileX) * drawSize) / scale))
-        let localMarkerY = Int(round((targetWorldY - Double(targetTileY) * drawSize) / scale))
-
-        let stitched = await NavigationMapTiles.stitchSlippyTiles(
-            latitude: snappedCentre.latitude,
-            longitude: snappedCentre.longitude,
-            zoom: zoom,
-            width: 284,
-            height: 220
-        ) { _, tx, ty in
-            if tx == targetTileX && ty == targetTileY {
-                return makeSyntheticRGBTilePNG(markerX: localMarkerX, markerY: localMarkerY)
-            }
-            return makeSyntheticRGBTilePNG(markerX: nil, markerY: nil)
-        }
-
-        expect(stitched != nil, "CPU slippy stitch produced PNG Data at z=\(zoom)")
-        if let png = stitched,
-           let src = CGImageSourceCreateWithData(png as CFData, nil),
-           let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
-            expectEqual(cg.width, 284, "Stitched PNG width == 284")
-            expectEqual(cg.height, 220, "Stitched PNG height == 220")
-            expectEqual(cg.bitsPerPixel, 8, "Stitched PNG is 8-bit grayscale")
-
-            var gray = [UInt8](repeating: 0, count: 284 * 220)
-            gray.withUnsafeMutableBytes { ptr in
-                if let ctx = CGContext(
-                    data: ptr.baseAddress,
-                    width: 284, height: 220,
-                    bitsPerComponent: 8, bytesPerRow: 284,
-                    space: CGColorSpaceCreateDeviceGray(),
-                    bitmapInfo: CGImageAlphaInfo.none.rawValue
-                ) {
-                    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 284, height: 220))
-                }
-            }
-            let ex = Int(expectedX.rounded())
-            let ey = Int(expectedY.rounded())
-            let markerVal = gray[ey * 284 + ex]
-            let mirroredVal = gray[(219 - ey) * 284 + ex]
-            expectEqual(markerVal, 187, "Bright marker landed at exact top-down predicted pixel (\(ex), \(ey)) at z=\(zoom)")
-            expectEqual(mirroredVal, 0, "Vertically mirrored Y coordinate is unlit ground (0), confirming upright orientation at z=\(zoom)")
-        }
-    }
-}
-
-private func testG2ToneCurve() {
-    // 1. Uniform tile -> all 0 (clear glass)
-    let uniform = [UInt8](repeating: 42, count: 1000)
-    let uniformOut = NavigationMapTiles.applyG2ToneCurve(luminance: uniform)
-    expect(uniformOut.allSatisfy { $0 == 0 }, "Uniform tile maps completely to 0")
-
-    // 2. Realistic dark-map distribution: ground mode at 24, sub-ground noise at 12,
-    //    buildings at 40, minor streets at 85, major roads at 145, street labels at 255.
-    var sample = [UInt8](repeating: 24, count: 700)
-    sample += [UInt8](repeating: 12, count: 50)
-    sample += [40, 85, 145, 200, 255]
-
-    let mapped = NavigationMapTiles.applyG2ToneCurve(luminance: sample)
-    expectEqual(mapped[0], 0, "Histogram mode (ground=24) maps to 0")
-    expectEqual(mapped[700], 0, "Sub-ground value (12 <= 24) maps to 0")
-
-    let strokes = Array(mapped.suffix(5))
-    let allowedLevels = Set((1...11).map { UInt8($0 * 17) })
-    for v in strokes {
-        expect(allowedLevels.contains(v), "Stroke tone \(v) is in 17*(1...11)")
-        expect(v < 12 * 17, "Stroke tone \(v) < 204 so 12..15 remain reserved for route rails")
-    }
-    for (a, b) in zip(strokes, strokes.dropFirst()) {
-        expect(a <= b, "Tone curve is monotonic (\(a) <= \(b))")
-    }
-    expectEqual(strokes.last, 187, "Peak white label (255) maps to ceiling 11 * 17 = 187")
-
-    // 3. Verify 8-bit grayscale PNG encoding
-    let pixels = [UInt8](repeating: 0, count: 284 * 219) + [UInt8](repeating: 187, count: 284)
-    let png = NavigationMapTiles.encodeGrayscalePNG(pixels: pixels, width: 284, height: 220)
-    expect(png != nil && !(png!.isEmpty), "Encoded 284x220 8-bit grayscale PNG")
-}
-
-private func testRouteMapCentresStrideCapAndDedupe() {
+private func testPointDistance() {
+    // One degree of latitude is about 111,194.9 m on the 6,371 km sphere.
     let start = NavPoint(41.8800, -87.6300)
-    // ~540 m north (1 deg lat ~ 111,194.9 m -> 540 m ~ 0.0048563 deg)
-    let end540 = NavPoint(41.8800 + 540.0 / 111_194.9, -87.6300)
-    let walkCentres = NavigationMapTiles.routeMapCentres(geometry: [start, end540], mode: "walking")
-    expectEqual(walkCentres.count, 4, "540 m walking route yields 4 centres at 180 m stride")
-
-    // ~550 m north: 3 * 180 = 540 m, and end at 550 m is 10 m (< 30 m dedupe) from 540 m
-    let end550 = NavPoint(41.8800 + 550.0 / 111_194.9, -87.6300)
-    let cycleCentres = NavigationMapTiles.routeMapCentres(geometry: [start, end550], mode: "cycling")
-    expectEqual(cycleCentres.count, 4, "550 m cycling route dedupes end within 30 m of 540 m sample")
-
-    // ~720 m north in driving mode (360 m stride -> 0, 360, 720 = 3 centres)
-    let end720 = NavPoint(41.8800 + 720.0 / 111_194.9, -87.6300)
-    let driveCentres = NavigationMapTiles.routeMapCentres(geometry: [start, end720], mode: "driving")
-    expectEqual(driveCentres.count, 3, "720 m driving route yields 3 centres at 360 m stride")
-    expectEqual(NavigationMapTiles.zoom(for: "driving"), 15, "Driving zoom is 15")
-    expectEqual(NavigationMapTiles.zoom(for: "walking"), 16, "Walking zoom is 16")
-
-    // 25 km highway drive -> capped at <= 24 tiles
-    let end25km = NavPoint(41.8800 + 25_000.0 / 111_194.9, -87.6300)
-    let longDrive = NavigationMapTiles.routeMapCentres(geometry: [start, end25km], mode: "driving")
-    expect(longDrive.count <= 24, "25 km driving route capped at <= 24 tiles (got \(longDrive.count))")
-    expect(NavigationMapTiles.moveMeters(longDrive.first!, start) < 1.0, "Includes route start")
-    expect(NavigationMapTiles.moveMeters(longDrive.last!, end25km) < 30.0, "Covers route end")
-
-    // Out-and-back loop returning to within 5 m of start -> deduped so no pair < 30 m
-    let mid = NavPoint(41.8800 + 360.0 / 111_194.9, -87.6300)
-    let nearStart = NavPoint(41.8800 + 5.0 / 111_194.9, -87.6300)
-    let loopCentres = NavigationMapTiles.routeMapCentres(geometry: [start, mid, nearStart], mode: "walking")
-    for i in 0..<loopCentres.count {
-        for j in (i + 1)..<loopCentres.count {
-            let d = NavigationMapTiles.moveMeters(loopCentres[i], loopCentres[j])
-            expect(d >= 30.0, "All returned centres are >= 30 m apart (got \(d) m)")
-        }
-    }
+    expectEqual(start.meters(to: start), 0, "No movement is 0 m")
+    let north = NavPoint(41.8800 + 540.0 / 111_194.9, -87.6300)
+    expect(abs(start.meters(to: north) - 540) < 0.5, "540 m north measures 540 m")
+    let east = NavPoint(41.8800, -87.6300 + 540.0 / 111_194.9)
+    expect(abs(start.meters(to: east) - 540 * cos(41.88 * .pi / 180)) < 0.5, "Longitude narrows with latitude")
+    expectEqual(start.meters(to: north), north.meters(to: start), "Distance is the same both ways")
 }
 
 private func testParsedQueryAndPolicies() {
@@ -553,7 +286,7 @@ private func testPlaceMigrationMenuAndSessionLifecycle() {
 
     nav.isPluginConnected = { false }
     let disconnectedErr = nav.startFromPhone(destination: "Work", mode: "driving")
-    expectEqual(disconnectedErr, "Connect Even G2 in Even Hub first.", "Disconnected startFromPhone returns helpful error")
+    expectEqual(disconnectedErr, "Connect your Even G2 glasses in JOAT Brain first.", "Disconnected startFromPhone returns helpful error")
 
     // 5. Connected startFromPhone + clean session replacement + selectable menu rows
     nav.isPluginConnected = { true }
@@ -850,7 +583,7 @@ private func testSharedAddressParserAndHandoffModels() {
     expectEqual(Notification.Name.joatNavigationConsumeInbox.rawValue, "joat.navigation.consumeInbox", "joatNavigationConsumeInbox notification name")
 }
 
-private func testG2BMP4EncoderAndSchematicRouteBMP4() {
+private func testG2BMP4Encoder() {
     let width = 200
     let height = 100
     var levels = [UInt8](repeating: 0, count: width * height)
@@ -879,38 +612,18 @@ private func testG2BMP4EncoderAndSchematicRouteBMP4() {
     }
     expect(G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 0, count: 100), width: 10, height: 10) == nil, "Rejects width < minWidth (20)")
     expect(G2BMP4Encoder.encode4BitLevels([UInt8](repeating: 0, count: 300 * 100), width: 300, height: 100) == nil, "Rejects width > maxWidth (288)")
-
-    let route = [
-        NavPoint(41.8826, -87.6226),
-        NavPoint(41.8845, -87.6226),
-        NavPoint(41.8860, -87.6200),
-    ]
-    let routeBMP = NavigationMapTiles.renderSchematicRouteBMP4(
-        center: route[0],
-        routeGeometry: route,
-        width: 200,
-        height: 100
-    )
-    expect(routeBMP != nil, "renderSchematicRouteBMP4 produces valid BMP4")
-    if let routeBMP {
-        expectEqual(routeBMP.count, G2BMP4Encoder.headerByteCount + 100 * 100, "Schematic route BMP4 size")
-        expectEqual([UInt8](routeBMP.prefix(2)), [0x42, 0x4D], "Schematic route BMP4 header magic")
-    }
 }
 
 func runEntry() {
     let sema = DispatchSemaphore(value: 0)
     Task { @MainActor in
-        testWebMercatorMapRectAndSlippyAlignment()
-        await testCpuSlippyStitchPixelOrientation()
-        testG2ToneCurve()
-        testRouteMapCentresStrideCapAndDedupe()
+        testPointDistance()
         testParsedQueryAndPolicies()
         testPlaceMigrationMenuAndSessionLifecycle()
         testSpokenTurnByTurnCues()
         testSharedAddressParserAndHandoffModels()
-        testG2BMP4EncoderAndSchematicRouteBMP4()
-        print("PASS: all \(passedAssertions) iOS navigation tile, Mercator, tone-curve, grammar, and place-migration assertions succeeded.")
+        testG2BMP4Encoder()
+        print("PASS: all \(passedAssertions) iOS navigation distance, grammar, place-migration, cue, and picture-encoding assertions succeeded.")
         sema.signal()
     }
     while sema.wait(timeout: .now()) == .timedOut {

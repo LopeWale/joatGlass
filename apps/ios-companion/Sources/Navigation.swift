@@ -1,8 +1,8 @@
 import Foundation
 
 /// Navigation on the phone: voice commands, Saved Places CRUD, selectable
-/// `NAVIGATION` glasses list, `PhoneLocation` GPS streaming, `NavigationMapTiles`
-/// 4-bit street tile prefetch, spoken headphone cues, and live phone state.
+/// `NAVIGATION` glasses list, `PhoneLocation` GPS streaming, spoken headphone
+/// cues, and live phone state.
 final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
     let name = "navigation"
     let uplinkKinds: Set<String> = [
@@ -1927,7 +1927,7 @@ final class NavigationSession {
                 self.sendPhoneFix(fix)
             }
             // Deliver an immediate initial fix so Even Hub paints the active guidance
-            // screen + street map right away even while stationary.
+            // screen + route map right away even while stationary.
             let seedFix: PhoneLocation.Fix?
             if let latest = PhoneLocation.shared.latest, Date().timeIntervalSince(latest.at) <= 30 {
                 seedFix = latest

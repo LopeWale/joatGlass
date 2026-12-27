@@ -29,7 +29,6 @@ final class Pomodoro: PanelProvider {
     ]
     static let sessionPresets = [2, 3, 4, 5, 6, 8]
     static let timerPresetsSec = [30, 60, 180, 300, 600, 900, 1800] // 30s, 1m, 3m, 5m, 10m, 15m, 30m
-    static let quickTimerMin = 10
     static let maxStopwatchLaps = 10
 
     static let rowLabels = ["focus": "Focus", "short_break": "Short break", "long_break": "Long break"]

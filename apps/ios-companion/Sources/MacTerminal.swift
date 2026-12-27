@@ -2,10 +2,8 @@ import Foundation
 
 /// The phone configuring the wearer's home Mac Agent Terminal over Tailscale.
 ///
-/// Modeled on `MacMessages.swift`: nothing personal is hardcoded here.
-/// `scripts/build_ios.sh` writes `Generated/mac-terminal.json` from
-/// `~/Library/Application Support/JOAT/terminal-token` and Tailscale's DNS
-/// name; `Documents/mac-terminal.json` overrides the bundled copy if present.
+/// Pair Mac supplies credentials through the device Keychain, with fallback
+/// to Documents or local development credentials for older installations.
 ///
 /// Endpoints on `services/terminal_endpoint.py` (exposed via Tailscale Serve
 /// at `https://<mac>.<tailnet>.ts.net/terminal`):
@@ -13,7 +11,7 @@ import Foundation
 /// - `POST /v1/config` -> model/cwd changes, Gemini key rotation, sessions, CLI sign-in
 @MainActor
 final class MacTerminal: ObservableObject {
-    struct Config: Decodable {
+    struct Config: Decodable, Equatable {
         /// https://<mac>.<tailnet>.ts.net/terminal
         let url: String
         let token: String
@@ -85,7 +83,10 @@ final class MacTerminal: ObservableObject {
         let provider: String
         let title: String?
         let installed: Bool
-        let loggedIn: Bool
+        /// Not known to be signed out: an unread sign-in still takes instructions.
+        fileprivate(set) var loggedIn: Bool
+        /// "logged_in", "logged_out", "missing" or "unknown"; empty from an older Mac.
+        fileprivate(set) var signIn: String
         let statusDetail: String
         let cwd: String
         let currentModel: String
@@ -124,6 +125,7 @@ final class MacTerminal: ObservableObject {
             title: String? = nil,
             installed: Bool = false,
             loggedIn: Bool = false,
+            signIn: String = "",
             statusDetail: String = "",
             cwd: String = "",
             currentModel: String = "",
@@ -140,6 +142,7 @@ final class MacTerminal: ObservableObject {
             self.title = title
             self.installed = installed
             self.loggedIn = loggedIn
+            self.signIn = signIn
             self.statusDetail = statusDetail
             self.cwd = cwd
             self.currentModel = currentModel
@@ -161,6 +164,7 @@ final class MacTerminal: ObservableObject {
             self.title = c.nonEmptyString(["title", "displayName", "display_name"])
             self.installed = c.bool(["installed"], default: false)
             self.loggedIn = c.bool(["loggedIn", "logged_in"], default: false)
+            self.signIn = c.nonEmptyString(["signIn", "sign_in"]) ?? ""
             self.statusDetail = c.string(["statusDetail", "status_detail", "detail"]) ?? ""
             self.cwd = c.string(["cwd", "workspace"]) ?? ""
             self.currentModel = c.string(["currentModel", "current_model", "model"]) ?? ""
@@ -381,6 +385,16 @@ final class MacTerminal: ObservableObject {
             } else {
                 self.accounts = nil
             }
+            // An older Mac sends an unread sign-in as loggedIn=false; only its
+            // account list says that nobody could read it.
+            for i in agents.indices where agents[i].installed && !agents[i].loggedIn {
+                if agents[i].signIn.isEmpty,
+                   let group = accounts?.first(where: { $0.provider == agents[i].provider }),
+                   group.profiles.first(where: \.active)?.state == "unknown" {
+                    agents[i].signIn = "unknown"
+                }
+                if agents[i].signIn == "unknown" { agents[i].loggedIn = true }
+            }
 
             if let decodedLogin = try? c.decodeIfPresent(LoginProgress.self, forKey: FlexKey("login")),
                !decodedLogin.stage.isEmpty || !decodedLogin.provider.isEmpty {
@@ -409,6 +423,7 @@ final class MacTerminal: ObservableObject {
     private let usesExplicitConfig: Bool
     private(set) var config: Config?
     var configured: Bool { config != nil }
+    var connectionFailed: Bool { if case .failed = connectionState { return true }; return false }
     var hostLabel: String? { config.flatMap { URL(string: $0.url)?.host } }
 
     @Published private(set) var connectionState: ConnectionState = .idle
@@ -423,6 +438,7 @@ final class MacTerminal: ObservableObject {
     var autoSyncLocalConnectors = false
     weak var connectorsStore: ConnectorsStore?
     private var didReconcileConnectorsOnConnect = false
+    private var lastStateRequest: UUID?
 
     private static func makeDefaultSession() -> URLSession {
         let c = URLSessionConfiguration.default
@@ -474,7 +490,7 @@ final class MacTerminal: ObservableObject {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("mac-terminal.json")
         let candidates = [docs, Bundle.main.url(forResource: "mac-terminal", withExtension: "json")].compactMap { $0 }
-        let loaded = candidates.lazy.compactMap { url -> Config? in
+        let loaded = MacPairing.load()?.terminalConfig ?? candidates.lazy.compactMap { url -> Config? in
             guard let data = try? Data(contentsOf: url),
                   let raw = try? JSONDecoder().decode(Config.self, from: data) else { return nil }
             let cleanURL = raw.url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -483,6 +499,16 @@ final class MacTerminal: ObservableObject {
             guard !cleanURL.isEmpty, !cleanToken.isEmpty else { return nil }
             return Config(url: cleanURL, token: cleanToken)
         }.first
+        if config != loaded {
+            loginPoller?.cancel()
+            loginPoller = nil
+            state = StateSnapshot()
+            didReconcileConnectorsOnConnect = false
+            lastUpdated = nil
+            notice = nil
+            actionError = nil
+            connectionState = .idle
+        }
         config = loaded
         if loaded == nil {
             connectionState = .unconfigured
@@ -518,9 +544,13 @@ final class MacTerminal: ObservableObject {
         if !quiet, state.agents.isEmpty {
             connectionState = .loading
         }
+        let owner = config
+        let request = UUID()
+        lastStateRequest = request
         do {
             let data = try await perform(path: "/v1/state", method: "GET")
-            let decoded = try JSONDecoder().decode(StateSnapshot.self, from: data)
+            guard config == owner, request == lastStateRequest, !Task.isCancelled else { return }
+            let decoded = try Self.decodeServiceState(data)
             applySnapshot(decoded)
             if !quiet { actionError = nil }
             if autoSyncLocalConnectors && !didReconcileConnectorsOnConnect {
@@ -537,15 +567,24 @@ final class MacTerminal: ObservableObject {
                 }
             }
         } catch {
+            guard config == owner, request == lastStateRequest, !Task.isCancelled else { return }
             didReconcileConnectorsOnConnect = false
             let msg = Self.describe(error)
             Log.add("mac terminal state failed: \(msg)")
-            if state.agents.isEmpty {
-                connectionState = .failed(msg)
-            } else if !quiet {
-                actionError = msg
-            }
+            connectionState = .failed(msg)
+            if !quiet { actionError = msg }
         }
+    }
+
+    static func decodeServiceState(_ data: Data) throws -> StateSnapshot {
+        guard let doc = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              doc["ok"] as? Bool != false,
+              let rows = (doc["agents"] ?? doc["lanes"]) as? [Any] else {
+            throw URLError(.cannotParseResponse)
+        }
+        let snapshot = try JSONDecoder().decode(StateSnapshot.self, from: data)
+        guard rows.isEmpty || !snapshot.agents.isEmpty else { throw URLError(.cannotParseResponse) }
+        return snapshot
     }
 
     @discardableResult
@@ -773,13 +812,16 @@ final class MacTerminal: ObservableObject {
         defer {
             if !quiet { isPerformingAction = false }
         }
+        let owner = config
         do {
             let payload = try JSONSerialization.data(withJSONObject: body)
             let data = try await perform(path: "/v1/config", method: "POST", body: payload)
+            guard config == owner, !Task.isCancelled else { return false }
             try await handleConfigResponse(data)
             Log.add("mac terminal: \(logLabel) ok")
             return true
         } catch {
+            guard config == owner, !Task.isCancelled else { return false }
             let msg = Self.describe(error)
             Log.add("mac terminal: \(logLabel) failed (\(msg))")
             if !quiet { actionError = msg }
@@ -788,17 +830,24 @@ final class MacTerminal: ObservableObject {
     }
 
     private func handleConfigResponse(_ data: Data) async throws {
-        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        // A later GET only describes the terminal. It cannot acknowledge a
+        // previous instruction whose response was lost or malformed.
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              obj["ok"] as? Bool != false,
+              obj["ok"] as? Bool == true || obj["agents"] is [[String: Any]] ||
+                (obj["state"] as? [String: Any])?["agents"] is [[String: Any]] else {
+            throw HTTPError(status: 200, message: "Mac did not confirm the action. Check Terminal before retrying.")
+        }
         let topNotice = (obj["notice"] as? String ?? obj["message"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if obj["agents"] != nil, let snapshot = try? JSONDecoder().decode(StateSnapshot.self, from: data) {
+        if obj["agents"] != nil, let snapshot = try? Self.decodeServiceState(data) {
             applySnapshot(snapshot, overrideNotice: topNotice)
             return
         }
         if let nestedState = obj["state"] as? [String: Any],
            let nestedData = try? JSONSerialization.data(withJSONObject: nestedState),
-           let snapshot = try? JSONDecoder().decode(StateSnapshot.self, from: nestedData) {
+           let snapshot = try? Self.decodeServiceState(nestedData) {
             applySnapshot(snapshot, overrideNotice: topNotice)
             return
         }
@@ -809,6 +858,7 @@ final class MacTerminal: ObservableObject {
     }
 
     private func applySnapshot(_ snapshot: StateSnapshot, overrideNotice: String? = nil) {
+        lastStateRequest = nil
         state = snapshot
         connectionState = .connected
         lastUpdated = Date()
@@ -864,7 +914,7 @@ final class MacTerminal: ObservableObject {
 
     private static func extractErrorMessage(doc: [String: Any], status: Int) -> String {
         if status == 401 {
-            return "The Mac refused this phone's terminal token. Rebuild JOAT Brain on the Mac."
+            return refusedMessage
         }
         if let errStr = doc["error"] as? String, !errStr.isEmpty {
             return errStr
@@ -879,6 +929,10 @@ final class MacTerminal: ObservableObject {
         return "The Mac returned HTTP \(status)."
     }
 
+    static let refusedMessage = "The Mac refused this phone's terminal token. Open Agents → Pair Mac in JOAT Brain."
+    static let unreachableMessage =
+        "Can't reach the Mac right now. Make sure your Mac is awake with JOAT running and Tailscale connected."
+
     private static func describe(_ error: Error) -> String {
         if let http = error as? HTTPError {
             return http.message
@@ -886,7 +940,7 @@ final class MacTerminal: ObservableObject {
         if error is DecodingError {
             return "The Mac sent an unexpected response format."
         }
-        return "Can't reach the Mac right now. Make sure your Mac is awake with JOAT running and Tailscale connected."
+        return unreachableMessage
     }
 }
 

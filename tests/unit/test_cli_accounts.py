@@ -13,6 +13,7 @@ from joat.agents.cli_accounts import AccountError, AccountRegistry, parse_provid
 from joat.agents.cli_failures import classify_cli_failure
 from joat.agents.cli_locate import find_codex_binary
 from joat.agents.cli_signin import (
+    CliSignIn,
     LoginSnapshot,
     _advance,
     parse_claude_status,
@@ -220,3 +221,14 @@ def test_a_saved_codex_account_does_not_run_as_an_inherited_access_token(tmp_pat
     assert overlay["CODEX_ACCESS_TOKEN"] is None
     default = registry.env_overlay("codex", registry.get("codex", "default"))
     assert "CODEX_ACCESS_TOKEN" not in default, "the Mac's own login is left as configured"
+
+
+async def test_a_sign_in_check_that_times_out_is_unknown_and_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr("joat.agents.cli_signin.PROBE_TIMEOUT_S", 0.2)
+    slow = _exe(tmp_path / "claude", "#!/bin/sh\nexec sleep 30\n")
+    registry = AccountRegistry(tmp_path / "accounts")
+    signin = CliSignIn(registry, claude_binary=lambda: str(slow))
+    assert (await signin.status(registry.active("claude"))).state == "unknown"
+    assert "claude status timed out" in caplog.text

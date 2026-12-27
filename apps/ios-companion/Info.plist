@@ -91,6 +91,8 @@
 	<string>JOAT Brain connects directly to your Even G2 smart glasses over Bluetooth for display, temple controls, and 4-microphone voice capture.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>JOAT Brain reads your calendar events when you ask about your schedule through the glasses.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Scan the private JOAT pairing code displayed on your Mac.</string>
 	<key>NSContactsUsageDescription</key>
 	<string>JOAT Brain finds the number of the person you text or reply to from the glasses.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
