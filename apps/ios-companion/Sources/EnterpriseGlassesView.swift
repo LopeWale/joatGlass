@@ -293,7 +293,7 @@ struct EnterpriseGlassesSheet: View {
             HStack {
                 Text("Pair connection")
                 Spacer()
-                let displayedPhase: String = session.hasAuthenticatedPair
+                let displayedPhase: String = session.isDisconnecting ? "disconnecting…" : session.hasAuthenticatedPair
                     ? (session.isReady ? EnterpriseConnectionPhase.ready.rawValue : "syncing clock…")
                     : session.overallPhase.rawValue
                 let phaseColor: Color = {
@@ -326,6 +326,13 @@ struct EnterpriseGlassesSheet: View {
                 Text("\(rightIOS)\(session.rightPhase.rawValue)")
                     .font(.caption.monospaced())
                     .foregroundStyle(session.rightPhase == .ready ? JoatTheme.accent : .secondary)
+            }
+
+            if !session.hasAuthenticatedPair, !session.isConnectInProgressOrRetrying,
+               let held = EnterpriseG2SessionManager.heldByPhoneMessage(session.systemBluetooth) {
+                Text(held)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             LabeledContent("Display", value: session.displaySummary)
@@ -378,10 +385,10 @@ struct EnterpriseGlassesSheet: View {
             }
 
             if session.hasAuthenticatedPair || session.isConnectInProgressOrRetrying {
-                Button("Disconnect Active G2", role: .destructive) {
+                Button(session.isDisconnecting ? "Disconnecting…" : "Disconnect Active G2", role: .destructive) {
                     session.disconnect()
                 }
-                .disabled(session.hasActiveOtaOperation)
+                .disabled(session.hasActiveOtaOperation || session.isDisconnecting)
             }
 
             ForEach(session.candidates) { c in

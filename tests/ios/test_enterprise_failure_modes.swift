@@ -5343,6 +5343,143 @@ private func runAllFailureModeTests(repoRoot: String) async {
         }
     }
 
+    print("\n=== TEST 38: Disconnect closes the page first, then lets go of both temples ===")
+    do {
+        // https://hub.evenrealities.com/docs/enterprise/native ends a session with `closeEvenHub()`, then `disconnect()`.
+        func closes(_ sdk: HostileEvenHubMockSDK) -> Int { sdk.commands.filter { $0.name == "shutdownPage" }.count }
+        func lost(_ sdk: HostileEvenHubMockSDK) {
+            sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial, side: nil,
+                endpointID: nil, sessionGeneration: 1, attemptGeneration: nil, phase: .disconnected, failure: nil))
+        }
+        do {
+            let h = await makeHarness()
+            defer { h.cleanup() }
+            var pageOpenAtDisconnect: [Bool] = []
+            h.sdk.onNativeDisconnect = { pageOpenAtDisconnect.append(h.sdk.hasActivePage) }
+            let before = closes(h.sdk), calls = h.sdk.disconnectCalls
+            h.sdk.asyncCommandDelayMs = 80
+            h.session.disconnect()
+            h.session.disconnect()
+            check(!h.session.isReady, "38a: nothing new may be drawn once Disconnect is tapped")
+            await waitAsync(0.6)
+            check(closes(h.sdk) == before + 1 && pageOpenAtDisconnect == [false] && h.sdk.disconnectCalls == calls + 1,
+                  "38a: Disconnect tapped twice MUST close the page once, then disconnect once (closes=\(closes(h.sdk) - before), pageOpen=\(pageOpenAtDisconnect))")
+            check(!h.session.hasAuthenticatedPair && h.session.leftPhase == .disconnected && h.session.rightPhase == .disconnected
+                    && h.session.overallPhase == .disconnected, "38a: both temples MUST end disconnected")
+            let sent = h.sdk.commands.count
+            h.session.disconnect()
+            await waitAsync(0.2)
+            check(h.sdk.commands.count == sent, "38a: with nothing connected Disconnect MUST send nothing to the glasses")
+        }
+        do { // The glasses never answer the close.
+            let h = await makeHarness()
+            defer { h.cleanup() }
+            let calls = h.sdk.disconnectCalls
+            h.sdk.asyncCommandDelayMs = 60_000
+            h.session.disconnect()
+            await waitAsync(6.9) // JOAT waits 6.5 s: the SDK gives the command being sent and the close 3 s each
+            check(h.sdk.disconnectCalls == calls + 1 && !h.session.hasAuthenticatedPair,
+                  "38b: glasses that never answer MUST still be let go (calls=\(h.sdk.disconnectCalls - calls))")
+        }
+        do { // One temple drops while the page is closing. The SDK then ends the whole pair.
+            let h = await makeHarness()
+            defer { h.cleanup() }
+            let calls = h.sdk.disconnectCalls, tries = h.sdk.connectAttempts.count
+            h.sdk.asyncCommandDelayMs = 300
+            h.session.disconnect()
+            lost(h.sdk)
+            await waitAsync(0.8)
+            check(h.sdk.disconnectCalls == calls + 1 && !h.session.hasAuthenticatedPair && h.sdk.connectAttempts.count == tries,
+                  "38c: a temple lost during Disconnect MUST NOT bring the pair back (calls=\(h.sdk.disconnectCalls - calls), tries=\(h.sdk.connectAttempts.count - tries))")
+        }
+        do { // The wearer changes their mind.
+            let h = await makeHarness()
+            defer { h.cleanup() }
+            JOATSettings.shared.enterprise.upsertSavedPair(SavedG2EndpointRecord(serialNumber: harnessSerial,
+                leftUUID: h.leftID.uuidString, rightUUID: UUID().uuidString, lastConnectedAt: Date()))
+            defer { JOATSettings.shared.enterprise.removeSavedPair(for: harnessSerial) }
+            h.session.notifyBluetoothState(.poweredOn)
+            let calls = h.sdk.disconnectCalls, tries = h.sdk.connectAttempts.count
+            h.sdk.asyncCommandDelayMs = 200
+            h.session.disconnect()
+            h.session.connect(serialNumber: harnessSerial)
+            await waitAsync(0.7)
+            check(h.sdk.disconnectCalls == calls + 1 && h.sdk.connectAttempts.count == tries + 1,
+                  "38d: Connect during Disconnect MUST win: one disconnect, then one connect (disconnects=\(h.sdk.disconnectCalls - calls), connects=\(h.sdk.connectAttempts.count - tries))")
+        }
+        do { // Nothing was ever connected.
+            let h = await makeHarness()
+            h.cleanup()
+            await waitAsync(0.2)
+            let sent = h.sdk.commands.count
+            h.session.disconnect()
+            h.session.disconnect()
+            await waitAsync(0.1)
+            check(h.sdk.commands.count == sent && h.session.overallPhase == .disconnected, "38e: Disconnect without a session MUST be harmless")
+        }
+        // Rule for any order of events: after Disconnect the glasses are let go, with no page left open and nothing reconnecting.
+        for seed in 1...20 {
+            var rng = UInt64(seed) &* 0x9E37_79B9_7F4A_7C15
+            func roll(_ n: Int) -> Int { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return Int(rng % UInt64(n)) }
+            let h = await makeHarness()
+            var pageOpenAtDisconnect: [Bool] = [], dropped = false, steps: [String] = []
+            h.sdk.onNativeDisconnect = { pageOpenAtDisconnect.append(h.sdk.hasActivePage) }
+            h.sdk.asyncCommandDelayMs = Double(roll(4)) * 40
+            for _ in 0..<roll(4) {
+                h.link.send(["kind": "hud.list", "title": "MESSAGES", "requestId": "s\(roll(99))", "items": ["a", "b"], "selectable": true, "hint": "x"])
+                await waitAsync(Double(roll(4)) * 0.02)
+            }
+            h.session.disconnect()
+            let tries = h.sdk.connectAttempts.count
+            for _ in 0..<5 {
+                switch roll(5) {
+                case 0: steps.append("again"); h.session.disconnect()
+                case 1: steps.append("lost"); dropped = true; h.sdk.hasActivePage = false; lost(h.sdk)
+                case 2: steps.append("front"); h.session.handleAppDidBecomeActive()
+                case 3: steps.append("check"); h.session.checkLink(reason: "test")
+                default: steps.append("draw"); h.link.send(["kind": "hud.list", "title": "MAIL", "requestId": "m", "items": ["c"], "selectable": true, "hint": "x"])
+                }
+                await waitAsync(Double(roll(3)) * 0.02)
+            }
+            await waitAsync(1.0)
+            check(!h.session.hasAuthenticatedPair && !h.sdk.hasActivePage && h.sdk.connectAttempts.count == tries
+                    && pageOpenAtDisconnect.first == false && !pageOpenAtDisconnect.contains(true),
+                  "38f seed \(seed): both sides let go, page closed, no reconnect (dropped=\(dropped), pageOpen=\(pageOpenAtDisconnect), tries=\(h.sdk.connectAttempts.count - tries), steps=\(steps))")
+            check(h.sdk.protocolViolations.isEmpty, "38f seed \(seed): no SDK rule broken (\(h.sdk.protocolViolations.prefix(3)))")
+            h.cleanup()
+        }
+    }
+
+    print("\n=== TEST 39: One side missing says which side, and never connects half a pair ===")
+    do {
+        let sn = "S200G2TEST0279"
+        for found in [EnterpriseTempleSide.left, .right] {
+            let suite = "joat.test.39.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suite)!
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+            try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { defs.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+            let store = EnterpriseLicenseStore(documentsDirectory: dir)
+            let sig = Data(repeating: 0x33, count: 64).base64EncodedString()
+            _ = try! store.saveImportedLicense(jsonData: Data("{\"format\":\"enterprise-sdk-license-v1\",\"app_id\":\"com.joat.brain\",\"licenses\":[{\"sn\":\"\(sn)\",\"signature\":\"\(sig)\"}]}".utf8))
+            let sdk = HostileEvenHubMockSDK()
+            let mgr = EnterpriseG2SessionManager(licenseStore: store, settings: JOATSettings(defaults: defs),
+                sdkFactory: { _, _, _, onEv, _, onHub, _ in sdk.onEvent = onEv; sdk.onEvenHubEvent = onHub; return sdk },
+                initialBluetoothState: .poweredOn, foregroundActiveProvider: { true }, preConnectDiscoveryTimeout: 0.1)
+            mgr.bootIfPossible()
+            mgr.connect(serialNumber: sn)
+            sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: found,
+                endpointID: UUID(), sessionGeneration: 0, attemptGeneration: nil, phase: .discovered, failure: nil))
+            await waitAsync(0.4)
+            let missing = found == .left ? "right" : "left"
+            check(sdk.connectAttempts.isEmpty && sdk.isScanningNow, "39 \(found.rawValue) only: half a pair MUST NOT be connected, and the search MUST go on")
+            check(mgr.lastError?.contains(missing) == true && mgr.lastError?.contains("no other phone or app") == true,
+                  "39 \(found.rawValue) only: the message MUST name the missing \(missing) side (\(mgr.lastError ?? "none"))")
+            mgr.disconnect()
+            check(!sdk.isScanningNow && mgr.overallPhase == .disconnected, "39 \(found.rawValue) only: Disconnect MUST end the search")
+        }
+    }
+
     print("\n============================================================")
     print("FAILURE-MODE SUITE RESULT: \(passed) passed, \(failed) failed")
     if failed > 0 {

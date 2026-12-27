@@ -2032,6 +2032,28 @@ final class EnterpriseG2SessionManager: ObservableObject {
 
     static let findingBothSidesMessage = "Looking for both sides of your glasses. Take them out of the case and keep them near the phone."
 
+    /// One side answers and the other is silent. Even's advice for that is power, and "check whether
+    /// another phone/app holds them".
+    static func findingMessage(found: Set<EnterpriseTempleSide>) -> String {
+        guard found.count == 1, let side = found.first else { return findingBothSidesMessage }
+        let missing: EnterpriseTempleSide = side == .left ? .right : .left
+        return "Found the \(side.rawValue) side of your glasses, still looking for the \(missing.rawValue) side. Check that it has power, and that no other phone or app is connected to it."
+    }
+
+    /// What iOS still has connected once JOAT has let go. Apple's Accessory Design Guidelines 57.12.4: "The
+    /// device will maintain a connection to an accessory as long as it is paired and uses one of the
+    /// available services." No API tells which service or app it is.
+    static func heldByPhoneMessage(_ snapshot: EnterpriseSystemBluetoothSnapshot) -> String? {
+        let sides: String
+        switch (snapshot.leftConnectedInIOS, snapshot.rightConnectedInIOS) {
+        case (false, false): return nil
+        case (true, true): sides = "both sides"
+        case (true, false): sides = "the left side"
+        case (false, true): sides = "the right side"
+        }
+        return "JOAT is not connected. Your iPhone itself, or another app, still has \(sides) of your glasses connected."
+    }
+
     /// The guide's advice for `deviceNotSeen`: scan again, both temples powered, and check whether
     /// another phone or app holds them.
     static let notSeenMessage = "Your phone could not find both sides of your glasses. Take them out of the case, and check that no other phone or app is connected to them."
@@ -2069,6 +2091,11 @@ final class EnterpriseG2SessionManager: ObservableObject {
     private var readyDeferredForOta = false
     private var serviceMissingFailureCount = 0
     private var autoConnectAttempted = false
+    /// The page is being closed before both temples are let go.
+    @Published private(set) var isDisconnecting = false
+    private var disconnectLimitWork: DispatchWorkItem?
+    /// The SDK gives each command 3 s: one for what it is sending now, one for the close.
+    static let closeBeforeDisconnectLimit: TimeInterval = 6.5
     // Explicit Disconnect cancels reconnect intent until Connect or re-enabling auto-connect.
     private var manuallyDisconnected = false
     private var pendingAutoConnectSerial: String?
@@ -2586,6 +2613,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
             lastError = Self.otaInProgressMessage
             return
         }
+        if isDisconnecting { letGoOfPair() }
         if readySerialNumber == serialNumber {
             pendingAutoConnectSerial = nil
             cancelReconnectTimers(cancelPreConnect: true)
@@ -2653,6 +2681,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         let pair = sn.flatMap { knownPair(for: $0) }
         let snap = monitor.inspectSystemPeripherals(left: pair?.left, right: pair?.right)
         if systemBluetooth != snap {
+            Log.recordMetric("g2 connected in iOS left=\(snap.leftConnectedInIOS) right=\(snap.rightConnectedInIOS) \(linkTrace)")
             systemBluetooth = snap
         }
         return snap
@@ -2703,7 +2732,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
             Log.recordMetric("g2 bluetooth searching for both temples found=\(found.isEmpty ? "none" : found) \(linkTrace)")
             preConnectDiscoverySerial = serialNumber
             overallPhase = .connecting
-            lastError = Self.findingBothSidesMessage
+            lastError = Self.findingMessage(found: sdkCachedSidesBySerial[serialNumber] ?? [])
             sdk?.scan()
             return
         }
@@ -2730,13 +2759,41 @@ final class EnterpriseG2SessionManager: ObservableObject {
         return licenseSummary?.serialNumbers.first
     }
 
+    /// Even's Enterprise page ends a session with `closeEvenHub()`, then `disconnect()`. `disconnect()`
+    /// alone drops JOAT's page without telling the glasses.
     func disconnect() {
         // `EvenDevicesG2SDK.disconnect()` cancels a running update.
         guard activeOtaOperationId == nil else {
             lastError = Self.otaInProgressMessage
             return
         }
+        guard !isDisconnecting else { return }
         Log.recordMetric("g2 disconnect requested \(linkTrace)")
+        manuallyDisconnected = true
+        cancelReconnectTimers(cancelPreConnect: true)
+        guard hasAuthenticatedPair, !readySyncInFlight, scheduler.hasPageLease else {
+            letGoOfPair()
+            return
+        }
+        isDisconnecting = true
+        closingPageForDeviceWork = true
+        let limit = DispatchWorkItem { [weak self] in
+            guard let self, self.isDisconnecting else { return }
+            Log.recordMetric("g2 disconnect page not closed in time \(self.linkTrace)")
+            self.letGoOfPair()
+        }
+        disconnectLimitWork = limit
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.closeBeforeDisconnectLimit, execute: limit)
+        scheduler.enqueueShutdown(exitMode: 0) { [weak self] in
+            guard let self, self.isDisconnecting else { return }
+            self.letGoOfPair()
+        }
+    }
+
+    private func letGoOfPair() {
+        isDisconnecting = false
+        disconnectLimitWork?.cancel()
+        disconnectLimitWork = nil
         manuallyDisconnected = true
         admission = AdmissionRecovery()
         resetControlSession()
@@ -2763,6 +2820,14 @@ final class EnterpriseG2SessionManager: ObservableObject {
         // The SDK can call back inline. Retire local ownership before that happens.
         sdk?.disconnect()
         onPairDisconnected?()
+        checkWhatPhoneHolds()
+    }
+
+    /// The SDK reports `disconnected` before Bluetooth has let go, so iOS is asked a little later.
+    private func checkWhatPhoneHolds() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            self?.refreshSystemBluetoothSnapshot()
+        }
     }
 
     /// Even's guide: close the page and wait for `closed` before `syncTime` or an update. The SDK
@@ -3082,6 +3147,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 if preConnectDiscoverySerial == event.serialNumber,
                    sdkHasCachedPeripherals(for: event.serialNumber) {
                     finishConnectDispatch(serialNumber: event.serialNumber)
+                } else if preConnectDiscoverySerial == event.serialNumber, lastError == Self.findingBothSidesMessage {
+                    lastError = Self.findingMessage(found: sdkCachedSidesBySerial[event.serialNumber] ?? [])
                 }
                 return
             }
@@ -3283,6 +3350,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
             return
         }
 
+        if event.phase == .disconnected && event.side == nil { checkWhatPhoneHolds() }
         if event.phase == .disconnected && event.side == nil && !repeatsAuthorization,
            !settings.enterprise.autoConnectSavedPair {
             cancelSDKRecovery()
