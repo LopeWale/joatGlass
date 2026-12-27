@@ -653,6 +653,8 @@ final class JOATSettings: ObservableObject {
     final class EnterpriseGlassesSettings: ObservableObject {
         /// The retired plugin/direct switch. Erased on launch so an old choice cannot linger.
         static let retiredTransportKeys = ["joat.enterprise.transport", "joat.enterprise.transportMigratedToDirectV1"]
+        /// The ring identifier the removed ring status saved. Erased on launch.
+        static let retiredRingKey = "joat.r1.peripheralIdentifier"
         static let autoConnectKey = "joat.enterprise.autoConnect"
         static let autoSyncTimeKey = "joat.enterprise.autoSyncTime"
         static let preferredSNKey = "joat.enterprise.preferredSN"
@@ -693,6 +695,7 @@ final class JOATSettings: ObservableObject {
             self.coord = coord
             let d = coord.defaults
             Self.retiredTransportKeys.forEach { d.removeObject(forKey: $0) }
+            [d, .standard].forEach { $0.removeObject(forKey: Self.retiredRingKey) }
             self.autoConnectSavedPair = d.object(forKey: Self.autoConnectKey) == nil ? true : d.bool(forKey: Self.autoConnectKey)
             self.autoSyncTimeOnConnect = d.object(forKey: Self.autoSyncTimeKey) == nil ? true : d.bool(forKey: Self.autoSyncTimeKey)
             self.preferredSerialNumber = d.string(forKey: Self.preferredSNKey) ?? ""

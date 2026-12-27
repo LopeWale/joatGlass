@@ -5273,6 +5273,76 @@ private func runAllFailureModeTests(repoRoot: String) async {
         check(pages() == before, "36a: no display event MUST rebuild or close a live page (\(pages() - before) page commands)")
     }
 
+    print("\n=== TEST 37: A retry's search for the glasses ends with the retry ===")
+    do {
+        // Even's guide: "Stop scanning when no longer needed."
+        let sn = "S200G2TEST0279"
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lic37_\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = EnterpriseLicenseStore(documentsDirectory: dir)
+        let sig = Data(repeating: 0x5C, count: 64).base64EncodedString()
+        _ = try! store.saveImportedLicense(jsonData: Data("{\"format\":\"enterprise-sdk-license-v1\",\"app_id\":\"com.joat.brain\",\"licenses\":[{\"sn\":\"\(sn)\",\"signature\":\"\(sig)\"}]}".utf8))
+        /// A saved pair whose first attempt just failed, so JOAT's own retry is waiting and searching.
+        func retrying(_ body: (EnterpriseG2SessionManager, JOATSettings, HostileEvenHubMockSDK, (EnterpriseTempleSide?, EnterpriseConnectionPhase, String?) -> Void) async -> Void) async {
+            let suite = "com.joat.test.retryscan.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suite)!
+            defer { defs.removePersistentDomain(forName: suite) }
+            let settings = JOATSettings(defaults: defs)
+            settings.enterprise.autoConnectSavedPair = true
+            settings.enterprise.autoSyncTimeOnConnect = false
+            let left = UUID(), right = UUID()
+            settings.enterprise.upsertSavedPair(SavedG2EndpointRecord(
+                serialNumber: sn, leftUUID: left.uuidString, rightUUID: right.uuidString, lastConnectedAt: Date()))
+            let sdk = HostileEvenHubMockSDK()
+            let mgr = EnterpriseG2SessionManager(
+                licenseStore: store, settings: settings,
+                sdkFactory: { _, _, _, onEv, _, onHub, _ in sdk.onEvent = onEv; sdk.onEvenHubEvent = onHub; return sdk },
+                initialBluetoothState: .poweredOn, foregroundActiveProvider: { true }, preConnectDiscoveryTimeout: 0)
+            defer { mgr.disconnect() }
+            mgr.bootIfPossible()
+            func event(_ side: EnterpriseTempleSide?, _ phase: EnterpriseConnectionPhase, _ failure: String?) {
+                sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn, side: side,
+                    endpointID: side.map { $0 == .left ? left : right }, sessionGeneration: 1, attemptGeneration: nil, phase: phase, failure: failure))
+            }
+            event(.left, .connecting, nil)
+            event(.left, .failed, "connectionFailed")
+            event(nil, .disconnected, nil)
+            check(sdk.isScanningNow, "37 precondition: a waiting retry searches for the glasses")
+            await body(mgr, settings, sdk, event)
+        }
+        await retrying { _, _, sdk, event in
+            event(.left, .connecting, nil)
+            check(!sdk.isScanningNow, "37a: the search MUST end when the SDK starts its own attempt")
+        }
+        await retrying { _, _, sdk, event in
+            event(.left, .failed, "authorizationSignatureRejected")
+            check(!sdk.isScanningNow, "37b: the search MUST end when JOAT stops retrying")
+        }
+        await retrying { _, settings, sdk, _ in
+            settings.enterprise.autoConnectSavedPair = false
+            check(!sdk.isScanningNow, "37c: the search MUST end when automatic connecting is switched off")
+        }
+        await retrying { _, _, sdk, event in
+            event(nil, .waitingForForeground, nil)
+            let tries = sdk.connectAttempts.count
+            await waitAsync(1.8)
+            check(!sdk.isScanningNow && sdk.connectAttempts.count == tries,
+                  "37d: a retry that finds the SDK already connecting MUST end its search and not connect (tries=\(sdk.connectAttempts.count - tries))")
+        }
+        await retrying { mgr, _, sdk, event in
+            mgr.startScan()
+            event(.left, .connecting, nil)
+            check(sdk.isScanningNow && mgr.scanning, "37e: a search the wearer started MUST stay on")
+        }
+        await retrying { _, _, sdk, _ in
+            let tries = sdk.connectAttempts.count
+            await waitAsync(1.8)
+            check(sdk.connectAttempts.count == tries + 1 && !sdk.isScanningNow && !sdk.connectOccurredWhileScanning,
+                  "37f: an undisturbed retry MUST still connect once, with the search stopped first")
+        }
+    }
+
     print("\n============================================================")
     print("FAILURE-MODE SUITE RESULT: \(passed) passed, \(failed) failed")
     if failed > 0 {

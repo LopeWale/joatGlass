@@ -185,23 +185,11 @@ struct EnterpriseGlassesSheet: View {
         .tint(JoatTheme.accent)
         .onAppear {
             session.refreshSystemBluetoothSnapshot()
-            session.searchForRing()
-        }
-    }
-
-    /// What this iPhone itself sees of the ring. Presses have their own rows.
-    private var ringLinkSummary: String {
-        switch session.ringLink {
-        case .notSeen: return "Not seen by this iPhone"
-        case .nearby(let at): return "Nearby, seen \(at.formatted(date: .omitted, time: .shortened))"
-        case .connected: return "Connected to this iPhone"
-        case .disconnected(let at): return "Disconnected from this iPhone at \(at.formatted(date: .omitted, time: .shortened))"
         }
     }
 
     private var controlsSection: some View {
         Section {
-            LabeledContent("R1 link", value: ringLinkSummary)
             LabeledContent("Last input", value: session.lastControlInput ?? "None this session")
             LabeledContent("R1 gestures", value: String(session.ringGestureCount))
             if let at = session.lastRingEventAt {
@@ -217,7 +205,7 @@ struct EnterpriseGlassesSheet: View {
         } header: {
             Text("R1 & temple controls")
         } footer: {
-            Text("Ring presses reach JOAT through the glasses. “R1 link” only shows what this iPhone sees of the ring over Bluetooth.")
+            Text("Ring presses reach JOAT through the glasses.")
         }
     }
 
@@ -339,7 +327,6 @@ struct EnterpriseGlassesSheet: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(session.rightPhase == .ready ? JoatTheme.accent : .secondary)
             }
-            LabeledContent("Even R1 Ring", value: ringLinkSummary)
 
             LabeledContent("Display", value: session.displaySummary)
             LabeledContent("Glasses mic", value: session.scheduler.audioEnabled ? "Enabled" : "Off")

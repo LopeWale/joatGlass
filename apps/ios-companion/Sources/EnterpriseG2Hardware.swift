@@ -222,19 +222,10 @@ struct EnterpriseSystemBluetoothSnapshot: Equatable {
     var rightConnectedInIOS = false
 }
 
-/// What this iPhone can see of the R1 ring. For display only: presses reach JOAT through the
-/// glasses, and nothing waits for this.
-enum EnterpriseRingLink: Equatable {
-    case notSeen
-    case nearby(Date)
-    case connected
-    case disconnected(Date)
-}
-
 #if canImport(CoreBluetooth)
 /// CoreBluetooth observer that never connects to anything.
 /// Prevents calling `EvenDevicesG2SDK.connectG2` during cold launch while `CBCentralManager`
-/// is still `.unknown`, tells which saved temples iOS is connected to, and looks for the ring.
+/// is still `.unknown`, and tells which saved temples iOS is connected to.
 @MainActor
 private final class PassiveBluetoothPowerMonitor: NSObject, CBCentralManagerDelegate {
     private var central: CBCentralManager?
@@ -243,19 +234,8 @@ private final class PassiveBluetoothPowerMonitor: NSObject, CBCentralManagerDele
     /// The G2 enterprise service, as in `EvenDevicesG2SDK.swift` (`service = uuid("8450")`).
     private static let enterpriseService = CBUUID(string: "00002760-08C2-11E1-9073-0E8AC72E8450")
 
-    /// Even's support pages name the ring "EVEN R1_****". Its Bluetooth services are not published,
-    /// so the search goes by name and every later check by the identifier iOS gave it.
-    nonisolated private static let ringNamePrefix = "EVEN R1_"
-    nonisolated private static let ringIdentifierKey = "joat.r1.peripheralIdentifier"
-    private let onRingChange: (EnterpriseRingLink) -> Void
-    private var ringSearchEnd: DispatchWorkItem?
-
-    init(
-        onStateChange: @escaping (EnterpriseBluetoothState) -> Void,
-        onRingChange: @escaping (EnterpriseRingLink) -> Void
-    ) {
+    init(onStateChange: @escaping (EnterpriseBluetoothState) -> Void) {
         self.onStateChange = onStateChange
-        self.onRingChange = onRingChange
         super.init()
         self.central = CBCentralManager(
             delegate: self,
@@ -277,64 +257,6 @@ private final class PassiveBluetoothPowerMonitor: NSObject, CBCentralManagerDele
         )
     }
 
-    /// Looks for the ring for a few seconds.
-    func searchForRing() {
-        guard let central, central.state == .poweredOn, ringSearchEnd == nil else { return }
-        central.scanForPeripherals(withServices: nil)
-        let end = DispatchWorkItem { [weak self] in self?.stopRingSearch() }
-        ringSearchEnd = end
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: end)
-    }
-
-    func stopRingSearch() {
-        guard let end = ringSearchEnd else { return }
-        end.cancel()
-        ringSearchEnd = nil
-        if central?.state == .poweredOn { central?.stopScan() }
-    }
-
-    /// Asks iOS to report when the known ring connects to or disconnects from this iPhone.
-    private func watchKnownRing() {
-        guard let central, central.state == .poweredOn,
-              let saved = UserDefaults.standard.string(forKey: Self.ringIdentifierKey),
-              let ring = UUID(uuidString: saved) else { return }
-        central.registerForConnectionEvents(options: [.peripheralUUIDs: [ring]])
-    }
-
-    private func foundRing(_ identifier: UUID) {
-        guard ringSearchEnd != nil else { return }
-        stopRingSearch()
-        if UserDefaults.standard.string(forKey: Self.ringIdentifierKey) != identifier.uuidString {
-            UserDefaults.standard.set(identifier.uuidString, forKey: Self.ringIdentifierKey)
-            watchKnownRing()
-        }
-        onRingChange(.nearby(Date()))
-    }
-
-    nonisolated func centralManager(
-        _ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
-        advertisementData: [String: Any], rssi RSSI: NSNumber
-    ) {
-        let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
-        guard name.uppercased().hasPrefix(Self.ringNamePrefix) else { return }
-        let identifier = peripheral.identifier
-        Task { @MainActor [weak self] in self?.foundRing(identifier) }
-    }
-
-    nonisolated func centralManager(
-        _ central: CBCentralManager, connectionEventDidOccur event: CBConnectionEvent, for peripheral: CBPeripheral
-    ) {
-        let identifier = peripheral.identifier.uuidString
-        Task { @MainActor [weak self] in
-            guard UserDefaults.standard.string(forKey: Self.ringIdentifierKey) == identifier else { return }
-            switch event {
-            case .peerConnected: self?.onRingChange(.connected)
-            case .peerDisconnected: self?.onRingChange(.disconnected(Date()))
-            @unknown default: break
-            }
-        }
-    }
-
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
         let mapped: EnterpriseBluetoothState
         switch central.state {
@@ -347,7 +269,6 @@ private final class PassiveBluetoothPowerMonitor: NSObject, CBCentralManagerDele
         @unknown default: mapped = .unknown
         }
         Task { @MainActor [weak self] in
-            if mapped == .poweredOn { self?.watchKnownRing() } else { self?.stopRingSearch() }
             self?.onStateChange(mapped)
         }
     }
@@ -2038,7 +1959,6 @@ final class EnterpriseG2SessionManager: ObservableObject {
     @Published private(set) var lastSpeakerRole = "-"
     @Published private(set) var bluetoothState: EnterpriseBluetoothState = .unknown
     @Published private(set) var systemBluetooth = EnterpriseSystemBluetoothSnapshot()
-    @Published private(set) var ringLink = EnterpriseRingLink.notSeen
     @Published private(set) var lastClockSyncAt: Date?
     @Published private(set) var clockDriftDetected = false
     @Published private(set) var otaEvent: EnterpriseOtaProgressEvent?
@@ -2355,13 +2275,26 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     private func cancelReconnectTimers(cancelPreConnect: Bool = true) {
-        autoReconnectWork?.cancel()
-        autoReconnectWork = nil
+        cancelReconnectWork()
         if cancelPreConnect {
             preConnectDiscoveryWork?.cancel()
             preConnectDiscoveryWork = nil
             preConnectDiscoverySerial = nil
         }
+    }
+
+    private func cancelReconnectWork() {
+        guard let work = autoReconnectWork else { return }
+        work.cancel()
+        autoReconnectWork = nil
+        stopRetryScan()
+    }
+
+    /// The guide: "Stop scanning when no longer needed." Ends the scan a retry started, never one
+    /// the wearer started or one still looking for both temples.
+    private func stopRetryScan() {
+        guard !scanning, preConnectDiscoverySerial == nil else { return }
+        sdk?.stopScan()
     }
 
     private func installSettingsObservers() {
@@ -2554,10 +2487,9 @@ final class EnterpriseG2SessionManager: ObservableObject {
     private func startBluetoothMonitorIfNeeded() {
         #if canImport(CoreBluetooth)
         guard !hasInjectedSDKFactory, Bundle.main.bundleIdentifier != nil, bluetoothMonitor == nil else { return }
-        bluetoothMonitor = PassiveBluetoothPowerMonitor(
-            onStateChange: { [weak self] state in self?.notifyBluetoothState(state) },
-            onRingChange: { [weak self] link in self?.ringLink = link }
-        )
+        bluetoothMonitor = PassiveBluetoothPowerMonitor { [weak self] state in
+            self?.notifyBluetoothState(state)
+        }
         #endif
     }
 
@@ -2656,9 +2588,6 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
         // Pair switching uses the explicit Disconnect action, including during authentication.
         guard !hasAuthenticatedPair, !isConnectInProgressOrRetrying else { return }
-        #if canImport(CoreBluetooth)
-        bluetoothMonitor?.stopRingSearch()
-        #endif
         manuallyDisconnected = false
         lastError = nil
         connectingSerial = serialNumber
@@ -2697,14 +2626,6 @@ final class EnterpriseG2SessionManager: ObservableObject {
             return
         }
         finishConnectDispatch(serialNumber: serialNumber)
-    }
-
-    /// Looks for the ring, for the glasses screen in the app. Never while the glasses are connecting.
-    func searchForRing() {
-        #if canImport(CoreBluetooth)
-        guard !isConnectInProgressOrRetrying, ringLink != .connected else { return }
-        bluetoothMonitor?.searchForRing()
-        #endif
     }
 
     /// Which of the saved temples iOS is connected to. For display only.
@@ -3086,7 +3007,10 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 self.pendingAutoConnectSerial = serialNumber
                 return
             }
-            guard !self.manuallyDisconnected, !self.isConnectInProgressOrRetrying else { return }
+            guard !self.manuallyDisconnected, !self.isConnectInProgressOrRetrying else {
+                self.stopRetryScan()
+                return
+            }
             // Only after the delayed retry, outside the SDK callback. A fresh
             // owner must rediscover the pair before consulting saved endpoints.
             if self.isForegroundActive, self.overallPhase == .disconnected,
@@ -3194,8 +3118,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
         if [.connecting, .enterpriseAuthorizing, .businessAuthenticating, .retrying].contains(event.phase) {
             // The SDK has an attempt open, so a timer that would start another must not run.
-            autoReconnectWork?.cancel()
-            autoReconnectWork = nil
+            cancelReconnectWork()
         }
         sdkHoldsForegroundRequest = event.phase == .waitingForForeground && event.side == nil
         // `retrying` repeats one attempt the wearer asked for. It is not a lost pair coming back.
