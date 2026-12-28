@@ -589,6 +589,9 @@ final class GlassWorkspacePresenter {
     }
 
     private func commitToGlass(_ requested: G2PageSpec) {
+        // After Close JOAT on the glasses, nothing the app pushes on its own may open a page.
+        // `EnterpriseGlassesLink.recreateCurrentSurface()` lifts this on a wake, a firmware start or the phone.
+        if scheduler.needsPageCreation && scheduler.closedByWearer { return }
         let spec = keepingMountedImageBoxes(requested)
         if let current = activeSpec,
            scheduler.hasPageLease,

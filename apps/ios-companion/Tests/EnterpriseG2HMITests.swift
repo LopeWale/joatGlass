@@ -814,15 +814,28 @@ final class EnterpriseG2HMITests: XCTestCase {
                     chosen.append(id)
                 }
                 for _ in 0..<200 where h.session.scheduler.hasPendingWork { try await Task.sleep(nanoseconds: 10_000_000) }
-                if command == "createPage" { h.emit("exit", phase: "closed") }
                 h.sdk.refuse = (command, .invalidArguments, 1)
-                h.link.send(["kind": "hud.list", "title": "MAIL", "requestId": "mail-1",
-                             "items": ["First", "Second"], "selectable": true, "hint": "tap"])
+                let list: [String: Any] = ["kind": "hud.list", "title": "MAIL", "requestId": "mail-1",
+                                           "items": ["First", "Second"], "selectable": true, "hint": "tap"]
+                if command == "createPage" {
+                    // Closed on the glasses, then opened again from the glasses menu: that is the one
+                    // page JOAT creates after a Close, and here the glasses refuse it.
+                    h.emit("exit", phase: "closed")
+                    h.emit("menuStartup", page: nil)
+                } else {
+                    h.link.send(list)
+                }
                 for _ in 0..<300 where h.sdk.refuse?.times != 0 || h.session.scheduler.pageTransitionPending {
                     try await Task.sleep(nanoseconds: 10_000_000)
                 }
                 XCTAssertEqual(h.sdk.refuse?.times, 0, "\(command) was never refused")
                 XCTAssertFalse(h.session.scheduler.pageTransitionPending, "\(command): the screen was not drawn again")
+                if command == "createPage" {
+                    h.link.send(list)
+                    for _ in 0..<300 where h.session.scheduler.hasPendingWork || h.session.scheduler.pageTransitionPending {
+                        try await Task.sleep(nanoseconds: 10_000_000)
+                    }
+                }
                 h.emit("click", "ring")
                 XCTAssertEqual(chosen, ["mail-1"], "\(command): the ring tap was dropped")
                 XCTAssertEqual(h.session.scheduler.checkInvariants(), [])

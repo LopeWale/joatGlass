@@ -4632,6 +4632,7 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func recreateCurrentSurface() {
+        session.scheduler.closedByWearer = false
         presenter.reset()
         redrawCurrentSurface()
         let micMode = JOATSettings.currentMicModeRaw()
@@ -4983,14 +4984,16 @@ final class EnterpriseGlassesLink: PluginLink {
                     "micOpen": false,
                 ])
             }
-            // Even ends a page only through its exit events and says nothing about opening another.
-            // Reopening after an exit JOAT did not ask for is JOAT's own choice, so the wearer
-            // is not left without it.
-            let shouldReclaimStandalone = !wasIntentionalClose
-                && session.isReady
-                && !session.hasActiveOtaOperation
-            if event.endedAbnormally || shouldReclaimStandalone {
+            // Even's Enterprise page: "`exit`, `abnormalExit`: The page exits." Nothing there asks the host
+            // to open another. Close JOAT, chosen in JOAT's own menu on the glasses, is final: JOAT draws
+            // again only when the glasses wake (`timeoutPageExit`), the firmware starts it (`menuStartup`)
+            // or the phone opens it. Only an abnormal exit is brought back, since that was not the
+            // wearer's choice.
+            if event.endedAbnormally {
                 scheduleFailedPageRecovery(failureReason: event.failure)
+            } else if !wasIntentionalClose {
+                session.scheduler.closedByWearer = true
+                Log.recordMetric("g2 display closed by wearer source=\(event.source.rawValue)")
             }
             return
         } else if event.pageState == .failed {
@@ -5062,7 +5065,15 @@ final class EnterpriseGlassesLink: PluginLink {
             guard !changingPage else { return }
             handleMenuSubitemSwitch(parentId: parent, subId: item)
             return
-        case .motion, .microphone, .timeout, .logOnly:
+        case .timeout:
+            // Even forwards the timeout-page notices with no page open and says they "never change page
+            // ownership" (evenhub_commands.json, events 14/17). `timeoutPageExit` is the glasses waking from
+            // their idle screen-off page: the wearer's temple or ring tap. With no page of its own, JOAT draws
+            // Home at once so the wake lands on JOAT, not on the firmware's built-in screen. A page that is
+            // already up is left alone.
+            if event.event == "timeoutPageExit" { openPageIfMissing() }
+            return
+        case .motion, .microphone, .logOnly:
             return
         }
 

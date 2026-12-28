@@ -1070,6 +1070,10 @@ final class G2CommandScheduler {
     /// `requested` is JOAT's own queued or unanswered page. Only the SDK makes it `active`.
     enum PageOwnership { case ended, requested, active }
     private(set) var pageOwnership = PageOwnership.ended
+    /// The wearer chose Close JOAT in JOAT's own menu on the glasses. Even's Enterprise page: "`exit`,
+    /// `abnormalExit`: The page exits." Nothing there asks the host for another page, so none is created
+    /// until the glasses wake, the firmware starts JOAT, or the phone opens it.
+    var closedByWearer = false
     var isPageActive: Bool { pageOwnership == .active }
     var hasPageLease: Bool { pageOwnership != .ended }
     private(set) var inFlightCommand: String?
@@ -1196,6 +1200,7 @@ final class G2CommandScheduler {
         ready = isReady
         if !isReady {
             pageOwnership = .ended
+            closedByWearer = false
             pagesRefusedInARow = 0
             inFlightCommand = nil
             inFlightPlainImage = false

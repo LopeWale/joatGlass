@@ -4209,9 +4209,8 @@ private func runAllFailureModeTests(repoRoot: String) async {
                   "27a: timeoutPageEnter/Exit on a live page MUST send nothing (cmds=\(hWake.sdk.commands.map(\.name)))")
         }
 
-        // --- 27b: Unsolicited firmware `phase: "closed", event: "exit"` in standalone Direct Enterprise BLE mode
-        //          (Even app deleted) MUST reclaim JOAT's EvenHub page lease so R1 Ring double-tap never strands in Even OS,
-        //          while intentional `enqueueShutdown` still closes cleanly without unprompted reopen! ---
+        // --- 27b: A `closed`/`exit` the wearer chose on the glasses is final (TEST 40 covers the rest), and an
+        //          intentional `enqueueShutdown` still closes cleanly without an unprompted reopen. ---
         do {
 
             let hExit = await makeHarness(micMode: "glasses")
@@ -4234,9 +4233,9 @@ private func runAllFailureModeTests(repoRoot: String) async {
                 details: ["kind": "system", "source": "unspecified", "exitReasonCode": 0, "pageSessionId": 1]
             ))
             await waitAsync(0.40)
-            let recoveredStandalonePage = hExit.sdk.commands.contains { $0.name == "createPage" }
-            check(recoveredStandalonePage,
-                  "27b(i): Unsolicited firmware closed(exit) in standalone Direct Enterprise BLE mode MUST automatically recreate JOAT's page so R1 Ring wake never lands in Even OS (cmds=\(hExit.sdk.commands.map(\.name)))")
+            let reopenedAfterWearerExit = hExit.sdk.commands.contains { $0.name == "createPage" }
+            check(!reopenedAfterWearerExit,
+                  "27b(i): an exit the wearer chose on the glasses MUST NOT be followed by a new page (cmds=\(hExit.sdk.commands.map(\.name)))")
 
             // Negative control: intentional host `enqueueShutdown(exitMode: 0)` MUST NOT auto-recreate behind caller's back!
             await waitAsync(0.25)
@@ -5477,6 +5476,111 @@ private func runAllFailureModeTests(repoRoot: String) async {
                   "39 \(found.rawValue) only: the message MUST name the missing \(missing) side (\(mgr.lastError ?? "none"))")
             mgr.disconnect()
             check(!sdk.isScanningNow && mgr.overallPhase == .disconnected, "39 \(found.rawValue) only: Disconnect MUST end the search")
+        }
+    }
+
+    print("\n=== TEST 40: Close JOAT is final; only a wake, a firmware start or the phone opens JOAT again ===")
+    do {
+        // https://hub.evenrealities.com/docs/enterprise/evenhub: "`exit`, `abnormalExit`: The page exits." Nothing there
+        // asks the host to open another page. JOAT used to reopen after every exit it had not asked for, so Close on
+        // Close JOAT never stuck. Now only an abnormal exit or a failed page is recovered.
+        func pageOpens(_ sdk: HostileEvenHubMockSDK) -> Int { sdk.commands.filter { $0.name == "createPage" || $0.name == "rebuildPage" }.count }
+        for source in ["rightGlasses", "leftGlasses", "ring", "unspecified"] {
+            let h = await makeHarness(micMode: "glasses")
+            defer { h.cleanup() }
+            var hb: UInt32 = 10
+            let disconnects = h.sdk.disconnectCalls
+            h.sdk.commands.removeAll()
+            sendHub(h.sdk, leftID: h.leftID, phase: "closed", event: "exit",
+                    details: ["kind": "system", "source": source, "exitReasonCode": 0, "widgetId": 11417, "pageSessionId": 1], hb: &hb)
+            await waitAsync(1.3) // past the first two recovery delays (0.25 s, 0.9 s)
+            check(pageOpens(h.sdk) == 0 && !h.session.scheduler.hasPageLease,
+                  "40a \(source): Close chosen on the glasses MUST NOT be followed by any page (cmds=\(h.sdk.commands.map(\.name)))")
+            check(h.session.isReady && h.sdk.disconnectCalls == disconnects && h.session.hasAuthenticatedPair,
+                  "40a \(source): the Bluetooth link MUST stay up after Close (ready=\(h.session.isReady), disconnects=\(h.sdk.disconnectCalls - disconnects))")
+            // The firmware's start signal opens JOAT again: one page, no more.
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "menuStartup", details: ["widgetId": 11417], hb: &hb)
+            for _ in 0..<100 where !h.session.scheduler.isPageActive { await waitAsync(0.01) }
+            await waitAsync(0.3)
+            check(pageOpens(h.sdk) == 1 && h.session.scheduler.isPageActive,
+                  "40b \(source): the firmware's start signal MUST create exactly one page (opens=\(pageOpens(h.sdk)))")
+            check(h.sdk.protocolViolations.isEmpty, "40b \(source): no SDK rule broken (\(h.sdk.protocolViolations.prefix(3)))")
+        }
+        do { // Every screen goes through one presenter that creates a page when none is open. After a Close
+             // from the glasses, nothing the app pushes on its own may do that.
+            let h = await makeHarness(micMode: "on_demand")
+            defer { h.cleanup() }
+            var hb: UInt32 = 15
+            h.sdk.commands.removeAll()
+            sendHub(h.sdk, leftID: h.leftID, phase: "closed", event: "exit",
+                    details: ["kind": "system", "source": "rightGlasses", "exitReasonCode": 0, "widgetId": 11417, "pageSessionId": 1], hb: &hb)
+            await waitAsync(0.3)
+            h.link.send(["kind": "hud.notifications", "cards": [["app": "Messages", "title": "Dana", "body": "On my way"]]])
+            h.link.homeStatusChanged()
+            h.link.send(["kind": "hud.text", "containerId": 1, "text": "Reminder due"])
+            h.link.send(["kind": "assistant.overlay", "operation": "replace", "text": "It is 9 PM.", "answersWearer": true])
+            h.link.send(["kind": "hud.rebuild"])
+            h.link.send(["kind": "audio.control", "open": true, "source": "glasses"])
+            await waitAsync(1.3)
+            check(pageOpens(h.sdk) == 0 && !h.session.scheduler.hasPageLease,
+                  "40e: notifications, status changes, text, assistant replies and a rebuild MUST NOT reopen JOAT after Close (cmds=\(h.sdk.commands.map(\.name)))")
+            check(!h.sdk.commands.contains(where: { $0.name == "audioControl" }), "40e: the glasses mic MUST stay off with no page (cmds=\(h.sdk.commands.map(\.name)))")
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "menuStartup", details: ["widgetId": 11417], hb: &hb)
+            for _ in 0..<100 where !h.session.scheduler.isPageActive { await waitAsync(0.01) }
+            await waitAsync(0.3)
+            check(pageOpens(h.sdk) == 1 && h.session.scheduler.isPageActive, "40e: the firmware's start signal MUST still open JOAT afterwards (opens=\(pageOpens(h.sdk)))")
+            check(h.sdk.protocolViolations.isEmpty, "40e: no SDK rule broken (\(h.sdk.protocolViolations.prefix(3)))")
+        }
+        do { // Opening from the phone still works after Close.
+            let h = await makeHarness(micMode: "on_demand")
+            defer { h.cleanup() }
+            var hb: UInt32 = 20
+            h.sdk.commands.removeAll()
+            sendHub(h.sdk, leftID: h.leftID, phase: "closed", event: "exit",
+                    details: ["kind": "system", "source": "rightGlasses", "exitReasonCode": 0, "widgetId": 11417, "pageSessionId": 1], hb: &hb)
+            await waitAsync(0.5)
+            check(pageOpens(h.sdk) == 0, "40c: still nothing after Close (cmds=\(h.sdk.commands.map(\.name)))")
+            h.session.restoreWorkspaceOnGlasses() // the phone's "Refresh Glasses Display" button
+            for _ in 0..<100 where !h.session.scheduler.isPageActive { await waitAsync(0.01) }
+            check(pageOpens(h.sdk) == 1 && h.session.scheduler.isPageActive, "40c: the phone MUST still be able to open JOAT (opens=\(pageOpens(h.sdk)))")
+        }
+        do { // The glasses waking from their idle screen-off page (`timeoutPageExit`, the temple or ring tap) must
+             // land on JOAT, not on the firmware's built-in screen. Even forwards that notice with no page open
+             // (evenhub_commands.json, events 14/17). Going to sleep (`timeoutPageEnter`) draws nothing.
+            let h = await makeHarness(micMode: "on_demand")
+            defer { h.cleanup() }
+            var hb: UInt32 = 40
+            h.sdk.commands.removeAll()
+            sendHub(h.sdk, leftID: h.leftID, phase: "closed", event: "exit",
+                    details: ["kind": "system", "source": "rightGlasses", "exitReasonCode": 0, "widgetId": 11417, "pageSessionId": 1], hb: &hb)
+            await waitAsync(0.4)
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "timeoutPageEnter", details: ["value": 0], hb: &hb)
+            await waitAsync(0.4)
+            check(pageOpens(h.sdk) == 0, "40f: the glasses going to sleep after Close MUST NOT draw anything (cmds=\(h.sdk.commands.map(\.name)))")
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "timeoutPageExit", details: ["value": 1], hb: &hb)
+            for _ in 0..<100 where !h.session.scheduler.isPageActive { await waitAsync(0.01) }
+            await waitAsync(0.3)
+            check(pageOpens(h.sdk) == 1 && h.session.scheduler.isPageActive,
+                  "40f: the glasses waking (temple or ring tap) MUST land on JOAT's Home, one page (opens=\(pageOpens(h.sdk)))")
+            check(h.sdk.protocolViolations.isEmpty, "40f: no SDK rule broken (\(h.sdk.protocolViolations.prefix(3)))")
+            // Waking again with JOAT's page already up sends nothing (Even: the notices never change page ownership).
+            let before = h.sdk.commands.count
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "timeoutPageEnter", details: ["value": 0, "pageSessionId": 1], hb: &hb)
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "timeoutPageExit", details: ["value": 1, "pageSessionId": 1], hb: &hb)
+            await waitAsync(0.5)
+            check(h.sdk.commands.count == before, "40f: wake with a live page MUST send nothing (cmds=\(h.sdk.commands.dropFirst(before).map(\.name)))")
+        }
+        do { // Negative controls: a page the glasses ended abnormally, or that failed, is still brought back.
+            for (phase, event) in [("closed", "abnormalExit"), ("failed", nil as String?)] {
+                let h = await makeHarness(micMode: "on_demand")
+                defer { h.cleanup() }
+                var hb: UInt32 = 30
+                h.sdk.commands.removeAll()
+                sendHub(h.sdk, leftID: h.leftID, phase: phase, event: event,
+                        details: ["kind": "system", "source": "unspecified", "exitReasonCode": 3, "widgetId": 11417, "pageSessionId": 1], hb: &hb)
+                for _ in 0..<150 where pageOpens(h.sdk) == 0 { await waitAsync(0.01) }
+                check(pageOpens(h.sdk) >= 1, "40d \(phase)/\(event ?? "nil"): a page JOAT did not close on purpose and the wearer did not exit MUST come back (cmds=\(h.sdk.commands.map(\.name)))")
+            }
         }
     }
 
