@@ -588,6 +588,48 @@ final class GlassWorkspacePresenter {
         return adjusted.layoutSignature == current.layoutSignature ? adjusted : spec
     }
 
+    /// An animation frame can only edit the mounted text. It must never recreate
+    /// the page, retry a header image or interrupt audio.
+    func animateThinkingRow() {
+        guard scheduler.isPageActive, !scheduler.hasPendingWork, !modalActive,
+              var spec = activeSpec,
+              let i = spec.textContainers.firstIndex(where: { $0.name == "conversation" }) else { return }
+        var lines = spec.textContainers[i].content.components(separatedBy: "\n")
+        let a = GlassTemplates.thinkingRow(alternate: false)
+        let b = GlassTemplates.thinkingRow(alternate: true)
+        guard let row = lines.lastIndex(where: { $0 == a || $0 == b }) else { return }
+        lines[row] = lines[row] == a ? b : a
+        spec.textContainers[i].content = lines.joined(separator: "\n")
+        activeSpec = spec
+        commitText(spec.textContainers[i])
+    }
+
+    private func commitText(_ t: G2TextContainerSpec) {
+        let bounded = G2UTF8.fitTail(t.content, maxBytes: G2DisplayLimits.maxUpdateTextBytes)
+        let prev = lastTextById[t.id]
+        let prevColor = lastColorById[t.id] ?? nil
+        if prev != bounded || prevColor != t.textColor {
+            lastTextById[t.id] = bounded
+            lastColorById[t.id] = t.textColor
+            let expectedText = bounded
+            let expectedColor = t.textColor
+            scheduler.enqueueTextUpdate(
+                containerId: t.id,
+                containerName: t.name,
+                content: expectedText,
+                textColor: expectedColor
+            ) { [weak self] result in
+                guard let self, case .failure = result else { return }
+                if self.lastTextById[t.id] == expectedText {
+                    self.lastTextById.removeValue(forKey: t.id)
+                }
+                if (self.lastColorById[t.id] ?? nil) == expectedColor {
+                    self.lastColorById.removeValue(forKey: t.id)
+                }
+            }
+        }
+    }
+
     private func commitToGlass(_ requested: G2PageSpec) {
         // After Close JOAT on the glasses, nothing the app pushes on its own may open a page.
         // `EnterpriseGlassesLink.recreateCurrentSurface()` lifts this on a wake, a firmware start or the phone.
@@ -597,29 +639,7 @@ final class GlassWorkspacePresenter {
            scheduler.hasPageLease,
            current.layoutSignature == spec.layoutSignature {
             for t in spec.textContainers {
-                let bounded = G2UTF8.fitTail(t.content, maxBytes: G2DisplayLimits.maxUpdateTextBytes)
-                let prev = lastTextById[t.id]
-                let prevColor = lastColorById[t.id] ?? nil
-                if prev != bounded || prevColor != t.textColor {
-                    lastTextById[t.id] = bounded
-                    lastColorById[t.id] = t.textColor
-                    let expectedText = bounded
-                    let expectedColor = t.textColor
-                    scheduler.enqueueTextUpdate(
-                        containerId: t.id,
-                        containerName: t.name,
-                        content: expectedText,
-                        textColor: expectedColor
-                    ) { [weak self] result in
-                        guard let self, case .failure = result else { return }
-                        if self.lastTextById[t.id] == expectedText {
-                            self.lastTextById.removeValue(forKey: t.id)
-                        }
-                        if (self.lastColorById[t.id] ?? nil) == expectedColor {
-                            self.lastColorById.removeValue(forKey: t.id)
-                        }
-                    }
-                }
+                commitText(t)
             }
             let orderedIncremental = spec.imageContainers
                 .filter { !$0.bmp4Data.isEmpty }
@@ -1661,14 +1681,18 @@ enum GlassTemplates {
         return rows.enumerated().map { $0.offset == 0 ? first + $0.element : pad + $0.element }
     }
 
-    private static func conversationRows(
+    static func thinkingRow(alternate: Bool) -> String {
+        conversationRows(role: "assistant", text: alternate ? "Thinking  □ ■" : "Thinking  ■ □")[0]
+    }
+
+    static func conversationRows(
         turns: [(role: String, text: String)], state: String, showListeningGlyph: Bool
     ) -> [String] {
         let shown = turns.isEmpty ? [(role: "assistant", text: "Ready.")] : turns
         var rows = shown.flatMap { conversationRows(role: $0.role, text: $0.text) }
         // The working and listening marks stand on the row of whoever speaks next.
         if state != "ready", shown.last?.role == "user" {
-            rows += conversationRows(role: "assistant", text: "■ □")
+            rows.append(thinkingRow(alternate: false))
         }
         if showListeningGlyph, shown.last?.role == "assistant" {
             rows += conversationRows(role: "user", text: "■ □")
@@ -1701,7 +1725,7 @@ enum GlassTemplates {
         turns: [(role: String, text: String)],
         state: String = "ready",
         showListeningGlyph: Bool = false,
-        scrollFromTail: Int = 0,
+        scrollFromTail: Int? = nil,
         footerText: String? = nil,
         underlay: G2PageSpec? = nil,
         menuItems: [G2MenuItemSpec] = [],
@@ -1709,9 +1733,17 @@ enum GlassTemplates {
     ) -> G2PageSpec {
         let rows = conversationRows(turns: turns, state: state, showListeningGlyph: showListeningGlyph)
         let capacity = conversationCapacity(rows: rows.count, minimum: minLineCapacity)
-        let hiddenBelow = max(0, min(max(0, rows.count - capacity), scrollFromTail))
-        let start = max(0, rows.count - capacity - hiddenBelow)
-        var visible = Array(rows[start..<min(rows.count, start + capacity)])
+        // Reserve a line inside the same seven-line box only when there is history to browse.
+        // Confirmation and dictation prompts reuse this card but own different gestures.
+        let window = scrollFromTail == nil ? capacity : conversationWindow(rows: rows.count, capacity: capacity)
+        let hiddenBelow = max(0, min(rows.count - window, scrollFromTail ?? 0))
+        let start = max(0, rows.count - window - hiddenBelow)
+        var visible = Array(rows[start..<min(rows.count, start + window)])
+        if window < capacity {
+            let earlier = start > 0 ? "Up: earlier" : "Start"
+            let newer = hiddenBelow > 0 ? "Down: newer" : "Latest"
+            visible.append(G2FirmwareText.centered("\(earlier)  ·  \(start+1)-\(start+window)/\(rows.count)  ·  \(newer)", width: 472))
+        }
         while visible.count < capacity { visible.append(" ") }
 
         let footer = footerText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1744,7 +1776,12 @@ enum GlassTemplates {
         minLineCapacity: Int = 1
     ) -> Int {
         let rows = conversationRows(turns: turns, state: state, showListeningGlyph: showListeningGlyph).count
-        return max(0, rows - conversationCapacity(rows: rows, minimum: minLineCapacity))
+        let capacity = conversationCapacity(rows: rows, minimum: minLineCapacity)
+        return max(0, rows - conversationWindow(rows: rows, capacity: capacity))
+    }
+
+    private static func conversationWindow(rows: Int, capacity: Int) -> Int {
+        rows > capacity ? capacity - 1 : capacity
     }
 
     /// A card on a page that keeps what fits beside it. The page's own containers are cut to end

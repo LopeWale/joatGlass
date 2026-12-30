@@ -1798,6 +1798,100 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
     }
 
+    func testAssistantThinkingMovesOnlyTextAndStopsOnAnswer() async throws {
+        try await withControls { h in
+            @MainActor func content() -> String {
+                h.link.presenter.activeSpec?.textContainers.first { $0.name == "conversation" }?.content ?? ""
+            }
+            let question = ["role": "user", "text": "What is next?"]
+            h.link.send(["kind": "assistant.conversation", "conversationId": "live", "revision": 1,
+                         "state": "thinking", "turns": [question]])
+            for _ in 0..<150 where h.session.scheduler.hasPendingWork { try await Task.sleep(nanoseconds: 10_000_000) }
+            let start = h.sdk.sentCommands.count
+            let initial = content()
+            XCTAssertTrue(initial.contains("Thinking"))
+            for _ in 0..<100 where content() == initial { try await Task.sleep(nanoseconds: 20_000_000) }
+            XCTAssertNotEqual(content(), initial)
+            XCTAssertTrue(content().contains("Thinking"))
+            let ticks = h.sdk.sentCommands.dropFirst(start)
+            XCTAssertFalse(ticks.isEmpty)
+            XCTAssertTrue(ticks.allSatisfy { $0.name == "updateText" })
+            h.emit("foregroundExit")
+            let paused = content()
+            try await Task.sleep(nanoseconds: 900_000_000)
+            XCTAssertEqual(content(), paused)
+            h.emit("foregroundEnter")
+            for _ in 0..<100 where content() == paused { try await Task.sleep(nanoseconds: 20_000_000) }
+            XCTAssertNotEqual(content(), paused)
+            h.link.send(["kind": "assistant.conversation", "conversationId": "live", "revision": 2,
+                         "state": "ready", "turns": [question, ["role": "assistant", "text": "Finished"]]])
+            try await Task.sleep(nanoseconds: 950_000_000)
+            XCTAssertTrue(content().contains("Finished"))
+            XCTAssertFalse(content().contains("Thinking"))
+        }
+    }
+
+    func testAssistantHistorySurvivesRepliesAndListeningUpdates() async throws {
+        try await withControls { h in
+            var turns = (0..<12).map { ["role": $0.isMultiple(of: 2) ? "user" : "assistant", "text": "row-\($0)!"] }
+            @MainActor func snapshot(_ revision: Int, id: String = "current", dropped: Int = 0) {
+                h.link.send(["kind": "assistant.conversation", "conversationId": id, "revision": revision,
+                             "state": "ready", "turns": turns, "earlierTurnCount": dropped])
+            }
+            @MainActor func content() -> String {
+                h.link.presenter.activeSpec?.textContainers.first { $0.name == "conversation" }?.content ?? ""
+            }
+            snapshot(1)
+            for _ in 0..<150 where h.session.scheduler.hasPendingWork { try await Task.sleep(nanoseconds: 10_000_000) }
+            XCTAssertTrue(content().contains("row-11!"))
+            h.emit("scrollUp", "ring")
+            XCTAssertFalse(content().contains("row-11!"))
+            let reading = content()
+            snapshot(2)
+            XCTAssertEqual(content(), reading)
+            turns.append(["role": "user", "text": "more"])
+            turns.append(["role": "assistant", "text": "new answer"])
+            snapshot(3)
+            XCTAssertFalse(content().contains("new answer"))
+            for _ in 0..<16 { h.emit("scrollUp", "leftGlasses") }
+            XCTAssertTrue(content().contains("row-0!"))
+            turns.removeFirst()
+            snapshot(4, dropped: 1)
+            XCTAssertTrue(content().contains("row-1!"))
+            h.emit("scrollDown", "ring")
+            XCTAssertFalse(content().contains("row-1!"))
+            snapshot(1, id: "next")
+            XCTAssertTrue(content().contains("new answer"))
+            h.link.send(["kind": "assistant.conversation", "operation": "dismiss", "conversationId": "current"])
+            XCTAssertTrue(content().contains("new answer"))
+        }
+    }
+
+    func testDisplayTimeoutDoesNotMeanPairLostOrRingUnpaired() async throws {
+        try await withControls { h in
+            h.sdk.onEvenHubEvent?(EnterpriseHubEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: h.serial, endpointID: h.left, side: "left", sessionGeneration: 7,
+                attemptGeneration: 1, operation: 42, phase: "failed", event: nil,
+                failure: "timedOut", heartbeatCount: 0, details: ["pageSessionId": 42]))
+            XCTAssertTrue(h.session.hasAuthenticatedPair)
+            XCTAssertNotNil(h.session.lastPageTimeoutAt)
+            XCTAssertNil(h.session.pageResumedAt)
+            h.emit("scrollUp", "ring", page: 42)
+            XCTAssertEqual(h.session.ringGestureCount, 0)
+            for _ in 0..<250 where !h.session.scheduler.isPageActive {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            h.emit(nil, page: 43, phase: "opening")
+            h.emit(nil, page: 43, phase: "active")
+            XCTAssertNotNil(h.session.pageResumedAt)
+            h.emit("scrollDown", "ring", page: 43)
+            XCTAssertEqual(h.session.ringGestureCount, 1)
+            h.connection(.disconnected)
+            XCTAssertNil(h.session.lastPageTimeoutAt)
+            XCTAssertNil(h.session.pageResumedAt)
+        }
+    }
+
     func testR1RejectsLateLifecycleAndWrongPageInput() async throws {
         try await withControls { h in
             let scheduler = h.session.scheduler

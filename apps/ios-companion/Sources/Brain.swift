@@ -419,7 +419,7 @@ final class Brain {
     /// Mints a fresh `conversationId` for the next glasses card while preserving
     /// `modelHistory` (within 30 s) so follow-ups keep conversational context
     /// without ever colliding with `AssistantConversationSurface.retired`.
-    private var earlierTurnsOmitted = false
+    private var earlierTurnCount = 0
 
     private func rotateCardConversation() {
         cueExpiry?.cancel()
@@ -428,7 +428,7 @@ final class Brain {
         conversationId = "phone-\(UUID().uuidString.prefix(8).lowercased())"
         revision = 0
         turns = []
-        earlierTurnsOmitted = false
+        earlierTurnCount = 0
         streamingTurnIndex = nil
         conversationVisible = false
     }
@@ -436,7 +436,7 @@ final class Brain {
     private func trimConversationTurnsIfNeeded() {
         while turns.count > 16 || (turns.count > 2 && turns.reduce(0) { $0 + ($1["text"]?.utf16.count ?? 0) } > 12_000) {
             turns.removeFirst()
-            earlierTurnsOmitted = true
+            earlierTurnCount += 1
             if let idx = streamingTurnIndex {
                 streamingTurnIndex = idx > 0 ? idx - 1 : nil
             }
@@ -1469,7 +1469,8 @@ final class Brain {
             "state": state,
             "turns": turns,
             "continueAfterMs": 30_000,
-            "earlierTurnsOmitted": earlierTurnsOmitted,
+            "earlierTurnsOmitted": earlierTurnCount > 0,
+            "earlierTurnCount": earlierTurnCount,
             "listening": listening,
         ]
         if !listening && state != "ready" {
@@ -1503,7 +1504,8 @@ final class Brain {
             "state": "answering",
             "turns": turns,
             "continueAfterMs": 30_000,
-            "earlierTurnsOmitted": earlierTurnsOmitted,
+            "earlierTurnsOmitted": earlierTurnCount > 0,
+            "earlierTurnCount": earlierTurnCount,
         ])
     }
 

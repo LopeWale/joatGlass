@@ -68,7 +68,17 @@ final class EnterpriseGlassesLink: PluginLink {
     private var lastVoiceHint = "tap: menu · long tap: talk"
     private var lastQuickNotesMode = false
     private var conversationTurns: [(role: String, text: String)] = []
-    private var activeConversationOverlay = false
+    private var conversationTick: DispatchWorkItem?
+    private var hubPageInBackground = false
+    private var conversationDroppedTurns = 0
+    private var activeConversationOverlay = false {
+        didSet {
+            if !activeConversationOverlay {
+                conversationTick?.cancel()
+                conversationTick = nil
+            }
+        }
+    }
     private var activeConversationId: String?
     private var activeConversationRevision = 0
     private var retiredConversationIds: [String] = []
@@ -515,6 +525,7 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.notificationCardLockedLines = 1
             self?.activeAssistantOverlay = nil
             self?.activeConversationOverlay = false
+            self?.hubPageInBackground = false
             self?.activeConversationId = nil
             self?.activeConversationRevision = 0
             self?.conversationScrollFromTail = 0
@@ -989,9 +1000,11 @@ final class EnterpriseGlassesLink: PluginLink {
             let op = (object["operation"] as? String) ?? "replace"
             let incomingCid = ((object["conversationId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let incomingRev = Self.intValue(object["revision"]) ?? 0
+            let sameCard = activeConversationOverlay && incomingCid == (activeConversationId ?? "")
+            if sameCard, incomingRev > 0, incomingRev < activeConversationRevision { return }
             if op == "dismiss" {
                 retireConversationId(incomingCid.isEmpty ? activeConversationId : incomingCid)
-                if activeConversationOverlay || (!incomingCid.isEmpty && incomingCid == activeConversationId) {
+                if sameCard || (incomingCid.isEmpty && activeConversationOverlay) {
                     dismissConversationOverlay(notifyBrain: false)
                 }
                 return
@@ -1005,7 +1018,7 @@ final class EnterpriseGlassesLink: PluginLink {
             overlaySettleWork = nil
             let turns = object["turns"] as? [[String: String]] ?? []
             let state = (object["state"] as? String) ?? "ready"
-            var parsedTurns = turns.suffix(8).map { t in
+            var parsedTurns = turns.suffix(16).map { t in
                 ((t["role"] ?? "assistant"), (t["text"] ?? ""))
             }
             if parsedTurns.isEmpty {
@@ -1016,17 +1029,29 @@ final class EnterpriseGlassesLink: PluginLink {
                     parsedTurns.append(("assistant", a))
                 }
             }
-            if !incomingCid.isEmpty {
-                activeConversationId = incomingCid
+            // Follow the tail until a swipe leaves it. Anchor the first visible
+            // line across partial replies, follow-up expiry and history eviction.
+            let dropped = max(0, Self.intValue(object["earlierTurnCount"]) ?? 0)
+            if sameCard && conversationScrollFromTail > 0 {
+                let first = conversationMaxScroll() - conversationScrollFromTail
+                let removed = Array(conversationTurns.prefix(max(0, dropped - conversationDroppedTurns)))
+                let lost = removed.isEmpty ? 0 : GlassTemplates.conversationRows(
+                    turns: removed, state: "ready", showListeningGlyph: false
+                ).count
+                let maxScroll = GlassTemplates.joatAssistantConversationMaxScroll(
+                    turns: parsedTurns, state: state, minLineCapacity: conversationOverlayLineCapacity)
+                conversationScrollFromTail = max(0, maxScroll - max(0, first - lost))
+            } else {
+                conversationScrollFromTail = 0
             }
+            conversationDroppedTurns = dropped
+            activeConversationId = incomingCid.isEmpty ? nil : incomingCid
             activeConversationRevision = incomingRev
             retireActivePromptForSurfaceTransition()
-            let wasOpen = activeConversationOverlay
             conversationTurns = parsedTurns
             conversationState = state
-            conversationScrollFromTail = 0
             conversationContinuePrompt = false
-            if !wasOpen {
+            if !sameCard {
                 conversationOverlayLineCapacity = 7
             }
             activeConversationOverlay = true
@@ -2274,10 +2299,40 @@ final class EnterpriseGlassesLink: PluginLink {
         ))
     }
 
+    private func conversationMaxScroll() -> Int {
+        GlassTemplates.joatAssistantConversationMaxScroll(
+            turns: conversationTurns, state: conversationState, minLineCapacity: conversationOverlayLineCapacity)
+    }
+
+    private func scheduleThinkingTick() {
+        guard !hubPageInBackground, !session.scheduler.closedByWearer,
+              activeConversationOverlay, conversationState == "thinking",
+              conversationTurns.last?.role == "user", conversationScrollFromTail == 0 else {
+            conversationTick?.cancel()
+            conversationTick = nil
+            return
+        }
+        guard conversationTick == nil, session.isReady else { return }
+        let tick = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.conversationTick = nil
+            guard self.session.isReady, self.activeConversationOverlay,
+                  self.conversationState == "thinking", self.conversationScrollFromTail == 0 else { return }
+            if !self.session.hasActiveOtaOperation && self.activeConfirm == nil &&
+               self.activePrompt == nil && self.activeNotificationPopup == nil {
+                self.presenter.animateThinkingRow()
+            }
+            self.scheduleThinkingTick()
+        }
+        conversationTick = tick
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(750), execute: tick)
+    }
+
     private func renderAssistantConversationOverlay() {
         pendingRetryRestoreWork?.cancel()
         pendingRetryRestoreWork = nil
         guard activeConversationOverlay else { return }
+        scheduleThinkingTick()
         let (sl, sr) = makeSpine(label: currentUnderlayTitle())
         // Normal JOAT replies carry NO gesture footer inside the box (`AssistantConversationSurface.ts:110-112`).
         let footer: String? = {
@@ -4993,12 +5048,18 @@ final class EnterpriseGlassesLink: PluginLink {
         // Only reset recovery backoff after a confirmed 5s heartbeat proves the page is
         // genuinely stable — `active` fires on `createPage` ACK before images
         // upload, so resetting there would turn `createPage -> image fail` into a 250ms loop.
+        if event.pageState?.isEnded == true {
+            conversationTick?.cancel()
+            conversationTick = nil
+        }
         if event.pageState == .heartbeat {
             // The SDK can renew a lease between image fragments.
             if !session.scheduler.hasPendingImages { consecutiveFailedRecoveries = 0 }
             if session.restartingControls { return }
             ensureGlassesMicSyncedIfNeeded()
         } else if event.pageState == .active {
+            hubPageInBackground = false
+            scheduleThinkingTick()
             ensureGlassesMicSyncedIfNeeded()
         } else if event.pageState == .closed {
             let wasIntentionalClose = session.scheduler.consumeIntentionalCloseFlag()
@@ -5045,7 +5106,8 @@ final class EnterpriseGlassesLink: PluginLink {
         // Never apply input from the departing page to its replacement. An
         // image upload alone does not change ownership of the controls.
         let preparingList: Bool
-        if case .list = surfaceMode, activeConfirm == nil, activePrompt == nil, activeNotificationPopup == nil {
+        if case .list = surfaceMode, activeConfirm == nil, activePrompt == nil, activeNotificationPopup == nil,
+           !activeConversationOverlay, activeAssistantOverlay == nil {
             preparingList = awaitingListRender
         } else {
             preparingList = false
@@ -5057,6 +5119,7 @@ final class EnterpriseGlassesLink: PluginLink {
         case .press(let value):
             if value == .longPressRelease && pendingLongPressStartedAt == nil { return }
             if changingPage {
+                Log.recordMetric("g2 input ignored reason=pageTransition event=\(value.rawValue) source=\(event.source.rawValue)")
                 cancelControlHold()
                 return
             }
@@ -5064,6 +5127,8 @@ final class EnterpriseGlassesLink: PluginLink {
         case .foreground(let entered):
             // Even: "The page comes to the front or leaves it." The page itself stays. Ending a held
             // press when it leaves is JOAT's own choice, so the microphone cannot stay open.
+            hubPageInBackground = !entered
+            scheduleThinkingTick()
             if !entered { cancelControlHold() }
             return
         case .menuOpened(let requestedWidget):
@@ -5232,13 +5297,7 @@ final class EnterpriseGlassesLink: PluginLink {
         // Floating JOAT Assistant Conversation Card overlay (`AssistantConversationSurface.ts` + `EventRouter.ts:966-983`)
         if activeConversationOverlay {
             if press == .scrollUp {
-                let turns = conversationTurns.isEmpty ? [("assistant", "Listening…")] : conversationTurns
-                let maxScroll = GlassTemplates.joatAssistantConversationMaxScroll(
-                    turns: turns,
-                    state: conversationState,
-                    showListeningGlyph: false,
-                    minLineCapacity: conversationOverlayLineCapacity
-                )
+                let maxScroll = conversationMaxScroll()
                 conversationScrollFromTail = min(maxScroll, conversationScrollFromTail + 1)
                 renderAssistantConversationOverlay()
                 return

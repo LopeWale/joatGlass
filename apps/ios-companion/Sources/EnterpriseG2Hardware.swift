@@ -2028,6 +2028,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
     @Published private(set) var readySerialNumber: String?
     @Published private(set) var heartbeatCount: UInt32 = 0
     @Published private(set) var ringGestureCount = 0
+    @Published private(set) var lastPageTimeoutAt: Date?
+    @Published private(set) var pageResumedAt: Date?
     @Published private(set) var lastRingEventAt: Date?
     @Published private(set) var lastControlInput: String?
     @Published private(set) var restartingControls = false
@@ -3086,6 +3088,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
         hubPageID = nil
         restartingControls = false
         ringGestureCount = 0
+        lastPageTimeoutAt = nil
+        pageResumedAt = nil
         lastRingEventAt = nil
         lastControlInput = nil
         pendingGestureAt = nil
@@ -3695,18 +3699,32 @@ final class EnterpriseG2SessionManager: ObservableObject {
         guard !manuallyDisconnected, readySessionGeneration == event.sessionGeneration,
               readySerialNumber == event.serialNumber else { return }
         let page = (event.details["pageSessionId"] as? NSNumber).flatMap { UInt32(exactly: $0) }
-        if event.details["pageSessionId"] != nil && page == nil { return }
+        // Log only typed fields from this authenticated session. A stale press
+        // must never count as input or reach a replacement page.
+        func rejectedPress(_ reason: String) {
+            guard let press = event.press else { return }
+            Log.recordMetric("g2 input ignored reason=\(reason) event=\(press.rawValue) source=\(event.source.rawValue) session=\(event.sessionGeneration)")
+        }
+        if event.details["pageSessionId"] != nil && page == nil {
+            rejectedPress("invalidPage")
+            return
+        }
         let signal = event.signal
         if event.pageState == .opening {
             guard scheduler.hasPageLease, let page else { return }
             hubPageID = page
         } else if let page {
-            guard scheduler.hasPageLease, hubPageID == nil || hubPageID == page else { return }
+            guard scheduler.hasPageLease, hubPageID == nil || hubPageID == page else {
+                rejectedPress(scheduler.hasPageLease ? "stalePage" : "inactivePage")
+                return
+            }
         } else if event.pageState == nil {
             // beta.17 sends only menu starts and timeout diagnostics outside a page.
             switch signal {
             case .menuOpened, .timeout, .microphone: break
-            default: return
+            default:
+                rejectedPress("missingPage")
+                return
             }
         }
         if event.pageState?.isEnded == true {
@@ -3753,6 +3771,12 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 invalidatedPage = (event.sessionGeneration, pageTrace)
             }
             Log.recordMetric("g2 PAGE ENDED phase=\(event.phase) event=\(event.event ?? "-") failure=\(event.failure ?? "-") \(commandTrace)")
+        }
+        if event.pageState == .failed && event.failure == "timedOut" {
+            lastPageTimeoutAt = Date()
+            pageResumedAt = nil
+        } else if event.pageState == .active && lastPageTimeoutAt != nil && pageResumedAt == nil {
+            pageResumedAt = Date()
         }
         logDisplayOwnership(event)
         // Explicit disconnect already retired the scheduler. Keep the SDK trace

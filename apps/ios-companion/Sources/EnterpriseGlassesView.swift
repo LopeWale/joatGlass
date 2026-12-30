@@ -206,7 +206,7 @@ struct EnterpriseGlassesSheet: View {
         } header: {
             Text("R1 & temple controls")
         } footer: {
-            Text("Ring presses reach JOAT through the glasses.")
+            Text("JOAT counts gestures the G2 identifies as R1 in this session. Zero gestures does not tell you whether the ring is paired. Restart renews the JOAT page only.")
         }
     }
 
@@ -465,6 +465,12 @@ struct EnterpriseGlassesSheet: View {
     private var clockAndSessionSection: some View {
         Section {
             LabeledContent("Heartbeats Confirmed", value: "\(session.heartbeatCount)")
+            if let timeout = session.lastPageTimeoutAt {
+                LabeledContent("Last page timeout", value: timeout.formatted(date: .omitted, time: .standard))
+                if let recovered = session.pageResumedAt {
+                    LabeledContent("Page restored", value: recovered.formatted(date: .omitted, time: .standard))
+                }
+            }
             LabeledContent("4-Mic Speaker Role", value: session.lastSpeakerRole)
             LabeledContent("BLE RTT (Page / Text / Img)") {
                 let p = session.lastPageRttMs.map { "\($0)ms" } ?? "—"
