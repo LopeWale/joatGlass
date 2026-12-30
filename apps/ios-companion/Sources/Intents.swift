@@ -24,7 +24,7 @@ struct StartBrainIntent: AppIntent {
 /// A Mac conversation connection must never suppress the iPhone's alert.
 struct ShowTextIntent: AppIntent {
     static let title: LocalizedStringResource = "Show Text on Glasses"
-    static let description = IntentDescription("Show an incoming iPhone message in the JOAT glasses inbox.")
+    static let description = IntentDescription("Show an incoming message in the JOAT glasses inbox.")
     static let supportedModes: IntentModes = .background
     static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
@@ -51,8 +51,8 @@ struct ShowTextIntent: AppIntent {
 /// Shortcut input explicitly selected by the wearer. This never opens a Mac
 /// thread or maps a user-supplied name to an upstream read receipt.
 struct ShowPhoneAlertIntent: AppIntent {
-    static let title: LocalizedStringResource = "Show iPhone Alert on Glasses"
-    static let description = IntentDescription("Add text from an iPhone automation to JOAT notifications.")
+    static let title: LocalizedStringResource = "Show Alert on Glasses"
+    static let description = IntentDescription("Add text from an automation to JOAT notifications.")
     static let supportedModes: IntentModes = .background
     static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 

@@ -4538,7 +4538,7 @@ private struct GlassAlertSources: View {
                     }
                 }
             } header: { Text("iPhone automations") } footer: {
-                Text("For other automations, use “Show iPhone Alert on Glasses”. Sources appear after first use.")
+                Text("For other automations, use “Show Alert on Glasses”. Sources appear after first use.")
             }
             Section("On this iPhone") {
                 if matches("Mail") { GlassSourceToggle("Mail", channel: "Mail", icon: "envelope") }
