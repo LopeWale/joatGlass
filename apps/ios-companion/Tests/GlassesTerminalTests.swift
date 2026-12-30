@@ -105,6 +105,7 @@ final class GlassesTerminalTests: XCTestCase {
     private func openClaude() async throws {
         func pick(_ title: String) {
             glasses.handle(kind: "input", message: ["event": [
+                "terminalPickerID": link.all("hud.list").last?["terminalPickerID"] as? String ?? "",
                 "containerName": "capdata", "selectedName": title, "selectedIndex": 0, "requestId": "r1"]])
         }
         glasses.openPicker(requestId: "r1")
@@ -136,17 +137,38 @@ final class GlassesTerminalTests: XCTestCase {
         }
         let rows = try XCTUnwrap(link.all("hud.list").last?["items"] as? [String])
         XCTAssertEqual(rows.count, 2)
-        func select(_ label: String) {
+        let picker = try XCTUnwrap(link.all("hud.list").last?["terminalPickerID"] as? String)
+        func select(_ label: String, pickerID: String) {
             glasses.handle(kind: "input", message: ["event": ["containerName": "capdata",
-                "selectedName": "AGENT TERMINAL", "selectedRow": label, "selectedIndex": 0, "requestId": "r1"]])
+                "terminalPickerID": pickerID, "selectedName": "AGENT TERMINAL", "selectedRow": label, "selectedIndex": 0, "requestId": "r1"]])
         }
-        select("old row")
+        select("old row", pickerID: picker)
+        select(rows[0], pickerID: "prior-render")
         await Task.yield()
         XCTAssertTrue(link.view.isEmpty)
-        select(rows[0])
+        select(rows[0], pickerID: picker)
         try await eventually("open active session") { self.link.view["returnToSessionHome"] as? Bool == true }
         XCTAssertTrue(TerminalMacStub.actions.isEmpty)
         XCTAssertTrue(link.all("prompt.present").isEmpty)
+    }
+
+    func testNewSessionRejectsOtherLanesAndReplayedSelections() async throws {
+        TerminalMacStub.state = claude()
+        try await openClaude()
+        let selection = try XCTUnwrap(link.view["openingSelectionId"] as? String)
+        func create(_ lane: String, _ opening: String) {
+            glasses.handle(kind: "input", message: ["event": [
+                "containerName": "capability-lifecycle", "selectedName": "terminal-new-session",
+                "requestId": "r1", "laneKey": lane, "openingSelectionId": opening]])
+        }
+        create("codex", selection)
+        create("claude", "retired")
+        await Task.yield()
+        XCTAssertTrue(TerminalMacStub.actions.isEmpty)
+        create("claude", selection)
+        create("claude", selection)
+        try await eventually("one new session") { TerminalMacStub.actions == ["new_session"] }
+        XCTAssertNotEqual(link.view["openingSelectionId"] as? String, selection)
     }
 
     func testOnlyTheDisplayedApprovalCanBeDecided() async throws {

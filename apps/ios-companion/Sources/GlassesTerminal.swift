@@ -62,6 +62,7 @@ final class GlassesTerminal: BrainFeature {
         case provider(String)
         case live(String)
     }
+    private var pickerID = UUID().uuidString
     private var pickerTargets: [PickerTarget] = []
     private var returnToSessionHome = false
     private var sessionRows: [SessionRowAction] = []
@@ -218,7 +219,7 @@ final class GlassesTerminal: BrainFeature {
                     )
                 } else {
                     let fresh = Self.buildAgentPickerModel(from: terminal.state.agents)
-                    if !hadCached || fresh.rows != self.lastRenderedPickerItems || !self.lastRenderedPickerSelectable {
+                    if !hadCached || fresh.rows != self.lastRenderedPickerItems || fresh.targets != self.pickerTargets || !self.lastRenderedPickerSelectable {
                         self.paintAgentPicker(agents: terminal.state.agents, requestId: requestId)
                     } else {
                         self.pickerTargets = fresh.targets
@@ -390,7 +391,7 @@ final class GlassesTerminal: BrainFeature {
                 self.screen = .sessionPicker(laneKey: resolvedLane, requestId: requestId)
                 self.pickerTargets = Self.buildAgentPickerModel(from: terminal.state.agents).targets
                 let fresh = Self.buildSessionPickerModel(laneKey: resolvedLane, agents: terminal.state.agents)
-                if !hadCached || fresh.rows != self.lastRenderedPickerItems || !self.lastRenderedPickerSelectable {
+                if !hadCached || fresh.rows != self.lastRenderedPickerItems || fresh.actions != self.sessionRows || !self.lastRenderedPickerSelectable {
                     self.paintSessionPicker(laneKey: resolvedLane, agents: terminal.state.agents, requestId: requestId)
                 } else {
                     self.sessionRows = fresh.actions
@@ -486,7 +487,7 @@ final class GlassesTerminal: BrainFeature {
                   case .sessionPicker(let curLane, let curReq) = self.screen,
                   curLane == laneKey, curReq == requestId else { return }
             let fresh = Self.buildSessionPickerModel(laneKey: laneKey, agents: terminal.state.agents)
-            if fresh.rows != self.lastRenderedPickerItems {
+            if fresh.rows != self.lastRenderedPickerItems || fresh.actions != self.sessionRows {
                 self.paintSessionPicker(laneKey: laneKey, agents: terminal.state.agents, requestId: requestId)
             } else {
                 self.sessionRows = fresh.actions
@@ -1010,6 +1011,8 @@ final class GlassesTerminal: BrainFeature {
             let upper = selected.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             guard upper == "AGENT TERMINAL" || upper.hasPrefix("AGENT TERMINAL · ") else { return }
 
+            let shown = pickerID
+            guard event.string("terminalPickerID") == shown else { return }
             if let visible = event.string("selectedRow") {
                 guard lastRenderedPickerItems.indices.contains(index),
                       lastRenderedPickerItems[index].utf16Prefix(64) == visible else { return }
@@ -1026,7 +1029,7 @@ final class GlassesTerminal: BrainFeature {
                 let target = pickerTargets[index]
                 let selection = event.string("traceId") ?? ConfirmGate.hex(12)
                 Task { @MainActor [weak self] in
-                    guard let self, self.visitRevision == revision else { return }
+                    guard let self, self.visitRevision == revision, self.pickerID == shown else { return }
                     switch target {
                     case .provider(let lane):
                         self.openSessionPickerFromAgentTap(laneKey: lane, requestId: curReq)
@@ -1057,7 +1060,7 @@ final class GlassesTerminal: BrainFeature {
                     ?? ("voice-" + ConfirmGate.hex(6))
                 let traceId = event.string("traceId") ?? resolvedReq
                 Task { @MainActor [weak self] in
-                    guard let self, self.visitRevision == revision else { return }
+                    guard let self, self.visitRevision == revision, self.pickerID == shown else { return }
                     self.openLiveSessionFromPicker(
                         laneKey: laneKey,
                         action: action,
@@ -1115,15 +1118,8 @@ final class GlassesTerminal: BrainFeature {
             case "terminal-switch-claude", "terminal-switch-codex", "terminal-switch-antigravity":
                 guard screen != .closed, isMatchingRequest(requestId) else { return }
                 let targetProvider = String(selected.dropFirst("terminal-switch-".count))
-                let resolvedReq: String
-                let resolvedSel: String
-                if case .liveSession(_, let curReq, let curSel) = screen {
-                    resolvedReq = requestId ?? curReq
-                    resolvedSel = curSel
-                } else {
-                    resolvedReq = requestId ?? currentRequestId ?? ("voice-" + ConfirmGate.hex(6))
-                    resolvedSel = resolvedReq
-                }
+                let resolvedReq = requestId ?? currentRequestId ?? ("voice-" + ConfirmGate.hex(6))
+                let resolvedSel = ConfirmGate.hex(12)
                 stopPolling()
                 if ownsActivePrompt {
                     ownsActivePrompt = false
@@ -1153,8 +1149,12 @@ final class GlassesTerminal: BrainFeature {
                 }
 
             case "terminal-new-session":
-                guard case .liveSession(let laneKey, let curReq, let curSel) = screen,
-                      isMatchingRequest(requestId) else { return }
+                guard case .liveSession(let laneKey, let curReq, let origin) = screen,
+                      requestId == curReq, event.string("laneKey") == laneKey,
+                      event.string("openingSelectionId") == origin else { return }
+                // Consume the selection before yielding so replay cannot start a second session.
+                let curSel = ConfirmGate.hex(12)
+                screen = .liveSession(laneKey: laneKey, requestId: curReq, selectionId: curSel)
                 stopPolling()
                 if ownsActivePrompt {
                     ownsActivePrompt = false
@@ -1409,6 +1409,11 @@ final class GlassesTerminal: BrainFeature {
     }
 
     private func sendHudList(_ list: [String: Any], requestId: String?) {
+        // Identical labels can point to different Mac sessions on refresh.
+        // Keep their opaque keys local and echo only the rendered list identity.
+        var list = list
+        pickerID = UUID().uuidString
+        list["terminalPickerID"] = pickerID
         if let menu {
             menu.sendList(list, requestId: requestId)
             return

@@ -2150,14 +2150,14 @@ final class EnterpriseG2SessionManager: ObservableObject {
     // A rejected UUID lookup says nothing about the SDK's advertisements.
     // A locked fallback expires on the first new sighting or radio reset.
     private var lockedCacheSerial: String?
-    private var rejectedDiscoverySerial: String?
+    private var rejectedDiscoverySerials = Set<String>()
 
     private func resetDiscovery() {
         sdkCachedSidesBySerial.removeAll()
         discoveredBySerial.removeAll()
         cachedAdmissionSerial = nil
         lockedCacheSerial = nil
-        rejectedDiscoverySerial = nil
+        rejectedDiscoverySerials.removeAll()
         rebuildCandidates()
     }
     private var readySessionGeneration: UInt64?
@@ -3381,13 +3381,13 @@ final class EnterpriseG2SessionManager: ObservableObject {
            !event.serialNumber.isEmpty,
            [.discovered, .connecting, .enterpriseAuthorizing, .businessAuthenticating, .ready].contains(event.phase) {
             if event.phase == .discovered {
-                if rejectedDiscoverySerial == event.serialNumber {
+                if rejectedDiscoverySerials.contains(event.serialNumber) {
                     guard scanning || preConnectDiscoverySerial == event.serialNumber else { return }
                 }
                 if lockedCacheSerial == event.serialNumber { lockedCacheSerial = nil }
                 sdkCachedSidesBySerial[event.serialNumber, default: [:]][side] = endpoint
                 if sdkHasCachedPeripherals(for: event.serialNumber) {
-                    rejectedDiscoverySerial = nil
+                    rejectedDiscoverySerials.remove(event.serialNumber)
                 }
             }
             let changed = discoveredBySerial[event.serialNumber]?[side] != endpoint
@@ -3502,7 +3502,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
 
         if event.phase == .ready && event.side == nil {
-            rejectedDiscoverySerial = nil
+            rejectedDiscoverySerials.remove(event.serialNumber)
             admission = AdmissionRecovery()
             endpointRecovery = EndpointRecovery()
             cancelReconnectTimers(cancelPreConnect: true)
@@ -3587,7 +3587,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 let cached = sdkCachedSidesBySerial[sn]
                 let complete = cached?[.left] != nil && cached?[.right] != nil && cached?[.left] != cached?[.right]
                 lockedCacheSerial = !rejectedCache && (complete || lockedCacheSerial == sn) ? sn : nil
-                rejectedDiscoverySerial = sn
+                rejectedDiscoverySerials.insert(sn)
                 sdkCachedSidesBySerial.removeValue(forKey: event.serialNumber)
                 discoveredBySerial.removeValue(forKey: event.serialNumber)
                 rebuildCandidates()

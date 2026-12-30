@@ -399,6 +399,12 @@ final class EnterpriseG2HMITests: XCTestCase {
         // The SDK reports admission failure without allocating a new session.
         event(.failed, nil, 1, "deviceNotSeen")
         let attempts = sdk.endpointRequests.count
+        for side in [EnterpriseTempleSide.left, .right] {
+            sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: "G2SN0012345679", side: side, endpointID: UUID(), sessionGeneration: 1,
+                attemptGeneration: nil, phase: .discovered, failure: nil))
+        }
+        event(.discovered, .left, 1)
         event(.discovered, .right, 1) // delayed, outside an active scan
         XCTAssertFalse(session.sdkHasCachedPeripherals(for: sn))
         try XCTUnwrap(pending.popLast()).1.perform()
@@ -1526,6 +1532,9 @@ final class EnterpriseG2HMITests: XCTestCase {
                 guard kind == "input", let event = body["event"] as? [String: Any],
                       event["containerName"] as? String == "capdata",
                       let id = event["requestId"] as? String else { return }
+                if event["selectedName"] as? String == "AGENT TERMINAL" {
+                    XCTAssertEqual(event["terminalPickerID"] as? String, "render-1")
+                }
                 selections.append(id)
             }
             for (i, title) in ["MESSAGES", "MAIL", "REMINDERS", "QUICKNOTES", "NEWS", "AGENT TERMINAL"].enumerated() {
@@ -1533,7 +1542,7 @@ final class EnterpriseG2HMITests: XCTestCase {
                 let next = "screen-\(i)"
                 let epoch = h.session.scheduler.pageEpoch
                 h.link.send(["kind": "hud.list", "title": title, "requestId": next,
-                             "items": ["Example \(title) row"], "selectable": true, "hint": "tap"])
+                             "terminalPickerID": "render-1", "items": ["Example \(title) row"], "selectable": true, "hint": "tap"])
                 h.emit("click", "ring")
                 XCTAssertFalse(selections.contains(next), "Tap on the old screen selected \(title) before mount")
                 let finish = try XCTUnwrap(h.sdk.heldCommand)
@@ -2028,13 +2037,24 @@ final class EnterpriseG2HMITests: XCTestCase {
             try await listNotifications(h.link, ["Reading"])
             h.emit("click")
             try await Task.sleep(for: .milliseconds(150))
-            try await listNotifications(h.link, ["Reading", "Incoming"])
+            h.link.send(["kind": "hud.notifications", "cards": [
+                ["id": "n-1", "app": "Mail", "sender": "Peer", "body": "Incoming"],
+                ["id": "n-0", "app": "Messages", "sender": "Sender 0", "body": "Reading"]
+            ]])
             h.link.send(["kind": "hud.text", "containerId": 2, "contentKind": "notification",
                          "traceId": "n-1", "text": "Peer · Mail\nIncoming"])
             try await Task.sleep(for: .milliseconds(150))
             XCTAssertTrue(h.link.presenter.activeSpec?.textContainers.contains {
                 $0.name == "note-body" && $0.content.contains("Reading")
             } == true)
+            h.emit("doubleClick")
+            try await Task.sleep(for: .milliseconds(180))
+            XCTAssertTrue(h.link.presenter.activeSpec?.textContainers.contains {
+                $0.name == "hint" && $0.content.hasPrefix("2 of 2")
+            } == true, "The overview must stay on the original row after a prepend")
+            XCTAssertTrue(dismissed.isEmpty)
+            h.emit("click")
+            try await Task.sleep(for: .milliseconds(180))
             h.emit("click")
             try await Task.sleep(for: .milliseconds(180))
             XCTAssertEqual(dismissed, ["n-0"])

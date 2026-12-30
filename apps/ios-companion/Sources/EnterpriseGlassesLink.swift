@@ -225,10 +225,12 @@ final class EnterpriseGlassesLink: PluginLink {
         let contextLabel: String?
         let controlStartIndex: Int?
         let reminderCard: [String: Any]?
+        let terminalPickerID: String?
         let terminalCard: (mode: String, dim: String, bright: String)?
         let quickNotesPage: (index: Int, count: Int)?
         let pageControls: (newerIndex: Int?, olderIndex: Int?)?
     }
+    private var terminalPickerID: String?
     private var activeListItems: [String] = []
     private var activeListRequestId: String?
     private var activeListSelection = 0
@@ -890,6 +892,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 items: rawListItems,
                 explicit: object["terminalCard"] as? [String: Any]
             )
+            terminalPickerID = object["terminalPickerID"] as? String
             activeTerminalCard = selectable ? parsedTerminalCard : nil
             awaitingListRender = true
             activeListItems = rawListItems
@@ -913,6 +916,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 contextLabel: contextLabel,
                 controlStartIndex: controlStart,
                 reminderCard: activeReminderCardDict,
+                terminalPickerID: terminalPickerID,
                 terminalCard: activeTerminalCard,
                 quickNotesPage: activeQuickNotesPage,
                 pageControls: activePageControls
@@ -2025,9 +2029,9 @@ final class EnterpriseGlassesLink: PluginLink {
             ?? max(0, min(homeNotificationCards.count - 1, markedNotificationIndex))
     }
 
-    private func markNotification(_ index: Int) {
+    private func markNotification(_ index: Int, reading: Bool = false) {
         markedNotificationIndex = index
-        markedNotificationId = index > 0 ? homeNotificationCards[safe: index].map(Self.cardId) : nil
+        markedNotificationId = reading || index > 0 ? homeNotificationCards[safe: index].map(Self.cardId) : nil
     }
 
     private func moveNotificationMark(by step: Int) {
@@ -2154,7 +2158,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private func browseNotifications() {
         let index = markedNotification
         guard let card = homeNotificationCards[safe: index] else { return }
-        markNotification(index)
+        markNotification(index, reading: true)
         notificationCardLockedLines = 6
         activeNotificationPopup = popupState(fromCard: card, browsing: true)
         notificationCardTimer?.cancel()
@@ -2182,7 +2186,7 @@ final class EnterpriseGlassesLink: PluginLink {
         }
         let current = homeNotificationCards.firstIndex { Self.cardId($0) == popup.id.lowercased() } ?? 0
         let next = (current + step + count) % count
-        markNotification(next)
+        markNotification(next, reading: true)
         activeNotificationPopup = popupState(fromCard: homeNotificationCards[next], browsing: true)
         renderActiveNotificationCard()
     }
@@ -2201,7 +2205,7 @@ final class EnterpriseGlassesLink: PluginLink {
             }
         }
         if let next = homeNotificationCards.first {
-            markNotification(0)
+            markNotification(0, reading: true)
             // Update `activeNotificationPopup` BEFORE `emitUplink` so synchronous `Cards.retire(popup.id)`
             // + `Cards.publish()` never tears down the popup or mounts Overview between cards.
             notificationCardLockedLines = 6
@@ -2737,7 +2741,7 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private func homeOverviewPage() -> G2PageSpec {
         let marked = markedNotification
-        markNotification(marked)
+        markNotification(marked, reading: activeNotificationPopup?.browsing == true)
         return GlassTemplates.joatHomeOverview(
             time: currentClockString(meridiem: true),
             day: homeDayLine(),
@@ -4544,6 +4548,7 @@ final class EnterpriseGlassesLink: PluginLink {
         activeListSelection = 0
         activeListHint = snap.hint
         activeReminderCardDict = snap.reminderCard
+        terminalPickerID = snap.terminalPickerID
         activeTerminalCard = snap.terminalCard
         activeListPreview = snap.terminalCard?.bright
         activeQuickNotesPage = snap.quickNotesPage
@@ -5434,6 +5439,7 @@ final class EnterpriseGlassesLink: PluginLink {
                     // the paginated QuickNotes archive list (`quickNotesPage != nil`), NEVER on
                     // `QUICKNOTES · PREP NOTE`, `FINISH`, `DISCARD?`, `AI CUES`, or `REMINDERS`.
                     if upperSel.hasPrefix("AGENT TERMINAL"), let row = activeListItems[safe: idx] {
+                        evPayload["terminalPickerID"] = terminalPickerID
                         evPayload["selectedRow"] = row
                     }
                     if upperSel == "QUICKNOTES", let qnPage = activeQuickNotesPage {
@@ -5787,6 +5793,8 @@ final class EnterpriseGlassesLink: PluginLink {
                 "event": [
                     "containerName": "capability-lifecycle",
                     "selectedName": "terminal-new-session",
+                    "laneKey": terminalLaneKey,
+                    "openingSelectionId": terminalSelectionID,
                     "requestId": activeListRequestId ?? "",
                 ]
             ])
