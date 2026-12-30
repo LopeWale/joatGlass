@@ -1818,6 +1818,9 @@ final class EnterpriseG2HMITests: XCTestCase {
             let ticks = h.sdk.sentCommands.dropFirst(start)
             XCTAssertFalse(ticks.isEmpty)
             XCTAssertTrue(ticks.allSatisfy { $0.name == "updateText" })
+            let alternate = content()
+            h.emit("scrollDown", "ring")
+            XCTAssertEqual(content(), alternate)
             XCTAssertNil(h.session.lastGestureToAckMs)
             h.emit("foregroundExit")
             let paused = content()
@@ -1873,6 +1876,26 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
     }
 
+    func testAssistantCanResumeAfterListWithoutRetiringItself() async throws {
+        try await withControls { h in
+            let question = ["role": "user", "text": "First"]
+            @MainActor func snapshot(_ revision: Int, _ state: String, _ answer: String? = nil) {
+                var turns = [question]
+                if let answer { turns.append(["role": "assistant", "text": answer]) }
+                h.link.send(["kind": "assistant.conversation", "conversationId": "returning",
+                             "revision": revision, "state": state, "turns": turns])
+            }
+            snapshot(1, "ready", "Previous")
+            h.link.send(["kind": "hud.list", "title": "AGENDA", "items": ["Item"]])
+            snapshot(2, "thinking")
+            snapshot(3, "answering", "Partial")
+            snapshot(4, "ready", "Complete")
+            XCTAssertTrue(h.link.presenter.activeSpec?.textContainers.contains {
+                $0.name == "conversation" && $0.content.contains("Complete")
+            } == true)
+        }
+    }
+
     func testDisplayTimeoutDoesNotMeanPairLostOrRingUnpaired() async throws {
         try await withControls { h in
             h.sdk.onEvenHubEvent?(EnterpriseHubEvent(namespace: EnterpriseG2SessionManager.namespace,
@@ -1887,6 +1910,8 @@ final class EnterpriseG2HMITests: XCTestCase {
             for _ in 0..<250 where !h.session.scheduler.isPageActive {
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
+            h.emit(nil, page: 42, phase: "heartbeat")
+            XCTAssertNil(h.session.pageResumedAt)
             h.emit(nil, page: 43, phase: "opening")
             h.emit(nil, page: 43, phase: "active")
             XCTAssertNil(h.session.pageResumedAt)

@@ -3779,7 +3779,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
         if event.pageState?.isEnded == true {
             if event.failure == "timedOut" { lastPageTimeoutAt = Date() }
             pageResumedAt = nil
-        } else if event.pageState == .heartbeat, !scheduler.hasPendingImages,
+        } else if event.pageState == .heartbeat, let page, page == hubPageID,
+                  scheduler.isPageActive, !scheduler.pageTransitionPending, !scheduler.hasPendingImages,
                   lastPageTimeoutAt != nil, pageResumedAt == nil {
             pageResumedAt = Date()
         }

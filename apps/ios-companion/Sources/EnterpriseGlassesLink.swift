@@ -1000,7 +1000,10 @@ final class EnterpriseGlassesLink: PluginLink {
             let op = (object["operation"] as? String) ?? "replace"
             let incomingCid = ((object["conversationId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let incomingRev = Self.intValue(object["revision"]) ?? 0
-            let sameCard = activeConversationOverlay && incomingCid == (activeConversationId ?? "")
+            // A list may temporarily cover this conversation without retiring it.
+            let sameCard = incomingCid.isEmpty
+                ? activeConversationOverlay && activeConversationId == nil
+                : incomingCid == activeConversationId
             if sameCard, incomingRev > 0, incomingRev < activeConversationRevision { return }
             if op == "dismiss" {
                 retireConversationId(incomingCid.isEmpty ? activeConversationId : incomingCid)
@@ -5299,11 +5302,13 @@ final class EnterpriseGlassesLink: PluginLink {
         if activeConversationOverlay {
             if press == .scrollUp {
                 let maxScroll = conversationMaxScroll()
-                conversationScrollFromTail = min(maxScroll, conversationScrollFromTail + 1)
+                guard conversationScrollFromTail < maxScroll else { return }
+                conversationScrollFromTail += 1
                 renderAssistantConversationOverlay()
                 return
             } else if press == .scrollDown {
-                conversationScrollFromTail = max(0, conversationScrollFromTail - 1)
+                guard conversationScrollFromTail > 0 else { return }
+                conversationScrollFromTail -= 1
                 renderAssistantConversationOverlay()
                 return
             } else if press == .click {
