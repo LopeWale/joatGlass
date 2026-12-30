@@ -46,7 +46,7 @@ final class MacTerminal: ObservableObject {
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: FlexKey.self)
-            self.id = c.nonEmptyString(["id", "approvalId", "approval_id"]) ?? UUID().uuidString
+            self.id = c.nonEmptyString(["id", "approvalId", "approval_id"]) ?? ""
             self.kind = c.nonEmptyString(["kind", "type"]) ?? "tool"
             self.summary = c.string(["summary", "description", "detail", "title"]) ?? ""
         }
@@ -665,20 +665,31 @@ final class MacTerminal: ObservableObject {
     }
 
     @discardableResult
-    func decideApproval(decision: String, provider: String? = nil) async -> Bool {
+    func decideApproval(decision: String, provider: String? = nil, approvalID: String? = nil) async -> Bool {
         let cleanDecision = decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard cleanDecision == "approve" || cleanDecision == "deny" else {
             actionError = "Decision must be 'approve' or 'deny'."
             return false
         }
-        var body: [String: Any] = ["action": "decide_approval", "decision": cleanDecision]
-        let cleanProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let cleanProvider, !cleanProvider.isEmpty {
-            body["provider"] = cleanProvider
+        // A provider-only decision defaults to queue position one on the Mac.
+        // Resolve a unique target and send its immutable ID even for voice.
+        let target = provider?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let matches = state.agents.filter { agent in
+            (agent.pendingApprovals > 0 || !agent.pendingApprovalItems.isEmpty)
+                && (target.isEmpty || [agent.name, agent.provider, agent.displayTitle].contains { $0.lowercased() == target })
         }
-        let label = (cleanProvider?.isEmpty == false)
-            ? "decide_approval(\(cleanDecision),\(cleanProvider!))"
-            : "decide_approval(\(cleanDecision))"
+        guard !connectionFailed, matches.count == 1, let agent = matches.first,
+              let item = agent.pendingApprovalItems.first, !item.id.isEmpty,
+              approvalID.map({ $0 == item.id }) ?? (max(agent.pendingApprovals, agent.pendingApprovalItems.count) == 1)
+        else {
+            actionError = "Choose a current request in Agent Terminal."
+            return false
+        }
+        let lane = agent.name.isEmpty ? agent.provider : agent.name
+        guard !lane.isEmpty else { actionError = "Choose an agent first."; return false }
+        let body: [String: Any] = ["action": "decide_approval", "decision": cleanDecision,
+                                   "provider": lane, "approvalId": item.id]
+        let label = "decide_approval(\(cleanDecision),\(lane))"
         return await sendConfig(body, logLabel: label)
     }
 

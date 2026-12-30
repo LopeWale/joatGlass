@@ -244,7 +244,18 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         return (JOATSettings.resolveDefaultStore().object(forKey: Cues.enabledKey) as? NSNumber)?.boolValue ?? false
     }
 
+    static let transcriptKey = "joat.quicknotes.glassesTranscript"
+    static func showsTranscript(in store: UserDefaults = JOATSettings.resolveDefaultStore()) -> Bool {
+        store.object(forKey: transcriptKey) as? Bool ?? true
+    }
+    private var lastTranscriptSetting = QuickNotes.showsTranscript()
+
     private func handleCuesSettingChanged() {
+        let transcript = Self.showsTranscript()
+        if transcript != lastTranscriptSetting {
+            lastTranscriptSetting = transcript
+            if active, current, page == .live { paintLive(force: true) }
+        }
         let nowEnabled = Self.currentCuesEnabled(cues: cues)
         guard nowEnabled != lastKnownCuesEnabled else { return }
         lastKnownCuesEnabled = nowEnabled
@@ -1567,7 +1578,8 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         }
         let body = (lines + (notice.map { [$0] } ?? [])).joined(separator: "\n")
         // The glasses reader breaks lines and pages itself, so this sends plain text.
-        let trimmedBody = String(body.suffix(Self.liveCharacters))
+        let trimmedBody = Self.showsTranscript() ? String(body.suffix(Self.liveCharacters))
+            : (notice ?? (capturing ? "Listening… Transcript hidden" : "Paused · Transcript hidden"))
         let s = recordedSeconds
         let clock = String(format: "%02d:%02d", s / 60, s % 60)
         let hint = holding ? "● Listening \(clock) · let go: done"

@@ -9,6 +9,7 @@ private final class TerminalMacStub: URLProtocol {
     static var onAction: ((String) -> (Int, [String: Any])?)?
     static var actions: [String] = []
     static var stateReads = 0
+    static var decisionIDs: [String] = []
 
     static func reset() {
         offline = false
@@ -16,6 +17,7 @@ private final class TerminalMacStub: URLProtocol {
         onAction = nil
         actions = []
         stateReads = 0
+        decisionIDs = []
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -28,7 +30,9 @@ private final class TerminalMacStub: URLProtocol {
             while case let n = stream.read(&buffer, maxLength: buffer.count), n > 0 { body.append(contentsOf: buffer[0..<n]) }
             stream.close()
         }
-        let action = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["action"] as? String
+        let requestBody = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        let action = requestBody?["action"] as? String
+        let decisionID = requestBody?["approvalId"] as? String
         let url = request.url!
         DispatchQueue.main.async { [self] in
             if Self.offline {
@@ -38,6 +42,7 @@ private final class TerminalMacStub: URLProtocol {
             var answer: (Int, [String: Any]) = (200, Self.state)
             if let action {
                 Self.actions.append(action)
+                if action == "decide_approval" { Self.decisionIDs.append(decisionID ?? "") }
                 if let custom = Self.onAction?(action) { answer = custom } else { answer.1 = Self.state }
             } else {
                 Self.stateReads += 1
@@ -120,6 +125,28 @@ final class GlassesTerminalTests: XCTestCase {
 
     private func title() -> String? { link.view["terminalTitle"] as? String }
     private func reason() -> String { link.view["terminalReason"] as? String ?? "" }
+
+    func testOnlyTheDisplayedApprovalCanBeDecided() async throws {
+        TerminalMacStub.state = claude()
+        try await openClaude()
+        var agent = try XCTUnwrap((claude()["agents"] as? [[String: Any]])?.first)
+        agent["pendingApprovals"] = 2
+        agent["pendingApprovalItems"] = [["id": "first", "summary": "Run check"], ["id": "second", "summary": "Other"]]
+        TerminalMacStub.state = ["agents": [agent]]
+        try await eventually("approval on lens") { self.link.view["approvalId"] as? String == "first" }
+        let selection = try XCTUnwrap(link.view["openingSelectionId"] as? String)
+        func decide(_ id: String, _ selected: String) {
+            glasses.handle(kind: "terminal.action", message: ["action": "deny_terminal",
+                "laneKey": "claude", "openingSelectionId": selected, "approvalId": id])
+        }
+        decide("old", selection)
+        decide("first", "previous-visit")
+        tap("approve_terminal")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(TerminalMacStub.decisionIDs.isEmpty)
+        decide("first", selection)
+        try await eventually("exact request sent") { TerminalMacStub.decisionIDs == ["first"] }
+    }
 
     func testAnUnreachableMacIsCheckedOnTapAndTheAgentComesBackByItself() async throws {
         TerminalMacStub.state = claude()

@@ -839,6 +839,7 @@ final class GlassesTerminal: BrainFeature {
             "activity": offline ? activity : (transientStatus ?? activity),
             "terminalReason": String((offline ? reason : (transientStatus ?? reason)).prefix(64)),
             "approvals": approvalCount,
+            "laneKey": laneName,
             "conversationId": String("\(laneName)-\(sessionTag)".prefix(128)),
             "messages": mappedMessages,
             "historyTruncated": false,
@@ -847,6 +848,10 @@ final class GlassesTerminal: BrainFeature {
             "toolCount": toolCount,
             "supportsSessionMenu": true,
         ]
+        if approvalCount > 0 {
+            terminalDict["approvalId"] = agent?.pendingApprovalItems.first?.id ?? ""
+            terminalDict["approvalSummary"] = firstApprovalSummaryText(for: agent)
+        }
         if let title { terminalDict["terminalTitle"] = title }
         if let ws = workspaceBasename(from: agent?.cwd ?? "") {
             terminalDict["workspace"] = ws
@@ -1258,18 +1263,21 @@ final class GlassesTerminal: BrainFeature {
                     }
                 }
 
-            case "approve_terminal":
+            case "approve_terminal", "deny_terminal":
+                guard let id = message.string("approvalId"), !id.isEmpty,
+                      message.string("laneKey") == providerName,
+                      id == agent?.pendingApprovalItems.first?.id,
+                      message.string("openingSelectionId") == String(selId.prefix(128)) else {
+                    self.lastInlineError = "Request changed. Review the current request."
+                    self.emitCurrentTerminalViewIfOpen(force: true)
+                    return
+                }
                 self.lastInlineError = nil
-                let ok = await terminal.decideApproval(decision: "approve", provider: providerName)
+                let decision = action == "approve_terminal" ? "approve" : "deny"
+                let ok = await terminal.decideApproval(decision: decision, provider: providerName, approvalID: id)
+                guard case .liveSession(laneKey, reqId, selId) = self.screen else { return }
                 if !ok { self.lastInlineError = terminal.actionError }
-                self.emitCurrentTerminalViewIfOpen(force: false)
-                self.startPolling()
-
-            case "deny_terminal":
-                self.lastInlineError = nil
-                let ok = await terminal.decideApproval(decision: "deny", provider: providerName)
-                if !ok { self.lastInlineError = terminal.actionError }
-                self.emitCurrentTerminalViewIfOpen(force: false)
+                self.emitCurrentTerminalViewIfOpen(force: true)
                 self.startPolling()
 
             case "cancel_terminal":

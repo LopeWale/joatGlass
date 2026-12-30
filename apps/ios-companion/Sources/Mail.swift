@@ -8,7 +8,7 @@ import FoundationModels
 /// Standalone multi-account Gmail engine on the iPhone (`imap.gmail.com:993` +
 /// `smtp.gmail.com:465`), serving both the `Mail` tab in `JOAT Brain` and the
 /// `MAIL` capability + voice/confirm flows on the Even Realities G2 glasses.
-final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
+final class Mail: ObservableObject, VoiceCommand {
     struct MessageItem: Codable, Identifiable, Equatable {
         let id: String
         let uid: UInt32
@@ -109,7 +109,6 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
 
     private var messagesByAccount: [String: [MessageItem]] = [:]
     private var testSeededAccounts: [GmailAccount] = []
-    private var heldIds: [String] = []
     private var selectedThread: (id: String, at: Date)?
     private var visit: (requestId: String, selectionId: String)?
     private var threadIdOnGlass: String?
@@ -251,7 +250,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         defer { syncing = false }
 
         var anyMutated = false
-        var newIncomingItems: [(GmailAccount, MessageItem)] = []
+        var newIncomingItems: [(GmailAccount, MessageItem, String, Bool)] = []
         let now = Date()
 
         for account in accounts {
@@ -302,7 +301,12 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
                         let isAlreadyKnown = existingUIDs.contains(item.uid)
                             || (!item.messageIdHeader.isEmpty && existingMessageIds.contains(item.messageIdHeader))
                         if !isAlreadyKnown && !item.outgoing && item.unread {
-                            newIncomingItems.append((account, item))
+                            // Save the card before advancing UIDNEXT, including
+                            // while offline or waiting for the spam verdict.
+                            let screen = cards.filtering
+                            if let id = stageArrival(item, screen: screen) {
+                                newIncomingItems.append((account, item, id, screen))
+                            }
                         }
                     }
                     if !converted.isEmpty {
@@ -331,27 +335,31 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
             }
         }
 
-        for (account, item) in newIncomingItems.sorted(by: { $0.1.at < $1.1.at }) {
-            await handleIncomingArrival(item, account: account)
+        for (account, item, id, screen) in newIncomingItems.sorted(by: { $0.1.at < $1.1.at }) {
+            if screen {
+                await handleIncomingArrival(item, account: account, cardID: id)
+            } else {
+                lastArrival = Date()
+                presentArrival(item.id, cardID: id)
+            }
         }
     }
 
-    // MARK: - Incoming Card Gating (Direct-Only + SpamCheck + MessageHold)
+    // MARK: - Incoming Card Gating (Optional filters and offline cards)
 
     @MainActor
-    private func handleIncomingArrival(_ item: MessageItem, account: GmailAccount) async {
-        let threadId = "\(account.id)|\(item.threadKey)"
-        if isThreadOpenOnGlass?(threadId) == true {
-            cards.recordReadOrigin("mail:\(item.id)")
-            markThreadRead(threadId)
-            onThreadChange?()
-            return
-        }
-        if directOnlyOnGlasses && item.isBulk {
+    private func handleIncomingArrival(_ item: MessageItem, account: GmailAccount, cardID: String) async {
+        guard cards.allows("Mail") else { return }
+        if cards.filtering && directOnlyOnGlasses && item.isBulk {
             Log.add("mail in (\(account.label)): skipped glasses card for bulk/automated email")
             return
         }
 
+        guard cards.filtering else {
+            lastArrival = Date()
+            presentArrival(item.id, cardID: cardID)
+            return
+        }
         let isKnownSender = isKnownCorrespondent(email: item.fromEmail)
         let checkText = item.snippet.isEmpty ? item.subject : "\(item.subject) — \(item.snippet)"
 
@@ -365,13 +373,13 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
             }
         }
 
-        if isSpam == true {
+        if cards.filtering && isSpam == true {
             Log.add("mail in (\(account.label)): kept off the glasses as spam")
             return
         }
 
         lastArrival = Date()
-        presentArrival(item.id)
+        presentArrival(item.id, cardID: cardID)
     }
 
     private func isKnownCorrespondent(email: String) -> Bool {
@@ -388,39 +396,21 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         return false
     }
 
-    private func presentArrival(_ itemId: String) {
-        guard findMessage(byId: itemId) != nil else { return }
-        if let ready = glassesReady, !ready() {
-            if !heldIds.contains(itemId) {
-                heldIds.append(itemId)
-            }
-            Log.add("mail in: held until glasses are ready (\(heldIds.count) waiting)")
-            onChange?()
-            return
-        }
-        showCard(for: itemId, speak: true)
-    }
-
-    func showHeld() {
-        guard !heldIds.isEmpty else { return }
-        let ids = heldIds
-        heldIds.removeAll()
-        Log.add("mail in: showing \(ids.count) held email(s)")
-        for id in ids {
-            showCard(for: id, speak: false)
-        }
-    }
-
-    private func showCard(for itemId: String, speak: Bool) {
-        guard let item = findMessage(byId: itemId) else { return }
+    private func stageArrival(_ item: MessageItem, screen: Bool = false) -> String? {
         let multiAccount = accountStore.enabledAccounts.count >= 2
         let source = multiAccount ? "[\(item.accountLabel)] \(item.fromName)" : item.fromName
         let summary = item.snippet.isEmpty ? item.subject : "\(item.subject) — \(item.snippet)"
         let fullBody = item.body.isEmpty ? summary : "\(item.subject)\n\(item.body)"
-        cards.post(source: source, channel: "Mail", summary: summary, body: fullBody,
-                   at: item.at, originId: "mail:\(item.id)")
+        return cards.post(source: source, channel: "Mail", summary: summary, body: fullBody,
+                   at: item.at, originId: "mail:\(item.id)", presentNow: false, held: screen)
+    }
 
-        let fresh = speak && Date().timeIntervalSince(item.at) <= Self.staleArrivalSeconds
+    private func presentArrival(_ itemId: String, cardID: String, speak: Bool = true) {
+        guard cards.allows("Mail"), let item = findMessage(byId: itemId), item.unread else { return }
+        let connected = glassesReady?() ?? true
+        guard cards.presentSaved(cardID, connected: connected) else { return }
+
+        let fresh = speak && connected && Date().timeIntervalSince(item.at) <= Self.staleArrivalSeconds
         if fresh {
             say?("Email from \(item.fromName): \(item.subject)")
         }
@@ -468,7 +458,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         }
 
         let visibleThreads = threads.filter { summary in
-            guard directOnlyOnGlasses else { return true }
+            guard cards.filtering && directOnlyOnGlasses else { return true }
             // Keep threads that have at least one direct message or any user reply
             return summary.messages.contains(where: { !$0.isBulk || $0.outgoing })
         }
@@ -514,7 +504,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         if let requestId, let traceId { visit = (requestId, traceId) }
         if let traceId { threadReaderId = traceId }
 
-        markThreadRead(threadId)
+        if requestId != nil || traceId != nil { markThreadRead(threadId) }
 
         guard let summary = threads.first(where: { $0.id == threadId }) else {
             return [
@@ -580,10 +570,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         guard let origin = originId, origin.hasPrefix("mail:") else { return }
         let itemId = String(origin.dropFirst("mail:".count))
         guard let item = findMessage(byId: itemId) else { return }
-        let threadId = "\(item.accountId)|\(item.threadKey)"
-        if threads.contains(where: { $0.id == threadId }) {
-            markThreadRead(threadId, acknowledgeCards: false)
-        } else if item.unread, var list = messagesByAccount[item.accountId] {
+        if item.unread, var list = messagesByAccount[item.accountId] {
             var uids: [UInt32] = []
             for i in list.indices where list[i].id == itemId && list[i].unread {
                 list[i].unread = false
@@ -663,7 +650,7 @@ final class Mail: ObservableObject, VoiceCommand, HoldableChannel {
         list.append(item)
         messagesByAccount[account.id] = list
         rebuildThreads(notify: false)
-        showCard(for: itemId, speak: false)
+        if let id = stageArrival(item) { presentArrival(itemId, cardID: id, speak: false) }
     }
 
     // MARK: - Glasses Draft UI (`Prompts` + `ConfirmGate`)

@@ -137,10 +137,10 @@ final class JOATRuntime: NSObject, UNUserNotificationCenterDelegate {
 
     private static let reconnectNoticeId = "joat.glasses.reconnect"
 
-    private static func showReconnectNotice(_ needed: Bool) {
+    static func showReconnectNotice(_ needed: Bool) {
         guard Bundle.main.bundleIdentifier != nil else { return }
         let center = UNUserNotificationCenter.current()
-        guard needed else {
+        guard needed, UserDefaults.standard.object(forKey: GlassAlerts.reconnect) as? Bool != false else {
             center.removeDeliveredNotifications(withIdentifiers: [reconnectNoticeId])
             center.removePendingNotificationRequests(withIdentifiers: [reconnectNoticeId])
             return

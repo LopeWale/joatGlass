@@ -20,6 +20,62 @@ struct StartBrainIntent: AppIntent {
     }
 }
 
+/// Keep the identifier and parameter names of the original Message automation.
+/// A Mac conversation connection must never suppress the iPhone's alert.
+struct ShowTextIntent: AppIntent {
+    static let title: LocalizedStringResource = "Show Text on Glasses"
+    static let description = IntentDescription("Show an incoming iPhone message in the JOAT glasses inbox.")
+    static let supportedModes: IntentModes = .background
+    static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+
+    @Parameter(title: "From") var from: String
+    @Parameter(title: "Message") var message: String
+    @Parameter(title: "Group") var group: String?
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Show \(\.$message) from \(\.$from) on the glasses") { \.$group }
+    }
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        guard GlassAlerts.allows(GlassAlerts.phoneMessages) else { return .result() }
+        let runtime = JOATRuntime.shared
+        if runtime.brain == nil { runtime.start(reason: "Shortcuts: Show Text on Glasses") }
+        await runtime.brain?.cards.receivePhoneText(from: from, message: message, group: group) {
+            runtime.enterpriseLink.isConnected
+        }
+        return .result()
+    }
+}
+
+/// Shortcut input explicitly selected by the wearer. This never opens a Mac
+/// thread or maps a user-supplied name to an upstream read receipt.
+struct ShowPhoneAlertIntent: AppIntent {
+    static let title: LocalizedStringResource = "Show iPhone Alert on Glasses"
+    static let description = IntentDescription("Add text from an iPhone automation to JOAT notifications.")
+    static let supportedModes: IntentModes = .background
+    static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+
+    @Parameter(title: "App name") var appName: String
+    @Parameter(title: "Text") var text: String
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty, let name = GlassAlerts.register(appName) else {
+            return .result(value: "Provide an app name and text.")
+        }
+        let channel = GlassAlerts.phonePrefix + name
+        guard GlassAlerts.allows(channel) else { return .result(value: "Source muted in JOAT.") }
+        let runtime = JOATRuntime.shared
+        if runtime.brain == nil { runtime.start(reason: "Shortcuts: iPhone alert") }
+        guard let brain = runtime.brain else { return .result(value: "JOAT is unavailable.") }
+        brain.cards.post(source: name, channel: channel, summary: body, body: body,
+                         presentNow: runtime.enterpriseLink.isConnected)
+        return .result(value: "Added to JOAT notifications.")
+    }
+}
+
 // MARK: - Glasses Navigation & Saved Places App Intents
 
 enum NavigationModeAppEnum: String, AppEnum {

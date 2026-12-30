@@ -1,8 +1,50 @@
 import Foundation
+import Combine
+
+/// Preferences apply to the iPhone's own card stream. System Bluetooth
+/// sharing goes directly from iOS to the accessory and bypasses this store.
+enum GlassAlerts {
+    static let enabled = "joat.alerts.enabled"
+    static let popups = "joat.alerts.popups"
+    static let filter = "joat.alerts.filter"
+    static let reconnect = "joat.alerts.reconnect"
+    static let shortcutNames = "joat.alerts.shortcutNames"
+    static let phonePrefix = "iPhone · "
+
+    static func sourceKey(_ channel: String) -> String {
+        "joat.alerts.source." + channel.lowercased()
+    }
+
+    static func allows(_ channel: String, in store: UserDefaults = .standard) -> Bool {
+        guard store.object(forKey: enabled) as? Bool != false else { return false }
+        // Existing Messages cards came from Mac sync. Require explicit opt-in.
+        return store.object(forKey: sourceKey(channel)) as? Bool ?? (channel.lowercased() != "messages")
+    }
+
+    static func showPopups(in store: UserDefaults = .standard) -> Bool {
+        store.object(forKey: popups) as? Bool != false
+    }
+
+    static let phoneMessages = phonePrefix + "Messages"
+
+    static func cleanName(_ raw: String) -> String {
+        String(raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").prefix(32))
+    }
+
+    static func register(_ raw: String, in store: UserDefaults = .standard) -> String? {
+        let name = cleanName(raw)
+        guard !name.isEmpty else { return nil }
+        var names = store.stringArray(forKey: shortcutNames) ?? []
+        if let existing = names.first(where: { $0.lowercased() == name.lowercased() }) { return existing }
+        names.append(name)
+        store.set(names, forKey: shortcutNames)
+        return name
+    }
+}
 
 /// JOAT's own notifications on the phone, and the resting dashboard's margin
 /// facts. Ports, by file:
-///   channels/cards.py     Card, CardLog (25 kept, read/unread by card id,
+///   channels/cards.py     Card, CardLog (100 kept, read/unread by card id,
 ///                         persistent origin tombstones across reconnects)
 ///   services/session.py   the Main card, the Tray's two previous rows,
 ///                         notification_stack → hud.notifications
@@ -12,7 +54,7 @@ import Foundation
 /// What the phone cannot do: read other apps' notifications. These cards are
 /// the ones JOAT itself raises (Pomodoro, reminders), Gmail arrivals, and
 /// texts relayed from the Mac or Shortcuts automations (Messages.swift).
-final class Cards: BrainFeature {
+final class Cards: BrainFeature, ObservableObject {
     let name = "cards"
     let uplinkKinds: Set<String> = ["input", "location"]
 
@@ -43,6 +85,7 @@ final class Cards: BrainFeature {
         var entries: [Card]
         var acknowledged: [String]
         var dismissedOriginIds: [String]
+        var review: [Card]?
     }
 
     static let storeKey = "joat.cards.store.v2"
@@ -55,6 +98,8 @@ final class Cards: BrainFeature {
     private let link: PluginLink
     private let defaults: UserDefaults
     private(set) var entries: [Card] = []
+    // Kept separately so filtered items never evict the visible inbox.
+    @Published private(set) var review: [Card] = []
     private var acknowledged: Set<String> = []
     /// Bounded FIFO tombstones of dismissed `originId`s so reconnecting the
     /// plugin or restarting JOAT Brain never resurrects dismissed notifications.
@@ -76,6 +121,7 @@ final class Cards: BrainFeature {
         do {
             let decoded = try JSONDecoder().decode(PersistedStore.self, from: data)
             entries = Array(decoded.entries.suffix(Self.keep))
+            review = Array((decoded.review ?? []).suffix(Self.keep))
             acknowledged = Set(decoded.acknowledged).intersection(entries.map(\.id))
             var seen = Set<String>()
             var dedupedOrigins: [String] = []
@@ -115,7 +161,7 @@ final class Cards: BrainFeature {
         let payload = PersistedStore(
             entries: entries,
             acknowledged: Array(acknowledged).sorted(),
-            dismissedOriginIds: dismissedOriginIds
+            dismissedOriginIds: dismissedOriginIds, review: review
         )
         if let data = try? JSONEncoder().encode(payload) {
             defaults.set(data, forKey: Self.storeKey)
@@ -124,58 +170,120 @@ final class Cards: BrainFeature {
 
     // MARK: - Raising a card
 
+    var filtering: Bool { defaults.bool(forKey: GlassAlerts.filter) }
+
+    @MainActor
+    func receivePhoneText(from: String, message: String, group: String?, connected: () -> Bool) async {
+        let channel = GlassAlerts.phoneMessages
+        let body = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty, allows(channel) else { return }
+        let sender = from.trimmingCharacters(in: .whitespacesAndNewlines)
+        let thread = group?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let handle = Messages.looksLikeHandle(sender)
+        let contact = handle ? Recipients.name(forHandle: sender) : nil
+        let display = contact ?? (sender.isEmpty ? "Unknown" : sender)
+        let summary = thread.isEmpty ? body : "\(display): \(body)"
+        let screen = filtering && thread.isEmpty && handle && contact == nil
+        guard let id = post(source: thread.isEmpty ? display : thread, channel: channel,
+                            summary: summary, body: summary, presentNow: connected(), held: screen),
+              screen else { return }
+        let spam: Bool? = await withCheckedContinuation { cont in
+            SpamCheck.check(from: display, saved: false, body: body) { cont.resume(returning: $0) }
+        }
+        if !filtering || spam != true { restore(id, presentNow: connected()) }
+    }
+
+    @discardableResult
     func post(
         source: String,
         channel: String,
         summary: String,
         body: String = "",
         at: Date = Date(),
-        originId: String? = nil
-    ) {
+        originId: String? = nil,
+        presentNow: Bool = true,
+        held: Bool = false
+    ) -> String? {
+        guard allows(channel) else { return nil }
         let cleanOrigin: String? = {
             guard let raw = originId?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !raw.isEmpty else { return nil }
             return raw
         }()
         if let cleanOrigin {
-            if dismissedOriginIds.contains(cleanOrigin) || entries.contains(where: { $0.originId == cleanOrigin }) {
-                Log.add("cards: skipped duplicate/dismissed origin \(cleanOrigin)")
-                return
-            }
+            if dismissedOriginIds.contains(cleanOrigin)
+                || entries.contains(where: { $0.originId == cleanOrigin })
+                || review.contains(where: { $0.originId == cleanOrigin }) { return nil }
         }
         let card = Card(
             id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
             source: source,
             channel: channel,
-            summary: summary,
+            summary: Self.fitBody(summary),
             body: Self.fitBody(body),
             at: at,
             originId: cleanOrigin
         )
+        if held {
+            review = Array((review + [card]).suffix(Self.keep))
+            persist()
+        } else {
+            deliver(card, presentNow: presentNow, popupAllowed: true)
+        }
+        return card.id
+    }
+
+    @discardableResult
+    func restore(_ id: String, presentNow: Bool = false) -> Bool {
+        guard let index = review.firstIndex(where: { $0.id == id }),
+              allows(review[index].channel) else { return false }
+        let card = review.remove(at: index)
+        deliver(card, presentNow: true, popupAllowed: presentNow)
+        return true
+    }
+
+    private func deliver(_ card: Card, presentNow: Bool, popupAllowed: Bool) {
         entries.append(card)
         if entries.count > Self.keep { entries.removeFirst(entries.count - Self.keep) }
         acknowledged.formIntersection(entries.map(\.id))
         persist()
-        mainCardId = card.id
+        // Save before the poller advances its cursor, even while the G2 is
+        // offline. pluginConnected publishes the saved stack without a replay storm.
+        guard presentNow else { return }
+        present(card, popupAllowed: popupAllowed)
+    }
+
+    func presentSaved(_ id: String, connected: Bool) -> Bool {
+        if review.contains(where: { $0.id == id }) {
+            return restore(id, presentNow: connected)
+        }
+        guard let card = active.first(where: { $0.id == id }) else { return false }
+        if connected { present(card, popupAllowed: true) }
+        return true
+    }
+
+    private func present(_ card: Card, popupAllowed: Bool) {
+        let popup = popupAllowed && GlassAlerts.showPopups(in: defaults)
+        if popup { mainCardId = card.id }
         // Publish `hud.notifications` + `hud.ambient` BEFORE `hud.text` so the
         // plugin's `notificationStack` already holds the card's true `at`
         // timestamp, full `body`, and 1:1 unread count when `popNotification` renders!
         publish()
+        guard popup else { return }
         link.send(["kind": "hud.text", "containerId": 2, "text": card.render,
                    "textColor": 3, "contentKind": "notification", "traceId": card.id])
-        Log.add("tx card \(card.source) · \(card.channel): \(card.summary)")
+        Log.recordMetric("g2 alert popup requested")
     }
 
-    var active: [Card] { entries.filter { !acknowledged.contains($0.id) } }
+    func allows(_ channel: String) -> Bool { GlassAlerts.allows(channel, in: defaults) }
 
-    /// Record an `originId` directly in `dismissedOriginIds` (e.g. when a message
-    /// or email arrives while its conversation is already open on the glasses) so
-    /// reconnecting or restarting never raises an unread card for it.
-    func recordReadOrigin(_ originId: String?) {
-        guard let clean = originId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !clean.isEmpty else { return }
-        recordDismissedOrigin(clean)
-        persist()
+    var active: [Card] { entries.filter { !acknowledged.contains($0.id) && allows($0.channel) } }
+
+    func preferencesChanged() {
+        if let id = mainCardId, !GlassAlerts.showPopups(in: defaults) || !active.contains(where: { $0.id == id }) {
+            retire(id)
+        }
+        publish()
     }
 
     @discardableResult
@@ -194,6 +302,11 @@ final class Cards: BrainFeature {
     func acknowledgeMatching(notifyDelegate: Bool = true, where predicate: (Card) -> Bool) -> [Card] {
         var matchedActive: [Card] = []
         var mutated = false
+        for card in review where predicate(card) {
+            recordDismissedOrigin(card.originId)
+            mutated = true
+        }
+        if mutated { review.removeAll(where: predicate) }
         for card in entries where predicate(card) {
             let wasInserted = acknowledged.insert(card.id).inserted
             recordDismissedOrigin(card.originId)
@@ -221,7 +334,7 @@ final class Cards: BrainFeature {
     func dismiss(_ ids: [String]) {
         let idSet = Set(ids)
         var newlyDismissed: [Card] = []
-        for card in entries where idSet.contains(card.id) {
+        for card in active where idSet.contains(card.id) {
             let wasInserted = acknowledged.insert(card.id).inserted
             recordDismissedOrigin(card.originId)
             if wasInserted {
@@ -231,9 +344,7 @@ final class Cards: BrainFeature {
         persist()
         newlyDismissed.map(\.id).forEach(retire)
         publish()
-        if !newlyDismissed.isEmpty {
-            onAcknowledgeCards?(newlyDismissed)
-        }
+        // Explicit inbox clear is local. Never send thread read receipts.
     }
 
     /// Retire only this card's Main presentation (capabilities._retire_notification).
@@ -270,7 +381,7 @@ final class Cards: BrainFeature {
         case "input":
             guard let event = message.object("event"), event.string("containerName") == "notification-dismiss",
                   let id = event.string("traceId") else { return }
-            if let card = entries.first(where: { $0.id == id }), acknowledge(id) {
+            if let card = active.first(where: { $0.id == id }), acknowledge(id) {
                 retire(id)
                 publish()
                 onAcknowledgeCards?([card])

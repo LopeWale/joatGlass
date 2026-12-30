@@ -282,7 +282,7 @@ final class KeepAlive: ObservableObject {
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             switch type {
             case .began:
-                Log.add("audio interruption began (call/dictation/alarm?)")
+                Log.recordMetric("g2 audio interruption=began")
                 self?.isInterrupted = true
                 self?.interruptionBeganAt = Date()
                 self?.cancelFastRetry()
@@ -296,6 +296,7 @@ final class KeepAlive: ObservableObject {
                 self?.mode = "interrupted"
                 self?.scheduleInterruptionProbe(after: Self.interruptionSelfHealGraceSeconds + 0.25)
             case .ended:
+                Log.recordMetric("g2 audio interruption=ended")
                 self?.isInterrupted = false
                 self?.interruptionBeganAt = nil
                 self?.cancelInterruptionProbe()
@@ -331,23 +332,38 @@ final class KeepAlive: ObservableObject {
             self?.restart()
         })
         #if canImport(UIKit)
-        observers.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-            if self?.isInterrupted == true {
-                self?.isInterrupted = false
-                self?.interruptionBeganAt = nil
-                self?.cancelInterruptionProbe()
-            }
-            self?.check()
-        })
-        observers.append(nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
-            if self?.isInterrupted == true {
-                self?.isInterrupted = false
-                self?.interruptionBeganAt = nil
-                self?.cancelInterruptionProbe()
-            }
-            self?.check()
-        })
+        // A scene transition cannot tell us who owns the audio session.
+        // Let check() enforce the interruption grace period and retry if .ended is lost.
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification] {
+            observers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.check()
+            })
+        }
         #endif
+    }
+
+    // Only these fixed categories may enter the shareable G2 export.
+    static func audioProfile(inputs: [AVAudioSession.Port], outputs: [AVAudioSession.Port]) -> String {
+        func label(_ port: AVAudioSession.Port) -> String {
+            switch port {
+            case .bluetoothHFP: return "hfp"
+            case .bluetoothA2DP: return "a2dp"
+            case .bluetoothLE: return "le"
+            case .carAudio: return "car"
+            case .builtInMic, .builtInReceiver, .builtInSpeaker: return "builtIn"
+            case .headphones, .headsetMic, .usbAudio: return "wired"
+            default: return "other"
+            }
+        }
+        func list(_ ports: [AVAudioSession.Port]) -> String {
+            ports.isEmpty ? "none" : ports.map(label).joined(separator: ",")
+        }
+        return "audioIn=\(list(inputs)) audioOut=\(list(outputs))"
+    }
+
+    static var currentAudioProfile: String {
+        let r = AVAudioSession.sharedInstance().currentRoute
+        return audioProfile(inputs: r.inputs.map(\.portType), outputs: r.outputs.map(\.portType))
     }
 
     private func describeRoute(reason: AVAudioSession.RouteChangeReason? = nil) {
@@ -370,11 +386,8 @@ final class KeepAlive: ObservableObject {
             }
         }
         route = "in[\(ins)] out[\(outs)]"
-        if let reasonLabel {
-            Log.add("route \(route) (reason=\(reasonLabel), btOut=\(hasBT))")
-        } else {
-            Log.add("route \(route)")
-        }
+        let profile = Self.audioProfile(inputs: r.inputs.map(\.portType), outputs: r.outputs.map(\.portType))
+        Log.recordMetric("g2 audio reason=\(reasonLabel ?? "snapshot") \(profile)")
         Task { @MainActor in
             BleDiagnostics.shared.recordAudioRoute(route: self.route, reason: reasonLabel, bluetoothActive: hasBT)
         }

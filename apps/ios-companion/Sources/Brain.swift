@@ -172,14 +172,11 @@ final class Brain {
         mail.isThreadOpenOnGlass = { [capabilities, mail] threadId in
             capabilities.isMailConversationOnGlass && mail.threadOnGlass == threadId
         }
-        cards.onAcknowledgeCards = { [weak messages, weak mail] acked in
-            for card in acked {
-                if card.channel.caseInsensitiveCompare("Messages") == .orderedSame {
-                    messages?.markCardRead(source: card.source, originId: card.originId)
-                } else if card.channel.caseInsensitiveCompare("Mail") == .orderedSame {
-                    mail?.markCardRead(originId: card.originId)
-                }
-            }
+        // The Mac only accepts a thread-wide read. Keep a preview dismissal
+        // local. Opening the actual conversation still syncs the thread.
+        cards.onAcknowledgeCards = { [weak mail] acked in
+            guard acked.count == 1, let card = acked.first, card.channel == "Mail" else { return }
+            mail?.markCardRead(originId: card.originId)
         }
         router.register(prompts)
         enterprise?.onUplink = { [router] kind, obj, raw in router.route(kind: kind, message: obj, raw: raw) }
@@ -225,9 +222,10 @@ final class Brain {
         commands.append(quickNotes)
         commands.append(PomodoroCommands(pomodoro: pomodoro, panels: panels))
         router.register(confirm)
-        router.register(MessageHold(channels: [messages, mail], connected: { [weak enterprise] in
-            hasTestLink || enterprise?.isConnected == true
-        }))
+        // Cards persists offline arrivals and restores the unread stack on pair ready.
+        let glassesReady = { [weak enterprise] in hasTestLink || enterprise?.isConnected == true }
+        messages.glassesReady = glassesReady
+        mail.glassesReady = glassesReady
         router.register(reminders)
         router.register(capabilities)
         router.register(glassesTerminal)

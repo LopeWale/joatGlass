@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 import Combine
 @testable import JOATBrain
 #if canImport(EvenDevicesSDK)
@@ -71,6 +72,7 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
 
     var syncTimeCalls = 0
     var connectedSerials: [String] = []
+    var endpointRequests: [(UUID?, UUID?)] = []
     var sentCommands: [(name: String, parameters: [String: Any])] = []
     var busyTriggerOnceForCommand: String?
     /// The SDK turns these down before sending them, so the page that was open stays open and no page event follows.
@@ -85,6 +87,7 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
     func stopScan() {}
     func connectG2(serialNumber: String, leftEndpoint: UUID?, rightEndpoint: UUID?) {
         connectedSerials.append(serialNumber)
+        endpointRequests.append((leftEndpoint, rightEndpoint))
     }
     func disconnect() {}
 
@@ -166,6 +169,560 @@ private final class MacRelayStub: URLProtocol {
 
 @MainActor
 final class EnterpriseG2HMITests: XCTestCase {
+    func testBluetoothContextRedactsUnknownPortsAndSeparatesAudioProfiles() {
+        XCTAssertEqual(KeepAlive.audioProfile(inputs: [], outputs: [.bluetoothA2DP]),
+                       "audioIn=none audioOut=a2dp")
+        XCTAssertEqual(KeepAlive.audioProfile(inputs: [.bluetoothHFP], outputs: [.bluetoothHFP]),
+                       "audioIn=hfp audioOut=hfp")
+        XCTAssertEqual(KeepAlive.audioProfile(inputs: [.builtInMic], outputs: [.bluetoothLE, .init(rawValue: "Private Name")]),
+                       "audioIn=builtIn audioOut=le,other")
+    }
+
+    func testExportKeepsPageStateBeforeSDKInvalidatesThenDisconnects() async throws {
+        try await withControls { h in
+            h.emit(nil, phase: "heartbeat")
+            h.sdk.onEvenHubEvent?(EnterpriseHubEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: h.serial, endpointID: h.left, side: "left", sessionGeneration: 7,
+                attemptGeneration: 1, operation: 42, phase: "failed", event: nil,
+                failure: "disconnected", heartbeatCount: 0, details: ["pageSessionId": 42]))
+            XCTAssertTrue(h.session.hasAuthenticatedPair)
+            XCTAssertEqual(h.session.heartbeatCount, 0)
+            h.connection(.disconnected)
+            XCTAssertFalse(h.session.hasAuthenticatedPair)
+            let url = await Log.exportShareURLAsync(fallbackLines: [])
+            let text = try String(contentsOf: url, encoding: .utf8)
+            let loss = try XCTUnwrap(text.split(separator: "\n").last { $0.contains("edge=lost ") })
+            XCTAssertTrue(loss.contains("beforePageInvalidation=["))
+            XCTAssertTrue(loss.contains("heartbeat=1 "))
+            XCTAssertTrue(loss.contains("heartbeat=0 "))
+        }
+    }
+
+    func testFirstOutageSurvivesRetriesAndPartialReady() {
+        var state = EnterpriseG2SessionManager.Outage()
+        XCTAssertEqual(state.observe(.disconnected, pair: true, wasReady: true), "lost")
+        XCTAssertEqual(state.observe(.failed, pair: false, wasReady: false), "firstFailure")
+        for _ in 0..<150 {
+            XCTAssertNil(state.observe(.disconnected, pair: true, wasReady: false))
+            XCTAssertNil(state.observe(.ready, pair: false, wasReady: false))
+            XCTAssertNil(state.observe(.failed, pair: false, wasReady: false))
+        }
+        XCTAssertEqual(state.observe(.ready, pair: true, wasReady: false), "recovered")
+        XCTAssertNil(state.observe(.ready, pair: true, wasReady: true))
+        XCTAssertEqual(state.observe(.disconnected, pair: true, wasReady: true), "lost")
+    }
+
+    func testClosedPageSurvivesBluetoothRecoveryUntilExplicitStart() async throws {
+        try await withControls { h in
+            h.emit("exit", "temple", phase: "closed")
+            XCTAssertTrue(h.session.scheduler.closedByWearer)
+            let requests = { h.sdk.sentCommands.filter { $0.name == "createPage" }.count }
+            let before = requests()
+            h.connection(.disconnected)
+            h.connection(.ready, generation: 8)
+            h.emit("timeoutPageEnter", page: nil, generation: 8)
+            h.emit("timeoutPageExit", page: nil, generation: 8)
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertTrue(h.session.isReady)
+            XCTAssertTrue(h.session.scheduler.closedByWearer)
+            XCTAssertEqual(requests(), before)
+            h.emit("menuStartup", page: nil, generation: 8)
+            for _ in 0..<150 where requests() == before { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertFalse(h.session.scheduler.closedByWearer)
+            XCTAssertEqual(requests(), before + 1)
+        }
+    }
+
+    func testLockedRecoveryYieldsToSDKOnUnlockAndKeepsBothEndpointsUntilReady() async throws {
+        let name = "joat-ble-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { prefs.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: dir) }
+        let store = EnterpriseLicenseStore(documentsDirectory: dir, bundle: .main)
+        let sn = "G2SN0012345678"
+        _ = try store.saveImportedLicense(jsonData: JSONSerialization.data(withJSONObject: [
+            "format": "enterprise-sdk-license-v1", "app_id": "com.joat.brain",
+            "licenses": [["sn": sn, "signature": Data(repeating: 22, count: 64).base64EncodedString()]]
+        ]))
+        let settings = JOATSettings(defaults: prefs)
+        settings.enterprise.autoConnectSavedPair = true
+        let sdk = MockXCTestG2SDK()
+        var foreground = false
+        let session = EnterpriseG2SessionManager(licenseStore: store, settings: settings,
+            sdkFactory: { _, _, _, connection, _, _, _ in sdk.onEvent = connection; return sdk },
+            initialBluetoothState: .poweredOn, foregroundActiveProvider: { foreground })
+        session.bootIfPossible()
+        defer { session.disconnect() }
+        let left = UUID(), right = UUID()
+        var notices: [Bool] = []
+        session.onNeedsForeground = { notices.append($0) }
+        func event(_ phase: EnterpriseConnectionPhase, _ side: EnterpriseTempleSide?, _ generation: UInt64, _ reason: String? = nil) {
+            sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: sn, side: side, endpointID: side == nil ? nil : (side == .left ? left : right),
+                sessionGeneration: generation, attemptGeneration: 1, phase: phase, failure: reason))
+        }
+        event(.discovered, .left, 0)
+        event(.discovered, .right, 0)
+        session.connect(serialNumber: sn)
+        event(.ready, nil, 1)
+        let prior = sdk.endpointRequests.count
+        event(.disconnected, nil, 1)
+        event(.waitingForForeground, nil, 1)
+        // iOS can notify the host before Even's foreground observer resumes the held pair.
+        foreground = true
+        session.handleAppDidBecomeActive()
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertEqual(sdk.endpointRequests.count, prior, "Unlock must leave the held request with Even")
+        event(.connecting, .left, 2)
+        event(.failed, .left, 2, "connectionFailed")
+        event(.disconnected, nil, 2)
+        session.connect(serialNumber: sn)
+        event(.failed, .right, 3, "authorizationNotificationFailed")
+        event(.disconnected, nil, 3)
+        session.connect(serialNumber: sn)
+        XCTAssertEqual(sdk.endpointRequests.last?.0, left)
+        event(.connecting, .left, 4)
+        event(.ready, .left, 4)
+        event(.failed, .right, 4, "connectionFailed")
+        event(.disconnected, nil, 4)
+        session.connect(serialNumber: sn)
+        XCTAssertEqual(sdk.endpointRequests.last?.0, left, "A failed lookup handshake cannot clear recovery")
+        XCTAssertEqual(sdk.endpointRequests.last?.1, right)
+        event(.ready, nil, 5)
+        foreground = false
+        let count = sdk.endpointRequests.count
+        event(.disconnected, nil, 5)
+        event(.waitingForForeground, nil, 5)
+        _ = session.checkLink(reason: "locked watchdog")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(sdk.endpointRequests.count, count + 1)
+        XCTAssertNil(sdk.endpointRequests.last?.0, "Locked fallback must stay available")
+        event(.connecting, .left, 6)
+        event(.failed, .left, 6, "connectionFailed")
+        event(.disconnected, nil, 6)
+        foreground = true
+        session.handleAppDidBecomeActive()
+        XCTAssertNil(sdk.endpointRequests.last?.0, "Whole-pair ready cleared the streak")
+    }
+
+    func testRecoveryAfterRepeatedLeftFailures() async throws {
+        let name = "joat-ble-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { prefs.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: dir) }
+        let store = EnterpriseLicenseStore(documentsDirectory: dir, bundle: .main)
+        let sn = "G2SN0012345678"
+        _ = try store.saveImportedLicense(jsonData: JSONSerialization.data(withJSONObject: [
+            "format": "enterprise-sdk-license-v1", "app_id": "com.joat.brain",
+            "licenses": [["sn": sn, "signature": Data(repeating: 22, count: 64).base64EncodedString()]]
+        ]))
+        let settings = JOATSettings(defaults: prefs)
+        settings.enterprise.autoConnectSavedPair = true
+        let sdk = MockXCTestG2SDK()
+        var foreground = false
+        let session = EnterpriseG2SessionManager(licenseStore: store, settings: settings,
+            sdkFactory: { _, _, _, connection, _, _, _ in sdk.onEvent = connection; return sdk },
+            initialBluetoothState: .poweredOn, foregroundActiveProvider: { foreground })
+        session.bootIfPossible()
+        defer { session.disconnect() }
+        let left = UUID(), right = UUID()
+        var notices: [Bool] = []
+        session.onNeedsForeground = { notices.append($0) }
+        func event(_ phase: EnterpriseConnectionPhase, _ side: EnterpriseTempleSide?, _ generation: UInt64, _ reason: String? = nil) {
+            sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: sn, side: side, endpointID: side == nil ? nil : (side == .left ? left : right),
+                sessionGeneration: generation, attemptGeneration: 1, phase: phase, failure: reason))
+        }
+        event(.discovered, .left, 0)
+        event(.discovered, .right, 0)
+        session.connect(serialNumber: sn)
+        event(.failed, .left, 1, "connectionFailed")
+        event(.disconnected, nil, 1)
+        session.connect(serialNumber: sn)
+        event(.failed, .left, 2, "authorizationNotificationFailed")
+        event(.disconnected, nil, 2)
+        session.connect(serialNumber: sn)
+        XCTAssertEqual(notices, [true])
+        XCTAssertNil(sdk.endpointRequests.last?.0, "Do not give the SDK a foreground-only lookup while locked")
+        event(.failed, .left, 3, "connectionFailed")
+        event(.disconnected, nil, 3)
+        foreground = true
+        session.handleAppDidBecomeActive()
+        XCTAssertEqual(sdk.endpointRequests.last?.0, left)
+        XCTAssertEqual(sdk.endpointRequests.last?.1, right)
+        event(.ready, nil, 4)
+        XCTAssertEqual(notices, [true, false])
+        let beforeDrop = sdk.endpointRequests.count
+        event(.disconnected, nil, 4)
+        session.connect(serialNumber: sn)
+        XCTAssertEqual(sdk.endpointRequests.count, beforeDrop, "The SDK owns the first retry after a ready pair drops")
+        event(.connecting, .left, 5)
+        event(.failed, .left, 5, "connectionFailed")
+        event(.disconnected, nil, 5)
+        for _ in 0..<200 where sdk.endpointRequests.count == beforeDrop {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(sdk.endpointRequests.count, beforeDrop + 1)
+        XCTAssertNil(sdk.endpointRequests.last?.0, "A successful session reset the failure counter")
+    }
+
+    func testMapPauseRetriesPreserveMicIntent() async throws {
+        for refusal in [EnterpriseCommandError.busy, .deviceRejected] {
+            let sdk = MockXCTestG2SDK()
+            let scheduler = G2CommandScheduler()
+            scheduler.executor = sdk.executeEvenHubCommand
+            scheduler.picturesBeforeMicProvider = { true }
+            scheduler.streamSmallImagesProvider = { true }
+            scheduler.setReady(true)
+            scheduler.noteHubLifecycleEvent(.active)
+            var micChanges = [Bool]()
+            scheduler.onAudioStateChanged = { micChanges.append($0) }
+            scheduler.enqueueAudioControl(enabled: true)
+            sdk.refuse = ("audioControl", refusal, 1)
+            scheduler.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: Data(repeating: 1, count: 19126))
+            for _ in 0..<250 where scheduler.hasPendingWork { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertFalse(scheduler.hasPendingWork)
+            XCTAssertEqual(sdk.imagesWhileStreaming, 0, "\(refusal)")
+            XCTAssertEqual(sdk.sentCommands.filter { $0.name == "updateImage" }.count, 1)
+            XCTAssertTrue(sdk.audioStreaming && scheduler.isAudioStreaming, "\(refusal)")
+            XCTAssertEqual(micChanges, [true], "A temporary pause cannot become a user mute")
+        }
+    }
+
+    func testRejectedPauseCannotUploadOverLiveMicOrLoseTheNextMap() async throws {
+        let sdk = MockXCTestG2SDK()
+        let scheduler = G2CommandScheduler()
+        scheduler.executor = sdk.executeEvenHubCommand
+        scheduler.picturesBeforeMicProvider = { true }
+        scheduler.setReady(true)
+        scheduler.noteHubLifecycleEvent(.active)
+        scheduler.enqueueAudioControl(enabled: true)
+        sdk.refuse = ("audioControl", .deviceRejected, 100)
+        let map = Data(repeating: 3, count: 19126)
+        var failed = false
+        scheduler.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: map) {
+            if case .failure(.deviceRejected) = $0 { failed = true }
+        }
+        scheduler.enqueueTextUpdate(containerId: 1, containerName: "main", content: "Main")
+        for _ in 0..<300 where scheduler.hasPendingWork { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(failed)
+        XCTAssertFalse(scheduler.hasPendingWork)
+        XCTAssertTrue(sdk.sentCommands.contains { $0.name == "updateText" })
+        XCTAssertFalse(sdk.sentCommands.contains { $0.name == "updateImage" })
+        XCTAssertTrue(sdk.audioStreaming)
+        sdk.refuse = nil
+        scheduler.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: map)
+        XCTAssertTrue(sdk.audioStreaming)
+        XCTAssertEqual(sdk.imagesWhileStreaming, 0)
+        XCTAssertEqual(sdk.sentCommands.filter { $0.name == "updateImage" }.count, 1)
+    }
+
+    func testLossCannotBeUndoneByDelayedSameSessionReady() async throws {
+        try await withControls { h in
+            h.connection(.disconnected)
+            let commands = h.sdk.sentCommands.count
+            h.connection(.ready)
+            XCTAssertFalse(h.session.isReady)
+            XCTAssertEqual(h.sdk.sentCommands.count, commands)
+            h.connection(.connecting, generation: 8)
+            h.connection(.ready, generation: 8)
+            XCTAssertTrue(h.session.isReady)
+        }
+    }
+
+    func testPermanentFailureStaysStoppedUntilExplicitConnect() throws {
+        let name = UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { prefs.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: dir) }
+        let store = EnterpriseLicenseStore(documentsDirectory: dir, bundle: .main)
+        let sn = "G2SN0012345678"
+        _ = try store.saveImportedLicense(jsonData: JSONSerialization.data(withJSONObject: [
+            "format": "enterprise-sdk-license-v1", "app_id": "com.joat.brain",
+            "licenses": [["sn": sn, "signature": Data(repeating: 22, count: 64).base64EncodedString()]]
+        ]))
+        let settings = JOATSettings(defaults: prefs)
+        settings.enterprise.autoConnectSavedPair = true
+        settings.enterprise.upsertSavedPair(SavedG2EndpointRecord(serialNumber: sn,
+            leftUUID: UUID().uuidString, rightUUID: UUID().uuidString, lastConnectedAt: Date()))
+        let sdk = MockXCTestG2SDK()
+        let session = EnterpriseG2SessionManager(licenseStore: store, settings: settings,
+            sdkFactory: { _, _, _, connection, _, _, _ in sdk.onEvent = connection; return sdk },
+            initialBluetoothState: .poweredOn, foregroundActiveProvider: { true })
+        session.bootIfPossible()
+        defer { session.disconnect() }
+        XCTAssertEqual(sdk.connectedSerials.count, 1)
+        for phase in [EnterpriseConnectionPhase.failed, .disconnected] {
+            sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: sn, side: phase == .failed ? .left : nil, endpointID: nil,
+                sessionGeneration: 1, attemptGeneration: 1, phase: phase,
+                failure: phase == .failed ? "authorizationSignatureRejected" : nil))
+        }
+        session.handleAppDidBecomeActive()
+        session.notifyBluetoothState(.poweredOff)
+        session.notifyBluetoothState(.poweredOn)
+        XCTAssertEqual(sdk.connectedSerials.count, 1)
+        session.connect(serialNumber: sn)
+        XCTAssertEqual(sdk.connectedSerials.count, 2)
+    }
+
+    func testWalkSurvivesRepeatedLossDuringMapWrites() async throws {
+        try await withControls { h in
+            let scheduler = h.session.scheduler
+            let id = "walk-recovery"
+            h.link.send(["kind": "navigation.route", "sessionId": id, "routeId": "walk", "revision": 1,
+                         "plan": ["mode": "walking",
+                                  "geometry": [["latitude": 41.923, "longitude": -87.646],
+                                               ["latitude": 41.930, "longitude": -87.646]],
+                                  "steps": [["id": "one", "maneuver": "turn_right", "instruction": "Right on Main", "distanceAlongRouteM": 750.0]]]])
+            for generation in UInt64(7)...12 {
+                for _ in 0..<200 {
+                    if h.link.presenter.activeSpec?.imageContainers.contains(where: { $0.name == "nav-map" }) == true,
+                       !scheduler.hasPendingWork { break }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                let map = try XCTUnwrap(h.link.presenter.activeSpec?.imageContainers.first { $0.name == "nav-map" })
+                var changed = map.bmp4Data
+                XCTAssertFalse(changed.isEmpty)
+                changed[changed.count - 1] ^= 1
+                h.sdk.holdNext = "updateImage"
+                scheduler.enqueueImageUpdate(containerId: map.id, containerName: map.name, bmp4Data: changed)
+                let previous = try XCTUnwrap(h.sdk.heldCommand)
+                h.sdk.heldCommand = nil
+                h.connection(.disconnected, generation: generation)
+                let marker = h.sdk.sentCommands.count
+                h.link.send(["kind": "navigation.fix", "sessionId": id, "accuracy": 6.0,
+                             "latitude": 41.923 + Double(generation - 6) * 0.0002, "longitude": -87.646])
+                h.connection(.ready, generation: generation)
+                XCTAssertFalse(h.session.isReady)
+                XCTAssertEqual(h.sdk.sentCommands.count, marker)
+                h.connection(.connecting, generation: generation + 1)
+                h.connection(.ready, generation: generation + 1)
+                previous(.success([:]))
+                for _ in 0..<200 {
+                    if h.sdk.sentCommands.dropFirst(marker).contains(where: { $0.parameters["containerName"] as? String == "nav-map" }),
+                       !scheduler.hasPendingWork { break }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                let images = h.sdk.sentCommands.dropFirst(marker).filter { $0.name == "updateImage" }
+                    .compactMap { $0.parameters["containerName"] as? String }
+                XCTAssertTrue(images.contains("nav-turn") && images.contains("nav-map"), "\(images)")
+                XCTAssertTrue(h.link.presenter.activeSpec?.textContainers.contains { $0.name == "nav-val" } == true)
+                XCTAssertTrue(scheduler.checkInvariants().isEmpty)
+            }
+            h.link.send(["kind": "navigation.stop", "sessionId": id])
+        }
+    }
+
+    func testUserMuteOrDisconnectWinsWhileMapPauseRetries() async throws {
+        for disconnect in [false, true] {
+            let scheduler = G2CommandScheduler()
+            let sdk = MockXCTestG2SDK()
+            scheduler.executor = sdk.executeEvenHubCommand
+            scheduler.picturesBeforeMicProvider = { true }
+            scheduler.setReady(true)
+            scheduler.noteHubLifecycleEvent(.active)
+            scheduler.enqueueAudioControl(enabled: true)
+            sdk.busyTriggerOnceForCommand = "audioControl"
+            scheduler.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: Data(repeating: 1, count: 19126))
+            let count = sdk.sentCommands.count
+            if disconnect { scheduler.setReady(false) } else { scheduler.enqueueAudioControl(enabled: false) }
+            try await Task.sleep(for: .milliseconds(180))
+            let after = sdk.sentCommands.dropFirst(count)
+            if disconnect { XCTAssertTrue(after.isEmpty) }
+            else { XCTAssertEqual(after.map(\.name), ["audioControl", "updateImage"]) }
+            XCTAssertFalse(scheduler.isAudioStreaming)
+            XCTAssertFalse(scheduler.hasPendingWork)
+            XCTAssertEqual(sdk.imagesWhileStreaming, 0)
+        }
+    }
+
+    func testLiveAudioChoiceKeepsMultiFragmentProtection() async throws {
+        let scheduler = G2CommandScheduler()
+        scheduler.picturesBeforeMicProvider = { true }
+        scheduler.streamSmallImagesProvider = { true }
+        var log = [String]()
+        scheduler.executor = { name, params, done in
+            if name == "audioControl" {
+                log.append(params["enabled"] as? Bool == true ? "on" : "off")
+            } else { log.append(name) }
+            DispatchQueue.main.async { done(.success([:])) }
+        }
+        func flush() async throws {
+            for _ in 0..<200 where scheduler.hasPendingWork { try await Task.sleep(nanoseconds: 10_000_000) }
+            XCTAssertFalse(scheduler.hasPendingWork)
+        }
+        scheduler.setReady(true)
+        scheduler.enqueuePage(name: "createPage", parameters: ["widgetId": 11417])
+        scheduler.enqueueAudioControl(enabled: true)
+        try await flush()
+        XCTAssertTrue(scheduler.isAudioStreaming)
+        log.removeAll()
+        scheduler.enqueueImageUpdate(containerId: 17, containerName: "hdr-left", bmp4Data: Data(repeating: 1, count: 2422))
+        try await flush()
+        XCTAssertEqual(log, ["updateImage"])
+        log.removeAll()
+        scheduler.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: Data(repeating: 2, count: 19126))
+        try await flush()
+        XCTAssertEqual(log, ["off", "updateImage", "on"])
+        XCTAssertTrue(scheduler.isAudioStreaming)
+    }
+
+    func testWalkRestoresMapAndTurnAfterPairLoss() async throws {
+        try await withControls { h in
+            let nav = Navigation(link: h.link)
+            let candidate = NavCandidate(choiceId: "c", label: "Park", address: "", point: NavPoint(41.925, -87.646))
+            XCTAssertNil(nav.start("Park", initialCandidate: candidate))
+            let trip = try XCTUnwrap(nav.session)
+            let id = trip.sessionId
+            h.link.onPluginConnected = { nav.pluginConnected() }
+            h.link.send(["kind": "navigation.route", "sessionId": id, "routeId": "walk", "revision": 1,
+                         "plan": ["mode": "walking",
+                                  "geometry": [["latitude": 41.923, "longitude": -87.646],
+                                               ["latitude": 41.925, "longitude": -87.646]],
+                                  "steps": [["id": "one", "maneuver": "turn_right", "instruction": "Right on Main", "distanceAlongRouteM": 220.0]]]])
+            h.connection(.disconnected)
+            let start = h.sdk.sentCommands.count
+            h.link.send(["kind": "navigation.fix", "sessionId": id, "latitude": 41.924, "longitude": -87.646, "accuracy": 8.0])
+            h.connection(.ready, generation: 8)
+            try await Task.sleep(nanoseconds: 150_000_000)
+            for _ in 0..<300 where h.session.scheduler.hasPendingWork { try await Task.sleep(nanoseconds: 10_000_000) }
+            XCTAssertTrue(nav.session === trip)
+            let images = h.sdk.sentCommands.dropFirst(start).filter { $0.name == "updateImage" }.compactMap { $0.parameters["containerName"] as? String }
+            XCTAssertTrue(images.contains("nav-map"), "\(images)")
+            XCTAssertTrue(images.contains("nav-turn"))
+            XCTAssertTrue(h.link.presenter.activeSpec?.textContainers.contains { $0.name == "nav-val" } == true)
+            nav.stopFromPhone()
+            h.connection(.disconnected, generation: 8)
+            let stopped = h.sdk.sentCommands.count
+            h.connection(.ready, generation: 9)
+            try await Task.sleep(nanoseconds: 200_000_000)
+            XCTAssertFalse(nav.active)
+            XCTAssertFalse(h.sdk.sentCommands.dropFirst(stopped).contains { $0.parameters["containerName"] as? String == "nav-map" })
+        }
+    }
+
+    func testQuickNoteTranscriptDefaultsVisibleAndIsIndependentOfCues() throws {
+        let name = "quick-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { prefs.removePersistentDomain(forName: name) }
+        XCTAssertTrue(QuickNotes.showsTranscript(in: prefs))
+        prefs.set(false, forKey: QuickNotes.transcriptKey)
+        prefs.set(true, forKey: JOATSettings.NotesSettings.aiCuesEnabledKey)
+        XCTAssertFalse(QuickNotes.showsTranscript(in: prefs))
+    }
+
+    func testRepaintingAnOpenMailThreadDoesNotReadNewMail() throws {
+        let name = "mail-repaint-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { prefs.removePersistentDomain(forName: name) }
+        let link = SilentPluginLink()
+        let cards = Cards(link: link, defaults: prefs)
+        let mail = Mail(hud: Hud(link: link), confirm: ConfirmGate(link: link), cards: cards)
+        let account = GmailAccount(id: name, label: "Test", email: "a@example.com",
+                                   displayName: "A", enabled: true, isDefault: true, addedAt: Date())
+        mail.markSeenRemote = { _, _, _ in XCTFail("Repaint must not generate a receipt") }
+        mail.seedUnreadMessageForTesting(account: account, uid: 11, fromName: "B",
+            fromEmail: "b@example.com", subject: "Arrival", body: "Test")
+        let thread = try XCTUnwrap(mail.threads.first { $0.id.hasPrefix(name + "|") })
+        _ = mail.thread(thread.id, requestId: nil, traceId: nil)
+        XCTAssertTrue(mail.threads.first { $0.id == thread.id }?.unread == true)
+        XCTAssertEqual(cards.active.map(\.originId), ["mail:\(name):11"])
+        let restarted = Cards(link: link, defaults: prefs)
+        XCTAssertEqual(restarted.active, cards.active)
+        XCTAssertTrue(restarted.review.isEmpty)
+    }
+
+    func testScreeningSurvivesRestartAndOnlyRestoresChosenCardOnce() throws {
+        let name = "screen-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { prefs.removePersistentDomain(forName: name) }
+        prefs.set(true, forKey: GlassAlerts.filter)
+        let first = Cards(link: SilentPluginLink(), defaults: prefs)
+        let phone = GlassAlerts.phoneMessages
+        let id = try XCTUnwrap(first.post(source: "A", channel: phone, summary: "One", held: true))
+        first.post(source: "A", channel: "Mail", summary: "Two", originId: "mail:2", held: true)
+        let after = Cards(link: SilentPluginLink(), defaults: prefs)
+        after.pluginConnected()
+        XCTAssertTrue(after.active.isEmpty)
+        XCTAssertEqual(after.review.count, 2)
+        XCTAssertNil(after.post(source: "A", channel: "Mail", summary: "Two", originId: "mail:2"))
+        prefs.set(false, forKey: GlassAlerts.sourceKey(phone))
+        XCTAssertFalse(after.restore(id))
+        prefs.set(true, forKey: GlassAlerts.sourceKey(phone))
+        XCTAssertTrue(after.restore(id))
+        XCTAssertFalse(after.restore(id))
+        let reopened = Cards(link: SilentPluginLink(), defaults: prefs)
+        XCTAssertEqual(reopened.review.map(\.summary), ["Two"])
+        XCTAssertEqual(reopened.active.map(\.summary), ["One"])
+        reopened.acknowledgeMatching(notifyDelegate: false) { $0.originId == "mail:2" }
+        XCTAssertTrue(reopened.review.isEmpty)
+        XCTAssertNil(reopened.post(source: "A", channel: "Mail", summary: "Two", originId: "mail:2"))
+    }
+
+    func testExplicitInboxClearDoesNotMarkUpstreamConversationsRead() throws {
+        let name = "cards-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { prefs.removePersistentDomain(forName: name) }
+        let cards = Cards(link: SilentPluginLink(), defaults: prefs)
+        var receipts = 0
+        cards.onAcknowledgeCards = { receipts += $0.count }
+        for id in 0...2 {
+            cards.post(source: "Same sender", channel: "Mail", summary: "Item \(id)", originId: "mail:\(id)")
+        }
+        let snapshot = cards.active.map(\.id)
+        cards.post(source: "Same sender", channel: "Mail", summary: "New", originId: "mail:3")
+        cards.dismiss(snapshot)
+        XCTAssertEqual(receipts, 0)
+        let reopened = Cards(link: SilentPluginLink(), defaults: prefs)
+        XCTAssertEqual(reopened.active.map(\.summary), ["New"])
+    }
+
+    func testOfflinePhoneCardsRespectSourceAndTimeout() async throws {
+        let name = "joat-alerts-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { prefs.removePersistentDomain(forName: name) }
+        let channel = GlassAlerts.phonePrefix + "Messages"
+        let offline = Cards(link: SilentPluginLink(), defaults: prefs)
+        XCTAssertNil(GlassAlerts.register("  ", in: prefs))
+        XCTAssertEqual(GlassAlerts.register("  Work   chat ", in: prefs), "Work chat")
+        XCTAssertEqual(GlassAlerts.register("work chat", in: prefs), "Work chat")
+        offline.post(source: "Ada", channel: "Messages", summary: "Mac")
+        XCTAssertFalse(offline.filtering)
+        await offline.receivePhoneText(from: "Ada", message: "Phone", group: nil) { false }
+        XCTAssertEqual(offline.active.map(\.summary), ["Phone"])
+        try await withControls { h in
+            let cards = Cards(link: h.link, defaults: prefs)
+            var reads = 0
+            cards.onAcknowledgeCards = { reads += $0.count }
+            h.link.onUplink = { kind, obj, _ in cards.handle(kind: kind, message: obj) }
+            cards.pluginConnected()
+            XCTAssertEqual(cards.active.map(\.summary), ["Phone"])
+            prefs.set(false, forKey: GlassAlerts.sourceKey(channel))
+            cards.preferencesChanged()
+            XCTAssertTrue(cards.active.isEmpty)
+            await cards.receivePhoneText(from: "Ada", message: "Muted", group: nil) { true }
+            prefs.set(false, forKey: GlassAlerts.popups)
+            cards.post(source: "timer", channel: "Pomodoro", summary: "Done")
+            try await Task.sleep(nanoseconds: 150_000_000)
+            XCTAssertFalse(h.link.presenter.activeSpec?.textContainers.contains { $0.name == "note-body" } == true)
+            prefs.set(true, forKey: GlassAlerts.popups)
+            cards.post(source: "Team", channel: "Mail", summary: "Meeting")
+            try await Task.sleep(nanoseconds: 200_000_000)
+            XCTAssertTrue(h.link.presenter.activeSpec?.textContainers.contains { $0.name == "note-body" } == true)
+            try await Task.sleep(nanoseconds: 5_200_000_000)
+            XCTAssertFalse(h.link.presenter.activeSpec?.textContainers.contains { $0.name == "note-body" } == true)
+            XCTAssertEqual(reads, 0)
+            XCTAssertEqual(cards.active.map(\.summary), ["Done", "Meeting"])
+            prefs.set(false, forKey: GlassAlerts.enabled)
+            cards.preferencesChanged()
+            XCTAssertTrue(cards.active.isEmpty)
+        }
+    }
+
     func testEvenDevicesSDKIsLinkedInHostApp() throws {
         #if !canImport(EvenDevicesSDK)
         XCTFail("EvenDevicesSDK MUST be linked when running JOATBrainTests in Xcode Simulator")
@@ -1200,6 +1757,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         let suite = "joat-xc-saved-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: GlassAlerts.sourceKey("Messages"))
         Cards(link: SilentPluginLink(), defaults: defaults)
             .post(source: "Ada", channel: "Messages", summary: "Saved before the start")
         var brain: Brain?
@@ -1224,6 +1782,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         let suite = "joat-xc-running-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: GlassAlerts.sourceKey("Messages"))
         Cards(link: SilentPluginLink(), defaults: defaults)
             .post(source: "Ada", channel: "Messages", summary: "Saved before the start")
         // The app starts with a focus session that was already running.
@@ -1299,7 +1858,7 @@ final class EnterpriseG2HMITests: XCTestCase {
             bodies[8] = words.joined(separator: " ")
             try await listNotifications(h.link, bodies)
             XCTAssertTrue(text("time").hasSuffix("4:38 PM"))
-            XCTAssertEqual(text("hint"), "1 of 12 · swipe: move · tap: read · 2x tap: clear all")
+            XCTAssertEqual(text("hint"), "1 of 12 · swipe: move · tap: read · 2x tap: top")
             XCTAssertEqual(text("pane").components(separatedBy: "\n").count, 7)
             let mounted = pages()
             try await press("scrollUp")
@@ -1336,14 +1895,22 @@ final class EnterpriseG2HMITests: XCTestCase {
             XCTAssertEqual(dismissed, ["n-8"])
             XCTAssertTrue(text("note-body").contains("1/11"), "A tap marks it read and goes to the first one left, as before")
             try await press("doubleClick")
-            XCTAssertEqual(dismissed.count, 12)
-            XCTAssertEqual(text("pane"), "No new notifications")
+            XCTAssertEqual(dismissed, ["n-8"])
+            XCTAssertTrue(text("hint").hasPrefix("1 of 11"))
+            try await press("scrollDown")
+            try await press("doubleClick")
+            XCTAssertTrue(text("hint").hasPrefix("1 of 11"))
+            XCTAssertEqual(dismissed, ["n-8"])
 
-            // Double tap on the overview clears without opening.
+            // A double tap on Home never marks a preview as read.
             dismissed = []
             try await listNotifications(h.link, ["one"])
-            XCTAssertEqual(text("hint"), "tap: read · 2x tap: clear")
+            XCTAssertEqual(text("hint"), "tap: read")
             try await press("doubleClick")
+            XCTAssertTrue(dismissed.isEmpty)
+            XCTAssertEqual(text("hint"), "tap: read")
+            try await press("click")
+            try await press("click")
             XCTAssertEqual(dismissed, ["n-0"])
             XCTAssertEqual(text("hint"), "“JOAT …”")
 
@@ -1831,10 +2398,10 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertTrue(notifTexts.contains { ($0["containerName"] as? String) == "note-body" && ($0["isEventCapture"] as? Bool) == true }, "NotificationCard note-body captures input")
         let noteFrameH = (notifTexts.first { ($0["containerName"] as? String) == "note-body" }?["height"] as? Int) ?? 999
         XCTAssertLessThan(noteFrameH, 120, "1-line NotificationCard must hug content height (~70px), not fixed 178px")
-        // Clear it with a double tap, then open News from the menu.
+        // Hide the transient card. Its contents remain in the inbox.
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 9, event: "doubleClick"))
         await waitForDisplay {
-            enterpriseLink.presenter.activeSpec?.textContainers.first { $0.name == "pane" }?.content == "No new notifications"
+            enterpriseLink.presenter.activeSpec?.textContainers.first { $0.name == "pane" }?.content.contains("Ping") == true
                 && !session.scheduler.hasPendingWork
         }
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 9, event: "menuItemClick", details: ["itemId": UInt64(108)]))
@@ -2978,6 +3545,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         ))
         XCTAssertNil(session.lastError)
 
+        testDefaults.set(true, forKey: GlassAlerts.sourceKey("Messages"))
         // 3. Seed 24 unread notifications (varying 1-line to 6-line lengths!) and return to Overview
         for i in 1...24 {
             let variableBody = String(repeating: "Message payload word \(i) ", count: (i % 5) + 1)

@@ -370,12 +370,9 @@ final class Navigation: ObservableObject, BrainFeature, VoiceCommand {
     // MARK: - BrainFeature
 
     func pluginConnected() {
-        if let s = session {
-            Log.add("navigation: plugin reconnected, ending \(s.sessionId)")
-            session = nil
-            s.end()
-            activeSummary = nil
-        }
+        // Both navigation and the Enterprise renderer live on this phone.
+        // A new BLE page does not retire the trip, GPS subscription or revision.
+        if session != nil { Log.recordMetric("navigation retained across pair ready") }
         let waiting = refreshes
         refreshes = [:]
         waiting.values.forEach { $0(nil) }

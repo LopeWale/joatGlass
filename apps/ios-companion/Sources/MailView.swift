@@ -1014,6 +1014,7 @@ struct ComposeEmailSheet: View {
 // MARK: - Gmail Accounts & Glasses Settings Sheet
 
 struct GmailAccountsSheet: View {
+    @AppStorage(GlassAlerts.filter, store: .standard) private var filterAlerts = false
     @ObservedObject var mail: Mail
     @ObservedObject var accountStore: GmailAccountStore
     @ObservedObject private var mailSettings = JOATSettings.shared.mail
@@ -1106,7 +1107,11 @@ struct GmailAccountsSheet: View {
                 }
 
                 Section {
-                    Toggle("Only show direct emails on glasses", isOn: $mailSettings.directOnly)
+                    Toggle("Filter messages and mail", isOn: $filterAlerts)
+                        .onChange(of: filterAlerts) { _, _ in mail.onChange?() }
+                    if filterAlerts {
+                        Toggle("Only show direct emails on glasses", isOn: $mailSettings.directOnly)
+                    }
                     if !accountStore.enabledAccounts.isEmpty {
                         Button {
                             Task { await mail.syncNow() }
@@ -1124,7 +1129,7 @@ struct GmailAccountsSheet: View {
                 } header: {
                     Text("Even G2 Glasses Behavior")
                 } footer: {
-                    Text("Keeps newsletters, automated alerts, and bulk mailing lists off the glasses HUD while leaving them available in Mail.")
+                    Text("Turn filtering off to include bulk mail and skip spam checks for both mail and message previews.")
                 }
             }
             .navigationTitle("Gmail Accounts")

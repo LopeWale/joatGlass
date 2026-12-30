@@ -1608,8 +1608,8 @@ enum GlassTemplates {
                 }.joined(separator: "\n"), textColor: 4, paddingLength: 2, isEventCapture: true
             ))
             hint = notifications.count == 1
-                ? "tap: read · 2x tap: clear"
-                : "\(mark + 1) of \(notifications.count) · swipe: move · tap: read · 2x tap: clear all"
+                ? "tap: read"
+                : "\(mark + 1) of \(notifications.count) · swipe: move · tap: read · 2x tap: top"
         }
         texts.append(G2TextContainerSpec(
             id: 4, name: "hint", x: 0, y: 257, width: 576, height: 31,

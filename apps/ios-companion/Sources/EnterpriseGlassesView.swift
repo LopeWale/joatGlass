@@ -95,7 +95,8 @@ struct EnterpriseGlassesSheet: View {
     @State private var pendingOtaMeta: G2OtaPackageMetadata?
     @State private var otaValidationError: String?
     @State private var showOtaConfirm = false
-    @AppStorage(G2CommandScheduler.picturesBeforeMicKey) private var picturesBeforeMic = true
+    @AppStorage(G2CommandScheduler.picturesBeforeMicKey, store: .standard) private var picturesBeforeMic = true
+    @AppStorage(G2CommandScheduler.streamSmallImagesKey, store: .standard) private var streamSmallImages = false
 
     var body: some View {
         NavigationStack {
@@ -516,7 +517,10 @@ struct EnterpriseGlassesSheet: View {
 
     private var otaSection: some View {
         Section {
-            Toggle("Send pictures before glasses mic", isOn: $picturesBeforeMic)
+            Toggle("Prioritize image transfers", isOn: $picturesBeforeMic)
+            if picturesBeforeMic {
+                Toggle("Keep mic live for small images", isOn: $streamSmallImages)
+            }
             DisclosureGroup("Manual Firmware Update (.evenota)", isExpanded: $showAdvancedOta) {
                 Text("Most people don't need this. To update your glasses, use the Even Realities app; Enterprise connections need firmware 2.5.0 or later. Only use this if Even Realities sends you an official .evenota file for your G2.")
                     .font(.caption)
@@ -563,7 +567,7 @@ struct EnterpriseGlassesSheet: View {
         } header: {
             Text("Advanced")
         } footer: {
-            Text("Leave on. When on, the glasses mic waits for page pictures and pauses briefly while a picture is sent. Turn off only to compare against the Dec 22 behaviour on the same glasses, then export diagnostics.")
+            Text("All four mics share one stream. Image priority pauses it during transfers. Small images can use the live stream after startup. Turn off priority to keep audio live for larger transfers too. Images may time out on a busy connection.")
         }
     }
 

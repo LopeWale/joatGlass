@@ -242,9 +242,34 @@ struct HomeView: View {
                         permissionsBanner(missing)
                     }
 
-                    aiAndVoiceSettingsCard
+                    NavigationLink {
+                        GlassAlertSettings()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "bell.badge.fill").foregroundStyle(.tint)
+                            Text("Notifications").font(.headline)
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                        }
+                        .padding()
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    }
+                    .buttonStyle(.plain)
 
-                    notesNavigationAndPomodoroSettingsCard
+                    NavigationLink {
+                        ScrollView { aiAndVoiceSettingsCard.padding() }.navigationTitle("AI & Voice")
+                    } label: { settingsRow("AI & Voice", icon: "waveform") }
+                    .buttonStyle(.plain)
+
+                    NavigationLink {
+                        QuickNotePreferences()
+                    } label: { settingsRow("Quick Notes & Conversation", icon: "quote.bubble") }
+                    .buttonStyle(.plain)
+
+                    NavigationLink {
+                        ScrollView { notesNavigationAndPomodoroSettingsCard.padding() }.navigationTitle("Notebook & Timer")
+                    } label: { settingsRow("Notebook & Timer", icon: "book.closed") }
+                    .buttonStyle(.plain)
                 }
                 .padding(16)
                 .frame(maxWidth: 860)
@@ -506,6 +531,17 @@ struct HomeView: View {
         .joatCardContainer(cornerRadius: 16, padding: 14)
     }
 
+    private func settingsRow(_ title: String, icon: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon).foregroundStyle(.tint)
+            Text(title).font(.headline)
+            Spacer()
+            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+        }
+        .padding()
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
     private var aiAndVoiceSettingsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("AI & Voice Settings")
@@ -711,22 +747,6 @@ struct HomeView: View {
 
                 Toggle(isOn: $notesSettings.autoSummarizeOnSave) {
                     Label("AI Summary on note/page save", systemImage: "sparkles.rectangle.stack")
-                        .font(.subheadline)
-                }
-                .padding(.vertical, 10)
-
-                Divider()
-
-                Toggle(isOn: $notesSettings.aiCuesEnabled) {
-                    Label("Live AI cues during QuickNotes", systemImage: "sparkles")
-                        .font(.subheadline)
-                }
-                .padding(.vertical, 10)
-
-                Divider()
-
-                Toggle(isOn: $notesSettings.saveNoteAudio) {
-                    Label("Save QuickNote 16 kHz WAV audio", systemImage: "waveform.circle")
                         .font(.subheadline)
                 }
                 .padding(.vertical, 10)
@@ -4351,5 +4371,207 @@ struct Step: View {
             Text("\(n).").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
             Text(text).font(.callout)
         }
+    }
+}
+
+
+private struct GlassAlertSettings: View {
+    @ObservedObject private var session = JOATRuntime.shared.enterpriseSession
+    @Environment(\.scenePhase) private var scenePhase
+
+    private func access(_ state: Bool?) -> String {
+        guard let state else { return "Unknown" }
+        return state ? "Authorized" : "Unconfirmed"
+    }
+
+    @State private var phone = false
+    @AppStorage(GlassAlerts.enabled, store: .standard) private var enabled = true
+    @AppStorage(GlassAlerts.filter, store: .standard) private var filter = false
+    @AppStorage(GlassAlerts.popups, store: .standard) private var popups = true
+    @AppStorage(GlassAlerts.reconnect, store: .standard) private var reconnect = true
+    @ObservedObject private var mail = JOATSettings.shared.mail
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Form {
+            Picker("Destination", selection: $phone) {
+                Text("Glasses").tag(false)
+                Text("Phone").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .listRowBackground(Color.clear)
+            if phone {
+                Section("JOAT on this iPhone") {
+                    Toggle("Glasses disconnected", isOn: $reconnect)
+                        .onChange(of: reconnect) { _, value in
+                            if !value { JOATRuntime.showReconnectNotice(false) }
+                        }
+                    Button("Open JOAT notification settings") {
+                        if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
+                    }
+                }
+            } else {
+                Section {
+                    Toggle("JOAT notifications", isOn: $enabled)
+                    NavigationLink("Sources") { GlassAlertSources() }.disabled(!enabled)
+                    Toggle("Show pop-ups", isOn: $popups).disabled(!enabled)
+                } footer: {
+                    Text("Without pop-ups, new cards stay in the glasses inbox until you read or clear them.")
+                }
+                Section {
+                    Toggle("Filter messages and mail", isOn: $filter)
+                    if filter { Toggle("Direct mail only", isOn: $mail.directOnly) }
+                    if let cards = JOATRuntime.shared.brain?.cards {
+                        NavigationLink("Review filtered alerts") { FilteredAlerts(cards: cards) }
+                    }
+                } footer: {
+                    Text(filter ? "Check unknown senders for spam. If on-device screening is unavailable, your configured AI provider may receive the sender and message text. Direct mail also excludes automated messages." : "Show all arrivals from enabled sources, including unknown senders and bulk mail.")
+                }
+                .disabled(!enabled)
+                Section("iPhone system notifications") {
+                    LabeledContent("Left temple", value: access(session.systemBluetooth.leftNotificationAccess))
+                    LabeledContent("Right temple", value: access(session.systemBluetooth.rightNotificationAccess))
+                    Button("Check access") { session.refreshSystemBluetoothSnapshot() }
+                    Text("For alerts shared directly by iOS, open Settings → Bluetooth → ⓘ beside your G2 and check Share System Notifications if available. JOAT controls only its own cards.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .navigationTitle("Notifications")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { session.refreshSystemBluetoothSnapshot() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { session.refreshSystemBluetoothSnapshot() }
+        }
+        .onChange(of: filter) { _, _ in JOATRuntime.shared.brain?.mail.onChange?() }
+        .onChange(of: enabled) { _, _ in JOATRuntime.shared.brain?.cards.preferencesChanged() }
+        .onChange(of: popups) { _, _ in JOATRuntime.shared.brain?.cards.preferencesChanged() }
+    }
+}
+
+private struct QuickNotePreferences: View {
+    @ObservedObject private var notes = JOATSettings.shared.notes
+    @AppStorage(QuickNotes.transcriptKey, store: JOATSettings.resolveDefaultStore()) private var transcript = true
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Live transcript on glasses", isOn: $transcript)
+                Toggle("AI cues", isOn: $notes.aiCuesEnabled)
+            } header: { Text("Conversation") } footer: {
+                Text("Hiding the live transcript keeps your note on the iPhone. AI cues can use the prep folder selected in Notes.")
+            }
+            Section {
+                Toggle("Keep recording on iPhone", isOn: $notes.saveNoteAudio)
+            } header: { Text("Quick Notes") } footer: {
+                Text("Save audio as a WAV file with your note. You can still save the transcript without audio.")
+            }
+        }
+        .navigationTitle("Quick Notes")
+    }
+}
+
+private struct FilteredAlerts: View {
+    @ObservedObject var cards: Cards
+
+    var body: some View {
+        List {
+            if cards.review.isEmpty {
+                ContentUnavailableView("No filtered alerts", systemImage: "tray")
+            } else {
+                Section {
+                    ForEach(cards.review.reversed(), id: \.id) { card in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(card.source).font(.headline)
+                            Text(card.channel).font(.caption).foregroundStyle(.secondary)
+                            Text(card.summary).lineLimit(4)
+                            if cards.allows(card.channel) {
+                                Button("Restore to glasses inbox") { cards.restore(card.id) }
+                                    .buttonStyle(.borderless)
+                            } else {
+                                Text("Enable this source to restore.").font(.footnote)
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("The latest 100 filtered or interrupted alerts stay here. Restoring an alert keeps it unread and silent.")
+                }
+            }
+        }
+        .navigationTitle("Filtered alerts")
+    }
+}
+
+private struct GlassAlertSources: View {
+    @State private var search = ""
+    @State private var names = [String]()
+
+    private func reload() {
+        let incoming = UserDefaults.standard.stringArray(forKey: GlassAlerts.shortcutNames) ?? []
+        let sorted = incoming.filter { $0.lowercased() != "messages" }.sorted()
+        if sorted != names { names = sorted }
+    }
+
+    private func matches(_ name: String) -> Bool {
+        search.isEmpty || name.localizedCaseInsensitiveContains(search)
+    }
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(["Messages"] + names, id: \.self) { name in
+                    if matches(name) {
+                        GlassSourceToggle(name, channel: GlassAlerts.phonePrefix + name, icon: "iphone")
+                    }
+                }
+                if matches("Messages") {
+                    DisclosureGroup("Set up Messages on this iPhone") {
+                        Text("In Shortcuts → Automation, create or edit a Message automation. Choose your senders and Run Immediately. A space in Message Contains skips replies like “OK” and single emoji.")
+                        Text("Add Show Text on Glasses. For From, select Sender from the incoming message. For Message, select Content. Leave Group empty.")
+                        if let file = Bundle.main.url(forResource: "JOAT iPhone Alerts", withExtension: "shortcut") {
+                            ShareLink(item: file) {
+                                Label("Save preset to Files", systemImage: "square.and.arrow.up")
+                            }
+                            Text("Alternatively, open the saved file in Files and add it to Shortcuts. Run JOAT iPhone Alerts with the incoming Message as input instead of adding the action twice.")
+                        }
+                        Text("Enable the automation on this phone. Only matching messages reach JOAT, even with JOAT filtering off.")
+                    }
+                }
+            } header: { Text("iPhone automations") } footer: {
+                Text("For other automations, use “Show iPhone Alert on Glasses”. Sources appear after first use.")
+            }
+            Section("On this iPhone") {
+                if matches("Mail") { GlassSourceToggle("Mail", channel: "Mail", icon: "envelope") }
+                if matches("Pomodoro") { GlassSourceToggle("Pomodoro", channel: "Pomodoro", icon: "timer") }
+            }
+            if matches("Mac Messages previews") {
+                Section {
+                    GlassSourceToggle("Mac Messages previews", channel: "Messages", icon: "desktopcomputer")
+                } footer: {
+                    Text("Optional extra alerts from synced conversations. Leave off to avoid duplicates. Reading and sending messages still work independently.")
+                }
+            }
+        }
+        .navigationTitle("Sources")
+        .searchable(text: $search, prompt: "Search sources")
+        .onAppear { reload() }
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in reload() }
+    }
+}
+
+private struct GlassSourceToggle: View {
+    let name: String
+    let icon: String
+    @AppStorage private var enabled: Bool
+
+    init(_ name: String, channel: String, icon: String) {
+        self.name = name
+        self.icon = icon
+        _enabled = AppStorage(wrappedValue: channel != "Messages", GlassAlerts.sourceKey(channel), store: .standard)
+    }
+
+    var body: some View {
+        Toggle(isOn: $enabled) { Label(name, systemImage: icon) }
+            .onChange(of: enabled) { _, _ in JOATRuntime.shared.brain?.cards.preferencesChanged() }
     }
 }

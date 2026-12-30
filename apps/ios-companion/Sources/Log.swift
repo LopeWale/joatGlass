@@ -67,6 +67,26 @@ final class Log: ObservableObject {
         }
     }
 
+    // The high-volume log rolls over at 1 MB. Preserve the onset of each
+    // outage independently so hours of retries cannot erase the first loss.
+    nonisolated private static let outageURL = fileURL.deletingLastPathComponent()
+        .appendingPathComponent("brain-g2-outages.log")
+
+    nonisolated static func recordOutage(_ technicalSummary: String) {
+        let at = Date()
+        fileQueue.async {
+            let prior = (try? String(contentsOf: outageURL, encoding: .utf8)) ?? ""
+            let row = fileStamp.string(from: at) + " " + technicalSummary + "\n"
+            let body = prior.split(separator: "\n").suffix(63).map { String($0) + "\n" }.joined() + row
+            try? Data(body.utf8).write(to: outageURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
+
+    nonisolated private static func outageSection() -> String {
+        guard let rows = try? String(contentsOf: outageURL, encoding: .utf8), !rows.isEmpty else { return "" }
+        return "\n=== G2 outage history (separate from the timeline above) ===\n" + rows
+    }
+
     /// Off-main async export so opening `DiagnosticsView` never blocks `.main`.
     nonisolated static func exportShareURLAsync(fallbackLines: [String]) async -> URL {
         await withCheckedContinuation { cont in
@@ -77,7 +97,7 @@ final class Log: ObservableObject {
                 let body = !diskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? diskText
                     : (fallbackLines.joined(separator: "\n") + "\n")
-                let export = body + sdkLogSection()
+                let export = body + outageSection() + sdkLogSection()
                 try? Data(export.utf8).write(to: outURL, options: .atomic)
                 cont.resume(returning: outURL)
             }
@@ -120,7 +140,7 @@ final class Log: ObservableObject {
         } else {
             body = shared.lines.joined(separator: "\n") + "\n"
         }
-        try? Data(body.utf8).write(to: outURL, options: .atomic)
+        try? Data((body + outageSection()).utf8).write(to: outURL, options: .atomic)
         return outURL
     }
 

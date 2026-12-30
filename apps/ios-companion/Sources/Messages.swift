@@ -1,18 +1,11 @@
 import Foundation
 import Contacts
 
-/// Channel whose incoming glasses cards should be held while the glasses are
-/// off or disconnected, then flushed in arrival order upon reconnect/wearing.
-protocol HoldableChannel: AnyObject {
-    var glassesReady: (() -> Bool)? { get set }
-    func showHeld()
-}
-
 /// Texts on the glasses via the wearer's Mac over Tailscale (`MacMessages.swift`).
 /// Grammar and the confirm-before-send rule match the Mac's
 /// (`services/message_reply.py`): "reply …", a bare "reply", "message <name>
 /// saying …". Nothing leaves the phone before the wearer taps yes.
-final class Messages: VoiceCommand, HoldableChannel {
+final class Messages: VoiceCommand {
     struct Text: Codable {
         let id: String
         let from: String
@@ -75,8 +68,6 @@ final class Messages: VoiceCommand, HoldableChannel {
     static let macRequiredRefusal = "Connect your Mac over Tailscale to send texts from the glasses."
 
     private let hud: Hud
-    /// Texts the spam check kept off the glasses, newest last.
-    private(set) var filtered: [Text] = []
     private let confirm: ConfirmGate
     private let cards: Cards
     var say: ((String) -> Void)?
@@ -269,20 +260,26 @@ final class Messages: VoiceCommand, HoldableChannel {
         let text = Text(id: textId, from: thread, handle: isGroupMsg ? nil : handle, body: body,
                         at: sentAt ?? Date(), outgoing: false, speaker: isGroupMsg ? name : nil,
                         threadId: threadId, isGroup: isGroupMsg)
-        SpamCheck.check(from: name, saved: saved || isGroupMsg, body: body) { [weak self] spam in
+        let preview = !quiet && cards.allows("Messages")
+        SpamCheck.check(from: name, saved: !preview || !cards.filtering || saved || isGroupMsg, body: body) { [weak self] spam in
             defer { done?() }
             guard let self else { return }
-            if spam == true {
-                Log.add("text in: kept off the glasses as spam")
-                self.filtered.append(text)
-                if self.filtered.count > 30 { self.filtered.removeFirst(self.filtered.count - 30) }
-                return
-            }
+            // Inbox sync is independent of alert preferences or a model verdict.
             self.texts.append(text)
             self.persist()
-            if quiet { self.onChange?(); return }
+            if !quiet, self.glassesReady?() != false, self.isThreadOpenOnGlass?(text.threadId ?? text.from) == true {
+                // A visible conversation can be scrolled back or covered.
+                self.onThreadChange?()
+            }
+            guard preview, self.cards.allows("Messages") else { self.onChange?(); return }
+            if spam == true && self.cards.filtering {
+                self.cards.post(source: text.from, channel: "Messages", summary: text.body,
+                                body: text.body, at: text.at, originId: "msg:\(text.id)", held: true)
+                self.onChange?()
+                return
+            }
             self.lastArrival = Date()
-            self.present(text.id)
+            self.present(text)
         }
     }
 
@@ -381,53 +378,19 @@ final class Messages: VoiceCommand, HoldableChannel {
         return Self.looksLikeHandle(recipient) ? .to(recipient) : nil
     }
 
-    /// A saved text goes on the glasses: its card, and the Messages page.
-    /// Whether the glasses can show a text now (worn and connected); set by
-    /// MessageHold. Nil: unknown, so show it.
     var glassesReady: (() -> Bool)?
-    /// Texts that came while the glasses could not show them, oldest first.
-    private var held: [String] = []
 
-    private func present(_ id: String) {
-        guard texts.contains(where: { $0.id == id }) else { return }
-        if let ready = glassesReady, !ready() {
-            held.append(id)
-            Log.add("text in: held until the glasses are back (\(held.count) waiting)")
-            onChange?()
-            return
-        }
-        show(id, speak: true)
-    }
-
-    /// The glasses are back: every held text gets its own card, in order.
-    /// None is spoken; a backlog read aloud in a row helps nobody.
-    func showHeld() {
-        guard !held.isEmpty else { return }
-        let ids = held
-        held.removeAll()
-        Log.add("text in: showing \(ids.count) held text(s)")
-        ids.forEach { show($0, speak: false) }
-    }
-
-    private func show(_ id: String, speak: Bool) {
-        guard let t = texts.last(where: { $0.id == id }) else { return }
-        let openKey = t.threadId ?? t.from
-        if isThreadOpenOnGlass?(openKey) == true {
-            cards.recordReadOrigin("msg:\(t.id)")
-            markConversationRead(t.from, threadId: t.threadId, acknowledgeCards: true, forceRemoteSync: true)
-            onChange?()
-            onThreadChange?()
-            return
-        }
+    private func present(_ t: Text) {
+        let connected = glassesReady?() ?? true
         // A text that waited a long time (the phone slept) is shown, not read.
-        let fresh = speak && Date().timeIntervalSince(t.at) <= MacMessages.staleSeconds
+        let fresh = connected && Date().timeIntervalSince(t.at) <= MacMessages.staleSeconds
         if let who = t.speaker {
             cards.post(source: t.from, channel: "Messages", summary: "\(who): \(t.body)", body: "\(who): \(t.body)",
-                       at: t.at, originId: "msg:\(t.id)")
+                       at: t.at, originId: "msg:\(t.id)", presentNow: connected)
             if fresh { say?("\(who) in \(t.from) says: \(t.body)") }
         } else {
             cards.post(source: t.from, channel: "Messages", summary: t.body, body: t.body,
-                       at: t.at, originId: "msg:\(t.id)")
+                       at: t.at, originId: "msg:\(t.id)", presentNow: connected)
             if fresh { say?("\(t.from) says: \(t.body)") }
         }
         onChange?()
@@ -1064,20 +1027,6 @@ final class Messages: VoiceCommand, HoldableChannel {
         return nil
     }
 
-    func markCardRead(source: String, originId: String?) {
-        var resolvedSender = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        var resolvedTid: String?
-        if let origin = originId, origin.hasPrefix("msg:") {
-            let textId = String(origin.dropFirst("msg:".count))
-            if let matched = texts.last(where: { $0.id == textId }) {
-                resolvedSender = matched.from
-                resolvedTid = matched.threadId
-            }
-        }
-        guard !resolvedSender.isEmpty else { return }
-        markConversationRead(resolvedSender, threadId: resolvedTid, acknowledgeCards: false, forceRemoteSync: true)
-    }
-
     var activitySummaryRow: String {
         if !macRows.isEmpty {
             let unread = macRows.filter { isRowUnread($0) }.count
@@ -1257,7 +1206,10 @@ final class Messages: VoiceCommand, HoldableChannel {
         activeThread = target
         if let requestId, let traceId { visit = (requestId, traceId) }
         if let traceId { threadReaderId = traceId }
-        markConversationRead(target.label, threadId: macTid, acknowledgeCards: true)
+        // A repaint after sync carries neither a request nor a user gesture.
+        if requestId != nil || traceId != nil {
+            markConversationRead(target.label, threadId: macTid, acknowledgeCards: true)
+        }
         if requestId != nil, let macTid { refreshHistory(threadId: macTid) }
         if let macTid, let history = macHistory[macTid], !history.isEmpty {
             struct DisplayEntry {
@@ -2250,49 +2202,5 @@ final class Messages: VoiceCommand, HoldableChannel {
                         threadId: resolvedTid, isGroupOverride: false)
         }
         return PhoneToolOutcome("Asked the wearer on the glasses: \(question)", claimsLens: true)
-    }
-}
-
-
-/// Holds incoming cards (`Messages` and `Mail`) while the glasses cannot show
-/// them, because they are not connected.
-final class MessageHold: BrainFeature {
-    private struct WeakChannel {
-        weak var value: HoldableChannel?
-    }
-
-    let name = "message hold"
-    let uplinkKinds: Set<String> = []
-    private let channels: [WeakChannel]
-    private let connected: () -> Bool
-
-    init(channels: [HoldableChannel], connected: @escaping () -> Bool) {
-        self.channels = channels.map { WeakChannel(value: $0) }
-        self.connected = connected
-        for channel in channels {
-            channel.glassesReady = { [weak self] in self?.ready ?? true }
-        }
-    }
-
-    convenience init(messages: Messages, connected: @escaping () -> Bool) {
-        self.init(channels: [messages], connected: connected)
-    }
-
-    private var ready: Bool { connected() }
-
-    private func flushHeld() {
-        for entry in channels {
-            entry.value?.showHeld()
-        }
-    }
-
-    func pluginConnected() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-            guard let self, self.ready else { return }
-            self.flushHeld()
-        }
-    }
-
-    func handle(kind: String, message: [String: Any]) {
     }
 }

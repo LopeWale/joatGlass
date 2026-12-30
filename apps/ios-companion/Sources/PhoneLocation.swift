@@ -152,7 +152,7 @@ final class PhoneLocation: NSObject, ObservableObject, CLLocationManagerDelegate
     func startNavigationUpdates(mode: String, onFix: @escaping (Fix) -> Void) {
         authorization = manager.authorizationStatus
         guard isAuthorized else {
-            Log.add("phone location stream skipped: not authorized (\(authorization.rawValue))")
+            Log.recordMetric("g2 navigation stream=blocked locationAuth=\(authorization.rawValue)")
             return
         }
         let driving = mode == "driving"
@@ -177,12 +177,13 @@ final class PhoneLocation: NSObject, ObservableObject, CLLocationManagerDelegate
         }
         RunLoop.main.add(timer, forMode: .common)
         streamWatchdog = timer
-        Log.add("phone location navigation stream started (mode=\(mode), always=\(authorization == .authorizedAlways))")
+        Log.recordMetric("g2 navigation stream=started driving=\(driving) locationAuth=\(authorization.rawValue)"
+            + " precise=\(manager.accuracyAuthorization == .fullAccuracy)")
     }
 
     private func restartStreamIfQuiet(now: Date = Date()) {
         guard isStreamingNavigation, Self.streamIsQuiet(lastActivity: lastStreamActivityAt, now: now) else { return }
-        Log.add("phone location quiet for \(Int(now.timeIntervalSince(lastStreamActivityAt))) s; asking again")
+        Log.recordMetric("g2 navigation stream=quiet requestingUpdate=true")
         lastStreamActivityAt = now
         manager.stopUpdatingLocation()
         manager.startUpdatingLocation()
@@ -204,7 +205,7 @@ final class PhoneLocation: NSObject, ObservableObject, CLLocationManagerDelegate
         backgroundSession = nil
         #endif
         if wasStreaming {
-            Log.add("phone location navigation stream stopped")
+            Log.recordMetric("g2 navigation stream=stopped locationAuth=\(authorization.rawValue)")
         }
     }
 

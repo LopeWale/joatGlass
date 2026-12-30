@@ -1,8 +1,14 @@
 # The Messages shortcut for JOAT Brain
 
-Messages on the glasses needs the iPhone paired to your Mac (JOAT Brain › Agents › **Pair Mac**). Texts arrive from the Mac's Messages app over Tailscale, and the reply you confirm on the glasses is sent by the Mac from your own number. Neither uses Shortcuts.
+## iPhone notification cards
 
-There is one shortcut, optional and on the Mac: **Mark Message Read from JOAT** clears the unread badge after you read a text on the glasses. Everything else works without it.
+The Message automation sends the incoming sender and content directly to JOAT Brain on the phone. It needs a build with **Show Text on Glasses**. In Notifications → Sources → Messages, expand the setup instructions. Choose a Sender trigger to include one-word and emoji replies from those people. A Message Contains trigger with a space misses both. Turning off JOAT filtering only affects messages iOS hands to JOAT.
+
+To prepare the optional single-action preset, set JOAT_TEAM_ID to the team signing the iPhone app and run `python3 make_shortcuts.py --iphone-alerts` before XcodeGen. Open `../Generated/JOAT iPhone Alerts.shortcut` on the phone and pass the incoming Message as shortcut input. Enable the automation on the iPhone. Use one delivery action per trigger to avoid duplicates.
+
+## Mac conversations and read receipts
+
+The Mac handles reading conversations and sending confirmed replies over Tailscale. The optional Mac shortcut **Mark Message Read from JOAT** clears the unread badge after you read a text on the glasses. Everything else works without it.
 
 `JOAT.app` runs it silently when you read or dismiss a text on the glasses. It uses Apple's own Messages action (`MarkConversationAsUnreadIntent`, `unreadState = false`, `OpenWhenRun = false`), so no window opens, and the read status syncs to your iPhone over iCloud Messages.
 

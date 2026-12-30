@@ -44,6 +44,9 @@ final class EnterpriseGlassesLink: PluginLink {
     private var homeStatusRefreshedAt = Date.distantPast
     private var activeReaderTitle = ""
     private var terminalApprovals = 0
+    private var terminalApprovalID = ""
+    private var terminalApprovalSummary = ""
+    private var terminalSelectionID = ""
     private var navViewKind = ""
     private var navInteraction = "stationary"
     private var navOptions: [String] = []
@@ -427,7 +430,13 @@ final class EnterpriseGlassesLink: PluginLink {
             self.presenter.reset()
             self.consecutiveFailedRecoveries = 0
             self.warmZeroFrameSkipped = false
-            self.surfaceMode = .home
+            let restoreNavigation: Bool
+            if case .navigation = self.surfaceMode, self.navSessionId != nil {
+                restoreNavigation = true
+            } else {
+                restoreNavigation = false
+                self.surfaceMode = .home
+            }
             let micMode = JOATSettings.currentMicModeRaw()
             if micMode == "phone" {
                 self.micIsCurrentlyOpen = false
@@ -459,10 +468,17 @@ final class EnterpriseGlassesLink: PluginLink {
             }
             self.homeCoalesceWork?.cancel()
             self.homeCoalesceWork = nil
+            guard !self.session.scheduler.closedByWearer else { return }
             if micMode == "glasses" || micMode == "phone" {
                 self.setMicOpen(true, source: micMode, refreshSpine: false)
             }
-            self.renderHome(force: false)
+            if restoreNavigation, case .navigation = self.surfaceMode {
+                Log.recordMetric("navigation restoring view=\(self.navViewKind) points=\(self.navGeometry.count)")
+                self.renderNavigation()
+            } else if case .home = self.surfaceMode {
+                // The hello handler may already have restored a live QuickNote.
+                self.renderHome(force: false)
+            }
             self.prewarmCommonHudTilesOffMain()
         }
         self.session.onPairDisconnected = { [weak self] in
@@ -498,6 +514,9 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.activeConversationRevision = 0
             self?.conversationScrollFromTail = 0
             self?.conversationOverlayLineCapacity = 7
+            self?.navMapRasterGeneration &+= 1
+            self?.navMapRasterInFlight = false
+            self?.navHeaderRasterInFlight = false
             self?.navLastTurnBadgeBMP4 = nil
             self?.navLastSchematicBMP4 = nil
             self?.navLastSchematicPoint = nil
@@ -689,8 +708,16 @@ final class EnterpriseGlassesLink: PluginLink {
             let cards = object["cards"] as? [[String: Any]]
                 ?? object["notifications"] as? [[String: Any]]
                 ?? []
+            // Retire a muted card without dismissing unrelated Quick Notes cues.
+            let previous = homeNotificationCards
             homeNotificationCards = cards
             guard !isSteppingNotificationCard else { return }
+            if let id = activeNotificationPopup?.id,
+               previous.contains(where: { $0.string("id") == id }),
+               !cards.contains(where: { $0.string("id") == id }) {
+                dismissNotificationPopupIfActive(restoreUnderlying: true)
+                return
+            }
             if activeNotificationPopup != nil {
                 renderActiveNotificationCard()
             } else if case .home = surfaceMode {
@@ -1292,11 +1319,14 @@ final class EnterpriseGlassesLink: PluginLink {
             processNavigationFix(object)
 
         case "navigation.resume":
+            guard let current = navSessionId, current == object.string("sessionId") else { return }
             retireActivePromptForSurfaceTransition()
             surfaceMode = .navigation
             renderNavigation()
 
         case "navigation.stop":
+            if let id = object.string("sessionId"), let current = navSessionId, id != current { return }
+            navSessionId = nil
             navCoalesceWork?.cancel()
             navCoalesceWork = nil
             navMapRasterGeneration &+= 1
@@ -2095,8 +2125,8 @@ final class EnterpriseGlassesLink: PluginLink {
             guard let self else { return }
             self.notificationCardTimer = nil
             if self.activeNotificationPopup?.id == expectedId {
-                // `HudPresenter.ts:2281-2289`: transient popup completing its full 5s display marks read.
-                self.dismissNotificationPopupIfActive(restoreUnderlying: true, acknowledge: true)
+                // Time on screen is not a read receipt or a tap on a Quick Notes cue.
+                self.dismissNotificationPopupIfActive(restoreUnderlying: true)
             }
         }
         notificationCardTimer = work
@@ -2127,7 +2157,7 @@ final class EnterpriseGlassesLink: PluginLink {
     /// A swipe on an opened card: first the rest of a long text, then the next or previous card.
     private func stepNotificationCard(by step: Int) {
         guard var popup = activeNotificationPopup, popup.browsing else {
-            dismissNotificationPopupIfActive(restoreUnderlying: true, acknowledge: false)
+            dismissNotificationPopupIfActive(restoreUnderlying: true)
             return
         }
         let view = popup.view + step
@@ -2139,7 +2169,7 @@ final class EnterpriseGlassesLink: PluginLink {
         }
         let count = homeNotificationCards.count
         guard count > 1 else {
-            dismissNotificationPopupIfActive(restoreUnderlying: true, acknowledge: false)
+            dismissNotificationPopupIfActive(restoreUnderlying: true)
             return
         }
         let current = homeNotificationCards.firstIndex { Self.cardId($0) == popup.id.lowercased() } ?? 0
@@ -2197,51 +2227,12 @@ final class EnterpriseGlassesLink: PluginLink {
         }
     }
 
-    /// Double tap on a card or on the overview: marks the shown card and all the others read and
-    /// restores the page (`HudPresenter.ts:2394`).
-    private func dismissAllNotificationCards() {
-        let popup = activeNotificationPopup
-        guard popup != nil || !homeNotificationCards.isEmpty else { return }
+    private func dismissNotificationPopupIfActive(restoreUnderlying: Bool) {
         notificationCardTimer?.cancel()
         notificationCardTimer = nil
+        guard activeNotificationPopup != nil else { return }
         activeNotificationPopup = nil
         notificationCardLockedLines = 1
-        var seen = Set<String>()
-        var ids: [String] = []
-        if let popup, !popup.id.isEmpty {
-            seen.insert(popup.id.lowercased())
-            ids.append(popup.id)
-        }
-        for card in homeNotificationCards {
-            let cid = (card["id"] as? String) ?? (card["traceId"] as? String) ?? ""
-            if !cid.isEmpty, seen.insert(cid.lowercased()).inserted {
-                ids.append(cid)
-            }
-        }
-        homeNotificationCards.removeAll()
-        markNotification(0)
-        isSteppingNotificationCard = true
-        for id in ids {
-            emitUplink("input", ["event": ["containerName": "notification-dismiss", "traceId": id]])
-        }
-        isSteppingNotificationCard = false
-        restoreCurrentBaseSurface()
-    }
-
-    private func dismissNotificationPopupIfActive(restoreUnderlying: Bool, acknowledge: Bool = false) {
-        notificationCardTimer?.cancel()
-        notificationCardTimer = nil
-        guard let popup = activeNotificationPopup else { return }
-        activeNotificationPopup = nil
-        notificationCardLockedLines = 1
-        if acknowledge && !popup.id.isEmpty {
-            homeNotificationCards.removeAll {
-                (($0["id"] as? String) ?? ($0["traceId"] as? String) ?? "").lowercased() == popup.id.lowercased()
-            }
-            isSteppingNotificationCard = true
-            emitUplink("input", ["event": ["containerName": "notification-dismiss", "traceId": popup.id]])
-            isSteppingNotificationCard = false
-        }
         if restoreUnderlying && activeConfirm == nil && activePrompt == nil && !activeConversationOverlay && activeAssistantOverlay == nil {
             restoreCurrentBaseSurface()
         }
@@ -3031,6 +3022,7 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func renderNavigation() {
+        guard isConnected else { return }
         let menu = buildNavigationMenu()
         let hint = Self.navigationNativeHint(view: navViewKind, rawHint: navViewHint)
 
@@ -3105,9 +3097,9 @@ final class EnterpriseGlassesLink: PluginLink {
                             maneuverAlongM: along, maneuverLabel: labelArg
                         )
                         DispatchQueue.main.async {
-                            guard let self else { return }
+                            guard let self, self.navMapRasterGeneration == gen else { return }
                             self.navMapRasterInFlight = false
-                            guard self.navMapRasterGeneration == gen, case .navigation = self.surfaceMode else { return }
+                            guard case .navigation = self.surfaceMode else { return }
                             self.navLastTurnBadgeBMP4 = rendered.turnBadge
                             self.navLastSchematicBMP4 = rendered.schematic
                             self.navLastSchematicPoint = fixSnapshot
@@ -3135,9 +3127,9 @@ final class EnterpriseGlassesLink: PluginLink {
                             maneuverAlongM: along, maneuverLabel: labelArg
                         )
                         DispatchQueue.main.async {
-                            guard let self else { return }
+                            guard let self, self.navMapRasterGeneration == gen else { return }
                             self.navMapRasterInFlight = false
-                            guard self.navMapRasterGeneration == gen, case .navigation = self.surfaceMode else { return }
+                            guard case .navigation = self.surfaceMode else { return }
                             self.lastNavSpineLeft = hl
                             self.lastNavSpineRight = hr
                             self.navLastTurnBadgeBMP4 = rendered.turnBadge
@@ -3170,9 +3162,9 @@ final class EnterpriseGlassesLink: PluginLink {
                     G2HudRasterizer.renderQueue.async { [weak self] in
                         let (hl, hr) = G2HudRasterizer.shared.renderHeaderSpine(clock: clock, label: "NAVIGATION", activities: acts, micOpen: mic)
                         DispatchQueue.main.async {
-                            guard let self else { return }
+                            guard let self, self.navMapRasterGeneration == gen else { return }
                             self.navHeaderRasterInFlight = false
-                            guard self.navMapRasterGeneration == gen, case .navigation = self.surfaceMode else { return }
+                            guard case .navigation = self.surfaceMode else { return }
                             self.lastNavSpineLeft = hl
                             self.lastNavSpineRight = hr
                             self.renderNavigation()
@@ -3510,7 +3502,15 @@ final class EnterpriseGlassesLink: PluginLink {
         return count
     }
 
+    private func decideDisplayedApproval(_ action: String) {
+        guard !terminalApprovalID.isEmpty, !terminalSelectionID.isEmpty,
+              session.scheduler.isPageActive, !session.scheduler.hasPendingWork else { return }
+        emitUplink("terminal.action", ["action": action, "laneKey": terminalLaneKey,
+            "openingSelectionId": terminalSelectionID, "approvalId": terminalApprovalID])
+    }
+
     private func approvalSummaryText() -> String {
+        if !terminalApprovalSummary.isEmpty { return terminalApprovalSummary }
         for msg in terminalMessages.reversed() {
             for line in msg.text.components(separatedBy: .newlines).reversed() {
                 if let parsed = Self.parseApprovalSummary(line) { return parsed }
@@ -4110,6 +4110,7 @@ final class EnterpriseGlassesLink: PluginLink {
 
     private func processNavigationFix(_ object: [String: Any]) {
         guard let sid = navSessionId,
+              object.string("sessionId") == sid,
               let routeId = navRouteId,
               !navPausedForReroute,
               let lat = (object["latitude"] as? NSNumber)?.doubleValue,
@@ -4119,6 +4120,7 @@ final class EnterpriseGlassesLink: PluginLink {
         navCoalesceWork = nil
 
         let current = NavPoint(lat, lon)
+        guard current.isValid else { return }
         let nowMs = Date().timeIntervalSince1970 * 1000.0
         navLastFixPoint = current
         noteNavigationFixArrived()
@@ -4425,6 +4427,9 @@ final class EnterpriseGlassesLink: PluginLink {
         terminalLanesRaw = (term["lanes"] as? [String]) ?? (term["roster"] as? [String]) ?? []
 
         // Real `GlassesTerminal.swift:815` sends `"approvals": Int` (NOT `[[String: Any]]`!)
+        terminalApprovalID = term["approvalId"] as? String ?? ""
+        terminalApprovalSummary = term["approvalSummary"] as? String ?? ""
+        terminalSelectionID = term["openingSelectionId"] as? String ?? ""
         terminalApprovals = Self.intValue(term["approvals"])
             ?? (term["approvals"] as? [[String: Any]])?.count
             ?? 0
@@ -4875,7 +4880,7 @@ final class EnterpriseGlassesLink: PluginLink {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.failedPageRecoveryWork = nil
-            if self.session.isReady && !self.session.scheduler.hasPageLease &&
+            if self.session.isReady && !self.session.scheduler.closedByWearer && !self.session.scheduler.hasPageLease &&
                 !self.session.hasActiveOtaOperation && !self.session.restartingControls {
                 Log.recordMetric("g2 display recovery starting")
                 self.recreateCurrentSurface()
@@ -4984,16 +4989,13 @@ final class EnterpriseGlassesLink: PluginLink {
                     "micOpen": false,
                 ])
             }
-            // Even's Enterprise page: "`exit`, `abnormalExit`: The page exits." Nothing there asks the host
-            // to open another. Close JOAT, chosen in JOAT's own menu on the glasses, is final: JOAT draws
-            // again only when the glasses wake (`timeoutPageExit`), the firmware starts it (`menuStartup`)
-            // or the phone opens it. Only an abnormal exit is brought back, since that was not the
-            // wearer's choice.
+            // A scoped normal exit retires our page. It says nothing about
+            // wearing, folding, charging or the power state of the display.
             if event.endedAbnormally {
                 scheduleFailedPageRecovery(failureReason: event.failure)
             } else if !wasIntentionalClose {
                 session.scheduler.closedByWearer = true
-                Log.recordMetric("g2 display closed by wearer source=\(event.source.rawValue)")
+                Log.recordMetric("g2 JOAT page exited normally source=\(event.source.rawValue)")
             }
             return
         } else if event.pageState == .failed {
@@ -5066,12 +5068,9 @@ final class EnterpriseGlassesLink: PluginLink {
             handleMenuSubitemSwitch(parentId: parent, subId: item)
             return
         case .timeout:
-            // Even forwards the timeout-page notices with no page open and says they "never change page
-            // ownership" (evenhub_commands.json, events 14/17). `timeoutPageExit` is the glasses waking from
-            // their idle screen-off page: the wearer's temple or ring tap. With no page of its own, JOAT draws
-            // Home at once so the wake lands on JOAT, not on the firmware's built-in screen. A page that is
-            // already up is left alone.
-            if event.event == "timeoutPageExit" { openPageIfMissing() }
+            // An idle timeout is not a request to reopen a closed JOAT page.
+            // Only menuStartup or an explicit phone action can undo a normal exit.
+            if event.event == "timeoutPageExit", !session.scheduler.closedByWearer { openPageIfMissing() }
             return
         case .motion, .microphone, .logOnly:
             return
@@ -5106,7 +5105,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 tapNotificationCard()
                 return
             } else if press == .doubleClick {
-                dismissAllNotificationCards()
+                dismissNotificationPopupIfActive(restoreUnderlying: true)
                 return
             } else if press == .scrollUp || press == .scrollDown {
                 stepNotificationCard(by: press == .scrollDown ? 1 : -1)
@@ -5324,7 +5323,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 }
             } else if case .agentTerminal = surfaceMode {
                 if terminalApprovals > 0 {
-                    emitUplink("terminal.action", ["action": "deny_terminal", "laneKey": terminalLaneKey])
+                    decideDisplayedApproval("deny_terminal")
                 } else {
                     terminalScrollFromTail += 1
                     renderAgentTerminal()
@@ -5368,7 +5367,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 }
             } else if case .agentTerminal = surfaceMode {
                 if terminalApprovals > 0 {
-                    emitUplink("terminal.action", ["action": "deny_terminal", "laneKey": terminalLaneKey])
+                    decideDisplayedApproval("deny_terminal")
                 } else if terminalScrollFromTail > 0 {
                     terminalScrollFromTail -= 1
                     renderAgentTerminal()
@@ -5488,7 +5487,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 ])
             } else if case .agentTerminal = surfaceMode {
                 if terminalApprovals > 0 {
-                    emitUplink("terminal.action", ["action": "approve_terminal", "laneKey": terminalLaneKey])
+                    decideDisplayedApproval("approve_terminal")
                 } else if terminalState == "blocked" || terminalState == "unavailable" || terminalState == "approval_required" {
                     emitUplink("terminal.action", ["action": "retry_terminal", "laneKey": terminalLaneKey])
                 } else if terminalState != "running" {
@@ -5498,7 +5497,10 @@ final class EnterpriseGlassesLink: PluginLink {
         case .doubleClick:
             switch surfaceMode {
             case .home:
-                dismissAllNotificationCards()
+                if markedNotification != 0 {
+                    markNotification(0)
+                    renderHome(force: false)
+                }
             case .navigation:
                 emitNavigationAction("cancel")
                 surfaceMode = .home
