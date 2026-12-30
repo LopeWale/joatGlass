@@ -1323,6 +1323,21 @@ final class G2CommandScheduler {
         pump()
     }
 
+    // Bind latency to a display command queued by this gesture. An ignored
+    // input or deferred render has no sample. A later animation cannot claim it.
+    var nextGestureAck: (() -> Void)?
+
+    private func measuringGesture(
+        _ completion: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
+    ) -> ((Result<[String: Any], EnterpriseCommandError>) -> Void)? {
+        guard let record = nextGestureAck else { return completion }
+        nextGestureAck = nil
+        return { result in
+            if case .success = result { record() }
+            completion?(result)
+        }
+    }
+
     func enqueuePage(
         name: String,
         parameters: [String: Any],
@@ -1353,7 +1368,8 @@ final class G2CommandScheduler {
         }
         supersededText.values.forEach { $0.onResult?(.failure(.cancelled)) }
         supersededImages.values.forEach { $0.onResult?(.failure(.cancelled)) }
-        pendingLifecycle.append(PendingLifecycleOp(name: effectiveName, parameters: effectiveParams, onDone: completion))
+        pendingLifecycle.append(PendingLifecycleOp(name: effectiveName, parameters: effectiveParams,
+            onDone: effectiveName == "createPage" || effectiveName == "rebuildPage" ? measuringGesture(completion) : completion))
         pump()
     }
 
@@ -1402,7 +1418,7 @@ final class G2CommandScheduler {
             content: content,
             textColor: textColor,
             epoch: pageEpoch,
-            onResult: onResult
+            onResult: measuringGesture(onResult)
         )
         pump()
     }
@@ -2262,7 +2278,6 @@ final class EnterpriseG2SessionManager: ObservableObject {
     private var readySince: Date?
     private var lastClockSyncOffsetMinutes: Int?
     private var lastPublishedSpeakerRoleAt: Date = .distantPast
-    private var pendingGestureAt: Date?
     private var recentTextRttSamples: [Int] = []
     private var recentImageRttSamples: [Int] = []
     private var activeAudioEndpointID: UUID?
@@ -2377,11 +2392,6 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 switch metric.command {
                 case "createPage", "rebuildPage":
                     self.lastPageRttMs = metric.durationMs
-                    if let gAt = self.pendingGestureAt {
-                        let gMs = max(0, Int((metric.at.timeIntervalSince(gAt) * 1000.0).rounded()))
-                        if gMs <= 15_000 { self.lastGestureToAckMs = gMs }
-                        self.pendingGestureAt = nil
-                    }
                     Log.recordMetric("g2 ble \(metric.command) rtt=\(metric.durationMs)ms audio=\(metric.audioActive ? "on" : "off") retries=\(metric.retries)")
                 case "updateText":
                     self.lastTextRttMs = metric.durationMs
@@ -2391,11 +2401,6 @@ final class EnterpriseG2SessionManager: ObservableObject {
                     }
                     let sum = self.recentTextRttSamples.reduce(0, +)
                     self.avgTextRttMs = sum / max(1, self.recentTextRttSamples.count)
-                    if let gAt = self.pendingGestureAt {
-                        let gMs = max(0, Int((metric.at.timeIntervalSince(gAt) * 1000.0).rounded()))
-                        if gMs <= 15_000 { self.lastGestureToAckMs = gMs }
-                        self.pendingGestureAt = nil
-                    }
                 default:
                     break
                 }
@@ -3092,7 +3097,6 @@ final class EnterpriseG2SessionManager: ObservableObject {
         pageResumedAt = nil
         lastRingEventAt = nil
         lastControlInput = nil
-        pendingGestureAt = nil
         lastGestureToAckMs = nil
     }
 
@@ -3772,10 +3776,11 @@ final class EnterpriseG2SessionManager: ObservableObject {
             }
             Log.recordMetric("g2 PAGE ENDED phase=\(event.phase) event=\(event.event ?? "-") failure=\(event.failure ?? "-") \(commandTrace)")
         }
-        if event.pageState == .failed && event.failure == "timedOut" {
-            lastPageTimeoutAt = Date()
+        if event.pageState?.isEnded == true {
+            if event.failure == "timedOut" { lastPageTimeoutAt = Date() }
             pageResumedAt = nil
-        } else if event.pageState == .active && lastPageTimeoutAt != nil && pageResumedAt == nil {
+        } else if event.pageState == .heartbeat, !scheduler.hasPendingImages,
+                  lastPageTimeoutAt != nil, pageResumedAt == nil {
             pageResumedAt = Date()
         }
         logDisplayOwnership(event)
@@ -3801,7 +3806,6 @@ final class EnterpriseG2SessionManager: ObservableObject {
             case .unspecified: origin = "Unspecified"
             }
             lastControlInput = "\(origin) · \(press.rawValue)"
-            if press != .longPressRelease { pendingGestureAt = Date() }
         }
 
         if let failure = event.failure {
@@ -3813,6 +3817,18 @@ final class EnterpriseG2SessionManager: ObservableObject {
         } else if event.pageState == .active,
                   (lastError?.hasPrefix("G2 display ") == true || lastError?.hasPrefix("EvenHub ") == true) {
             lastError = nil
+        }
+        let previous = scheduler.nextGestureAck
+        defer { scheduler.nextGestureAck = previous }
+        scheduler.nextGestureAck = nil
+        if isReady, let press = event.press, press != .longPressRelease, !scheduler.pageTransitionPending {
+            let started = Date()
+            let generation = event.sessionGeneration
+            scheduler.nextGestureAck = { [weak self] in
+                guard let self, self.readySessionGeneration == generation else { return }
+                let ms = max(0, Int((Date().timeIntervalSince(started) * 1000).rounded()))
+                if ms <= 15_000 { self.lastGestureToAckMs = ms }
+            }
         }
         onHubEvent?(event)
     }

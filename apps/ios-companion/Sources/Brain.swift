@@ -1459,6 +1459,12 @@ final class Brain {
 
     private func sendSnapshot(state: String, listening: Bool) {
         guard !turns.isEmpty else { return }
+        if state == "thinking" {
+            // A previous reply's listening deadline cannot end this request.
+            cueExpiry?.cancel()
+            cueExpiry = nil
+            extendWindowAfterSpeech = false
+        }
         revision += 1
         conversationVisible = true
         var wire: [String: Any] = [

@@ -1807,6 +1807,8 @@ final class EnterpriseG2HMITests: XCTestCase {
             h.link.send(["kind": "assistant.conversation", "conversationId": "live", "revision": 1,
                          "state": "thinking", "turns": [question]])
             for _ in 0..<150 where h.session.scheduler.hasPendingWork { try await Task.sleep(nanoseconds: 10_000_000) }
+            h.emit("scrollDown", "ring", page: 41)
+            h.emit("scrollDown", "ring")
             let start = h.sdk.sentCommands.count
             let initial = content()
             XCTAssertTrue(initial.contains("Thinking"))
@@ -1816,6 +1818,7 @@ final class EnterpriseG2HMITests: XCTestCase {
             let ticks = h.sdk.sentCommands.dropFirst(start)
             XCTAssertFalse(ticks.isEmpty)
             XCTAssertTrue(ticks.allSatisfy { $0.name == "updateText" })
+            XCTAssertNil(h.session.lastGestureToAckMs)
             h.emit("foregroundExit")
             let paused = content()
             try await Task.sleep(nanoseconds: 900_000_000)
@@ -1862,6 +1865,9 @@ final class EnterpriseG2HMITests: XCTestCase {
             XCTAssertFalse(content().contains("row-1!"))
             snapshot(1, id: "next")
             XCTAssertTrue(content().contains("new answer"))
+            turns = [["role": "user", "text": "stale"]]
+            snapshot(5)
+            XCTAssertTrue(content().contains("new answer"))
             h.link.send(["kind": "assistant.conversation", "operation": "dismiss", "conversationId": "current"])
             XCTAssertTrue(content().contains("new answer"))
         }
@@ -1883,6 +1889,9 @@ final class EnterpriseG2HMITests: XCTestCase {
             }
             h.emit(nil, page: 43, phase: "opening")
             h.emit(nil, page: 43, phase: "active")
+            XCTAssertNil(h.session.pageResumedAt)
+            for _ in 0..<150 where h.session.scheduler.hasPendingWork { try await Task.sleep(nanoseconds: 10_000_000) }
+            h.emit(nil, page: 43, phase: "heartbeat")
             XCTAssertNotNil(h.session.pageResumedAt)
             h.emit("scrollDown", "ring", page: 43)
             XCTAssertEqual(h.session.ringGestureCount, 1)

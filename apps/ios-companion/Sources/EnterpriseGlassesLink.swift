@@ -1044,6 +1044,7 @@ final class EnterpriseGlassesLink: PluginLink {
             } else {
                 conversationScrollFromTail = 0
             }
+            if !sameCard && !incomingCid.isEmpty { retireConversationId(activeConversationId) }
             conversationDroppedTurns = dropped
             activeConversationId = incomingCid.isEmpty ? nil : incomingCid
             activeConversationRevision = incomingRev

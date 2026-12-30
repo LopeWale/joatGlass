@@ -468,7 +468,7 @@ struct EnterpriseGlassesSheet: View {
             if let timeout = session.lastPageTimeoutAt {
                 LabeledContent("Last page timeout", value: timeout.formatted(date: .omitted, time: .standard))
                 if let recovered = session.pageResumedAt {
-                    LabeledContent("Page restored", value: recovered.formatted(date: .omitted, time: .standard))
+                    LabeledContent("Heartbeat after timeout", value: recovered.formatted(date: .omitted, time: .standard))
                 }
             }
             LabeledContent("4-Mic Speaker Role", value: session.lastSpeakerRole)
