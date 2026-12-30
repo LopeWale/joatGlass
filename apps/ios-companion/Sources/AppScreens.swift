@@ -4450,16 +4450,36 @@ private struct GlassAlertSettings: View {
 }
 
 private struct QuickNotePreferences: View {
+    @ObservedObject private var mic = JOATSettings.shared.mic
+    @AppStorage(QuickNotes.cuePopupKey, store: JOATSettings.resolveDefaultStore()) private var popups = true
+    @AppStorage(QuickNotes.cueDurationKey, store: JOATSettings.resolveDefaultStore()) private var duration = 5
     @ObservedObject private var notes = JOATSettings.shared.notes
     @AppStorage(QuickNotes.transcriptKey, store: JOATSettings.resolveDefaultStore()) private var transcript = true
 
     var body: some View {
         Form {
             Section {
+                Picker("Microphone", selection: $mic.mode) {
+                    ForEach(MicModeChoice.allCases) { mode in Text(mode.title).tag(mode) }
+                }
                 Toggle("Live transcript on glasses", isOn: $transcript)
-                Toggle("AI cues", isOn: $notes.aiCuesEnabled)
             } header: { Text("Conversation") } footer: {
-                Text("Hiding the live transcript keeps your note on the iPhone. AI cues can use the prep folder selected in Notes.")
+                Text("The microphone is shared with other JOAT features. You can override it for one note on the glasses. Hiding the transcript keeps it on your iPhone.")
+            }
+            Section {
+                Toggle("AI cues", isOn: $notes.aiCuesEnabled)
+                if notes.aiCuesEnabled {
+                    Toggle("Show cue pop-ups", isOn: $popups)
+                    if popups {
+                        Picker("Cue duration", selection: $duration) {
+                            ForEach(QuickNotes.cueDurations, id: \.self) { value in
+                                Text("\(value) seconds").tag(value)
+                            }
+                        }
+                    }
+                }
+            } header: { Text("AI cues") } footer: {
+                Text("Cues can use the prep folder selected in Notes. Turn off pop-ups to read cues from the note when you choose.")
             }
             Section {
                 Toggle("Keep recording on iPhone", isOn: $notes.saveNoteAudio)
@@ -4506,6 +4526,18 @@ private struct GlassAlertSources: View {
     @State private var search = ""
     @State private var names = [String]()
 
+    @State private var adding = false
+    @State private var draft = ""
+
+    private var proposedName: String {
+        GlassAlerts.cleanName(draft)
+    }
+
+    private var canRegister: Bool {
+        !proposedName.isEmpty && draft.trimmingCharacters(in: .whitespacesAndNewlines).count <= 32 &&
+            !(["Messages"] + names).contains { $0.lowercased() == proposedName.lowercased() }
+    }
+
     private func reload() {
         let incoming = UserDefaults.standard.stringArray(forKey: GlassAlerts.shortcutNames) ?? []
         let sorted = incoming.filter { $0.lowercased() != "messages" }.sorted()
@@ -4524,6 +4556,12 @@ private struct GlassAlertSources: View {
                         GlassSourceToggle(name, channel: GlassAlerts.phonePrefix + name, icon: "iphone")
                     }
                 }
+                Button {
+                    draft = search
+                    adding = true
+                } label: {
+                    Label("Add automation source", systemImage: "plus.circle")
+                }
                 if matches("Messages") {
                     DisclosureGroup("Set up Messages on this iPhone") {
                         Text("In Shortcuts → Automation, create or edit a Message automation. Choose your senders and Run Immediately. A space in Message Contains skips replies like “OK” and single emoji.")
@@ -4538,7 +4576,7 @@ private struct GlassAlertSources: View {
                     }
                 }
             } header: { Text("iPhone automations") } footer: {
-                Text("For other automations, use “Show Alert on Glasses”. Sources appear after first use.")
+                Text("Sources appear when an automation runs. Add a source first to mute it before the first alert. This list controls JOAT automations only.")
             }
             Section("On this iPhone") {
                 if matches("Mail") { GlassSourceToggle("Mail", channel: "Mail", icon: "envelope") }
@@ -4551,6 +4589,17 @@ private struct GlassAlertSources: View {
                     Text("Optional extra alerts from synced conversations. Leave off to avoid duplicates. Reading and sending messages still work independently.")
                 }
             }
+        }
+        .alert("Add automation source", isPresented: $adding) {
+            TextField("App name", text: $draft)
+            Button("Cancel", role: .cancel) {}
+            Button("Add") {
+                guard canRegister, let name = GlassAlerts.register(proposedName) else { return }
+                reload()
+                search = name
+            }.disabled(!canRegister)
+        } message: {
+            Text("Use the same App name as in Show Alert on Glasses (up to 32 characters). Set up the automation separately in Shortcuts.")
         }
         .navigationTitle("Sources")
         .searchable(text: $search, prompt: "Search sources")

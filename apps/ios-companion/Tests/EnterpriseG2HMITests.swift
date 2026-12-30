@@ -83,8 +83,10 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
     var imagesWhileStreaming = 0
 
     func updateLicensesData(_ jsonData: Data) throws {}
-    func scan() {}
-    func stopScan() {}
+    private(set) var scanCalls = 0
+    private(set) var isScanning = false
+    func scan() { scanCalls += 1; isScanning = true }
+    func stopScan() { isScanning = false }
     func connectG2(serialNumber: String, leftEndpoint: UUID?, rightEndpoint: UUID?) {
         connectedSerials.append(serialNumber)
         endpointRequests.append((leftEndpoint, rightEndpoint))
@@ -306,6 +308,185 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertNil(sdk.endpointRequests.last?.0, "Whole-pair ready cleared the streak")
     }
 
+    func testIncompleteFirstDiscoveryReleasesConnect() async throws {
+        let name = "joat-ble-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { prefs.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: dir) }
+        let store = EnterpriseLicenseStore(documentsDirectory: dir, bundle: .main)
+        let sn = "G2SN0012345678"
+        _ = try store.saveImportedLicense(jsonData: JSONSerialization.data(withJSONObject: [
+            "format": "enterprise-sdk-license-v1", "app_id": "com.joat.brain",
+            "licenses": [["sn": sn, "signature": Data(repeating: 22, count: 64).base64EncodedString()]]
+        ]))
+        let settings = JOATSettings(defaults: prefs)
+        settings.enterprise.autoConnectSavedPair = false
+        let sdk = MockXCTestG2SDK()
+        var foreground = true
+        var pending: [(TimeInterval, DispatchWorkItem)] = []
+        let session = EnterpriseG2SessionManager(licenseStore: store, settings: settings,
+            sdkFactory: { _, _, _, connection, _, _, _ in sdk.onEvent = connection; return sdk },
+            initialBluetoothState: .poweredOn, foregroundActiveProvider: { foreground }, preConnectDiscoveryTimeout: 0.1,
+            scheduleConnectionWork: { pending.append(($0, $1)) })
+        session.bootIfPossible()
+        defer { session.disconnect() }
+        session.connect(serialNumber: sn)
+        XCTAssertTrue(sdk.isScanning)
+        let duplicate = UUID()
+        for side in [EnterpriseTempleSide.left, .right] {
+            sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: sn, side: side, endpointID: duplicate, sessionGeneration: 0,
+                attemptGeneration: nil, phase: .discovered, failure: nil))
+        }
+        XCTAssertFalse(session.sdkHasCachedPeripherals(for: sn))
+        XCTAssertFalse(try XCTUnwrap(session.candidates.first { $0.serialNumber == sn }).hasBothSides)
+        try XCTUnwrap(pending.popLast()).1.perform()
+        XCTAssertFalse(sdk.isScanning)
+        XCTAssertFalse(session.isConnectInProgressOrRetrying)
+        XCTAssertTrue(sdk.endpointRequests.isEmpty)
+        foreground = false
+        XCTAssertEqual(session.checkLink(reason: "locked"), .idle)
+        foreground = true
+        session.handleAppDidBecomeActive()
+        XCTAssertFalse(sdk.isScanning)
+        let scans = sdk.scanCalls
+        session.connect(serialNumber: sn)
+        XCTAssertEqual(sdk.scanCalls, scans + 1)
+    }
+
+    func testDeviceNotSeenRequiresFreshDiscoveryBeforeCachedRetry() async throws {
+        let name = "joat-ble-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { prefs.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: dir) }
+        let store = EnterpriseLicenseStore(documentsDirectory: dir, bundle: .main)
+        let sn = "G2SN0012345678"
+        _ = try store.saveImportedLicense(jsonData: JSONSerialization.data(withJSONObject: [
+            "format": "enterprise-sdk-license-v1", "app_id": "com.joat.brain",
+            "licenses": [["sn": sn, "signature": Data(repeating: 22, count: 64).base64EncodedString()]]
+        ]))
+        let settings = JOATSettings(defaults: prefs)
+        settings.enterprise.autoConnectSavedPair = true
+        let sdk = MockXCTestG2SDK()
+        var foreground = false
+        var pending: [(TimeInterval, DispatchWorkItem)] = []
+        let session = EnterpriseG2SessionManager(licenseStore: store, settings: settings,
+            sdkFactory: { _, _, _, connection, _, _, _ in sdk.onEvent = connection; return sdk },
+            initialBluetoothState: .poweredOn, foregroundActiveProvider: { foreground }, preConnectDiscoveryTimeout: 1.6,
+            scheduleConnectionWork: { pending.append(($0, $1)) })
+        session.bootIfPossible()
+        defer { session.disconnect() }
+        let left = UUID(), right = UUID()
+        var notices: [Bool] = []
+        session.onNeedsForeground = { notices.append($0) }
+        func event(_ phase: EnterpriseConnectionPhase, _ side: EnterpriseTempleSide?, _ generation: UInt64, _ reason: String? = nil) {
+            sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: sn, side: side, endpointID: side == nil ? nil : (side == .left ? left : right),
+                sessionGeneration: generation, attemptGeneration: side == nil ? nil : 1, phase: phase, failure: reason))
+        }
+        event(.discovered, .left, 0)
+        event(.discovered, .right, 0)
+        session.connect(serialNumber: sn)
+        event(.ready, nil, 1)
+        event(.disconnected, nil, 1)
+        event(.waitingForForeground, nil, 1)
+        try XCTUnwrap(pending.popLast()).1.perform()
+        XCTAssertEqual(sdk.endpointRequests.count, 2, "Even held the UUID request, so use the available cache once")
+        // A late status from the previous attempt must not change lookup ownership.
+        event(.disconnected, .right, 1)
+        // The SDK reports admission failure without allocating a new session.
+        event(.failed, nil, 1, "deviceNotSeen")
+        let attempts = sdk.endpointRequests.count
+        event(.discovered, .right, 1) // delayed, outside an active scan
+        XCTAssertFalse(session.sdkHasCachedPeripherals(for: sn))
+        try XCTUnwrap(pending.popLast()).1.perform()
+        XCTAssertEqual(sdk.endpointRequests.count, attempts, "No locked retries using rejected candidates")
+        XCTAssertEqual(session.checkLink(reason: "locked"), .needsForeground)
+        XCTAssertEqual(notices, [true])
+        foreground = true
+        session.handleAppDidBecomeActive()
+        XCTAssertEqual(sdk.endpointRequests.count, attempts)
+        XCTAssertTrue(sdk.isScanning)
+        event(.discovered, .right, 0)
+        event(.discovered, .left, 1)
+        XCTAssertFalse(try XCTUnwrap(session.candidates.first { $0.serialNumber == sn }).hasBothSides)
+        XCTAssertFalse(session.sdkHasCachedPeripherals(for: sn), "A stale right side cannot complete discovery")
+        XCTAssertEqual(sdk.endpointRequests.count, attempts)
+        event(.discovered, .right, 1)
+        XCTAssertEqual(sdk.endpointRequests.count, attempts + 1)
+        XCTAssertNil(sdk.endpointRequests.last?.0)
+        event(.ready, nil, 2)
+        event(.failed, nil, 1, "deviceNotSeen")
+        XCTAssertTrue(session.isReady && session.sdkHasCachedPeripherals(for: sn))
+        XCTAssertEqual(notices, [true, false])
+
+        // A foreground native retry can also fail admission. This path goes
+        // through the backoff timer, not handleAppDidBecomeActive.
+        event(.disconnected, nil, 2)
+        event(.failed, nil, 2, "deviceNotSeen")
+        XCTAssertFalse(sdk.isScanning)
+        event(.discovered, .right, 2)
+        let retry = try XCTUnwrap(pending.popLast())
+        XCTAssertEqual(retry.0, 1.2)
+        retry.1.perform()
+        XCTAssertTrue(sdk.isScanning)
+        let afterFailure = sdk.endpointRequests.count
+        sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace,
+            serialNumber: sn, side: .left, endpointID: UUID(), sessionGeneration: 2,
+            attemptGeneration: nil, phase: .discovered, failure: nil))
+        XCTAssertEqual(sdk.endpointRequests.count, afterFailure, "Ignore discoveries from the backoff period")
+        let timeout = try XCTUnwrap(pending.popLast())
+        XCTAssertEqual(timeout.0, 1.6)
+        timeout.1.perform()
+        XCTAssertEqual(sdk.endpointRequests.count, afterFailure + 1)
+        XCTAssertEqual(sdk.endpointRequests.last?.0, left, "Restore the saved pair intact")
+        XCTAssertEqual(sdk.endpointRequests.last?.1, right)
+        XCTAssertFalse(sdk.isScanning)
+        event(.failed, nil, 2, "deviceNotSeen")
+        try XCTUnwrap(pending.popLast()).1.perform()
+        XCTAssertTrue(sdk.isScanning, "A failed explicit retrieval must also allow fresh advertisements")
+        XCTAssertEqual(settings.enterprise.savedPair(for: sn)?.rightUUID, right.uuidString)
+        let late = try XCTUnwrap(pending.popLast())
+        session.disconnect()
+        event(.discovered, .right, 2)
+        event(.failed, nil, 2, "deviceNotSeen")
+        event(.ready, nil, 2)
+        late.1.perform()
+        XCTAssertTrue(pending.allSatisfy { $0.1.isCancelled })
+        XCTAssertEqual(session.checkLink(reason: "after manual disconnect"), .idle)
+        XCTAssertFalse(sdk.isScanning)
+        XCTAssertFalse(session.isReady)
+        XCTAssertEqual(sdk.endpointRequests.count, afterFailure + 1)
+        XCTAssertEqual(settings.enterprise.savedPair(for: sn)?.leftUUID, left.uuidString)
+
+        // Relaunch offline with the prior installation's settings. Never combine
+        // one live endpoint with one from storage when discovery times out.
+        let restored = JOATSettings(defaults: prefs)
+        let fresh = MockXCTestG2SDK()
+        var restartTimers: [DispatchWorkItem] = []
+        let restarted = EnterpriseG2SessionManager(licenseStore: store, settings: restored,
+            sdkFactory: { _, _, _, connection, _, _, _ in fresh.onEvent = connection; return fresh },
+            initialBluetoothState: .poweredOff, foregroundActiveProvider: { foreground },
+            preConnectDiscoveryTimeout: 1.6, scheduleConnectionWork: { _, item in restartTimers.append(item) })
+        restarted.bootIfPossible()
+        defer { restarted.disconnect() }
+        XCTAssertEqual(restarted.checkLink(reason: "offline relaunch"), .idle)
+        XCTAssertFalse(fresh.isScanning)
+        XCTAssertTrue(fresh.endpointRequests.isEmpty)
+        restarted.notifyBluetoothState(.poweredOn)
+        XCTAssertTrue(fresh.isScanning)
+        fresh.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace,
+            serialNumber: sn, side: .left, endpointID: UUID(), sessionGeneration: 0,
+            attemptGeneration: nil, phase: .discovered, failure: nil))
+        try XCTUnwrap(restartTimers.popLast()).perform()
+        XCTAssertEqual(fresh.endpointRequests.count, 1)
+        XCTAssertEqual(fresh.endpointRequests.first?.0, left)
+        XCTAssertEqual(fresh.endpointRequests.first?.1, right)
+        XCTAssertFalse(fresh.isScanning)
+    }
+
     func testRecoveryAfterRepeatedLeftFailures() async throws {
         let name = "joat-ble-" + UUID().uuidString
         let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
@@ -322,9 +503,11 @@ final class EnterpriseG2HMITests: XCTestCase {
         settings.enterprise.autoConnectSavedPair = true
         let sdk = MockXCTestG2SDK()
         var foreground = false
+        var pending: [DispatchWorkItem] = []
         let session = EnterpriseG2SessionManager(licenseStore: store, settings: settings,
             sdkFactory: { _, _, _, connection, _, _, _ in sdk.onEvent = connection; return sdk },
-            initialBluetoothState: .poweredOn, foregroundActiveProvider: { foreground })
+            initialBluetoothState: .poweredOn, foregroundActiveProvider: { foreground },
+            scheduleConnectionWork: { _, work in pending.append(work) })
         session.bootIfPossible()
         defer { session.disconnect() }
         let left = UUID(), right = UUID()
@@ -352,6 +535,13 @@ final class EnterpriseG2HMITests: XCTestCase {
         session.handleAppDidBecomeActive()
         XCTAssertEqual(sdk.endpointRequests.last?.0, left)
         XCTAssertEqual(sdk.endpointRequests.last?.1, right)
+        event(.failed, nil, 3, "deviceNotSeen")
+        XCTAssertFalse(sdk.isScanning)
+        foreground = false
+        let beforeFallback = sdk.endpointRequests.count
+        try XCTUnwrap(pending.popLast()).perform()
+        XCTAssertEqual(sdk.endpointRequests.count, beforeFallback + 1)
+        XCTAssertNil(sdk.endpointRequests.last?.0, "UUID lookup failure leaves the locked cache usable")
         event(.ready, nil, 4)
         XCTAssertEqual(notices, [true, false])
         let beforeDrop = sdk.endpointRequests.count
@@ -361,9 +551,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         event(.connecting, .left, 5)
         event(.failed, .left, 5, "connectionFailed")
         event(.disconnected, nil, 5)
-        for _ in 0..<200 where sdk.endpointRequests.count == beforeDrop {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        try XCTUnwrap(pending.popLast()).perform()
         XCTAssertEqual(sdk.endpointRequests.count, beforeDrop + 1)
         XCTAssertNil(sdk.endpointRequests.last?.0, "A successful session reset the failure counter")
     }
@@ -613,6 +801,14 @@ final class EnterpriseG2HMITests: XCTestCase {
         prefs.set(false, forKey: QuickNotes.transcriptKey)
         prefs.set(true, forKey: JOATSettings.NotesSettings.aiCuesEnabledKey)
         XCTAssertFalse(QuickNotes.showsTranscript(in: prefs))
+        XCTAssertTrue(QuickNotes.cuePopupsEnabled(in: prefs))
+        prefs.set(false, forKey: QuickNotes.cuePopupKey)
+        XCTAssertFalse(QuickNotes.cuePopupsEnabled(in: prefs))
+        XCTAssertTrue(prefs.bool(forKey: JOATSettings.NotesSettings.aiCuesEnabledKey))
+        for seconds in [0, -1, 3, 10, 15, 3600] {
+            prefs.set(seconds, forKey: QuickNotes.cueDurationKey)
+            XCTAssertEqual(QuickNotes.cueDuration(in: prefs), [3, 10, 15].contains(seconds) ? Double(seconds) : 5)
+        }
     }
 
     func testRepaintingAnOpenMailThreadDoesNotReadNewMail() throws {
@@ -1820,6 +2016,42 @@ final class EnterpriseG2HMITests: XCTestCase {
     }
 
     /// Every gesture on the new overview and on the card it opens.
+    func testIncomingPopupCannotRetargetBrowsingOrTurnCueIntoInboxTap() async throws {
+        try await withControls { h in
+            var dismissed: [String] = []
+            h.link.onUplink = { kind, body, _ in
+                if kind == "input", let event = body["event"] as? [String: Any],
+                   event["containerName"] as? String == "notification-dismiss" {
+                    dismissed.append(event["traceId"] as? String ?? "")
+                }
+            }
+            try await listNotifications(h.link, ["Reading"])
+            h.emit("click")
+            try await Task.sleep(for: .milliseconds(150))
+            try await listNotifications(h.link, ["Reading", "Incoming"])
+            h.link.send(["kind": "hud.text", "containerId": 2, "contentKind": "notification",
+                         "traceId": "n-1", "text": "Peer · Mail\nIncoming"])
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertTrue(h.link.presenter.activeSpec?.textContainers.contains {
+                $0.name == "note-body" && $0.content.contains("Reading")
+            } == true)
+            h.emit("click")
+            try await Task.sleep(for: .milliseconds(180))
+            XCTAssertEqual(dismissed, ["n-0"])
+            h.emit("doubleClick")
+            try await Task.sleep(for: .milliseconds(180))
+            try await listNotifications(h.link, ["Unread"])
+            h.link.send(["kind": "hud.text", "containerId": 2, "contentKind": "quickNoteCue",
+                         "traceId": "q-1", "text": "Topic · AI cue\nOne point"])
+            try await Task.sleep(for: .milliseconds(180))
+            h.emit("click")
+            try await Task.sleep(for: .milliseconds(180))
+            XCTAssertEqual(dismissed, ["n-0", "q-1"])
+            XCTAssertFalse(h.link.presenter.activeSpec?.textContainers.contains { $0.name == "note-body" } == true,
+                           "A cue tap cannot bring an unrelated message over the note")
+        }
+    }
+
     func testOverviewListOpensAndScrollsTheExistingCard() async throws {
         try await withControls { h in
             @MainActor func text(_ name: String) -> String {

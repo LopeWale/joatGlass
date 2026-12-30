@@ -2015,7 +2015,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         var isLicensed: Bool
 
         var id: String { serialNumber }
-        var hasBothSides: Bool { leftEndpoint != nil && rightEndpoint != nil }
+        var hasBothSides: Bool { leftEndpoint != nil && rightEndpoint != nil && leftEndpoint != rightEndpoint }
     }
 
     @Published private(set) var licenseSummary: EnterpriseLicenseSummary?
@@ -2136,6 +2136,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
     private let hasInjectedSDKFactory: Bool
     private let foregroundActiveProvider: () -> Bool
     private let preConnectDiscoveryTimeout: TimeInterval
+    private let scheduleConnectionWork: (TimeInterval, DispatchWorkItem) -> Void
     private var sdk: G2NativeSDKProtocol?
     private var sessionOwnerEpoch: UInt64 = 0
     private var latestSessionGeneration: UInt64 = 0
@@ -2144,7 +2145,21 @@ final class EnterpriseG2SessionManager: ObservableObject {
     private var discoveredBySerial: [String: [EnterpriseTempleSide: UUID]] = [:]
     /// Temples this SDK instance has discovered since Bluetooth last came on. The iOS guide:
     /// "`connectG2(serialNumber:)` needs both temples in this SDK instance's discovery cache."
-    private var sdkCachedSidesBySerial: [String: Set<EnterpriseTempleSide>] = [:]
+    private var sdkCachedSidesBySerial: [String: [EnterpriseTempleSide: UUID]] = [:]
+    private var cachedAdmissionSerial: String?
+    // A rejected UUID lookup says nothing about the SDK's advertisements.
+    // A locked fallback expires on the first new sighting or radio reset.
+    private var lockedCacheSerial: String?
+    private var rejectedDiscoverySerial: String?
+
+    private func resetDiscovery() {
+        sdkCachedSidesBySerial.removeAll()
+        discoveredBySerial.removeAll()
+        cachedAdmissionSerial = nil
+        lockedCacheSerial = nil
+        rejectedDiscoverySerial = nil
+        rebuildCandidates()
+    }
     private var readySessionGeneration: UInt64?
     private var hubPageID: UInt32?
     private var readySyncInFlight = false
@@ -2259,8 +2274,10 @@ final class EnterpriseG2SessionManager: ObservableObject {
     /// True iff the live `EvenDevicesG2SDK` instance holds both `.left` and `.right` `CBPeripheral`
     /// advertisements in its in-memory `candidates` map (`EvenDevicesG2SDK.swift:491, 795`).
     func sdkHasCachedPeripherals(for serialNumber: String) -> Bool {
-        let sides = sdkCachedSidesBySerial[serialNumber] ?? []
-        return sides.contains(.left) && sides.contains(.right)
+        if !isForegroundActive && lockedCacheSerial == serialNumber { return true }
+        guard let sides = sdkCachedSidesBySerial[serialNumber],
+              let left = sides[.left], let right = sides[.right] else { return false }
+        return left != right
     }
 
     /// True while a connection attempt or the search for both temples is running. The SDK answers
@@ -2288,13 +2305,17 @@ final class EnterpriseG2SessionManager: ObservableObject {
         sdkFactory: SDKFactory? = nil,
         initialBluetoothState: EnterpriseBluetoothState? = nil,
         foregroundActiveProvider: (() -> Bool)? = nil,
-        preConnectDiscoveryTimeout: TimeInterval? = nil
+        preConnectDiscoveryTimeout: TimeInterval? = nil,
+        scheduleConnectionWork: @escaping (TimeInterval, DispatchWorkItem) -> Void = { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
     ) {
+        self.scheduleConnectionWork = scheduleConnectionWork
         self.licenseStore = licenseStore
         self.settings = settings
         self.hasInjectedSDKFactory = (sdkFactory != nil)
         // How long to look for both temples before using the saved pair instead. The search ends as
-        // soon as both are found. With no saved pair it goes on until both are found.
+        // soon as both are found. An incomplete first scan returns control to the wearer.
         self.preConnectDiscoveryTimeout = preConnectDiscoveryTimeout ?? (sdkFactory == nil ? 2.60 : 0.0)
         self.foregroundActiveProvider = foregroundActiveProvider ?? {
             #if canImport(UIKit)
@@ -2463,7 +2484,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
             // `EvenDevicesG2SDK.swift:768` clears `candidates.removeAll()` whenever CoreBluetooth
             // leaves `.poweredOn` (excluding initial `.unknown`). Mirror that boundary exactly so
             // background reconnect never assumes stale `candidates` survived a Bluetooth reset.
-            sdkCachedSidesBySerial.removeAll()
+            resetDiscovery()
             endpointRecovery = EndpointRecovery()
             sdkHoldsForegroundRequest = false
             admission = AdmissionRecovery()
@@ -2760,7 +2781,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 self.finishConnectDispatch(serialNumber: serialNumber)
             }
             preConnectDiscoveryWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + preConnectDiscoveryTimeout, execute: work)
+            scheduleConnectionWork(preConnectDiscoveryTimeout, work)
             return
         }
         finishConnectDispatch(serialNumber: serialNumber)
@@ -2817,6 +2838,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
             stopScan()
             Log.recordMetric("g2 bluetooth connect using=discovered \(linkTrace)")
             overallPhase = .connecting
+            cachedAdmissionSerial = serialNumber
             sdk?.connectG2(serialNumber: serialNumber, leftEndpoint: nil, rightEndpoint: nil)
             return
         }
@@ -2829,12 +2851,14 @@ final class EnterpriseG2SessionManager: ObservableObject {
             return
         }
         guard let pair = knownPair(for: serialNumber) else {
-            let found = sdkCachedSidesBySerial[serialNumber]?.map(\.rawValue).sorted().joined(separator: ",") ?? ""
-            Log.recordMetric("g2 bluetooth searching for both temples found=\(found.isEmpty ? "none" : found) \(linkTrace)")
-            preConnectDiscoverySerial = serialNumber
-            overallPhase = .connecting
-            lastError = Self.findingMessage(found: sdkCachedSidesBySerial[serialNumber] ?? [])
-            sdk?.scan()
+            // No saved binding and the discovery window elapsed. No SDK
+            // connection was started, so no callback can release Connect.
+            preConnectDiscoverySerial = nil
+            stopScan()
+            overallPhase = .failed
+            let found = sdkCachedSidesBySerial[serialNumber]?.keys.map(\.rawValue).sorted().joined(separator: ",") ?? ""
+            Log.recordMetric("g2 discovery incomplete found=\(found.isEmpty ? "none" : found) \(linkTrace)")
+            lastError = Self.notSeenMessage + " Tap Connect to search again."
             return
         }
         preConnectDiscoverySerial = nil
@@ -2846,6 +2870,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
         Log.recordMetric("g2 bluetooth connect using=savedPair \(linkTrace)")
         overallPhase = .connecting
+        cachedAdmissionSerial = nil
         sdk?.connectG2(serialNumber: serialNumber, leftEndpoint: pair.left, rightEndpoint: pair.right)
     }
 
@@ -2897,6 +2922,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     private func letGoOfPair() {
+        cachedAdmissionSerial = nil
         outage = Outage()
         invalidatedPage = nil
         scheduler.closedByWearer = false
@@ -3115,7 +3141,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         let epoch = sessionOwnerEpoch
         resetControlSession()
         cancelReconnectTimers(cancelPreConnect: true)
-        sdkCachedSidesBySerial.removeAll()
+        resetDiscovery()
         sdkHoldsForegroundRequest = false
         attemptFailed = false
         sdkRetryingSince = nil
@@ -3187,9 +3213,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
               !serialNumber.isEmpty else { return }
         desiredAutoReconnectSerial = serialNumber
         autoReconnectWork?.cancel()
-        if isForegroundActive, bluetoothState == .poweredOn, !sdkHasCachedPeripherals(for: serialNumber) {
-            sdk?.scan()
-        }
+        // Backoff is idle time. Acquire a bounded scan window only when
+        // the timer fires, and only if the phone is still in the foreground.
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.autoReconnectWork = nil
@@ -3232,10 +3257,10 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 }
                 return
             }
-            self.finishConnectDispatch(serialNumber: serialNumber)
+            self.connect(serialNumber: serialNumber)
         }
         autoReconnectWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, delay), execute: work)
+        scheduleConnectionWork(max(0.05, delay), work)
     }
 
     private var commandTrace: String {
@@ -3311,6 +3336,13 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     private func handleConnectionEvent(_ event: EnterpriseConnectionEvent) {
+        // beta.17 includes the current session generation even on discovery.
+        if event.phase == .discovered && event.sessionGeneration < latestSessionGeneration { return }
+        if event.failure == "deviceNotSeen", event.side == nil {
+            guard !hasAuthenticatedPair, !event.serialNumber.isEmpty else { return }
+            if let target = connectingSerial ?? desiredAutoReconnectSerial, event.serialNumber != target { return }
+        }
+        let rejectedCache = cachedAdmissionSerial == event.serialNumber
         if event.phase != .discovered {
             // A late READY can arrive before the next generation has started.
             if event.phase == .ready, retiredPair?.serial == event.serialNumber,
@@ -3326,6 +3358,12 @@ final class EnterpriseG2SessionManager: ObservableObject {
             guard event.sessionGeneration >= latestSessionGeneration else { return }
             if let ready = readySerialNumber, ready != event.serialNumber,
                event.sessionGeneration == readySessionGeneration { return }
+            // A pre-admission rejection uses the old generation. A same-generation
+            // status from the old session cannot identify which lookup we issued.
+            if event.serialNumber == cachedAdmissionSerial &&
+                (event.sessionGeneration > latestSessionGeneration || event.phase == .failed || event.phase == .ready) {
+                cachedAdmissionSerial = nil
+            }
             latestSessionGeneration = event.sessionGeneration
             if event.phase == .disconnected && event.side == nil {
                 retiredPair = (event.serialNumber, event.sessionGeneration)
@@ -3343,7 +3381,14 @@ final class EnterpriseG2SessionManager: ObservableObject {
            !event.serialNumber.isEmpty,
            [.discovered, .connecting, .enterpriseAuthorizing, .businessAuthenticating, .ready].contains(event.phase) {
             if event.phase == .discovered {
-                sdkCachedSidesBySerial[event.serialNumber, default: []].insert(side)
+                if rejectedDiscoverySerial == event.serialNumber {
+                    guard scanning || preConnectDiscoverySerial == event.serialNumber else { return }
+                }
+                if lockedCacheSerial == event.serialNumber { lockedCacheSerial = nil }
+                sdkCachedSidesBySerial[event.serialNumber, default: [:]][side] = endpoint
+                if sdkHasCachedPeripherals(for: event.serialNumber) {
+                    rejectedDiscoverySerial = nil
+                }
             }
             let changed = discoveredBySerial[event.serialNumber]?[side] != endpoint
             discoveredBySerial[event.serialNumber, default: [:]][side] = endpoint
@@ -3355,7 +3400,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
                    sdkHasCachedPeripherals(for: event.serialNumber) {
                     finishConnectDispatch(serialNumber: event.serialNumber)
                 } else if preConnectDiscoverySerial == event.serialNumber, lastError == Self.findingBothSidesMessage {
-                    lastError = Self.findingMessage(found: sdkCachedSidesBySerial[event.serialNumber] ?? [])
+                    lastError = Self.findingMessage(found: Set((sdkCachedSidesBySerial[event.serialNumber] ?? [:]).keys))
                 }
                 return
             }
@@ -3457,6 +3502,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
 
         if event.phase == .ready && event.side == nil {
+            rejectedDiscoverySerial = nil
             admission = AdmissionRecovery()
             endpointRecovery = EndpointRecovery()
             cancelReconnectTimers(cancelPreConnect: true)
@@ -3532,6 +3578,20 @@ final class EnterpriseG2SessionManager: ObservableObject {
 
         // The SDK recovers a dropped pair, not a failed attempt. That stays failed until JOAT asks again.
         if event.phase == .failed {
+            // Admission can fail before a new generation exists. Even requires
+            // another scan after deviceNotSeen. Keep the last whole-pair binding
+            // in settings, but never join a fresh sighting to a rejected peer.
+            if event.failure == "deviceNotSeen", event.side == nil,
+               activeOtaOperationId == nil, !event.serialNumber.isEmpty {
+                let sn = event.serialNumber
+                let cached = sdkCachedSidesBySerial[sn]
+                let complete = cached?[.left] != nil && cached?[.right] != nil && cached?[.left] != cached?[.right]
+                lockedCacheSerial = !rejectedCache && (complete || lockedCacheSerial == sn) ? sn : nil
+                rejectedDiscoverySerial = sn
+                sdkCachedSidesBySerial.removeValue(forKey: event.serialNumber)
+                discoveredBySerial.removeValue(forKey: event.serialNumber)
+                rebuildCandidates()
+            }
             var stopRetrying = event.failure.map { Self.nonRetryableFailures.contains($0) } ?? false
             if event.failure == "enterpriseServiceMissing" {
                 serviceMissingFailureCount += 1
@@ -3787,7 +3847,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
     private func persistDiscoveredEndpointsIfAvailable(serialNumber: String) {
         guard let map = discoveredBySerial[serialNumber],
               let left = map[.left],
-              let right = map[.right] else { return }
+              let right = map[.right], left != right else { return }
         settings.enterprise.upsertSavedPair(SavedG2EndpointRecord(
             serialNumber: serialNumber,
             leftUUID: left.uuidString,
@@ -3807,7 +3867,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
         candidates = allSerials.sorted().map { sn in
             let map = discoveredBySerial[sn] ?? [:]
-            let saved = settings.enterprise.savedPair(for: sn)
+            // Show a complete saved binding only until the first live sighting.
+            let saved = map.isEmpty ? settings.enterprise.savedPair(for: sn) : nil
             let left = map[.left]
                 ?? saved.flatMap { UUID(uuidString: $0.leftUUID) }
             let right = map[.right]

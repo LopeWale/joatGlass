@@ -251,6 +251,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     private var lastTranscriptSetting = QuickNotes.showsTranscript()
 
     private func handleCuesSettingChanged() {
+        if !Self.cuePopupsEnabled() && !cueCards.isEmpty { retireCueCards() }
         let transcript = Self.showsTranscript()
         if transcript != lastTranscriptSetting {
             lastTranscriptSetting = transcript
@@ -261,10 +262,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         lastKnownCuesEnabled = nowEnabled
         cues?.syncEnabledState()
         if !nowEnabled {
-            for id in cueCards.keys {
-                link.send(["kind": "hud.text", "containerId": 2, "text": "", "contentKind": "notification", "traceId": id])
-            }
-            cueCards.removeAll()
+            retireCueCards()
             if active, current, page == .cues || (page == .reader && readerFrom == .cues) {
                 showLive()
                 return
@@ -1435,41 +1433,53 @@ final class QuickNotes: VoiceCommand, PanelProvider {
 
     // MARK: - AI cues and prep (Even's Conversate)
 
-    /// A new cue pops up over the page as a notification card that closes
-    /// by itself after 5 s (the plugin's NOTIFICATION_CARD_MS; Even: cues
-    /// "appear automatically when relevant, then fade away"). A tap on the
-    /// card opens that cue. Card ids are 32 hex, the plugin's card rule.
     private var cueCards: [String: Int] = [:]
-    /// Home keeps a card's text as its own notification until it is retired:
-    /// a cue is retired just after its card closes.
-    static let cueCardSeconds: TimeInterval = 6
+    static let cuePopupKey = "joat.quicknotes.cuePopups"
+    static let cueDurationKey = "joat.quicknotes.cueDuration"
+    static let cueDurations = [3, 5, 10, 15]
+    static func cueDuration(in store: UserDefaults = JOATSettings.resolveDefaultStore()) -> TimeInterval {
+        let seconds = store.integer(forKey: cueDurationKey)
+        return cueDurations.contains(seconds) ? TimeInterval(seconds) : 5
+    }
+
+    private func retireCueCards() {
+        let ids = Array(cueCards.keys)
+        cueCards.removeAll()
+        for id in ids {
+            link.send(["kind": "hud.text", "containerId": 2, "text": "", "contentKind": "quickNoteCue", "traceId": id])
+        }
+    }
+
     /// Where 2x tap on a reader goes: the list it was opened from, or the note.
     private var readerFrom: Page = .live
 
+    static func cuePopupsEnabled(in store: UserDefaults = JOATSettings.resolveDefaultStore()) -> Bool {
+        store.object(forKey: cuePopupKey) as? Bool ?? true
+    }
+
     private func cueArrived(_ cue: Cues.Cue) {
-        guard cues?.enabled == true else { return }
+        guard cues?.enabled == true, Self.cuePopupsEnabled() else { return }
         guard let index = cues?.given.lastIndex(of: cue) else { return }
         guard active, current, page == .live || page == .cues || page == .reader else { return }
         let id = ConfirmGate.hex(16)
-        cueCards[id] = index
+        cueCards = [id: index]
         let title = cue.title.replacingOccurrences(of: " · ", with: " - ")
-        // cardFromRenderedText: "<sender> · <app>" then the message.
         link.send(["kind": "hud.text", "containerId": 2, "text": "\(title) · AI cue: \(cue.label)\n\(cue.body)",
-                   "textColor": 3, "contentKind": "notification", "traceId": id])
-        Log.add("quicknotes: cue card \(cue.kind) “\(cue.title)”")
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.cueCardSeconds) { [weak self] in
-            self?.link.send(["kind": "hud.text", "containerId": 2, "text": "", "contentKind": "notification", "traceId": id])
+                   "textColor": 3, "contentKind": "quickNoteCue", "traceId": id])
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.cueDuration() + 1) { [weak self] in
+            guard let self, self.cueCards[id] != nil else { return }
+            self.retireCueCards()
         }
     }
 
     /// A tap on a cue's card (notification-dismiss): read that cue.
     func cueTapped(_ id: String) {
-        guard let index = cueCards[id], active, current, page == .live || page == .cues || page == .reader else { return }
+        guard let index = cueCards.removeValue(forKey: id), active, current, page == .live || page == .cues || page == .reader else { return }
         openCue(index, from: page == .cues ? .cues : .live)
     }
 
     private func closeCueViews() {
-        cueCards = [:]
+        retireCueCards()
         readerFrom = .live
     }
 
@@ -1761,10 +1771,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             lastKnownCuesEnabled = next
             cues?.syncEnabledState()
             if !next {
-                for id in cueCards.keys {
-                    link.send(["kind": "hud.text", "containerId": 2, "text": "", "contentKind": "notification", "traceId": id])
-                }
-                cueCards.removeAll()
+                retireCueCards()
             }
             finishShown = true
             showControls("FINISH", dynamicFinishControls(), page: .finish)

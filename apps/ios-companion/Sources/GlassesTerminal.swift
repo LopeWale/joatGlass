@@ -58,7 +58,12 @@ final class GlassesTerminal: BrainFeature {
 
     private var screen: Screen = .closed
     private var visitRevision: Int = 0
-    private var agentRowKeys: [String] = []
+    private enum PickerTarget: Equatable {
+        case provider(String)
+        case live(String)
+    }
+    private var pickerTargets: [PickerTarget] = []
+    private var returnToSessionHome = false
     private var sessionRows: [SessionRowAction] = []
     private var lastRenderedPickerItems: [String] = []
     private var lastRenderedPickerSelectable: Bool = false
@@ -110,7 +115,7 @@ final class GlassesTerminal: BrainFeature {
             prompts.cancel("left Agent Terminal")
         }
         screen = .closed
-        agentRowKeys = []
+        pickerTargets = []
         sessionRows = []
         lastRenderedPickerItems = []
         lastRenderedPickerSelectable = false
@@ -145,7 +150,7 @@ final class GlassesTerminal: BrainFeature {
             let terminal = self.activeTerminal
             terminal.reloadConfig()
             guard terminal.configured else {
-                self.agentRowKeys = []
+                self.pickerTargets = []
                 self.sendHudList(
                     [
                         "title": "AGENT TERMINAL",
@@ -165,7 +170,7 @@ final class GlassesTerminal: BrainFeature {
             if hadCached {
                 self.paintAgentPicker(agents: terminal.state.agents, requestId: requestId)
             } else {
-                self.agentRowKeys = []
+                self.pickerTargets = []
                 self.lastRenderedPickerItems = ["Loading agents from your Mac…"]
                 self.lastRenderedPickerSelectable = false
                 self.sendHudList(
@@ -187,7 +192,7 @@ final class GlassesTerminal: BrainFeature {
                       curReq == requestId else { return }
 
                 if terminal.state.agents.isEmpty || terminal.connectionFailed {
-                    self.agentRowKeys = []
+                    self.pickerTargets = []
                     let offlineItems: [String]
                     if case .failed(let err) = terminal.connectionState {
                         offlineItems = [
@@ -216,7 +221,7 @@ final class GlassesTerminal: BrainFeature {
                     if !hadCached || fresh.rows != self.lastRenderedPickerItems || !self.lastRenderedPickerSelectable {
                         self.paintAgentPicker(agents: terminal.state.agents, requestId: requestId)
                     } else {
-                        self.agentRowKeys = fresh.keys
+                        self.pickerTargets = fresh.targets
                     }
                 }
             }
@@ -232,14 +237,14 @@ final class GlassesTerminal: BrainFeature {
     @MainActor
     private func paintAgentPicker(agents: [MacTerminal.AgentItem], requestId: String?) {
         let built = Self.buildAgentPickerModel(from: agents)
-        agentRowKeys = built.keys
+        pickerTargets = built.targets
         lastRenderedPickerItems = built.rows
         lastRenderedPickerSelectable = true
         sendHudList(
             [
                 "title": "AGENT TERMINAL",
                 "items": built.rows,
-                "hint": "tap: choose agent · 2x tap: back",
+                "hint": "tap: open · 2x tap: back",
                 "selectable": true,
                 "terminalCard": Self.buildFleetTerminalCard(from: agents),
             ],
@@ -247,16 +252,22 @@ final class GlassesTerminal: BrainFeature {
         )
     }
 
-    static func buildAgentPickerModel(from agents: [MacTerminal.AgentItem]) -> (keys: [String], rows: [String]) {
-        var keys: [String] = []
-        var rows: [String] = []
+    private static func buildAgentPickerModel(from agents: [MacTerminal.AgentItem]) -> (targets: [PickerTarget], rows: [String]) {
+        var providers: [(PickerTarget, String)] = []
+        var live: [(PickerTarget, String)] = []
         for agent in agents.prefix(18) {
             let key = agent.name.isEmpty ? agent.provider : agent.name
             guard !key.isEmpty else { continue }
-            keys.append(key)
-            rows.append(formatAgentPickerRow(agent))
+            providers.append((.provider(key), formatAgentPickerRow(agent)))
+            guard agent.installed, agent.loggedIn,
+                  let title = agent.activeSessionTitle, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let status = max(agent.pendingApprovals, agent.pendingApprovalItems.count) > 0 ? "Review" :
+                (agent.busy ? "Running" : "Open")
+            live.append((.live(key), "\(status) · \(agent.displayTitle) · \(compactText(title, maxChars: 36))"))
         }
-        return (keys, rows)
+        // Always leave a route to every provider, including setup and new sessions.
+        let choices = Array(live.prefix(20 - providers.count)) + providers
+        return (choices.map { $0.0 }, choices.map { $0.1 })
     }
 
     static func formatAgentPickerRow(_ agent: MacTerminal.AgentItem) -> String {
@@ -377,7 +388,7 @@ final class GlassesTerminal: BrainFeature {
                     $0.name.isEmpty ? $0.provider : $0.name
                 } ?? targetProvider
                 self.screen = .sessionPicker(laneKey: resolvedLane, requestId: requestId)
-                self.agentRowKeys = Self.buildAgentPickerModel(from: terminal.state.agents).keys
+                self.pickerTargets = Self.buildAgentPickerModel(from: terminal.state.agents).targets
                 let fresh = Self.buildSessionPickerModel(laneKey: resolvedLane, agents: terminal.state.agents)
                 if !hadCached || fresh.rows != self.lastRenderedPickerItems || !self.lastRenderedPickerSelectable {
                     self.paintSessionPicker(laneKey: resolvedLane, agents: terminal.state.agents, requestId: requestId)
@@ -415,6 +426,7 @@ final class GlassesTerminal: BrainFeature {
             ?? Self.defaultDisplayTitle(for: resolvedLane)
 
         visitRevision += 1
+        returnToSessionHome = false
         screen = .liveSession(laneKey: resolvedLane, requestId: requestId, selectionId: requestId)
         lastEmittedPayloadJSON = nil
         lastInlineError = nil
@@ -557,6 +569,7 @@ final class GlassesTerminal: BrainFeature {
         }
         visitRevision += 1
         let rev = visitRevision
+        if case .agentPicker = screen { returnToSessionHome = true } else { returnToSessionHome = false }
         screen = .liveSession(laneKey: laneKey, requestId: requestId, selectionId: selectionId)
         lastEmittedPayloadJSON = nil
         optimisticTurn = nil
@@ -654,6 +667,7 @@ final class GlassesTerminal: BrainFeature {
 
         let sessionTag = sessionTagByLane[laneName.lowercased()] ?? "session"
         let payload = Self.buildTerminalViewPayload(
+            returnToSessionHome: returnToSessionHome,
             laneName: laneName,
             sessionTag: sessionTag,
             agent: agent,
@@ -686,6 +700,7 @@ final class GlassesTerminal: BrainFeature {
     }
 
     private static func buildTerminalViewPayload(
+        returnToSessionHome: Bool,
         laneName: String,
         sessionTag: String = "session",
         agent: MacTerminal.AgentItem?,
@@ -832,6 +847,7 @@ final class GlassesTerminal: BrainFeature {
         var terminalDict: [String: Any] = [
             "openingRequestId": String(requestId.prefix(128)),
             "openingSelectionId": String(selectionId.prefix(128)),
+            "returnToSessionHome": returnToSessionHome,
             "state": transientStatus != nil && !offline ? "running" : (failed ? "failed" : state),
             "focus": focus,
             "lanes": lanes,
@@ -994,21 +1010,35 @@ final class GlassesTerminal: BrainFeature {
             let upper = selected.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             guard upper == "AGENT TERMINAL" || upper.hasPrefix("AGENT TERMINAL · ") else { return }
 
+            if let visible = event.string("selectedRow") {
+                guard lastRenderedPickerItems.indices.contains(index),
+                      lastRenderedPickerItems[index].utf16Prefix(64) == visible else { return }
+            }
+            let revision = visitRevision
             switch screen {
             case .agentPicker(let curReq):
-                guard isMatchingRequest(requestId) else { return }
-                guard agentRowKeys.indices.contains(index) else {
-                    Log.add("glasses terminal: agent row \(index) out of bounds (\(agentRowKeys.count)); refreshing")
+                guard upper == "AGENT TERMINAL", isMatchingRequest(requestId) else { return }
+                guard pickerTargets.indices.contains(index) else {
+                    Log.add("glasses terminal: agent row \(index) out of bounds (\(pickerTargets.count)); refreshing")
                     openPicker(requestId: curReq)
                     return
                 }
-                let pickedLane = agentRowKeys[index]
+                let target = pickerTargets[index]
+                let selection = event.string("traceId") ?? ConfirmGate.hex(12)
                 Task { @MainActor [weak self] in
-                    self?.openSessionPickerFromAgentTap(laneKey: pickedLane, requestId: curReq)
+                    guard let self, self.visitRevision == revision else { return }
+                    switch target {
+                    case .provider(let lane):
+                        self.openSessionPickerFromAgentTap(laneKey: lane, requestId: curReq)
+                    case .live(let lane):
+                        self.openLiveSessionFromPicker(laneKey: lane, action: .active,
+                            requestId: curReq ?? requestId ?? selection, selectionId: selection)
+                    }
                 }
 
             case .sessionPicker(let laneKey, let curReq):
                 guard isMatchingRequest(requestId) else { return }
+                guard upper != "AGENT TERMINAL" else { return }
                 if upper.hasPrefix("AGENT TERMINAL · ") {
                     let matchesLane = upper == "AGENT TERMINAL · \(laneKey.uppercased())"
                         || upper == "AGENT TERMINAL · \(Self.defaultDisplayTitle(for: laneKey).uppercased())"
@@ -1027,7 +1057,8 @@ final class GlassesTerminal: BrainFeature {
                     ?? ("voice-" + ConfirmGate.hex(6))
                 let traceId = event.string("traceId") ?? resolvedReq
                 Task { @MainActor [weak self] in
-                    self?.openLiveSessionFromPicker(
+                    guard let self, self.visitRevision == revision else { return }
+                    self.openLiveSessionFromPicker(
                         laneKey: laneKey,
                         action: action,
                         requestId: resolvedReq,
@@ -1053,24 +1084,7 @@ final class GlassesTerminal: BrainFeature {
 
             case "terminal-agents":
                 guard screen != .closed, isMatchingRequest(requestId) else { return }
-                let resolvedReq = requestId ?? currentRequestId
-                stopPolling()
-                if ownsActivePrompt {
-                    ownsActivePrompt = false
-                    prompts.cancel("returned to terminal agents")
-                }
-                visitRevision += 1
-                screen = .agentPicker(requestId: resolvedReq)
-                sessionRows = []
-                lastEmittedPayloadJSON = nil
-                optimisticTurn = nil
-                lastInlineError = nil
-                menu?.syncTerminalVisit(requestId: resolvedReq)
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let built = Self.buildAgentPickerModel(from: self.activeTerminal.state.agents)
-                    self.agentRowKeys = built.keys
-                }
+                openPicker(requestId: requestId ?? currentRequestId)
 
             case "terminal-sessions":
                 guard let laneKey = currentLaneKey, isMatchingRequest(requestId) else { return }
@@ -1090,10 +1104,7 @@ final class GlassesTerminal: BrainFeature {
                 Task { @MainActor [weak self] in
                     guard let self, self.visitRevision == rev else { return }
                     let terminal = self.activeTerminal
-                    let cached = Self.buildSessionPickerModel(laneKey: laneKey, agents: terminal.state.agents)
-                    self.sessionRows = cached.actions
-                    self.lastRenderedPickerItems = cached.rows
-                    self.lastRenderedPickerSelectable = true
+                    self.paintSessionPicker(laneKey: laneKey, agents: terminal.state.agents, requestId: resolvedReq)
                     await terminal.fetchState(quiet: true)
                     guard self.visitRevision == rev,
                           case .sessionPicker(let curLane, let curReq) = self.screen,
@@ -1459,12 +1470,12 @@ final class GlassesTerminal: BrainFeature {
         } else if working > 0 {
             headline = "■ \(working) Working now"
         } else {
-            headline = "● Fleet ready"
+            headline = ready > 0 ? "● Ready" : "Set up agents on iPhone"
         }
         let wsLine = firstWorkspace.map { "[\($0)]" } ?? "Mac CLI fleet"
         return [
             "mode": "fleet",
-            "bright": ["MAC FLEET · \(agents.count) LIVE", " ", headline, " ", " ", " "].joined(separator: "\n"),
+            "bright": ["SESSIONS · \(agents.count) AGENTS", " ", headline, " ", " ", " "].joined(separator: "\n"),
             "dim": [
                 " ",
                 "● \(working) Working · ○ \(ready) Ready",

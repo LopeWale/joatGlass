@@ -118,6 +118,7 @@ final class EnterpriseGlassesLink: PluginLink {
         let body: String
         let atMs: Double
         let browsing: Bool
+        var isCue = false
         /// Which part of a long text shows.
         var view = 0
 
@@ -294,6 +295,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var terminalLaneKey = "claude"
     private var terminalSessionTag = "session"
     private var terminalConversationId = ""
+    private var terminalReturnsToHomeList = false
     private var terminalState = "ready"
     private var terminalWorkspace = ""
     private var terminalReason = ""
@@ -960,7 +962,8 @@ final class EnterpriseGlassesLink: PluginLink {
                     return
                 }
                 if activeConfirm == nil && activePrompt == nil && !activeConversationOverlay {
-                    presentTransientNotificationPopup(traceId: traceId, rawText: text)
+                    presentTransientNotificationPopup(traceId: traceId, rawText: text,
+                                                      isCue: contentKind == "quickNoteCue")
                 }
             } else if !text.isEmpty || !contentKind.isEmpty {
                 let isQN = text.contains("QUICKNOTES") || contentKind == "quicknotes"
@@ -2092,7 +2095,7 @@ final class EnterpriseGlassesLink: PluginLink {
         } ?? 0
         let count = max(1, homeNotificationCards.count)
         let age = Self.notificationAge(atMs: popup.atMs)
-        let meta = count > 1 ? "\(age) · \(idx + 1)/\(count)" : age
+        let meta = !popup.isCue && count > 1 ? "\(age) · \(idx + 1)/\(count)" : age
         let starts = GlassTemplates.notificationViewStarts(popup.text)
         if popup.browsing {
             notificationCardLockedLines = 6
@@ -2130,14 +2133,19 @@ final class EnterpriseGlassesLink: PluginLink {
             }
         }
         notificationCardTimer = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
+        let seconds = popup.isCue ? QuickNotes.cueDuration() : 5.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
-    private func presentTransientNotificationPopup(traceId: String, rawText: String) {
+    private func presentTransientNotificationPopup(traceId: String, rawText: String, isCue: Bool) {
+        // A tap belongs to the card opened by the wearer. New arrivals
+        // already live in the inbox or in the current note's cue list.
+        guard activeNotificationPopup?.browsing != true else { return }
         if activeNotificationPopup == nil {
             notificationCardLockedLines = 1
         }
         activeNotificationPopup = popupStateFromRenderedText(traceId: traceId, rawText: rawText)
+        activeNotificationPopup?.isCue = isCue
         renderActiveNotificationCard()
         armNotificationAutoHideTimer()
     }
@@ -2182,6 +2190,11 @@ final class EnterpriseGlassesLink: PluginLink {
     /// Tap on a floating NotificationCard: marks it read, steps to the next unread, or closes (`HudPresenter.ts:2366`).
     private func tapNotificationCard() {
         guard let popup = activeNotificationPopup else { return }
+        if popup.isCue {
+            dismissNotificationPopupIfActive(restoreUnderlying: true)
+            emitUplink("input", ["event": ["containerName": "notification-dismiss", "traceId": popup.id]])
+            return
+        }
         if !popup.id.isEmpty {
             homeNotificationCards.removeAll {
                 (($0["id"] as? String) ?? ($0["traceId"] as? String) ?? "").lowercased() == popup.id.lowercased()
@@ -4369,6 +4382,7 @@ final class EnterpriseGlassesLink: PluginLink {
         let entering = { if case .agentTerminal = self.surfaceMode { return false } else { return true } }()
         surfaceMode = .agentTerminal
         let term = (object["terminal"] as? [String: Any]) ?? object
+        terminalReturnsToHomeList = term["returnToSessionHome"] as? Bool ?? false
         // Real `GlassesTerminal.swift:804` puts `openingRequestId` INSIDE `terminal`, not top-level!
         if let reqId = (term["openingRequestId"] as? String) ?? (object["openingRequestId"] as? String),
            !reqId.isEmpty {
@@ -5419,6 +5433,9 @@ final class EnterpriseGlassesLink: PluginLink {
                     // Exact `CapabilityMenu.ts:1482-1483`: ONLY attach `quickNotesPageIndex` on
                     // the paginated QuickNotes archive list (`quickNotesPage != nil`), NEVER on
                     // `QUICKNOTES · PREP NOTE`, `FINISH`, `DISCARD?`, `AI CUES`, or `REMINDERS`.
+                    if upperSel.hasPrefix("AGENT TERMINAL"), let row = activeListItems[safe: idx] {
+                        evPayload["selectedRow"] = row
+                    }
                     if upperSel == "QUICKNOTES", let qnPage = activeQuickNotesPage {
                         evPayload["quickNotesPageIndex"] = qnPage.index
                     }
@@ -5687,11 +5704,11 @@ final class EnterpriseGlassesLink: PluginLink {
                 emitUplink("input", [
                     "event": [
                         "containerName": "capability-lifecycle",
-                        "selectedName": "terminal-sessions",
+                        "selectedName": terminalReturnsToHomeList ? "terminal-agents" : "terminal-sessions",
                         "requestId": activeListRequestId ?? "",
                     ]
                 ])
-                if !restoreCachedParentList(key: "AGENT TERMINAL · SESSION") {
+                if terminalReturnsToHomeList || !restoreCachedParentList(key: "AGENT TERMINAL · SESSION") {
                     if !restoreCachedParentList(key: "AGENT TERMINAL") {
                         surfaceMode = .home
                         renderHome(force: true)

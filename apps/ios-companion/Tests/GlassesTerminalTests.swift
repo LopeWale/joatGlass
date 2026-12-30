@@ -126,6 +126,29 @@ final class GlassesTerminalTests: XCTestCase {
     private func title() -> String? { link.view["terminalTitle"] as? String }
     private func reason() -> String { link.view["terminalReason"] as? String ?? "" }
 
+    func testNamedSessionOpensDirectlyWithoutStartingANewTurn() async throws {
+        var agent = try XCTUnwrap((claude()["agents"] as? [[String: Any]])?.first)
+        agent["activeSessionTitle"] = "Review notifications"
+        TerminalMacStub.state = ["agents": [agent]]
+        glasses.openPicker(requestId: "r1")
+        try await eventually("session comes before provider") {
+            (link.all("hud.list").last?["items"] as? [String])?.first?.contains("Review notifications") == true
+        }
+        let rows = try XCTUnwrap(link.all("hud.list").last?["items"] as? [String])
+        XCTAssertEqual(rows.count, 2)
+        func select(_ label: String) {
+            glasses.handle(kind: "input", message: ["event": ["containerName": "capdata",
+                "selectedName": "AGENT TERMINAL", "selectedRow": label, "selectedIndex": 0, "requestId": "r1"]])
+        }
+        select("old row")
+        await Task.yield()
+        XCTAssertTrue(link.view.isEmpty)
+        select(rows[0])
+        try await eventually("open active session") { self.link.view["returnToSessionHome"] as? Bool == true }
+        XCTAssertTrue(TerminalMacStub.actions.isEmpty)
+        XCTAssertTrue(link.all("prompt.present").isEmpty)
+    }
+
     func testOnlyTheDisplayedApprovalCanBeDecided() async throws {
         TerminalMacStub.state = claude()
         try await openClaude()
