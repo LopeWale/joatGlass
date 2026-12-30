@@ -1911,12 +1911,14 @@ final class EnterpriseG2HMITests: XCTestCase {
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
             h.emit(nil, page: 42, phase: "heartbeat")
+            XCTAssertEqual(h.session.heartbeatCount, 0)
             XCTAssertNil(h.session.pageResumedAt)
             h.emit(nil, page: 43, phase: "opening")
             h.emit(nil, page: 43, phase: "active")
             XCTAssertNil(h.session.pageResumedAt)
             for _ in 0..<150 where h.session.scheduler.hasPendingWork { try await Task.sleep(nanoseconds: 10_000_000) }
             h.emit(nil, page: 43, phase: "heartbeat")
+            XCTAssertEqual(h.session.heartbeatCount, 1)
             XCTAssertNotNil(h.session.pageResumedAt)
             h.emit("scrollDown", "ring", page: 43)
             XCTAssertEqual(h.session.ringGestureCount, 1)

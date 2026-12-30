@@ -3713,6 +3713,11 @@ final class EnterpriseG2SessionManager: ObservableObject {
             rejectedPress("invalidPage")
             return
         }
+        // beta.17 tags every page heartbeat with its pageSessionId. A page
+        // reservation alone cannot let the retired page restart our scheduler.
+        if event.pageState == .heartbeat {
+            guard let page, hubPageID == page, scheduler.isPageActive else { return }
+        }
         let signal = event.signal
         if event.pageState == .opening {
             guard scheduler.hasPageLease, let page else { return }
@@ -3779,8 +3784,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
         if event.pageState?.isEnded == true {
             if event.failure == "timedOut" { lastPageTimeoutAt = Date() }
             pageResumedAt = nil
-        } else if event.pageState == .heartbeat, let page, page == hubPageID,
-                  scheduler.isPageActive, !scheduler.pageTransitionPending, !scheduler.hasPendingImages,
+        } else if event.pageState == .heartbeat, !scheduler.pageTransitionPending,
+                  !scheduler.hasPendingImages,
                   lastPageTimeoutAt != nil, pageResumedAt == nil {
             pageResumedAt = Date()
         }
