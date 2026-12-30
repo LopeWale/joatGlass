@@ -4412,12 +4412,51 @@ private struct GlassAlertSettings: View {
                 }
             } else {
                 Section {
-                    Toggle("JOAT notifications", isOn: $enabled)
-                    NavigationLink("Sources") { GlassAlertSources() }.disabled(!enabled)
-                    Toggle("Show pop-ups", isOn: $popups).disabled(!enabled)
+                    Toggle(isOn: $enabled) {
+                        Label("Glasses notifications", systemImage: "eyeglasses")
+                    }
                 } footer: {
-                    Text("Without pop-ups, new cards stay in the glasses inbox until you read or clear them.")
+                    Text("Controls alerts sent by JOAT. Bluetooth system sharing is separate.")
                 }
+
+                Section("Sources") {
+                    NavigationLink {
+                        GlassAlertSources()
+                    } label: {
+                        LabeledContent {
+                            Text("Select apps")
+                        } label: {
+                            Label("Mobile apps", systemImage: "square.grid.2x2")
+                        }
+                    }
+                    NavigationLink {
+                        Form {
+                            Section("JOAT features") {
+                                GlassSourceToggle("Mail", channel: "Mail", icon: "envelope")
+                                GlassSourceToggle("Pomodoro", channel: "Pomodoro", icon: "timer")
+                            }
+                            Section {
+                                GlassSourceToggle("Mac Messages previews", channel: "Messages", icon: "desktopcomputer")
+                            } footer: {
+                                Text("Optional previews of synced conversations. Leave off to avoid duplicates. Reading and sending messages work independently.")
+                            }
+                        }
+                        .navigationTitle("JOAT alerts")
+                        .navigationBarTitleDisplayMode(.inline)
+                    } label: {
+                        Label("JOAT alerts", systemImage: "bell.badge")
+                    }
+                }
+                .disabled(!enabled)
+
+                Section {
+                    Toggle("Notification pop-ups", isOn: $popups)
+                } header: {
+                    Text("Display")
+                } footer: {
+                    Text("With pop-ups off, new alerts stay in the glasses inbox until you read or clear them.")
+                }
+                .disabled(!enabled)
                 Section {
                     Toggle("Filter messages and mail", isOn: $filter)
                     if filter { Toggle("Direct mail only", isOn: $mail.directOnly) }
@@ -4428,12 +4467,16 @@ private struct GlassAlertSettings: View {
                     Text(filter ? "Check unknown senders for spam. If on-device screening is unavailable, your configured AI provider may receive the sender and message text. Direct mail also excludes automated messages." : "Show all arrivals from enabled sources, including unknown senders and bulk mail.")
                 }
                 .disabled(!enabled)
-                Section("iPhone system notifications") {
-                    LabeledContent("Left temple", value: access(session.systemBluetooth.leftNotificationAccess))
-                    LabeledContent("Right temple", value: access(session.systemBluetooth.rightNotificationAccess))
-                    Button("Check access") { session.refreshSystemBluetoothSnapshot() }
-                    Text("For alerts shared directly by iOS, open Settings → Bluetooth → ⓘ beside your G2 and check Share System Notifications if available. JOAT controls only its own cards.")
-                        .font(.subheadline).foregroundStyle(.secondary)
+                Section {
+                    NavigationLink("iPhone automation setup") { GlassAutomationSetup() }
+                        .disabled(!enabled)
+                    DisclosureGroup("Bluetooth system sharing") {
+                        LabeledContent("Left temple", value: access(session.systemBluetooth.leftNotificationAccess))
+                        LabeledContent("Right temple", value: access(session.systemBluetooth.rightNotificationAccess))
+                        Button("Check access") { session.refreshSystemBluetoothSnapshot() }
+                        Text("In Settings → Bluetooth, tap ⓘ beside your G2 to check Share System Notifications if available. Access lets the glasses receive alerts directly. It does not give JOAT the list of apps.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -4526,6 +4569,43 @@ private struct GlassAlertSources: View {
     @State private var search = ""
     @State private var names = [String]()
 
+    private func reload() {
+        let apps = GlassAlerts.receivedApps(matching: search)
+        if apps != names { names = apps }
+    }
+
+    var body: some View {
+        List {
+            if names.isEmpty {
+                if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ContentUnavailableView("No app alerts yet", systemImage: "bell",
+                        description: Text("Apps appear after an iPhone automation sends an alert to JOAT. Alerts shared directly with G2 over Bluetooth are unavailable here."))
+                    NavigationLink("iPhone automation setup") { GlassAutomationSetup() }
+                } else {
+                    ContentUnavailableView.search(text: search)
+                }
+            } else {
+                Section {
+                    ForEach(names, id: \.self) { name in
+                        GlassSourceToggle(name, channel: GlassAlerts.phonePrefix + name,
+                                          icon: name == "Messages" ? "message.fill" : "square.grid.2x2.fill")
+                    }
+                } footer: {
+                    Text("These apps sent alerts through iPhone automations. Turning an app off hides its saved alerts and stops new ones in JOAT. Direct Bluetooth sharing stays separate.")
+                }
+            }
+        }
+        .navigationTitle("Apps")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search apps")
+        .onAppear { reload() }
+        .onChange(of: search) { _, _ in reload() }
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in reload() }
+    }
+}
+
+private struct GlassAutomationSetup: View {
+    @State private var names = [String]()
     @State private var adding = false
     @State private var draft = ""
 
@@ -4544,65 +4624,48 @@ private struct GlassAlertSources: View {
         if sorted != names { names = sorted }
     }
 
-    private func matches(_ name: String) -> Bool {
-        search.isEmpty || name.localizedCaseInsensitiveContains(search)
-    }
-
     var body: some View {
-        List {
+        Form {
             Section {
-                ForEach(["Messages"] + names, id: \.self) { name in
-                    if matches(name) {
-                        GlassSourceToggle(name, channel: GlassAlerts.phonePrefix + name, icon: "iphone")
+                GlassSourceToggle("Messages", channel: GlassAlerts.phoneMessages, icon: "message.fill")
+                DisclosureGroup("Set up Messages on this iPhone") {
+                    Text("In Shortcuts → Automation, create or edit a Message automation. Choose your senders and Run Immediately. A space in Message Contains skips replies like “OK” and single emoji.")
+                    Text("Add Show Text on Glasses. For From, select Sender from the incoming message. For Message, select Content. Leave Group empty.")
+                    if let file = Bundle.main.url(forResource: "JOAT iPhone Alerts", withExtension: "shortcut") {
+                        ShareLink(item: file) {
+                            Label("Save preset to Files", systemImage: "square.and.arrow.up")
+                        }
+                        Text("Alternatively, open the saved file in Files and add it to Shortcuts. Run JOAT iPhone Alerts with the incoming Message as input instead of adding the action twice.")
                     }
+                    Text("Enable the automation on this phone. Only matching messages reach JOAT, even with JOAT filtering off.")
+                }
+            }
+            Section {
+                ForEach(names, id: \.self) { name in
+                    GlassSourceToggle(name, channel: GlassAlerts.phonePrefix + name, icon: "square.grid.2x2.fill")
                 }
                 Button {
-                    draft = search
+                    draft = ""
                     adding = true
                 } label: {
                     Label("Add automation source", systemImage: "plus.circle")
                 }
-                if matches("Messages") {
-                    DisclosureGroup("Set up Messages on this iPhone") {
-                        Text("In Shortcuts → Automation, create or edit a Message automation. Choose your senders and Run Immediately. A space in Message Contains skips replies like “OK” and single emoji.")
-                        Text("Add Show Text on Glasses. For From, select Sender from the incoming message. For Message, select Content. Leave Group empty.")
-                        if let file = Bundle.main.url(forResource: "JOAT iPhone Alerts", withExtension: "shortcut") {
-                            ShareLink(item: file) {
-                                Label("Save preset to Files", systemImage: "square.and.arrow.up")
-                            }
-                            Text("Alternatively, open the saved file in Files and add it to Shortcuts. Run JOAT iPhone Alerts with the incoming Message as input instead of adding the action twice.")
-                        }
-                        Text("Enable the automation on this phone. Only matching messages reach JOAT, even with JOAT filtering off.")
-                    }
-                }
-            } header: { Text("iPhone automations") } footer: {
-                Text("Sources appear when an automation runs. Add a source first to mute it before the first alert. This list controls JOAT automations only.")
-            }
-            Section("On this iPhone") {
-                if matches("Mail") { GlassSourceToggle("Mail", channel: "Mail", icon: "envelope") }
-                if matches("Pomodoro") { GlassSourceToggle("Pomodoro", channel: "Pomodoro", icon: "timer") }
-            }
-            if matches("Mac Messages previews") {
-                Section {
-                    GlassSourceToggle("Mac Messages previews", channel: "Messages", icon: "desktopcomputer")
-                } footer: {
-                    Text("Optional extra alerts from synced conversations. Leave off to avoid duplicates. Reading and sending messages still work independently.")
-                }
+            } header: { Text("Show Alert on Glasses") } footer: {
+                Text("Use the App name from your Shortcut to set a preference before its first alert. Adding a name does not connect an app.")
             }
         }
         .alert("Add automation source", isPresented: $adding) {
             TextField("App name", text: $draft)
             Button("Cancel", role: .cancel) {}
             Button("Add") {
-                guard canRegister, let name = GlassAlerts.register(proposedName) else { return }
+                guard canRegister, GlassAlerts.register(proposedName) != nil else { return }
                 reload()
-                search = name
             }.disabled(!canRegister)
         } message: {
             Text("Use the same App name as in Show Alert on Glasses (up to 32 characters). Set up the automation separately in Shortcuts.")
         }
-        .navigationTitle("Sources")
-        .searchable(text: $search, prompt: "Search sources")
+        .navigationTitle("iPhone automation setup")
+        .navigationBarTitleDisplayMode(.inline)
         .onAppear { reload() }
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in reload() }
     }
@@ -4616,11 +4679,22 @@ private struct GlassSourceToggle: View {
     init(_ name: String, channel: String, icon: String) {
         self.name = name
         self.icon = icon
-        _enabled = AppStorage(wrappedValue: channel != "Messages", GlassAlerts.sourceKey(channel), store: .standard)
+        _enabled = AppStorage(wrappedValue: GlassAlerts.defaultAllowed(channel), GlassAlerts.sourceKey(channel), store: .standard)
     }
 
     var body: some View {
-        Toggle(isOn: $enabled) { Label(name, systemImage: icon) }
-            .onChange(of: enabled) { _, _ in JOATRuntime.shared.brain?.cards.preferencesChanged() }
+        Toggle(isOn: $enabled) {
+            Label {
+                Text(name)
+            } icon: {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(icon == "message.fill" ? Color.green : Color(white: 0.18),
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+        }
+        .onChange(of: enabled) { _, _ in JOATRuntime.shared.brain?.cards.preferencesChanged() }
     }
 }

@@ -903,6 +903,44 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertEqual(reopened.active.map(\.summary), ["New"])
     }
 
+    func testMobileAppsUseReceivedPhoneChannelsAndPreserveMutes() async throws {
+        let suite = "joat-mobile-apps-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let cards = Cards(link: SilentPluginLink(), defaults: prefs)
+        let work = GlassAlerts.phonePrefix + "Work chat"
+        let other = GlassAlerts.phonePrefix + "Calendar"
+        _ = GlassAlerts.register("Only configured", in: prefs)
+        prefs.set(true, forKey: GlassAlerts.sourceKey("Messages"))
+        cards.post(source: "A contact", channel: "Messages", summary: "Mac preview")
+        cards.post(source: "Someone", channel: "Mail", summary: "Mail")
+        cards.post(source: "Timer", channel: "Pomodoro", summary: "Done")
+        await cards.receivePhoneText(from: "Contact", message: " ", group: nil) { false }
+        XCTAssertTrue(GlassAlerts.receivedApps(in: prefs).isEmpty)
+
+        // Backfill both inbox and review using channel names, never sender names.
+        cards.post(source: "Private subject", channel: work, summary: "A", presentNow: false)
+        cards.post(source: "Private sender", channel: other, summary: "B", held: true)
+        prefs.set(false, forKey: GlassAlerts.sourceKey(work))
+        let restored = Cards(link: SilentPluginLink(), defaults: prefs)
+        XCTAssertEqual(GlassAlerts.receivedApps(in: prefs), ["Calendar", "Work chat"])
+        XCTAssertFalse(restored.active.contains { $0.channel == work })
+        XCTAssertTrue(restored.active.contains { $0.channel == "Messages" })
+        GlassAlerts.observePhoneChannels([GlassAlerts.phonePrefix + "work chat",
+                                          "Messages", GlassAlerts.phonePrefix], in: prefs)
+        XCTAssertEqual(GlassAlerts.receivedApps(in: prefs, matching: " CHAT "), ["Work chat"])
+        XCTAssertNil(restored.post(source: "Work chat", channel: work, summary: "Muted"))
+        await restored.receivePhoneText(from: "Contact", message: "Hello", group: "Private group") { false }
+        XCTAssertEqual(GlassAlerts.receivedApps(in: prefs), ["Calendar", "Messages", "Work chat"])
+        prefs.set(false, forKey: GlassAlerts.sourceKey(GlassAlerts.phoneMessages))
+        restored.preferencesChanged()
+        XCTAssertFalse(restored.active.contains { $0.channel == GlassAlerts.phoneMessages })
+        XCTAssertTrue(restored.active.contains { $0.channel == "Messages" })
+        prefs.set(true, forKey: GlassAlerts.sourceKey(work))
+        restored.preferencesChanged()
+        XCTAssertEqual(restored.active.filter { $0.channel == work }.map(\.summary), ["A"])
+    }
+
     func testOfflinePhoneCardsRespectSourceAndTimeout() async throws {
         let name = "joat-alerts-" + UUID().uuidString
         let prefs = try XCTUnwrap(UserDefaults(suiteName: name))

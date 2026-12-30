@@ -38,6 +38,8 @@ struct ShowTextIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
+        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .result() }
+        GlassAlerts.observePhoneChannels([GlassAlerts.phoneMessages])
         guard GlassAlerts.allows(GlassAlerts.phoneMessages) else { return .result() }
         let runtime = JOATRuntime.shared
         if runtime.brain == nil { runtime.start(reason: "Shortcuts: Show Text on Glasses") }
@@ -66,7 +68,11 @@ struct ShowPhoneAlertIntent: AppIntent {
             return .result(value: "Provide an app name and text.")
         }
         let channel = GlassAlerts.phonePrefix + name
-        guard GlassAlerts.allows(channel) else { return .result(value: "Source muted in JOAT.") }
+        GlassAlerts.observePhoneChannels([channel])
+        guard GlassAlerts.allows(channel) else {
+            let disabled = !GlassAlerts.isEnabled()
+            return .result(value: disabled ? "Glasses notifications are off in JOAT." : "Source muted in JOAT.")
+        }
         let runtime = JOATRuntime.shared
         if runtime.brain == nil { runtime.start(reason: "Shortcuts: iPhone alert") }
         guard let brain = runtime.brain else { return .result(value: "JOAT is unavailable.") }

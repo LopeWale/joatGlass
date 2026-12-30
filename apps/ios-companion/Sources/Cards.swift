@@ -9,16 +9,25 @@ enum GlassAlerts {
     static let filter = "joat.alerts.filter"
     static let reconnect = "joat.alerts.reconnect"
     static let shortcutNames = "joat.alerts.shortcutNames"
+    private static let receivedNames = "joat.alerts.receivedApps"
     static let phonePrefix = "iPhone · "
 
     static func sourceKey(_ channel: String) -> String {
         "joat.alerts.source." + channel.lowercased()
     }
 
-    static func allows(_ channel: String, in store: UserDefaults = .standard) -> Bool {
-        guard store.object(forKey: enabled) as? Bool != false else { return false }
+    static func isEnabled(in store: UserDefaults = .standard) -> Bool {
+        store.object(forKey: enabled) as? Bool != false
+    }
+
+    static func defaultAllowed(_ channel: String) -> Bool {
         // Existing Messages cards came from Mac sync. Require explicit opt-in.
-        return store.object(forKey: sourceKey(channel)) as? Bool ?? (channel.lowercased() != "messages")
+        channel.lowercased() != "messages"
+    }
+
+    static func allows(_ channel: String, in store: UserDefaults = .standard) -> Bool {
+        guard isEnabled(in: store) else { return false }
+        return store.object(forKey: sourceKey(channel)) as? Bool ?? defaultAllowed(channel)
     }
 
     static func showPopups(in store: UserDefaults = .standard) -> Bool {
@@ -29,6 +38,27 @@ enum GlassAlerts {
 
     static func cleanName(_ raw: String) -> String {
         String(raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").prefix(32))
+    }
+
+    // Only iPhone alert channels identify apps. Card.source may be a contact,
+    // group or subject, and the unprefixed Messages channel belongs to Mac sync.
+    static func receivedApps(in store: UserDefaults = .standard, matching query: String = "") -> [String] {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (store.stringArray(forKey: receivedNames) ?? [])
+            .filter { search.isEmpty || $0.localizedStandardContains(search) }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    static func observePhoneChannels(_ channels: [String], in store: UserDefaults = .standard) {
+        var names = store.stringArray(forKey: receivedNames) ?? []
+        let count = names.count
+        var known = Set(names.map { $0.lowercased() })
+        for channel in channels where channel.hasPrefix(phonePrefix) {
+            let name = String(channel.dropFirst(phonePrefix.count))
+            guard !name.isEmpty, name == cleanName(name), known.insert(name.lowercased()).inserted else { continue }
+            names.append(channel.lowercased() == phoneMessages.lowercased() ? "Messages" : name)
+        }
+        if names.count != count { store.set(names, forKey: receivedNames) }
     }
 
     static func register(_ raw: String, in store: UserDefaults = .standard) -> String? {
@@ -122,6 +152,7 @@ final class Cards: BrainFeature, ObservableObject {
             let decoded = try JSONDecoder().decode(PersistedStore.self, from: data)
             entries = Array(decoded.entries.suffix(Self.keep))
             review = Array((decoded.review ?? []).suffix(Self.keep))
+            GlassAlerts.observePhoneChannels((entries + review).map(\.channel), in: defaults)
             acknowledged = Set(decoded.acknowledged).intersection(entries.map(\.id))
             var seen = Set<String>()
             var dedupedOrigins: [String] = []
@@ -176,7 +207,9 @@ final class Cards: BrainFeature, ObservableObject {
     func receivePhoneText(from: String, message: String, group: String?, connected: () -> Bool) async {
         let channel = GlassAlerts.phoneMessages
         let body = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty, allows(channel) else { return }
+        guard !body.isEmpty else { return }
+        GlassAlerts.observePhoneChannels([channel], in: defaults)
+        guard allows(channel) else { return }
         let sender = from.trimmingCharacters(in: .whitespacesAndNewlines)
         let thread = group?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let handle = Messages.looksLikeHandle(sender)
