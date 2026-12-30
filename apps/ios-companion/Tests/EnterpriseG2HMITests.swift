@@ -522,6 +522,11 @@ final class EnterpriseG2HMITests: XCTestCase {
         session.bootIfPossible()
         defer { session.disconnect() }
         let left = UUID(), right = UUID()
+        if replacement {
+            // An earlier paired installation has a saved binding before these failures.
+            settings.enterprise.upsertSavedPair(SavedG2EndpointRecord(
+                serialNumber: sn, leftUUID: left.uuidString, rightUUID: right.uuidString, lastConnectedAt: Date()))
+        }
         var notices: [Bool] = []
         session.onNeedsForeground = { notices.append($0) }
         func event(_ phase: EnterpriseConnectionPhase, _ side: EnterpriseTempleSide?, _ generation: UInt64, _ reason: String? = nil) {
