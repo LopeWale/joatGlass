@@ -1205,7 +1205,9 @@ final class GlassesTerminal: BrainFeature {
 
     private func handleTerminalAction(_ message: [String: Any]) {
         guard case .liveSession(let laneKey, let reqId, let selId) = screen,
-              let action = message.string("action") else { return }
+              let action = message.string("action"),
+              message.string("openingSelectionId") == String(selId.prefix(128)),
+              message.string("laneKey") == laneKey else { return }
 
         Task { @MainActor [weak self] in
             guard let self,
@@ -1295,6 +1297,7 @@ final class GlassesTerminal: BrainFeature {
                 self.optimisticTurn = nil
                 self.lastInlineError = nil
                 let ok = await terminal.cancelRun(provider: providerName)
+                guard case .liveSession(laneKey, reqId, selId) = self.screen else { return }
                 if !ok { self.lastInlineError = terminal.actionError }
                 self.emitCurrentTerminalViewIfOpen(force: false)
                 self.startPolling()

@@ -3381,10 +3381,12 @@ final class EnterpriseG2SessionManager: ObservableObject {
            !event.serialNumber.isEmpty,
            [.discovered, .connecting, .enterpriseAuthorizing, .businessAuthenticating, .ready].contains(event.phase) {
             if event.phase == .discovered {
+                // Even records an advertisement before notifying us. Even an
+                // out-of-window sighting can replace half of the locked pair.
+                if lockedCacheSerial == event.serialNumber { lockedCacheSerial = nil }
                 if rejectedDiscoverySerials.contains(event.serialNumber) {
                     guard scanning || preConnectDiscoverySerial == event.serialNumber else { return }
                 }
-                if lockedCacheSerial == event.serialNumber { lockedCacheSerial = nil }
                 sdkCachedSidesBySerial[event.serialNumber, default: [:]][side] = endpoint
                 if sdkHasCachedPeripherals(for: event.serialNumber) {
                     rejectedDiscoverySerials.remove(event.serialNumber)

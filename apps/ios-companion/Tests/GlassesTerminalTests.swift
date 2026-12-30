@@ -121,7 +121,9 @@ final class GlassesTerminalTests: XCTestCase {
     }
 
     private func tap(_ action: String) {
-        glasses.handle(kind: "terminal.action", message: ["kind": "terminal.action", "action": action])
+        glasses.handle(kind: "terminal.action", message: ["kind": "terminal.action", "action": action,
+            "laneKey": link.view["laneKey"] as? String ?? "",
+            "openingSelectionId": link.view["openingSelectionId"] as? String ?? ""])
     }
 
     private func title() -> String? { link.view["terminalTitle"] as? String }
@@ -161,6 +163,10 @@ final class GlassesTerminalTests: XCTestCase {
                 "containerName": "capability-lifecycle", "selectedName": "terminal-new-session",
                 "requestId": "r1", "laneKey": lane, "openingSelectionId": opening]])
         }
+        glasses.handle(kind: "terminal.action", message: ["action": "cancel_terminal",
+            "laneKey": "codex", "openingSelectionId": selection])
+        glasses.handle(kind: "terminal.action", message: ["action": "cancel_terminal",
+            "laneKey": "claude", "openingSelectionId": "old"])
         create("codex", selection)
         create("claude", "retired")
         await Task.yield()
@@ -169,6 +175,8 @@ final class GlassesTerminalTests: XCTestCase {
         create("claude", selection)
         try await eventually("one new session") { TerminalMacStub.actions == ["new_session"] }
         XCTAssertNotEqual(link.view["openingSelectionId"] as? String, selection)
+        tap("cancel_terminal")
+        try await eventually("cancel only the current selection") { TerminalMacStub.actions == ["new_session", "cancel_run"] }
     }
 
     func testOnlyTheDisplayedApprovalCanBeDecided() async throws {

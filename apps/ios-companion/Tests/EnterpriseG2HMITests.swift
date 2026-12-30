@@ -494,6 +494,11 @@ final class EnterpriseG2HMITests: XCTestCase {
     }
 
     func testRecoveryAfterRepeatedLeftFailures() async throws {
+        try checkLockedFallback(replacement: false)
+        try checkLockedFallback(replacement: true)
+    }
+
+    private func checkLockedFallback(replacement: Bool) throws {
         let name = "joat-ble-" + UUID().uuidString
         let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(name)
@@ -545,6 +550,16 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertFalse(sdk.isScanning)
         foreground = false
         let beforeFallback = sdk.endpointRequests.count
+        if replacement {
+            sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: sn, side: .left, endpointID: UUID(), sessionGeneration: 3,
+                attemptGeneration: nil, phase: .discovered, failure: nil))
+            XCTAssertFalse(session.sdkHasCachedPeripherals(for: sn))
+            try XCTUnwrap(pending.popLast()).perform()
+            XCTAssertEqual(sdk.endpointRequests.count, beforeFallback)
+            XCTAssertEqual(settings.enterprise.savedPair(for: sn)?.leftUUID, left.uuidString)
+            return
+        }
         try XCTUnwrap(pending.popLast()).perform()
         XCTAssertEqual(sdk.endpointRequests.count, beforeFallback + 1)
         XCTAssertNil(sdk.endpointRequests.last?.0, "UUID lookup failure leaves the locked cache usable")
@@ -1268,10 +1283,11 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
 
         func emit(_ name: String?, _ source: String? = nil, page: Int? = 42, generation: UInt64 = 7,
-                  phase: String? = nil, serialOverride: String? = nil) {
+                  phase: String? = nil, serialOverride: String? = nil, menuID: Int? = nil) {
             var details: [String: Any] = [:]
             if let page { details["pageSessionId"] = page }
             if let source { details["source"] = source; details["kind"] = "system" }
+            if let menuID { details["itemId"] = UInt64(menuID) }
             if name == "menuStartup" { details["widgetId"] = 1 }
             sdk.onEvenHubEvent?(EnterpriseHubEvent(namespace: EnterpriseG2SessionManager.namespace,
                 serialNumber: serialOverride ?? serial, endpointID: left, side: "left",
@@ -1510,6 +1526,31 @@ final class EnterpriseG2HMITests: XCTestCase {
         for _ in 0..<100 where h.sdk.heldCommand == nil { try await Task.sleep(nanoseconds: 10_000_000) }
         XCTAssertEqual(scheduler.inFlightCommand, "updateImage")
         XCTAssertNotNil(h.sdk.heldCommand)
+    }
+
+    func testNewSessionMenuFollowsTheDisplayedAgent() async throws {
+        try await withControls { h in
+            var selections = [String]()
+            h.link.onUplink = { _, message, _ in
+                guard let event = message["event"] as? [String: Any],
+                      event["selectedName"] as? String == "terminal-new-session" else { return }
+                selections.append(event["openingSelectionId"] as? String ?? "")
+            }
+            @MainActor func display(_ lane: String) async throws -> Int {
+                h.link.send(["kind": "agent_terminal.view", "terminal": [
+                    "laneKey": lane, "focus": lane, "state": "ready", "openingRequestId": "visit",
+                    "openingSelectionId": lane, "supportsSessionMenu": true
+                ]])
+                try await Task.sleep(for: .milliseconds(150))
+                return try XCTUnwrap(h.link.presenter.activeSpec?.menuItems.first { $0.itemName == "+ New session" }?.itemId)
+            }
+            let old = try await display("claude")
+            let current = try await display("codex")
+            XCTAssertNotEqual(old, current)
+            h.emit("menuItemClick", menuID: old)
+            h.emit("menuItemClick", menuID: current)
+            XCTAssertEqual(selections, ["codex"])
+        }
     }
 
     func testGesturesDuringPictureAndScreenReplacement() async throws {

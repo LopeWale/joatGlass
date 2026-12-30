@@ -47,6 +47,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var terminalApprovalID = ""
     private var terminalApprovalSummary = ""
     private var terminalSelectionID = ""
+    private var terminalNewSessionID = MenuID.terminalSessionBase
     private var navViewKind = ""
     private var navInteraction = "stationary"
     private var navOptions: [String] = []
@@ -384,7 +385,7 @@ final class EnterpriseGlassesLink: PluginLink {
         static let termAgentClaude = 4011
         static let termAgentCodex = 4012
         static let termAgentAntigravity = 4013
-        static let termNewSession = 402
+        static let terminalSessionBase = 10_000
         static let termVoicePrompt = 403
         static let termBack = 404
 
@@ -3654,7 +3655,7 @@ final class EnterpriseGlassesLink: PluginLink {
             if focused != "codex" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentCodex, itemName: "Switch: Codex")) }
             if focused != "antigravity" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentAntigravity, itemName: "Switch: Antigravity")) }
             lead.append(contentsOf: switches.prefix(2))
-            lead.append(G2MenuItemSpec(itemId: MenuID.termNewSession, itemName: "+ New session"))
+            lead.append(G2MenuItemSpec(itemId: terminalNewSessionID, itemName: "+ New session"))
         }
         return lead + buildHomeMenu(excluding: [MenuID.homeTerminal])
     }
@@ -4447,7 +4448,13 @@ final class EnterpriseGlassesLink: PluginLink {
         // Real `GlassesTerminal.swift:815` sends `"approvals": Int` (NOT `[[String: Any]]`!)
         terminalApprovalID = term["approvalId"] as? String ?? ""
         terminalApprovalSummary = term["approvalSummary"] as? String ?? ""
-        terminalSelectionID = term["openingSelectionId"] as? String ?? ""
+        let selection = term["openingSelectionId"] as? String ?? ""
+        // Menu callbacks carry only an item ID. Keep it stable while polling
+        // one session, and retire it when the wearer changes sessions.
+        if selection != terminalSelectionID || entering {
+            terminalNewSessionID = terminalNewSessionID >= 60_000 ? MenuID.terminalSessionBase : terminalNewSessionID + 1
+        }
+        terminalSelectionID = selection
         terminalApprovals = Self.intValue(term["approvals"])
             ?? (term["approvals"] as? [[String: Any]])?.count
             ?? 0
@@ -5072,6 +5079,9 @@ final class EnterpriseGlassesLink: PluginLink {
             openPageIfMissing()
             return
         case .menuItem(let itemId):
+            if itemId >= MenuID.terminalSessionBase {
+                guard case .agentTerminal = surfaceMode, itemId == terminalNewSessionID else { return }
+            }
             cancelControlHold()
             guard !changingPage else { return }
             if itemId != MenuID.modalConfirm && itemId != MenuID.modalRetry && itemId != MenuID.modalCancel,
@@ -5276,7 +5286,7 @@ final class EnterpriseGlassesLink: PluginLink {
                     "requestId": activeListRequestId ?? "",
                 ]])
             } else if case .agentTerminal = surfaceMode, terminalState == "running" {
-                emitUplink("terminal.action", ["action": "cancel_terminal", "laneKey": terminalLaneKey])
+                emitUplink("terminal.action", ["action": "cancel_terminal", "laneKey": terminalLaneKey, "openingSelectionId": terminalSelectionID])
             } else if onNewsRefreshTarget {
                 let rev = Self.intValue(homePanels["news"]?["revision"]) ?? 0
                 emitUplink("input", ["event": [
@@ -5512,9 +5522,9 @@ final class EnterpriseGlassesLink: PluginLink {
                 if terminalApprovals > 0 {
                     decideDisplayedApproval("approve_terminal")
                 } else if terminalState == "blocked" || terminalState == "unavailable" || terminalState == "approval_required" {
-                    emitUplink("terminal.action", ["action": "retry_terminal", "laneKey": terminalLaneKey])
+                    emitUplink("terminal.action", ["action": "retry_terminal", "laneKey": terminalLaneKey, "openingSelectionId": terminalSelectionID])
                 } else if terminalState != "running" {
-                    emitUplink("terminal.action", ["action": "begin_terminal_input", "laneKey": terminalLaneKey])
+                    emitUplink("terminal.action", ["action": "begin_terminal_input", "laneKey": terminalLaneKey, "openingSelectionId": terminalSelectionID])
                 }
             }
         case .doubleClick:
@@ -5788,7 +5798,8 @@ final class EnterpriseGlassesLink: PluginLink {
             emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "terminal-switch-codex", "requestId": activeListRequestId ?? ""]])
         case MenuID.termAgentAntigravity:
             emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "terminal-switch-antigravity", "requestId": activeListRequestId ?? ""]])
-        case MenuID.termNewSession:
+        case terminalNewSessionID:
+            guard case .agentTerminal = surfaceMode, terminalSupportsSessionMenu, !terminalSelectionID.isEmpty else { return }
             emitUplink("input", [
                 "event": [
                     "containerName": "capability-lifecycle",
@@ -5799,7 +5810,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 ]
             ])
         case MenuID.termVoicePrompt:
-            emitUplink("terminal.action", ["action": "begin_terminal_input", "laneKey": terminalLaneKey])
+            emitUplink("terminal.action", ["action": "begin_terminal_input", "laneKey": terminalLaneKey, "openingSelectionId": terminalSelectionID])
         case MenuID.termBack:
             stopSurfaceTickers()
             terminalInlinePrompt = nil
