@@ -209,18 +209,10 @@ struct SystemAlertAccess: View {
                 }
             }
             NavigationLink {
-                Form {
-                    SharingControls(manager: manager)
-                    Section {
-                        Text("In Settings → Bluetooth, tap ⓘ beside G2 and check Share System Notifications if available.")
-                        Text("In Settings → Notifications, choose Messages or another app and check Notification Center and Show Previews. Always showing previews can expose private content on the Lock Screen.")
-                    } header: {
-                        Text("On your iPhone")
-                    }
-                }
-                .navigationTitle("Bluetooth sharing")
-                .navigationBarTitleDisplayMode(.inline)
-                .onAppear { manager.refreshSystemBluetoothSnapshot() }
+                SharingControls(manager: manager)
+                    .navigationTitle("Bluetooth sharing")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .onAppear { manager.refreshSystemBluetoothSnapshot() }
             } label: {
                 Label("Bluetooth sharing", systemImage: "eyeglasses")
             }

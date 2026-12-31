@@ -78,7 +78,7 @@ private final class SharingRequest: NSObject, ObservableObject, @preconcurrency 
     func centralManager(_ central: CBCentralManager, didUpdateANCSAuthorizationFor peripheral: CBPeripheral) {
         guard central === self.central, peripheral === target, let (pair, _) = request else { return }
         guard manager?.sharingPair == pair else { return end() }
-        end(peripheral.ancsAuthorized ? "Sharing authorized by iOS." : "Sharing is off. Check Bluetooth settings.")
+        end(peripheral.ancsAuthorized ? "Sharing authorized by iOS." : "iOS hasn’t confirmed sharing. Check Bluetooth settings.")
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
@@ -118,6 +118,35 @@ struct SharingControls: View {
     @Environment(\.openURL) private var openURL
 
     var body: some View {
+        Form {
+            controls
+            Section {
+                Text("In Settings → Bluetooth, tap ⓘ beside G2 and check Share System Notifications if available.")
+                Text("In Settings → Notifications, choose Messages or another app and check Notification Center and Show Previews. Always showing previews can expose private content on the Lock Screen.")
+            } header: {
+                Text("On your iPhone")
+            }
+        }
+        .onChange(of: phase) { _, value in
+            if value == .background { sharing.end() }
+            if value == .active { manager.refreshSystemBluetoothSnapshot() }
+        }
+        .onChange(of: manager.sharingPair) { _, _ in
+            sharing.end()
+            probe?.cancel()
+            probe = nil
+            status = nil
+            selecting = false
+        }
+        .onDisappear {
+            sharing.end()
+            probe?.cancel()
+            probe = nil
+            status = nil
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
         Section {
             LabeledContent("Right temple", value: manager.systemBluetooth.rightSharing)
             LabeledContent("Left temple", value: manager.systemBluetooth.leftSharing)
@@ -146,7 +175,7 @@ struct SharingControls: View {
         }
         Section {
             Button("Test iPhone notification") { runProbe() }
-                .disabled(probe != nil || sharing.busy || manager.sharingPair == nil)
+                .disabled(probe != nil || sharing.busy)
             if needsSettings {
                 Button("Open JOAT notification settings") {
                     if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
@@ -155,32 +184,24 @@ struct SharingControls: View {
         } footer: {
             Text(status ?? "Connect your G2 to compare an iPhone alert with what you see on the glasses. This tests JOAT Brain as the source. Other apps have separate settings.")
         }
-        .onChange(of: phase) { _, value in
-            if value == .background { sharing.end() }
-            if value == .active { manager.refreshSystemBluetoothSnapshot() }
-        }
-        .onChange(of: manager.sharingPair) { _, _ in
-            sharing.end()
-            probe?.cancel()
-            probe = nil
-            status = nil
-            selecting = false
-        }
-        .onDisappear {
-            sharing.end()
-            probe?.cancel()
-            probe = nil
-            status = nil
-        }
     }
 
     private func runProbe() {
-        guard let pair = manager.sharingPair else { return }
+        let pair = manager.sharingPair
         needsSettings = false
         probe = Task { @MainActor in
             defer { if !Task.isCancelled { probe = nil } }
             let center = UNUserNotificationCenter.current()
-            let settings = await center.notificationSettings()
+            var settings = await center.notificationSettings()
+            if settings.authorizationStatus == .notDetermined && !Task.isCancelled {
+                do {
+                    _ = try await center.requestAuthorization(options: [.alert, .sound, .badge])
+                    settings = await center.notificationSettings()
+                } catch {
+                    if !Task.isCancelled { status = "iOS couldn’t request notification access. Try again." }
+                    return
+                }
+            }
             guard !Task.isCancelled, manager.sharingPair == pair else { return }
             guard settings.authorizationStatus == .authorized, settings.notificationCenterSetting == .enabled else {
                 needsSettings = true
@@ -192,12 +213,14 @@ struct SharingControls: View {
             do {
                 try await center.add(alert)
                 guard !Task.isCancelled else { throw CancellationError() }
-                status = "Look for \(code) on your glasses in 8 seconds."
+                status = pair == nil
+                    ? "iPhone only. Look for \(code) in Notification Center in 8 seconds."
+                    : "Look for \(code) on your glasses in 8 seconds."
                 try await Task.sleep(for: .seconds(11))
                 let delivered = await center.deliveredNotifications()
                 guard !Task.isCancelled, manager.sharingPair == pair else { return }
                 status = delivered.contains(where: { $0.request.identifier == alert.identifier })
-                    ? "Found \(code) in iPhone Notification Center. Check the glasses for the same code."
+                    ? "Found \(code) in iPhone Notification Center." + (pair == nil ? " No G2 connected for this test." : " Check the glasses for the same code.")
                     : "Couldn’t confirm \(code) in Notification Center. It may have been cleared or delayed."
             } catch {
                 center.removePendingNotificationRequests(withIdentifiers: [alert.identifier])
