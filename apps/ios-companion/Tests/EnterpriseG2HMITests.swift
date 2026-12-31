@@ -1624,6 +1624,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         let link: EnterpriseGlassesLink
         let serial: String
         let left = UUID()
+        let right = UUID()
 
         func connection(_ phase: EnterpriseConnectionPhase, generation: UInt64 = 7) {
             sdk.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace,
@@ -1639,7 +1640,9 @@ final class EnterpriseG2HMITests: XCTestCase {
             if let menuID { details["itemId"] = UInt64(menuID) }
             if name == "menuStartup" { details["widgetId"] = 1 }
             sdk.onEvenHubEvent?(EnterpriseHubEvent(namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: serialOverride ?? serial, endpointID: left, side: "left",
+                serialNumber: serialOverride ?? serial,
+                endpointID: source == "rightGlasses" ? right : left,
+                side: source == "rightGlasses" ? "right" : "left",
                 sessionGeneration: generation, attemptGeneration: 1,
                 operation: UInt64(page ?? 0), phase: phase ?? (name == nil ? "heartbeat" : "input"),
                 event: name, failure: nil, heartbeatCount: 1, details: details))
@@ -2191,9 +2194,9 @@ final class EnterpriseG2HMITests: XCTestCase {
             for press in ["click", "doubleClick", "scrollDown", "scrollUp"] {
                 var outcomes: [String: [String]] = [:]
                 // Hold the Home clock constant so a minute rollover cannot add
-                // an unrelated time update to just one of the three input paths.
+                // an unrelated time update to just one of the input paths.
                 let displayTime = Date()
-                for form in ["leftGlasses", "ring", "container"] {
+                for form in ["leftGlasses", "rightGlasses", "ring", "container"] {
                     try await withControls(prepare: { $0.clockNowProviderForTesting = { displayTime } }) { h in
                         try await screen.show(h)
                         try await settle(h)
@@ -2225,6 +2228,7 @@ final class EnterpriseG2HMITests: XCTestCase {
                         outcomes[form] = did
                     }
                 }
+                XCTAssertEqual(outcomes["rightGlasses"], outcomes["leftGlasses"], "\(screen.name) \(press): temples differ")
                 XCTAssertEqual(outcomes["ring"], outcomes["leftGlasses"], "\(screen.name) \(press): ring and temple differ")
                 XCTAssertEqual(outcomes["container"], outcomes["leftGlasses"], "\(screen.name) \(press): container and temple differ")
                 print("PRESS \(screen.name) \(press): \(outcomes["ring"] ?? [])")
@@ -2901,6 +2905,27 @@ final class EnterpriseG2HMITests: XCTestCase {
             h.emit("timeoutPageEnter")
             try await Task.sleep(nanoseconds: 600_000_000)
             XCTAssertEqual(decisions, [.accepted])
+        }
+    }
+
+    func testPromptInterruptsHoldBeforeTakingMicrophone() async throws {
+        let previous = JOATSettings.shared.mic.mode
+        JOATSettings.shared.mic.mode = .onDemand
+        defer { JOATSettings.shared.mic.mode = previous }
+        for source in ["ring", "leftGlasses", "rightGlasses"] {
+            try await withControls { h in
+                var actions: [String] = []
+                h.link.onUplink = { kind, body, _ in
+                    if let event = body["event"] as? [String: Any],
+                       let action = event["selectedName"] as? String, action.hasPrefix("ptt_") {
+                        actions.append(action)
+                    } else if kind == "prompt.ack" { actions.append(kind) }
+                }
+                h.emit("longPress", source)
+                h.link.send(["kind": "prompt.present", "promptId": "p", "question": "What next?"])
+                h.emit("longPressRelease", source)
+                XCTAssertEqual(actions, ["ptt_start", "ptt_cancel", "prompt.ack"], source)
+            }
         }
     }
 

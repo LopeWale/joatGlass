@@ -727,17 +727,27 @@ private func runLiveSeamJourney(outPath: String) async {
     var mainThreadCpuAccumMs = 0.0
     func sendHubGesture(_ requested: String, details: [String: Any] = [:]) async {
         var event = requested
-        // The Hub simulator has no direct menu-item or row-selection API.
-        // Keep these Enterprise-specific injections explicit in the trace.
-        if pairDirectory != nil, details.isEmpty {
+        var actual = details
+        if pairDirectory != nil {
             let owner = sdk.pageSessionID
-            event = await exchange(["gesture": requested, "page": sdk.snapshotActivePageJSON()])
+            let key = requested == "menuItemClick" ? "itemId" : "selectedItemIndex"
+            var request: [String: Any] = ["gesture": requested, "page": sdk.snapshotActivePageJSON()]
+            request["target"] = details[key]
+            let reply = await exchange(request)
+            let parts = reply.components(separatedBy: ":")
+            event = parts[0]
             guard owner == sdk.pageSessionID, event == requested else {
-                fputs("Unexpected or retired Even gesture: \(event), expected \(requested)\n", stderr)
+                fputs("Unexpected or retired Even gesture: \(reply), expected \(requested)\n", stderr)
                 exit(1)
             }
-        } else if pairDirectory != nil {
-            _ = await exchange(["injected": requested])
+            actual = [:]
+            if let target = details[key] {
+                guard parts.count == 2, let selected = UInt64(parts[1]), String(selected) == String(describing: target) else {
+                    fputs("Unexpected Even selection: \(reply)\n", stderr)
+                    exit(1)
+                }
+                actual[key] = selected
+            }
         }
         let t0 = CFAbsoluteTimeGetCurrent()
         hb += 1
@@ -748,7 +758,7 @@ private func runLiveSeamJourney(outPath: String) async {
             sessionGeneration: 1, attemptGeneration: 1,
             operation: UInt64(sdk.pageSessionID), phase: "input", event: event,
             failure: nil, heartbeatCount: hb,
-            details: details.merging(["pageSessionId": sdk.pageSessionID]) { supplied, _ in supplied }
+            details: actual.merging(["pageSessionId": sdk.pageSessionID]) { supplied, _ in supplied }
         ))
         mainThreadCpuAccumMs += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
     }
@@ -986,6 +996,16 @@ private func runLiveSeamJourney(outPath: String) async {
     sendDownlink("hud.panel", ["tab": "news", "rows": newsRows])
     sendDownlink("hud.panel", ["tab": "quicknotes", "rows": qnRows])
     await captureCheckpoint("06_home_idempotency")
+
+    if pairDirectory != nil {
+        let mode = JOATSettings.shared.mic.mode
+        JOATSettings.shared.mic.mode = .onDemand
+        await sendHubGesture("longPress")
+        await sendHubGesture("longPressRelease")
+        JOATSettings.shared.mic.mode = mode
+        sendDownlink("audio.control", ["open": false])
+        await waitAsync(0.2)
+    }
 
     // Open the selected card, then browse the next one without acknowledging either.
     await beginCheckpoint("07_notif_browse_1_of_3")
@@ -1499,7 +1519,12 @@ private func runLiveSeamJourney(outPath: String) async {
         await waitAsync(0.08)
         await beginCheckpoint("18a5_messages_send_new_sent_receipt")
         await sendHubGesture("click") // Stage 2 Confirm -> real MacMessages HTTP 200 OK -> receipt overlay
-        await waitAsync(0.25)
+        // Wait for the loopback response to reach the page before measuring the receipt.
+        for _ in 0..<100 {
+            let fields = sdk.snapshotActivePageJSON()["textObjects"] as? [[String: Any]] ?? []
+            if fields.contains(where: { ($0["content"] as? String)?.contains("Sent to +15550104242") == true }) { break }
+            await waitAsync(0.025)
+        }
         await captureCheckpoint("18a5_messages_send_new_sent_receipt")
 
         // Tap dismiss on receipt overlay -> restores refreshed MESSAGES list cleanly

@@ -51,11 +51,19 @@ async function render(page) {
 }
 if (live) {
   bridge.onEvenHubEvent(e => {
+    if (busy) return;
+    const report = name => console.log("joat-input-" + index + "-" + name);
+    if (e.menuItemClickEvent) {
+      report("menuItemClick:" + e.menuItemClickEvent.itemID);
+      return;
+    }
     const touch = e.textEvent ?? e.listEvent ?? e.sysEvent;
-    if (!touch || busy) return;
-    // Simulator omits eventType for the protobuf default (click).
-    const name = ["click", "scrollUp", "scrollDown", "doubleClick"][touch.eventType ?? 0];
-    if (name) console.log("joat-input-" + index + "-" + name);
+    if (!touch) return;
+    // The protobuf defaults for click and the first row can both be omitted.
+    const name = {0: "click", 1: "scrollUp", 2: "scrollDown", 3: "doubleClick",
+                  9: "longPress", 10: "longPressRelease"}[touch.eventType ?? 0];
+    if (name === "click" && e.listEvent) report("click:" + (touch.currentSelectItemIndex ?? 0));
+    else if (name) report(name);
   });
   for (;;) {
     const response = await fetch("./frame?index=" + index, {cache: "no-store"});

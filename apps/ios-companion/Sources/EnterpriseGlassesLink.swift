@@ -1285,6 +1285,9 @@ final class EnterpriseGlassesLink: PluginLink {
             }
 
         case "prompt.present":
+            // A prompt takes microphone ownership. Its input handler consumes the
+            // eventual release, so retire the previous hold before opening it.
+            cancelControlHold()
             pendingPromptDismissRestoreWork?.cancel()
             pendingPromptDismissRestoreWork = nil
             pendingRetryRestoreWork?.cancel()

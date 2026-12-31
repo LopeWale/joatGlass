@@ -20,7 +20,8 @@ from PIL import Image, ImageChops
 from verify_notification_display import CARDS, CURSOR, check_image, prepare, stage_adapter
 
 HERE = Path(__file__).resolve().parent
-ACTIONS = {"scrollUp": "up", "scrollDown": "down", "click": "click", "doubleClick": "double_click"}
+ACTIONS = {"scrollUp": "up", "scrollDown": "down", "click": "click", "doubleClick": "double_click",
+           "longPress": "long_press", "longPressRelease": "long_press_release", "menuItemClick": "context_menu"}
 
 
 class FrameServer(SimpleHTTPRequestHandler):
@@ -97,11 +98,33 @@ class Display:
         self.wait_for("joat-painted-%d-done" % self.web.index, 20)
         time.sleep(.13)
 
-    def gesture(self, requested):
-        self.request("input", json.dumps({"action": ACTIONS[requested]}).encode())
+    def gesture(self, requested, target=None):
+        def send(action):
+            self.request("input", json.dumps({"action": action}).encode())
+
+        if requested == "menuItemClick":
+            before = self.screenshot()
+            send(ACTIONS[requested])
+            deadline = time.monotonic() + 3
+            while not ImageChops.difference(before, self.screenshot()).getbbox():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Context menu never appeared")
+                time.sleep(.05)
+            # The Home menu opens on Messages. Select it and check the returned ID.
+            time.sleep(.25)
+            send("click")
+        else:
+            if requested == "click" and target is not None:
+                for _ in range(target):
+                    send("down")
+                    time.sleep(.2)
+            send(ACTIONS[requested])
         result = self.wait_for("joat-input-%d-" % (self.web.index+1), 4)
-        if result != requested:
-            raise ValueError(f"Requested {requested}, simulator returned {result}")
+        expected = requested if target is None else f"{requested}:{target}"
+        if (result.partition(":")[0] if target is None else result) != expected:
+            raise ValueError(f"Requested {expected}, simulator returned {result}")
+        if requested == "menuItemClick":
+            time.sleep(.35)
         return result
 
     def screenshot(self):
@@ -287,13 +310,12 @@ def run_pair(folder, out):
                 names.append(label)
                 reply = "painted"
             elif "gesture" in data:
-                display.paint(data["page"], False)
-                reply = display.gesture(data["gesture"])
+                display.paint(data["page"], "target" in data)
+                reply = display.gesture(data["gesture"], data.get("target"))
                 print("Even → iPhone", reply, flush=True)
-                events.append({"after": names[-1], "callback": reply})
+                events.append({"after": names[-1], "callback": reply.partition(":")[0], "result": reply})
             else:
-                events.append({"after": names[-1], "injected": data["injected"]})
-                reply = "injected"
+                raise ValueError("Expected a native frame or simulator gesture")
             tmp = folder/"reply.tmp"
             tmp.write_text(reply)
             tmp.replace(folder/f"{seq}.reply")
@@ -315,10 +337,13 @@ def run_pair(folder, out):
         if len(finish) != 1 or finish[0].get("sessionId") != "nav-seam-1" or finish[0].get("generation") != 7:
             raise ValueError("Arrival tap did not end exactly the displayed route")
         (out/"input-events.json").write_text(json.dumps(events, indent=2))
-        returned = sum("callback" in e for e in events)
+        speech = [e["payload"].get("event", {}).get("selectedName") for e in trace["uplinks"]
+                  if e["kind"] == "input"]
+        if [x for x in speech if x in ("ptt_start", "ptt_end", "ptt_cancel")] != ["ptt_start", "ptt_end"]:
+            raise ValueError("Hold did not start and finish exactly one speech turn")
         if not set(ACTIONS).issubset(e.get("callback") for e in events):
             raise ValueError("Missing gesture coverage")
-        print(f"PAIRED DISPLAY PASSED: {len(names)} screens, {returned} callbacks, {len(events)-returned} injected inputs")
+        print(f"PAIRED DISPLAY PASSED: {len(names)} screens, {len(events)} simulator callbacks")
     finally:
         if ios.poll() is None:
             try:
