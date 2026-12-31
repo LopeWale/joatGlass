@@ -2185,10 +2185,14 @@ final class EnterpriseG2HMITests: XCTestCase {
             ("prompt", { h in h.link.send(["kind": "prompt.present", "promptId": "p", "question": "What next?"]) }),
         ]
         @MainActor func settle(_ h: ControlFixture) async throws {
+            // A list can still be preparing before the scheduler has a command.
             try await Task.sleep(nanoseconds: 60_000_000)
-            for _ in 0..<200 where h.session.scheduler.hasPendingWork || h.session.scheduler.pageTransitionPending {
+            for _ in 0..<200 {
+                if !h.link.awaitingListRender && !h.session.scheduler.hasPendingWork &&
+                    !h.session.scheduler.pageTransitionPending { return }
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
+            XCTFail("The target page never became ready for input")
         }
         for screen in screens {
             for press in ["click", "doubleClick", "scrollDown", "scrollUp"] {
@@ -2926,6 +2930,51 @@ final class EnterpriseG2HMITests: XCTestCase {
                 h.emit("longPressRelease", source)
                 XCTAssertEqual(actions, ["ptt_start", "ptt_cancel", "prompt.ack"], source)
             }
+        }
+    }
+
+    func testSpeechHoldEndsIfTerminalBecomesBusyAndDelayedBackgroundPressIsIgnored() async throws {
+        let previous = JOATSettings.shared.mic.mode
+        JOATSettings.shared.mic.mode = .onDemand
+        defer { JOATSettings.shared.mic.mode = previous }
+        try await withControls { h in
+            var actions: [String] = []
+            h.link.onUplink = { kind, body, _ in
+                if let event = body["event"] as? [String: Any],
+                   let action = event["selectedName"] as? String, action.hasPrefix("ptt_") {
+                    actions.append(action)
+                }
+                if kind == "terminal.action" { actions.append("terminal") }
+            }
+            @MainActor func present(_ state: String) async throws {
+                h.link.send(["kind": "agent_terminal.view", "terminal": [
+                    "conversationId": "c", "focus": "Claude", "state": state, "visitId": "visit",
+                    "openingSelectionId": "run", "messages": [["id": "m", "role": "assistant", "text": "Output"]]
+                ]])
+                try await Task.sleep(for: .milliseconds(60))
+                for _ in 0..<200 where h.session.scheduler.hasPendingWork || !h.session.scheduler.isPageActive {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+            }
+            try await present("ready")
+            h.emit("longPress", "ring")
+            XCTAssertEqual(actions, ["ptt_start"])
+            try await present("running")
+            h.emit("longPressRelease", "ring")
+            XCTAssertEqual(actions, ["ptt_start", "ptt_end"])
+            try await present("ready")
+            h.emit("longPress", "rightGlasses")
+            h.emit("longPressRelease", "rightGlasses")
+            XCTAssertEqual(actions, ["ptt_start", "ptt_end", "ptt_start", "ptt_end"])
+            h.emit("foregroundExit")
+            actions.removeAll()
+            h.emit("longPress", "ring")
+            h.emit("longPressRelease", "ring")
+            XCTAssertTrue(actions.isEmpty, "A late press cannot reopen the microphone")
+            h.emit("foregroundEnter")
+            h.emit("longPress", "leftGlasses")
+            h.emit("longPressRelease", "leftGlasses")
+            XCTAssertEqual(actions, ["ptt_start", "ptt_end"])
         }
     }
 

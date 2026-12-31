@@ -741,16 +741,18 @@ private func runLiveSeamJourney(outPath: String) async {
                 exit(1)
             }
             actual = [:]
-            if let target = details[key] {
-                guard parts.count == 2, let selected = UInt64(parts[1]), String(selected) == String(describing: target) else {
-                    fputs("Unexpected Even selection: \(reply)\n", stderr)
-                    exit(1)
-                }
+            if parts.count == 2, let selected = UInt64(parts[1]) {
                 actual[key] = selected
+            }
+            if let target = details[key], actual[key] == nil || parts[1] != String(describing: target) {
+                fputs("Unexpected Even selection: \(reply)\n", stderr)
+                exit(1)
             }
         }
         let t0 = CFAbsoluteTimeGetCurrent()
         hb += 1
+        // The simulator reports logical actions only. The mock transport uses
+        // the fixture's endpoint and leaves the physical input source unspecified.
         sdk.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace,
             serialNumber: "G2SN0012345678",

@@ -121,7 +121,8 @@ class Display:
             send(ACTIONS[requested])
         result = self.wait_for("joat-input-%d-" % (self.web.index+1), 4)
         expected = requested if target is None else f"{requested}:{target}"
-        if (result.partition(":")[0] if target is None else result) != expected:
+        observed = result.partition(":")[0] if target is None else result
+        if observed != expected:
             raise ValueError(f"Requested {expected}, simulator returned {result}")
         if requested == "menuItemClick":
             time.sleep(.35)

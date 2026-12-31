@@ -5427,6 +5427,9 @@ final class EnterpriseGlassesLink: PluginLink {
         let press: EnterpriseHubEvent.Press
         switch signal {
         case .press(let value):
+            // A foreground exit cancels the hold. A late callback from that
+            // page must not start another recording or select a hidden action.
+            guard !hubPageInBackground else { return }
             if value == .longPressRelease && pendingLongPressStartedAt == nil { return }
             if changingPage {
                 Log.recordMetric("g2 input ignored reason=pageTransition event=\(value.rawValue) source=\(event.source.rawValue)")
@@ -5701,9 +5704,9 @@ final class EnterpriseGlassesLink: PluginLink {
                     "selectedName": "quicknotes-hold-end",
                     "requestId": activeListRequestId ?? "",
                 ]])
-            } else if case .agentTerminal = surfaceMode, terminalState == "running" {
-                break
             } else if pendingPttHold {
+                // Finish the hold that actually began, even if a terminal poll
+                // has since changed the action for a new press to Stop.
                 pendingPttHold = false
                 emitUplink("input", ["event": ["containerName": "assistant-conversation", "selectedName": "ptt_end", "eventType": "longPressRelease"]])
             }
