@@ -1287,7 +1287,9 @@ final class EnterpriseGlassesLink: PluginLink {
         case "prompt.present":
             // A prompt takes microphone ownership. Its input handler consumes the
             // eventual release, so retire the previous hold before opening it.
-            cancelControlHold()
+            // Finish a held note as a release. Menu cancellation would undo a
+            // recent tap-to-pause and resume recording behind the prompt.
+            cancelControlHold(finishNote: true)
             pendingPromptDismissRestoreWork?.cancel()
             pendingPromptDismissRestoreWork = nil
             pendingRetryRestoreWork?.cancel()
@@ -5324,7 +5326,7 @@ final class EnterpriseGlassesLink: PluginLink {
         session.scheduler.enqueueAudioControl(enabled: true, force: true)
     }
 
-    private func cancelControlHold() {
+    private func cancelControlHold(finishNote: Bool = false) {
         let cancelNote = pendingQuickNotesHold
         let cancelSpeech = pendingPttHold
         pendingLongPressStartedAt = nil
@@ -5332,7 +5334,8 @@ final class EnterpriseGlassesLink: PluginLink {
         pendingPttHold = false
         if cancelNote {
             emitUplink("input", ["event": [
-                "containerName": "capability-lifecycle", "selectedName": "quicknotes-hold-cancel",
+                "containerName": "capability-lifecycle",
+                "selectedName": finishNote ? "quicknotes-hold-end" : "quicknotes-hold-cancel",
                 "requestId": activeListRequestId ?? "",
             ]])
         }

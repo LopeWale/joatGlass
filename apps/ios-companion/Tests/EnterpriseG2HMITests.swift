@@ -2933,6 +2933,27 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
     }
 
+    func testVoicePromptFinishesHeldNoteWithoutUndoingPauseAsAMenuTap() async throws {
+        try await withControls { h in
+            h.link.send(["kind": "hud.list", "title": QuickNotes.liveTitle, "requestId": "note",
+                         "items": [], "body": "Notes", "selectable": true, "hint": "hold: talk"])
+            for _ in 0..<200 where h.session.scheduler.hasPendingWork || h.session.scheduler.pageTransitionPending {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            var actions: [String] = []
+            h.link.onUplink = { kind, body, _ in
+                if let event = body["event"] as? [String: Any],
+                   let action = event["selectedName"] as? String, action.hasPrefix("quicknotes-hold-") {
+                    actions.append(action)
+                } else if kind == "prompt.ack" { actions.append(kind) }
+            }
+            h.emit("longPress", "ring")
+            h.link.send(["kind": "prompt.present", "promptId": "p", "question": "What next?"])
+            h.emit("longPressRelease", "ring")
+            XCTAssertEqual(actions, ["quicknotes-hold-start", "quicknotes-hold-end", "prompt.ack"])
+        }
+    }
+
     func testSpeechHoldEndsIfTerminalBecomesBusyAndDelayedBackgroundPressIsIgnored() async throws {
         let previous = JOATSettings.shared.mic.mode
         JOATSettings.shared.mic.mode = .onDemand
@@ -3431,15 +3452,20 @@ final class EnterpriseG2HMITests: XCTestCase {
             h.emit("scrollDown", "ring", generation: 6)
             XCTAssertNil(session.lastControlInput)
             try await listNotifications(h.link, ["one", "two", "three"])
+            let hidden = sdk.sentCommands.count
+            h.emit("scrollDown", "ring")
+            XCTAssertEqual(sdk.sentCommands.count, hidden, "A late swipe must not move a hidden page")
+            XCTAssertEqual(session.ringGestureCount, 1, "The transport still received the ring event")
+            h.emit("foregroundEnter", "ring")
             let beforeSwipe = sdk.sentCommands.count
             h.emit("scrollDown", "ring")
-            XCTAssertEqual(session.ringGestureCount, 1)
+            XCTAssertEqual(session.ringGestureCount, 2)
             XCTAssertTrue(sdk.sentCommands.dropFirst(beforeSwipe).contains {
                 $0.name == "updateText" && ($0.parameters["containerName"] as? String) == "pane-l"
             })
             h.emit("scrollUp")
             XCTAssertEqual(session.lastControlInput, "Unspecified · scrollUp")
-            XCTAssertEqual(session.ringGestureCount, 1)
+            XCTAssertEqual(session.ringGestureCount, 2)
             session.restartControls()
             session.restartControls()
             XCTAssertEqual(count("shutdownPage"), 1)
