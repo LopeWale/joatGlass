@@ -2335,9 +2335,11 @@ final class EnterpriseG2HMITests: XCTestCase {
             XCTAssertEqual(phone.currentConversationId, id)
             XCTAssertEqual(phone.currentTurns, turns)
             let thinking = content()
-            XCTAssertTrue(thinking.contains("Thinking"))
+            XCTAssertTrue(thinking.contains("● ○"))
+            XCTAssertFalse(thinking.contains("Thinking"))
             for _ in 0..<150 where content() == thinking { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertTrue(content().contains("Thinking"))
+            XCTAssertTrue(content().contains("○ ●"))
+            XCTAssertFalse(content().contains("Thinking"))
             XCTAssertNotEqual(content(), thinking)
             h.emit(nil, page: 43, generation: 8, phase: "opening")
             h.emit(nil, page: 43, generation: 8, phase: "active")
@@ -2552,10 +2554,12 @@ final class EnterpriseG2HMITests: XCTestCase {
             h.emit("scrollDown", "ring")
             let start = h.sdk.sentCommands.count
             let initial = content()
-            XCTAssertTrue(initial.contains("Thinking"))
+            XCTAssertTrue(initial.contains("● ○"))
+            XCTAssertFalse(initial.contains("Thinking"))
             for _ in 0..<100 where content() == initial { try await Task.sleep(nanoseconds: 20_000_000) }
             XCTAssertNotEqual(content(), initial)
-            XCTAssertTrue(content().contains("Thinking"))
+            XCTAssertTrue(content().contains("○ ●"))
+            XCTAssertFalse(content().contains("Thinking"))
             let ticks = h.sdk.sentCommands.dropFirst(start)
             XCTAssertFalse(ticks.isEmpty)
             XCTAssertTrue(ticks.allSatisfy { $0.name == "updateText" })
@@ -2574,7 +2578,61 @@ final class EnterpriseG2HMITests: XCTestCase {
                          "state": "ready", "turns": [question, ["role": "assistant", "text": "Finished"]]])
             try await Task.sleep(nanoseconds: 950_000_000)
             XCTAssertTrue(content().contains("Finished"))
+            XCTAssertFalse(content().contains("●"))
             XCTAssertFalse(content().contains("Thinking"))
+        }
+    }
+
+    func testAssistantCompletedHistorySurvivesCardRotation() async throws {
+        var brain: Brain?
+        try await withControls(prepare: { link in
+            brain = Brain(stt: Transcriber(), shadow: nil, voice: Voice(), enterprise: link)
+            brain?.macMessages.stop()
+        }) { h in
+            let phone = try XCTUnwrap(brain)
+            @MainActor func content() -> String {
+                h.link.presenter.activeSpec?.textContainers.first { $0.name == "conversation" }?.content ?? ""
+            }
+            let now = Date()
+            phone.beginStreamingConversationForTesting(user: "Which gate?", now: now)
+            phone.finishStreamingTurn("C22")
+            let id = phone.currentConversationId
+            phone.beginStreamingConversationForTesting(user: "Which seat?", now: now.addingTimeInterval(45))
+            XCTAssertNotEqual(phone.currentConversationId, id)
+            phone.finishStreamingTurn("12A")
+            for _ in 0..<150 where h.session.scheduler.hasPendingWork { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(content().contains("12A"))
+            h.emit("scrollUp", "leftGlasses")
+            XCTAssertTrue(content().contains("C22"))
+            h.emit("scrollDown", "ring")
+            XCTAssertTrue(content().contains("12A"))
+            phone.beginStreamingConversationForTesting(user: "Interrupted", partialAssistant: "Unfinished")
+            phone.dismissActiveStreamingConversation()
+            XCTAssertTrue(phone.currentTurns.isEmpty)
+            phone.beginStreamingConversationForTesting(user: "When?")
+            XCTAssertEqual(phone.currentTurns.compactMap { $0["text"] }, ["Which gate?", "C22", "Which seat?", "12A", "When?"])
+        }
+    }
+
+    func testAssistantCanBrowseSeparateShortAnswers() async throws {
+        try await withControls { h in
+            @MainActor func content() -> String {
+                h.link.presenter.activeSpec?.textContainers.first { $0.name == "conversation" }?.content ?? ""
+            }
+            let turns = [["role": "user", "text": "Which gate?"], ["role": "assistant", "text": "C22"],
+                         ["role": "user", "text": "Which seat?"], ["role": "assistant", "text": "12A"]]
+            h.link.send(["kind": "assistant.conversation", "conversationId": "questions", "revision": 1,
+                         "state": "ready", "turns": turns])
+            for _ in 0..<150 where h.session.scheduler.hasPendingWork { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(content().contains("12A"))
+            XCTAssertFalse(content().contains("C22"))
+            h.emit("scrollUp", "ring")
+            XCTAssertTrue(content().contains("Which gate?"))
+            XCTAssertTrue(content().contains("C22"))
+            XCTAssertFalse(content().contains("12A"))
+            h.emit("scrollDown", "leftGlasses")
+            XCTAssertTrue(content().contains("12A"))
+            XCTAssertFalse(content().contains("C22"))
         }
     }
 
@@ -2593,6 +2651,7 @@ final class EnterpriseG2HMITests: XCTestCase {
             XCTAssertTrue(content().contains("row-11!"))
             h.emit("scrollUp", "ring")
             XCTAssertFalse(content().contains("row-11!"))
+            XCTAssertTrue(content().contains("row-9!"))
             let reading = content()
             snapshot(2)
             XCTAssertEqual(content(), reading)
@@ -2600,13 +2659,17 @@ final class EnterpriseG2HMITests: XCTestCase {
             turns.append(["role": "assistant", "text": "new answer"])
             snapshot(3)
             XCTAssertFalse(content().contains("new answer"))
+            XCTAssertTrue(content().contains("row-9!"))
+            turns.removeFirst(2)
+            snapshot(4, dropped: 2)
+            XCTAssertTrue(content().contains("row-9!"))
             for _ in 0..<16 { h.emit("scrollUp", "leftGlasses") }
-            XCTAssertTrue(content().contains("row-0!"))
+            XCTAssertTrue(content().contains("row-2!"))
             turns.removeFirst()
-            snapshot(4, dropped: 1)
-            XCTAssertTrue(content().contains("row-1!"))
+            snapshot(5, dropped: 3)
+            XCTAssertTrue(content().contains("row-3!"))
             h.emit("scrollDown", "ring")
-            XCTAssertFalse(content().contains("row-1!"))
+            XCTAssertFalse(content().contains("row-3!"))
             snapshot(1, id: "next")
             XCTAssertTrue(content().contains("new answer"))
             turns = [["role": "user", "text": "stale"]]
@@ -2994,6 +3057,24 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertEqual(brain?.pomodoro.phase, "focus")
     }
 
+    func testOpenNotificationRefreshesOnlyItsOwnBody() async throws {
+        try await withControls { h in
+            try await listNotifications(h.link, ["Gate B14", "Other"])
+            h.emit("click")
+            try await Task.sleep(for: .milliseconds(150))
+            @MainActor func displayed() -> String? {
+                h.link.presenter.activeSpec?.textContainers.first { $0.name == "note-body" }?.content
+            }
+            XCTAssertTrue(displayed()?.contains("Gate B14") == true)
+            try await listNotifications(h.link, ["Gate C22", "Unrelated update"])
+            XCTAssertTrue(displayed()?.contains("Gate C22") == true)
+            XCTAssertFalse(displayed()?.contains("Gate B14") == true)
+            XCTAssertFalse(displayed()?.contains("Unrelated update") == true)
+            try await listNotifications(h.link, [])
+            XCTAssertNil(displayed())
+        }
+    }
+
     /// Every gesture on the new overview and on the card it opens.
     func testIncomingPopupCannotRetargetBrowsingOrTurnCueIntoInboxTap() async throws {
         try await withControls { h in
@@ -3039,6 +3120,67 @@ final class EnterpriseG2HMITests: XCTestCase {
             XCTAssertEqual(dismissed, ["n-0", "q-1"])
             XCTAssertFalse(h.link.presenter.activeSpec?.textContainers.contains { $0.name == "note-body" } == true,
                            "A cue tap cannot bring an unrelated message over the note")
+        }
+    }
+
+    func testLiveTranscriptPreservesCardUntilDismissalOrNavigation() async throws {
+        try await withControls { h in
+            @MainActor func live(_ body: String, _ request: String) async throws {
+                h.link.send(["kind": "hud.list", "title": "QUICKNOTES · NEW NOTE",
+                             "requestId": request, "body": body, "cuesEnabled": true])
+                try await Task.sleep(for: .milliseconds(150))
+            }
+            @MainActor func cardVisible() -> Bool {
+                h.link.presenter.activeSpec?.textContainers.contains { $0.name == "note-body" } == true
+            }
+            try await live("Starting", "visit")
+            for kind in ["notification", "quickNoteCue"] {
+                h.link.send(["kind": "hud.text", "containerId": 2, "contentKind": kind,
+                             "traceId": "test-" + kind, "text": "Reminder · Today\nCheck in"])
+                try await Task.sleep(for: .milliseconds(150))
+                XCTAssertTrue(cardVisible())
+                try await live("Latest transcript " + kind, "visit")
+                XCTAssertTrue(cardVisible(), "Live text replaced " + kind)
+                if kind == "notification" {
+                    h.emit("doubleClick")
+                    try await Task.sleep(for: .milliseconds(180))
+                    XCTAssertFalse(cardVisible())
+                    XCTAssertTrue(h.link.presenter.activeSpec?.textContainers.contains {
+                        $0.content.contains("Latest transcript")
+                    } == true)
+                }
+            }
+            try await live("Different note", "next")
+            XCTAssertFalse(cardVisible())
+        }
+    }
+
+    func testLiveCardRequiresAnIdentifiedVisit() async throws {
+        try await withControls { h in
+            @MainActor func show(_ payload: [String: Any]) async throws {
+                h.link.send(payload)
+                try await Task.sleep(for: .milliseconds(150))
+            }
+            @MainActor func visible() -> Bool {
+                h.link.presenter.activeSpec?.textContainers.contains { $0.name == "note-body" } == true
+            }
+            let card: [String: Any] = ["kind": "hud.text", "containerId": 2,
+                "contentKind": "quickNoteCue", "traceId": "cue", "text": "Note · Cue\nCall later"]
+            var page: [String: Any] = ["kind": "hud.list", "title": "QUICKNOTES · NEW NOTE", "body": "Start"]
+            try await show(page)
+            try await show(card)
+            XCTAssertTrue(visible())
+            page["body"] = "Unidentified note"
+            try await show(page)
+            XCTAssertFalse(visible())
+            page["requestId"] = "visit"
+            try await show(page)
+            try await show(card)
+            page["title"] = "  QuickNotes · New Note  "
+            try await show(page)
+            XCTAssertTrue(visible())
+            try await show(["kind": "hud.text", "containerId": 1, "contentKind": "quicknotes", "text": "Other note"])
+            XCTAssertFalse(visible())
         }
     }
 
@@ -3674,7 +3816,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertNotNil(convCmd, "assistant.conversation must render floating conversation box")
         let convTexts = (convCmd?.parameters["textObjects"] as? [[String: Any]]) ?? []
         let convJoat = (convTexts.first { ($0["containerName"] as? String) == "conversation" }?["content"] as? String) ?? ""
-        XCTAssertTrue(convJoat.contains("■ □"), "Working glyph ■ □ must appear on JOAT turn row, not footer")
+        XCTAssertTrue(convJoat.contains("● ○"))
         XCTAssertFalse(convJoat.contains("tap:"), "Normal JOAT conversation must have ZERO gesture footer inside box")
         XCTAssertEqual(boxesUnderConversation(convCmd?.parameters ?? [:]), [], "Nothing of the overview may lie under the JOAT conversation or its header")
         XCTAssertEqual(

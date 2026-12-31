@@ -2,7 +2,7 @@
 //
 // Compiles the REAL apps/ios-companion/Sources/*.swift modules and drives the real
 // EnterpriseG2SessionManager + EnterpriseGlassesLink + GlassWorkspacePresenter +
-// G2CommandScheduler through a complete 29-checkpoint interactive user journey via
+// G2CommandScheduler through a cross-feature interactive user journey via
 // a seam G2NativeSDKProtocol, dumping EVERY emitted wire command, BMP4 tile,
 // uplink event, and G2FirmwareText pretext parity probe to JSON.
 //
@@ -14,6 +14,7 @@ import Foundation
 
 #if !JOAT_COMPILED_WITH_SOURCES
 private func resolveSimulatorUDID(env: [String: String]) -> String {
+    if let selected = env["JOAT_SIMULATOR_UDID"], !selected.isEmpty { return selected }
     let listProc = Process()
     listProc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
     listProc.arguments = ["simctl", "list", "devices", "available", "-j"]
@@ -31,7 +32,7 @@ private func resolveSimulatorUDID(env: [String: String]) -> String {
                 let state = dev["state"] as? String ?? ""
                 let name = dev["name"] as? String ?? ""
                 let udid = dev["udid"] as? String ?? ""
-                if state == "Booted", !udid.isEmpty { return udid }
+                if state == "Booted", name.contains("iPhone"), !udid.isEmpty { return udid }
                 if fallbackIphone == nil, name.contains("iPhone"), !udid.isEmpty {
                     fallbackIphone = udid
                 }
@@ -132,6 +133,7 @@ func runEntry() {
     let sim = Process()
     sim.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
     sim.arguments = ["simctl", "spawn", resolveSimulatorUDID(env: env), outBinary.path, outPath]
+    if let paired = env["JOAT_EVEN_PAIR_DIR"] { sim.arguments?.append(paired) }
     sim.environment = env
     try? sim.run()
     sim.waitUntilExit()
@@ -150,7 +152,8 @@ private final class LoopbackMacMessagesStub: @unchecked Sendable {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "joat.seam.macstub")
     private(set) var port: UInt16 = 0
-    private(set) var sentRequests: [String] = []
+    private var sentCount = 0
+    var sendCount: Int { queue.sync { sentCount } }
 
     func start() -> String? {
         let ready = DispatchSemaphore(value: 0)
@@ -187,7 +190,7 @@ private final class LoopbackMacMessagesStub: @unchecked Sendable {
             let firstLine = reqStr.components(separatedBy: "\r\n").first ?? ""
             let bodyJSON: String
             if firstLine.contains("POST /v1/send") {
-                self?.sentRequests.append(reqStr)
+                self?.sentCount += 1
                 bodyJSON = "{\"ok\":true}"
             } else if firstLine.contains("/v1/threads") {
                 bodyJSON = "{\"threads\":[]}"
@@ -227,6 +230,8 @@ private func jsonSafe(_ value: Any) -> Any {
 
 @MainActor
 private final class LiveSeamG2SDK: G2NativeSDKProtocol {
+    let inputEndpoint = UUID()
+    private(set) var pageSessionID: UInt32 = 0
     var onEvent: ((EnterpriseConnectionEvent) -> Void)?
     var onBusinessEvent: ((EnterpriseBusinessFrameEvent) -> Void)?
     var onEvenHubEvent: ((EnterpriseHubEvent) -> Void)?
@@ -455,6 +460,15 @@ private final class LiveSeamG2SDK: G2NativeSDKProtocol {
         let wire = Self.estimateCommandWire(name: name, parameters: parameters)
         commands.append(RecordedCommand(index: idx, checkpoint: currentCheckpoint, name: name, parameters: parameters, wire: wire))
 
+        // Match beta.17's page ownership. Rebuilding keeps the existing session.
+        if name == "createPage" {
+            pageSessionID += 1
+            onEvenHubEvent?(EnterpriseHubEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
+                endpointID: inputEndpoint, side: "left", sessionGeneration: 1, attemptGeneration: 1,
+                operation: UInt64(pageSessionID), phase: "opening", event: nil, failure: nil,
+                heartbeatCount: 0, details: ["pageSessionId": pageSessionID]))
+        }
         if name == "createPage" || name == "rebuildPage" {
             activeTexts.removeAll()
             activeLists.removeAll()
@@ -664,7 +678,7 @@ private func runLiveSeamJourney(outPath: String) async {
     }
 
     // Bring dual temples ready
-    let leftID = UUID()
+    let leftID = sdk.inputEndpoint
     let rightID = UUID()
     for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, leftID), (.right, rightID), (nil, nil)] {
         sdk.onEvent?(EnterpriseConnectionEvent(
@@ -682,9 +696,49 @@ private func runLiveSeamJourney(outPath: String) async {
         await waitAsync(0.05)
     }
 
+    // Test-only rendezvous with Even's simulator. Each run owns a private
+    // directory. A missing, late or wrong callback must fail the run.
+    let pairDirectory = CommandLine.arguments.dropFirst(2).first.map { URL(fileURLWithPath: $0) }
+    var sequence = 0
+    func exchange(_ payload: [String: Any]) async -> String {
+        guard let directory = pairDirectory else { return "" }
+        sequence += 1
+        let request = directory.appendingPathComponent("\(sequence).request")
+        let reply = directory.appendingPathComponent("\(sequence).reply")
+        do {
+            try JSONSerialization.data(withJSONObject: payload).write(to: request, options: .atomic)
+            let deadline = ContinuousClock.now + .seconds(45)
+            while ContinuousClock.now < deadline {
+                if let response = try? String(contentsOf: reply, encoding: .utf8) {
+                    if response.hasPrefix("error:") { throw NSError(domain: response, code: 1) }
+                    return response
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        } catch {
+            fputs("Even simulator exchange \(sequence) failed: \(error)\n", stderr)
+            exit(1)
+        }
+        fputs("Even simulator timed out on exchange \(sequence)\n", stderr)
+        exit(1)
+    }
+
     var hb: UInt32 = 1
     var mainThreadCpuAccumMs = 0.0
-    func sendHubGesture(_ event: String, details: [String: Any] = [:]) {
+    func sendHubGesture(_ requested: String, details: [String: Any] = [:]) async {
+        var event = requested
+        // The Hub simulator has no direct menu-item or row-selection API.
+        // Keep these Enterprise-specific injections explicit in the trace.
+        if pairDirectory != nil, details.isEmpty {
+            let owner = sdk.pageSessionID
+            event = await exchange(["gesture": requested, "page": sdk.snapshotActivePageJSON()])
+            guard owner == sdk.pageSessionID, event == requested else {
+                fputs("Unexpected or retired Even gesture: \(event), expected \(requested)\n", stderr)
+                exit(1)
+            }
+        } else if pairDirectory != nil {
+            _ = await exchange(["injected": requested])
+        }
         let t0 = CFAbsoluteTimeGetCurrent()
         hb += 1
         sdk.onEvenHubEvent?(EnterpriseHubEvent(
@@ -692,8 +746,9 @@ private func runLiveSeamJourney(outPath: String) async {
             serialNumber: "G2SN0012345678",
             endpointID: leftID, side: "left",
             sessionGeneration: 1, attemptGeneration: 1,
-            operation: UInt64(hb), phase: "active", event: event,
-            failure: nil, heartbeatCount: hb, details: details
+            operation: UInt64(sdk.pageSessionID), phase: "input", event: event,
+            failure: nil, heartbeatCount: hb,
+            details: details.merging(["pageSessionId": sdk.pageSessionID]) { supplied, _ in supplied }
         ))
         mainThreadCpuAccumMs += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
     }
@@ -839,6 +894,10 @@ private func runLiveSeamJourney(outPath: String) async {
             "state": stateInfo,
             "page": sdk.snapshotActivePageJSON(),
         ])
+        if pairDirectory != nil, let frame = checkpoints.last {
+            let result = await exchange(["checkpoint": name, "page": frame["page"]!])
+            guard result == "painted" else { exit(1) }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -902,22 +961,22 @@ private func runLiveSeamJourney(outPath: String) async {
     sendDownlink("hud.panel", ["tab": "quicknotes", "rows": qnRows])
     await captureCheckpoint("01_home_notifications")
 
-    // Real live swipe through ALL 5 Home tabs (must emit 0 updateImage & 0 rebuildPage!)
-    await beginCheckpoint("02_home_reminders")
-    sendHubGesture("scrollDown")
-    await captureCheckpoint("02_home_reminders")
+    // Home swipes move the notification cursor. Visit all three rows and return to Messages.
+    await beginCheckpoint("02_home_mail")
+    await sendHubGesture("scrollDown")
+    await captureCheckpoint("02_home_mail")
 
-    await beginCheckpoint("03_home_news")
-    sendHubGesture("scrollDown")
-    await captureCheckpoint("03_home_news")
+    await beginCheckpoint("03_home_slack")
+    await sendHubGesture("scrollDown")
+    await captureCheckpoint("03_home_slack")
 
-    await beginCheckpoint("04_home_pomodoro")
-    sendHubGesture("scrollDown")
-    await captureCheckpoint("04_home_pomodoro")
+    await beginCheckpoint("04_home_mail_back")
+    await sendHubGesture("scrollUp")
+    await captureCheckpoint("04_home_mail_back")
 
-    await beginCheckpoint("05_home_quicknotes")
-    sendHubGesture("scrollDown")
-    await captureCheckpoint("05_home_quicknotes")
+    await beginCheckpoint("05_home_messages_back")
+    await sendHubGesture("scrollUp")
+    await captureCheckpoint("05_home_messages_back")
 
     // Idempotency check: duplicate downlinks must emit ZERO redundant BLE writes!
     await beginCheckpoint("06_home_idempotency")
@@ -928,20 +987,23 @@ private func runLiveSeamJourney(outPath: String) async {
     sendDownlink("hud.panel", ["tab": "quicknotes", "rows": qnRows])
     await captureCheckpoint("06_home_idempotency")
 
-    // Swipe back to Notifications tab (index 0) and tap to browse floating NotificationCard!
-    sendHubGesture("scrollDown") // wraps 4 -> 0 (Notifications)
-    await waitAsync(0.04)
+    // Open the selected card, then browse the next one without acknowledging either.
     await beginCheckpoint("07_notif_browse_1_of_3")
-    sendHubGesture("click") // browseNotifications()
+    await sendHubGesture("click")
     await captureCheckpoint("07_notif_browse_1_of_3")
 
-    // Tap NotificationCard to step 1/3 -> next unread (1/2)
-    await beginCheckpoint("08_notif_browse_2_of_2")
-    sendHubGesture("click")
-    await captureCheckpoint("08_notif_browse_2_of_2")
+    await beginCheckpoint("07b_notif_edit")
+    var revisedCards = notifCards
+    revisedCards[0]["body"] = "Boarding now at C22."
+    sendDownlink("hud.notifications", ["cards": revisedCards])
+    await captureCheckpoint("07b_notif_edit")
 
-    // Double-tap NotificationCard -> dismiss all & restore Home
-    sendHubGesture("doubleClick")
+    await beginCheckpoint("08_notif_browse_2_of_3")
+    await sendHubGesture("scrollDown")
+    await captureCheckpoint("08_notif_browse_2_of_3")
+
+    // Close the overlay and restore Home.
+    await sendHubGesture("doubleClick")
     await waitAsync(0.04)
 
     // Reminders list WITHOUT reminderCard (`Reminders.swift` `REMINDERS · 3 OPEN` -> full-width list, NO empty card!)
@@ -1025,7 +1087,7 @@ private func runLiveSeamJourney(outPath: String) async {
         ],
     ])
     await captureCheckpoint("09d_reminders_productivity_saved")
-    sendHubGesture("click") // dismiss receipt -> restores Reminders split
+    await sendHubGesture("click") // dismiss receipt -> restores Reminders split
     await waitAsync(0.04)
 
     // Spontaneous NotificationCard over active Reminders split card!
@@ -1037,7 +1099,7 @@ private func runLiveSeamJourney(outPath: String) async {
         "text": "Maya Lin · Messages\nWe got a table near the window whenever you get here.",
     ])
     await captureCheckpoint("10_notif_over_reminders")
-    sendHubGesture("doubleClick")
+    await sendHubGesture("doubleClick")
     await waitAsync(0.04)
 
     // -------------------------------------------------------------------------
@@ -1098,7 +1160,7 @@ private func runLiveSeamJourney(outPath: String) async {
 
     // Verify swipeDown moves inline '▶ ' cursor on repair text page in place!
     await beginCheckpoint("11c2_nav_repair_cursor_moved")
-    sendHubGesture("scrollDown")
+    await sendHubGesture("scrollDown")
     await captureCheckpoint("11c2_nav_repair_cursor_moved")
 
     await beginCheckpoint("11d_nav_mode")
@@ -1204,7 +1266,7 @@ private func runLiveSeamJourney(outPath: String) async {
         "text": "Calendar · Reminder\nDesign review starts in 10 minutes on Floor 4.",
     ])
     await captureCheckpoint("12_notif_over_navigation")
-    sendHubGesture("doubleClick")
+    await sendHubGesture("doubleClick")
     await waitAsync(0.04)
 
     // Navigation off-route warning & arrived screens
@@ -1250,62 +1312,75 @@ private func runLiveSeamJourney(outPath: String) async {
         ],
     ])
     await captureCheckpoint("11h_nav_arrived")
-    sendHubGesture("click") // must emit navigation.action "finish"!
+    await sendHubGesture("click") // must emit navigation.action "finish"!
     await waitAsync(0.04)
 
     sendDownlink("navigation.stop")
     await waitAsync(0.04)
 
     // Switch Home to News tab (7 rows) so underlay cutting above JOAT box is thoroughly exercised!
-    sendHubGesture("scrollDown") // 1 Reminders
-    sendHubGesture("scrollDown") // 2 News
+    await sendHubGesture("scrollDown") // 1 Reminders
+    await sendHubGesture("scrollDown") // 2 News
     await waitAsync(0.04)
 
     // JOAT Assistant Conversation: thinking state over cut Home
     await beginCheckpoint("13_joat_thinking_over_home")
-    sendDownlink("assistant.conversation", [
-        "operation": "replace",
-        "state": "thinking",
-        "turns": [
-            ["role": "user", "text": "What did Alex say about the gate change?"],
-        ],
-    ])
+    let previousReceiver = link.onUplink
+    let phone = Brain(stt: Transcriber(), shadow: nil, voice: Voice(), linkOverride: link)
+    phone.macMessages.stop()
+    link.onUplink = previousReceiver
+    phone.beginStreamingConversationForTesting(user: "What did Alex say about the gate change?", now: fixedSeamDate)
     await captureCheckpoint("13_joat_thinking_over_home")
+    // Observe a native timer-driven change without sending a second prompt.
+    for step in ["13b_joat_thinking_tick", "13c_joat_thinking_return"] {
+        await beginCheckpoint(step)
+        func thinkingText(_ page: [String: Any]?) -> String? {
+            let body = page?["textObjects"] as? [[String: Any]]
+            return body?.first { $0["containerName"] as? String == "conversation" }?["content"] as? String
+        }
+        let prior = thinkingText(checkpoints.last?["page"] as? [String: Any])
+        for _ in 0..<60 {
+            if thinkingText(sdk.snapshotActivePageJSON()) != prior { break }
+            await waitAsync(0.025)
+        }
+        await captureCheckpoint(step)
+    }
 
     // JOAT Assistant Conversation: ready multi-line reply over cut Home
     await beginCheckpoint("14_joat_reply_over_home")
-    sendDownlink("assistant.conversation", [
-        "operation": "replace",
-        "state": "ready",
-        "turns": [
-            ["role": "user", "text": "What did Alex say about the gate change?"],
-            ["role": "assistant", "text": "Alex texted that your gate moved from B14 to C22 and boarding starts in 12 minutes."],
-        ],
-    ])
+    phone.finishStreamingTurn("Alex texted that your gate moved from B14 to C22 and boarding starts in 12 minutes.")
     await captureCheckpoint("14_joat_reply_over_home")
 
-    // JOAT Assistant Conversation: long 12-line reply + over-scroll up (12x) -> single scrollDown test!
+    // A new question after the model deadline gets a new card. Swipe back
+    // to the old answer and return using the simulator's actual callbacks.
+    await beginCheckpoint("14b_new_question")
+    phone.beginStreamingConversationForTesting(user: "Which seat?", now: fixedSeamDate.addingTimeInterval(45))
+    phone.finishStreamingTurn("Seat 12A.")
+    await captureCheckpoint("14b_new_question")
+    await beginCheckpoint("14c_previous_answer")
+    await sendHubGesture("scrollUp")
+    await captureCheckpoint("14c_previous_answer")
+    await beginCheckpoint("14d_latest_answer")
+    await sendHubGesture("scrollDown")
+    await captureCheckpoint("14d_latest_answer")
+
     await beginCheckpoint("15_joat_long_scroll_up")
-    sendDownlink("assistant.conversation", [
-        "operation": "replace",
-        "state": "ready",
-        "turns": [
-            ["role": "user", "text": "Summarize all three things on my agenda and give me exact times and rooms."],
-            ["role": "assistant", "text": "First, your Quarterly Architecture Review is at 10:00 AM in Boardroom 4B with the hardware and firmware teams to review BLE throughput numbers. Second, you have lunch with Maya at 1:00 PM at West Loop Market, about a twelve-minute walk from the office. Third, your dentist appointment is at 4:00 PM on North Michigan Avenue, followed by picking up your prescription at Walgreens on the way back home."],
-        ],
-    ])
+    phone.beginStreamingConversationForTesting(
+        user: "Summarize all three things on my agenda and give me exact times and rooms.",
+        now: fixedSeamDate.addingTimeInterval(50))
+    phone.finishStreamingTurn("First, your Quarterly Architecture Review is at 10:00 AM in Boardroom 4B with the hardware and firmware teams to review BLE throughput numbers. Second, you have lunch with Maya at 1:00 PM at West Loop Market, about a twelve-minute walk from the office. Third, your dentist appointment is at 4:00 PM on North Michigan Avenue, followed by picking up your prescription at Walgreens on the way back home.")
     await waitAsync(0.04)
-    for _ in 0..<12 {
-        sendHubGesture("scrollUp")
+    for _ in 0..<6 {
+        await sendHubGesture("scrollUp")
     }
     await captureCheckpoint("15_joat_long_scroll_up")
 
     await beginCheckpoint("16_joat_long_scroll_down_1")
-    sendHubGesture("scrollDown")
+    await sendHubGesture("scrollDown")
     await captureCheckpoint("16_joat_long_scroll_down_1")
 
     await beginCheckpoint("17_home_restored_after_joat")
-    sendHubGesture("doubleClick")
+    await sendHubGesture("doubleClick")
     await captureCheckpoint("17_home_restored_after_joat")
 
     // Assistant Overlay answer page (full-width inset:false, tap dismisses back to Home)
@@ -1316,7 +1391,7 @@ private func runLiveSeamJourney(outPath: String) async {
         "text": "Weather in Chicago is 72° and clear with light winds from the lake.",
     ])
     await captureCheckpoint("17b_assistant_overlay_answer")
-    sendHubGesture("click")
+    await sendHubGesture("click")
     await waitAsync(0.04)
 
     // Real E2E Messages flow driven by real CapabilityMenu + Messages + Prompts + ConfirmGate
@@ -1398,12 +1473,12 @@ private func runLiveSeamJourney(outPath: String) async {
 
         // Open Messages via Home contextual menu (MenuID.homeMessages = 101)
         await beginCheckpoint("18a_messages_list")
-        sendHubGesture("menuItemClick", details: ["itemId": 101, "pageSessionId": 1])
+        await sendHubGesture("menuItemClick", details: ["itemId": 101, "pageSessionId": 1])
         await captureCheckpoint("18a_messages_list")
 
         // Real Send New: tap Row 0 ("New message · voice recipient + text")
         await beginCheckpoint("18a2_messages_send_new_stage1")
-        sendHubGesture("click", details: ["selectedItemIndex": UInt64(0), "pageSessionId": 1])
+        await sendHubGesture("click", details: ["selectedItemIndex": UInt64(0), "pageSessionId": 1])
         await captureCheckpoint("18a2_messages_send_new_stage1")
 
         // Live speech on Send New recipient prompt
@@ -1413,33 +1488,33 @@ private func runLiveSeamJourney(outPath: String) async {
 
         // Tap prompt-commit -> resolves recipient -> Stage 1 "What should I say to +15550104242?"
         await beginCheckpoint("18a4_messages_send_new_body_stage1")
-        sendHubGesture("click")
+        await sendHubGesture("click")
         await captureCheckpoint("18a4_messages_send_new_body_stage1")
 
         // Complete Send New: speak body -> tap commit -> Stage 2 -> tap Confirm -> real HTTP POST /v1/send
         // -> `"Sent to +15550104242."` receipt MUST survive immediate `onChange?()` same-list refresh!
         msgPrompts.hearing("Be there in 5 minutes")
         await waitAsync(0.05)
-        sendHubGesture("click") // Stage 1 -> Stage 2 Review
+        await sendHubGesture("click") // Stage 1 -> Stage 2 Review
         await waitAsync(0.08)
         await beginCheckpoint("18a5_messages_send_new_sent_receipt")
-        sendHubGesture("click") // Stage 2 Confirm -> real MacMessages HTTP 200 OK -> receipt overlay
+        await sendHubGesture("click") // Stage 2 Confirm -> real MacMessages HTTP 200 OK -> receipt overlay
         await waitAsync(0.25)
         await captureCheckpoint("18a5_messages_send_new_sent_receipt")
 
         // Tap dismiss on receipt overlay -> restores refreshed MESSAGES list cleanly
-        sendHubGesture("click")
+        await sendHubGesture("click")
         await waitAsync(0.10)
 
         // Real Conversation open: tap Alex Rivera's row dynamically
         await beginCheckpoint("18b_messages_reader")
         let alexRowIdx = (link.presenter.activeSpec?.listContainers.first?.items.firstIndex(where: { $0.contains("Alex Rivera") }) ?? 1)
-        sendHubGesture("click", details: ["selectedItemIndex": UInt64(alexRowIdx), "pageSessionId": 1])
+        await sendHubGesture("click", details: ["selectedItemIndex": UInt64(alexRowIdx), "pageSessionId": 1])
         await captureCheckpoint("18b_messages_reader")
 
         // Real Reply: tap MESSAGES · CONVERSATION -> capmessage -> Messages.beginReply -> Prompts.ask!
         await beginCheckpoint("19_messages_stage1_prompt")
-        sendHubGesture("click")
+        await sendHubGesture("click")
         await captureCheckpoint("19_messages_stage1_prompt")
 
         // Live speech partial on Reply Stage 1
@@ -1450,10 +1525,10 @@ private func runLiveSeamJourney(outPath: String) async {
 
         // Wearer cancels (`2x tap`) and IMMEDIATELY re-clicks (`click`) <2s later to reopen Stage 1 Reply,
         // while unfinalized STT from `firstReplyEpoch` tries to continue the cancelled draft!
-        sendHubGesture("doubleClick") // closes Stage 1 back to MESSAGES · CONVERSATION
+        await sendHubGesture("doubleClick") // closes Stage 1 back to MESSAGES · CONVERSATION
         await waitAsync(0.04)
         await beginCheckpoint("19c_messages_stage1_reopened_after_cancel")
-        sendHubGesture("click") // reopens Stage 1 Reply (`seamUtteranceEpoch > firstReplyEpoch`)
+        await sendHubGesture("click") // reopens Stage 1 Reply (`seamUtteranceEpoch > firstReplyEpoch`)
         await waitAsync(0.03)
         msgPrompts.hearing("Running 5 minutes late, see you soon. actually never mind", utteranceEpoch: firstReplyEpoch)
         _ = msgPrompts.heard("Running 5 minutes late, see you soon.", spokeUntil: Date(), utteranceEpoch: firstReplyEpoch)
@@ -1463,15 +1538,19 @@ private func runLiveSeamJourney(outPath: String) async {
         msgPrompts.hearing("Running 5 minutes late, see you soon.", utteranceEpoch: seamUtteranceEpoch)
         await waitAsync(0.03)
         await beginCheckpoint("20_messages_stage2_review")
-        sendHubGesture("click")
+        await sendHubGesture("click")
         await captureCheckpoint("20_messages_stage2_review")
 
         // Tap Confirm -> real MacMessages HTTP 200 OK -> Messages.finishSent -> onThreadChange()
         // -> restores MESSAGES · CONVERSATION with `"You: Running 5 minutes late, see you soon. ▶"` at top!
         await beginCheckpoint("21_messages_restored_after_confirm")
-        sendHubGesture("click")
+        await sendHubGesture("click")
         await waitAsync(0.25)
         await captureCheckpoint("21_messages_restored_after_confirm")
+        guard macStub.sendCount == 2 else {
+            fputs("Expected exactly two confirmed loopback sends\n", stderr)
+            exit(1)
+        }
     }
 
     // Mail Setup (with items non-empty -> MUST render as 16px-inset text page!) + Mail Conversation ScrollBox
@@ -1549,14 +1628,23 @@ private func runLiveSeamJourney(outPath: String) async {
     await beginCheckpoint("22_quicknotes_ai_cue_popup")
     sendDownlink("hud.text", [
         "containerId": 2,
-        "contentKind": "notification",
+        "contentKind": "quickNoteCue",
         "traceId": "qn-cue-1",
         "text": "AI Cue · QuickNotes\nAsk Sarah about the Q4 hardware budget sign-off before Friday.",
     ])
     await captureCheckpoint("22_quicknotes_ai_cue_popup")
+    await beginCheckpoint("22a_cue_during_transcript")
+    sendDownlink("hud.list", [
+        "title": "QUICKNOTES · NEW NOTE",
+        "requestId": "qn-live-1",
+        "cuesEnabled": true,
+        "body": "Updated transcript after the reminder.",
+        "hint": "tap: record · hold: talk · menu: options",
+    ])
+    await captureCheckpoint("22a_cue_during_transcript")
 
     await beginCheckpoint("22b_quicknotes_restored")
-    sendHubGesture("doubleClick")
+    await sendHubGesture("doubleClick")
     await captureCheckpoint("22b_quicknotes_restored")
 
     await beginCheckpoint("22c_quicknotes_finish")
@@ -1766,6 +1854,9 @@ private func runLiveSeamJourney(outPath: String) async {
     sendDownlink("agent_terminal.view", [
         "terminal": [
             "openingRequestId": "term-req-2",
+            "openingSelectionId": "test-selection",
+            "approvalId": "test-approval",
+            "laneKey": "claude",
             "conversationId": "conv-claude-1",
             "focus": "Claude",
             "workspace": "/Users/joatakinwale/Developer/joatGlass",
@@ -1788,6 +1879,9 @@ private func runLiveSeamJourney(outPath: String) async {
         ],
     ])
     await captureCheckpoint("28_terminal_approval")
+    // Only the in-memory uplink recorder is attached. No terminal process runs.
+    await sendHubGesture("click")
+    await waitAsync(0.1)
 
     // Level 3 Inline Terminal Voice Prompt (`ownerKind: "terminal"` -> `expanded` tier `podH=85` inside Agent Terminal!)
     await beginCheckpoint("28b_terminal_inline_prompt")
@@ -1827,12 +1921,12 @@ private func runLiveSeamJourney(outPath: String) async {
     await waitAsync(0.04)
 
     // Final clean return Home (3x doubleClick: Live Session -> Session Picker -> Fleet Picker -> Home!)
-    sendHubGesture("doubleClick") // Live Session -> Session Picker (`terminal-sessions`)
+    await sendHubGesture("doubleClick") // Live Session -> Session Picker (`terminal-sessions`)
     await waitAsync(0.06)
-    sendHubGesture("doubleClick") // Session Picker -> Fleet Picker (`terminal-agents`)
+    await sendHubGesture("doubleClick") // Session Picker -> Fleet Picker (`terminal-agents`)
     await waitAsync(0.06)
     await beginCheckpoint("29_clean_final_home")
-    sendHubGesture("doubleClick") // Fleet Picker -> Home (`terminal-home`)
+    await sendHubGesture("doubleClick") // Fleet Picker -> Home (`terminal-home`)
     await captureCheckpoint("29_clean_final_home")
 
     // Serialize trace JSON

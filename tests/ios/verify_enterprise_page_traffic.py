@@ -38,7 +38,7 @@ def print_and_save_timing_report(trace: dict, out_path: Path) -> list[str]:
     multi_step_allowlist = {"28b_terminal_inline_prompt"}
     large_graphic_surfaces = {
         "07_notif_browse_1_of_3": 4200,
-        "08_notif_browse_2_of_2": 4200,
+        "08_notif_browse_2_of_3": 4200,
         "09_reminders_split": 7400,
         "10_notif_over_reminders": 4200,
         "11_navigation_active": 7400,
@@ -46,8 +46,8 @@ def print_and_save_timing_report(trace: dict, out_path: Path) -> list[str]:
         "28b_terminal_inline_prompt": 3600,
     }
     home_overview_surfaces = {
-        "01_home_notifications", "02_home_reminders", "03_home_news",
-        "04_home_pomodoro", "05_home_quicknotes",
+        "01_home_notifications", "02_home_mail", "03_home_slack",
+        "04_home_mail_back", "05_home_messages_back",
         "17_home_restored_after_joat", "29_clean_final_home",
     }
     for cp in trace.get("checkpoints", []):
@@ -92,6 +92,33 @@ def print_and_save_timing_report(trace: dict, out_path: Path) -> list[str]:
     return timing_failures
 
 
+def notification_failures(trace: dict) -> list[str]:
+    """A screenshot of an unchanged overview is not a successful card transition."""
+    frames = {cp["name"]: cp for cp in trace["checkpoints"]}
+    failures = []
+    for name, expected in (("07_notif_browse_1_of_3", "Gate changed"),
+                           ("07b_notif_edit", "Boarding now at C22."),
+                           ("08_notif_browse_2_of_3", "Quarterly design review"),
+                           ("10_notif_over_reminders", "table near the window"),
+                           ("12_notif_over_navigation", "Design review starts")):
+        frame = frames.get(name, {})
+        body = next((t["content"] for t in frame.get("page", {}).get("textObjects", [])
+                     if t["containerName"] == "note-body"), "")
+        if expected not in " ".join(body.split()):
+            failures.append(f"{name} did not display the expected notification card")
+        if not sum(frame.get(k, 0) for k in ("deltaTextCommands", "deltaRebuildCommands")):
+            failures.append(f"{name} did not send any card text or page change")
+    for name, field, expected in (
+        ("22_quicknotes_ai_cue_popup", "note-body", "Ask Sarah"),
+        ("22a_cue_during_transcript", "note-body", "Ask Sarah"),
+        ("22b_quicknotes_restored", "main", "Updated transcript"),
+    ):
+        texts = frames.get(name, {}).get("page", {}).get("textObjects", [])
+        if not any(t["containerName"] == field and expected in t["content"] for t in texts):
+            failures.append(f"{name} missing {expected}")
+    return failures
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", type=Path, default=Path("/tmp/joat_enterprise_page_traffic"))
@@ -115,8 +142,9 @@ def main() -> None:
     if not trace.get("checkpoints"):
         sys.exit("The run recorded no screens.")
     failures = print_and_save_timing_report(trace, args.out_dir / "timing_profile.json")
+    failures.extend(notification_failures(trace))
     for failure in failures:
-        print(f"  [TIMING FAIL] {failure}", file=sys.stderr)
+        print(f"  [PAGE FAIL] {failure}", file=sys.stderr)
     if failures:
         sys.exit(1)
     print(f"\nPAGE TRAFFIC CHECK PASSED: {len(trace['checkpoints'])} screens")

@@ -93,7 +93,7 @@ if let obj = try? JSONSerialization.jsonObject(with: simData) as? [String: Any],
 
 let run = Process()
 run.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-run.arguments = ["simctl", "spawn", bootedUDID, binPath, repoRoot.path]
+run.arguments = ["simctl", "spawn", ProcessInfo.processInfo.environment["JOAT_SIMULATOR_UDID"] ?? bootedUDID, binPath, repoRoot.path]
 try! run.run()
 run.waitUntilExit()
 exit(run.terminationStatus)
@@ -257,6 +257,8 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
     var protocolViolations: [String] = []
     var activeContainers: [Int: (name: String, kind: String)] = [:]
     var hasActivePage = false
+    var pageSessionID: UInt32 = 0
+    var pageEndpoint = UUID()
     var simulatedAudioStreaming = false
     var bluetoothPoweredOn = true
     var connectAttempts: [(serial: String, left: UUID?, right: UUID?)] = []
@@ -463,8 +465,8 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
             activeContainers.removeAll()
             onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678", endpointID: UUID(),
-                side: "right", sessionGeneration: 1, attemptGeneration: 1, operation: 1, phase: "failed", event: nil,
-                failure: "timedOut", heartbeatCount: 1, details: ["pageSessionId": 1]
+                side: "right", sessionGeneration: 1, attemptGeneration: 1, operation: UInt64(pageSessionID), phase: "failed", event: nil,
+                failure: "timedOut", heartbeatCount: 1, details: ["pageSessionId": pageSessionID]
             ))
             deliver(.failure(.transportFailed))
             return
@@ -495,6 +497,14 @@ final class HostileEvenHubMockSDK: G2NativeSDKProtocol {
                 return
             }
             hasActivePage = true
+            // beta.17 associates page-scoped input with the operation
+            // allocated during create. A rebuild keeps that operation.
+            pageSessionID += 1
+            onEvenHubEvent?(EnterpriseHubEvent(
+                namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
+                endpointID: pageEndpoint, side: "left", sessionGeneration: 1, attemptGeneration: 1,
+                operation: UInt64(pageSessionID), phase: "opening", event: nil, failure: nil,
+                heartbeatCount: 0, details: ["pageSessionId": pageSessionID]))
             activeContainers = Self.extractContainers(from: parameters)
             commands.append(RecordedCommand(name: name, parameters: parameters, at: now, result: .success(["command": name]), simulatedMs: ble.ms, simulatedAttPackets: ble.attPackets, simulatedChunks: ble.chunks))
             deliver(.success(["command": name]))
@@ -661,7 +671,7 @@ private func makeHarness(micMode: String = "glasses", asyncDelayMs: Double = 0, 
     let link = EnterpriseGlassesLink(session: session)
     let brain = Brain(stt: Transcriber(), shadow: nil, voice: Voice(), enterprise: link)
 
-    let leftID = UUID(), rightID = UUID()
+    let leftID = sdk.pageEndpoint, rightID = UUID()
     for (side, ep): (EnterpriseTempleSide?, UUID?) in [(.left, leftID), (.right, rightID), (nil, nil)] {
         sdk.onEvent?(EnterpriseConnectionEvent(
             namespace: EnterpriseG2SessionManager.namespace, serialNumber: harnessSerial,
@@ -692,17 +702,22 @@ private func listNotifications(_ link: EnterpriseGlassesLink, _ count: Int) asyn
 }
 
 @MainActor
-private func sendHub(_ sdk: HostileEvenHubMockSDK, leftID: UUID, phase: String = "active", event: String?, details: [String: Any] = [:], hb: inout UInt32) {
+private func sendHub(_ sdk: HostileEvenHubMockSDK, leftID: UUID, phase: String = "input", event: String?, details: [String: Any] = [:], hb: inout UInt32) {
     hb += 1
     if phase == "failed" || phase == "closed" {
         sdk.hasActivePage = false
         sdk.activeContainers = [:]
     }
+    var tagged = details
+    // Leave explicitly injected stale IDs intact. Startup is connection-scoped.
+    if event != "menuStartup", event != "timeoutPageEnter", event != "timeoutPageExit", tagged["pageSessionId"] == nil {
+        tagged["pageSessionId"] = sdk.pageSessionID
+    }
     sdk.onEvenHubEvent?(EnterpriseHubEvent(
         namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
         endpointID: leftID, side: "left", sessionGeneration: 1, attemptGeneration: 1,
-        operation: UInt64(hb), phase: phase, event: event, failure: phase == "failed" ? "timedOut" : nil,
-        heartbeatCount: hb, details: details
+        operation: UInt64(sdk.pageSessionID), phase: phase, event: event, failure: phase == "failed" ? "timedOut" : nil,
+        heartbeatCount: hb, details: tagged
     ))
 }
 
@@ -5479,7 +5494,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
         }
     }
 
-    print("\n=== TEST 40: Close JOAT is final; only a wake, a firmware start or the phone opens JOAT again ===")
+    print("\n=== TEST 40: Close JOAT is final; only a firmware start or the phone opens JOAT again ===")
     do {
         // https://hub.evenrealities.com/docs/enterprise/evenhub: "`exit`, `abnormalExit`: The page exits." Nothing there
         // asks the host to open another page. JOAT used to reopen after every exit it had not asked for, so Close on
@@ -5544,9 +5559,7 @@ private func runAllFailureModeTests(repoRoot: String) async {
             for _ in 0..<100 where !h.session.scheduler.isPageActive { await waitAsync(0.01) }
             check(pageOpens(h.sdk) == 1 && h.session.scheduler.isPageActive, "40c: the phone MUST still be able to open JOAT (opens=\(pageOpens(h.sdk)))")
         }
-        do { // The glasses waking from their idle screen-off page (`timeoutPageExit`, the temple or ring tap) must
-             // land on JOAT, not on the firmware's built-in screen. Even forwards that notice with no page open
-             // (evenhub_commands.json, events 14/17). Going to sleep (`timeoutPageEnter`) draws nothing.
+        do { // A timeout only changes visibility. Explicit Close persists until an explicit restart.
             let h = await makeHarness(micMode: "on_demand")
             defer { h.cleanup() }
             var hb: UInt32 = 40
@@ -5558,15 +5571,19 @@ private func runAllFailureModeTests(repoRoot: String) async {
             await waitAsync(0.4)
             check(pageOpens(h.sdk) == 0, "40f: the glasses going to sleep after Close MUST NOT draw anything (cmds=\(h.sdk.commands.map(\.name)))")
             sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "timeoutPageExit", details: ["value": 1], hb: &hb)
+            await waitAsync(0.4)
+            check(pageOpens(h.sdk) == 0 && h.session.scheduler.closedByWearer,
+                  "40f: a timeout exit alone cannot undo the wearer's explicit Close")
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "menuStartup", details: ["widgetId": 11417], hb: &hb)
             for _ in 0..<100 where !h.session.scheduler.isPageActive { await waitAsync(0.01) }
             await waitAsync(0.3)
-            check(pageOpens(h.sdk) == 1 && h.session.scheduler.isPageActive,
-                  "40f: the glasses waking (temple or ring tap) MUST land on JOAT's Home, one page (opens=\(pageOpens(h.sdk)))")
+            check(pageOpens(h.sdk) == 1 && h.session.scheduler.isPageActive && !h.session.scheduler.closedByWearer,
+                  "40f: an explicit start after a timeout must open exactly one page")
             check(h.sdk.protocolViolations.isEmpty, "40f: no SDK rule broken (\(h.sdk.protocolViolations.prefix(3)))")
             // Waking again with JOAT's page already up sends nothing (Even: the notices never change page ownership).
             let before = h.sdk.commands.count
-            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "timeoutPageEnter", details: ["value": 0, "pageSessionId": 1], hb: &hb)
-            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "timeoutPageExit", details: ["value": 1, "pageSessionId": 1], hb: &hb)
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "timeoutPageEnter", details: ["value": 0, "pageSessionId": h.sdk.pageSessionID], hb: &hb)
+            sendHub(h.sdk, leftID: h.leftID, phase: "input", event: "timeoutPageExit", details: ["value": 1, "pageSessionId": h.sdk.pageSessionID], hb: &hb)
             await waitAsync(0.5)
             check(h.sdk.commands.count == before, "40f: wake with a live page MUST send nothing (cmds=\(h.sdk.commands.dropFirst(before).map(\.name)))")
         }

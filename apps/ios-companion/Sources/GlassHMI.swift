@@ -1706,22 +1706,14 @@ enum GlassTemplates {
     }
 
     static func thinkingRow(alternate: Bool) -> String {
-        conversationRows(role: "assistant", text: alternate ? "Thinking  □ ■" : "Thinking  ■ □")[0]
+        alternate ? "○ ●" : "● ○"
     }
 
     static func conversationRows(
         turns: [(role: String, text: String)], state: String, showListeningGlyph: Bool
     ) -> [String] {
-        let shown = turns.isEmpty ? [(role: "assistant", text: "Ready.")] : turns
-        var rows = shown.flatMap { conversationRows(role: $0.role, text: $0.text) }
-        // The working and listening marks stand on the row of whoever speaks next.
-        if state != "ready", shown.last?.role == "user" {
-            rows.append(thinkingRow(alternate: false))
-        }
-        if showListeningGlyph, shown.last?.role == "assistant" {
-            rows += conversationRows(role: "user", text: "■ □")
-        }
-        return rows
+        conversationLayout(turns: turns, state: state, showListeningGlyph: showListeningGlyph,
+                           minimum: 1, browsing: false).rows
     }
 
     private static func conversationCapacity(rows: Int, minimum: Int) -> Int {
@@ -1755,18 +1747,19 @@ enum GlassTemplates {
         menuItems: [G2MenuItemSpec] = [],
         minLineCapacity: Int = 1
     ) -> G2PageSpec {
-        let rows = conversationRows(turns: turns, state: state, showListeningGlyph: showListeningGlyph)
-        let capacity = conversationCapacity(rows: rows.count, minimum: minLineCapacity)
-        // Reserve a line inside the same seven-line box only when there is history to browse.
-        // Confirmation and dictation prompts reuse this card but own different gestures.
-        let window = scrollFromTail == nil ? capacity : conversationWindow(rows: rows.count, capacity: capacity)
-        let hiddenBelow = max(0, min(rows.count - window, scrollFromTail ?? 0))
-        let start = max(0, rows.count - window - hiddenBelow)
-        var visible = Array(rows[start..<min(rows.count, start + window)])
-        if window < capacity {
-            let earlier = start > 0 ? "Up: earlier" : "Start"
-            let newer = hiddenBelow > 0 ? "Down: newer" : "Latest"
-            visible.append(G2FirmwareText.centered("\(earlier)  ·  \(start+1)-\(start+window)/\(rows.count)  ·  \(newer)", width: 472))
+        let transcript = conversationLayout(turns: turns, state: state, showListeningGlyph: showListeningGlyph,
+                                            minimum: minLineCapacity, browsing: scrollFromTail != nil)
+        let capacity = transcript.capacity
+        let last = transcript.windows.count - 1
+        let index = last - min(last, max(0, scrollFromTail ?? 0))
+        let range = transcript.windows[index]
+        var visible = Array(transcript.rows[range])
+        if last > 0 {
+            let earlier = index > 0 ? "Up: earlier" : "Start"
+            let newer = index < last ? "Down: newer" : "Latest"
+            let position = "\(range.lowerBound+1)-\(range.upperBound)/\(transcript.rows.count)"
+            while visible.count < capacity - 1 { visible.append(" ") }
+            visible.append(G2FirmwareText.centered("\(earlier)  ·  \(position)  ·  \(newer)", width: 472))
         }
         while visible.count < capacity { visible.append(" ") }
 
@@ -1799,13 +1792,38 @@ enum GlassTemplates {
         showListeningGlyph: Bool = false,
         minLineCapacity: Int = 1
     ) -> Int {
-        let rows = conversationRows(turns: turns, state: state, showListeningGlyph: showListeningGlyph).count
-        let capacity = conversationCapacity(rows: rows, minimum: minLineCapacity)
-        return max(0, rows - conversationWindow(rows: rows, capacity: capacity))
+        conversationLayout(turns: turns, state: state, showListeningGlyph: showListeningGlyph,
+                           minimum: minLineCapacity, browsing: true).windows.count - 1
     }
 
-    private static func conversationWindow(rows: Int, capacity: Int) -> Int {
-        rows > capacity ? capacity - 1 : capacity
+    /// A swipe moves one line inside a long answer, then crosses to the adjacent
+    /// question and answer. A pair of short exchanges still has two positions.
+    private static func conversationLayout(
+        turns: [(role: String, text: String)], state: String, showListeningGlyph: Bool,
+        minimum: Int, browsing: Bool
+    ) -> (rows: [String], capacity: Int, windows: [Range<Int>]) {
+        var rows: [String] = []
+        var starts = [0]
+        for turn in turns {
+            if browsing, turn.role == "user", !rows.isEmpty { starts.append(rows.count) }
+            rows += conversationRows(role: turn.role, text: turn.text)
+        }
+        let last = turns.last?.role
+        if turns.isEmpty { rows = conversationRows(role: "assistant", text: "Ready.") }
+        if state != "ready", last == "user" { rows.append(thinkingRow(alternate: false)) }
+        if showListeningGlyph, last != "user" { rows += conversationRows(role: "user", text: "■ □") }
+        let capacity = conversationCapacity(rows: rows.count, minimum: minimum)
+        guard browsing, starts.count > 1 || rows.count > capacity else {
+            return (rows, capacity, [max(0, rows.count - capacity)..<rows.count])
+        }
+        let size = max(1, capacity - 1)
+        var windows: [Range<Int>] = []
+        for (first, end) in zip(starts, starts.dropFirst() + [rows.count]) {
+            for line in first...max(first, end - size) {
+                windows.append(line..<min(end, line + size))
+            }
+        }
+        return (rows, capacity, windows)
     }
 
     /// A card on a page that keeps what fits beside it. The page's own containers are cut to end

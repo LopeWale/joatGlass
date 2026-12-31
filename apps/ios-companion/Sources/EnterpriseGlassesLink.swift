@@ -23,6 +23,8 @@ final class EnterpriseGlassesLink: PluginLink {
         case terminal(@MainActor () -> Void)
     }
     private var displayedSerial: String?
+    private var interruptedSerial: String?
+    private(set) var reconnectedSamePair = false
     private var interrupted: (serial: String, surface: ResumeSurface)?
     private var recoveryToken = UUID()
     var prepareTerminalReconnect: ((@escaping @MainActor () -> Bool) -> (@MainActor () -> Void)?)?
@@ -40,6 +42,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private func rememberDisplayOnLoss() {
         recoveryToken = UUID()
         interrupted = nil
+        interruptedSerial = session.manuallyDisconnected ? nil : displayedSerial
         defer { displayedSerial = nil }
         guard let serial = displayedSerial, permitsRecovery else { return }
         // Stop live terminal polling even if an assistant is temporarily over
@@ -525,6 +528,9 @@ final class EnterpriseGlassesLink: PluginLink {
             let resume = self.interrupted?.serial == serial && self.permitsRecovery
                 ? self.interrupted?.surface : nil
             self.interrupted = nil
+            self.reconnectedSamePair = !serial.isEmpty && self.interruptedSerial == serial
+            self.interruptedSerial = nil
+            defer { self.reconnectedSamePair = false }
             self.displayedSerial = serial
             if case .conversation(let id) = resume, self.activeConversationOverlay,
                self.activeConversationId == id {
@@ -862,11 +868,18 @@ final class EnterpriseGlassesLink: PluginLink {
             let previous = homeNotificationCards
             homeNotificationCards = cards
             guard !isSteppingNotificationCard else { return }
-            if let id = activeNotificationPopup?.id,
-               previous.contains(where: { $0.string("id") == id }),
-               !cards.contains(where: { $0.string("id") == id }) {
-                dismissNotificationPopupIfActive(restoreUnderlying: true)
-                return
+            if let popup = activeNotificationPopup, !popup.isCue, !popup.id.isEmpty,
+               previous.contains(where: { Self.cardId($0) == popup.id.lowercased() }) {
+                guard let card = cards.first(where: { Self.cardId($0) == popup.id.lowercased() }) else {
+                    dismissNotificationPopupIfActive(restoreUnderlying: true)
+                    return
+                }
+                // Follow the open card by ID across edits and reordering. Keep
+                // the reading position when a different notification changes.
+                let refreshed = popupState(fromCard: card, browsing: popup.browsing)
+                if refreshed.body != popup.body || refreshed.sender != popup.sender || refreshed.app != popup.app {
+                    activeNotificationPopup = refreshed
+                }
             }
             if activeNotificationPopup != nil {
                 renderActiveNotificationCard()
@@ -910,7 +923,6 @@ final class EnterpriseGlassesLink: PluginLink {
             pendingRetryRestoreWork = nil
             customDetailActions = []
             stopSurfaceTickers()
-            dismissNotificationPopupIfActive(restoreUnderlying: false)
             activeConversationOverlay = false
 
             let title = (object["title"] as? String) ?? "JOAT"
@@ -924,6 +936,12 @@ final class EnterpriseGlassesLink: PluginLink {
             let cuesEnabled = object["cuesEnabled"] as? Bool
             let canCreateReminders = object["noteCanCreateReminders"] as? Bool
             let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            // Only a positively identified live transcript refresh can retain
+            // the previous card's timer and tap target.
+            if !(caseMatchesLiveNotes() && normalizedTitle == "QUICKNOTES · NEW NOTE"
+                 && reqId?.isEmpty == false && reqId == activeListRequestId) {
+                dismissNotificationPopupIfActive(restoreUnderlying: false)
+            }
             // Preserve a visible send/action receipt overlay ONLY when a background list refresh
             // for the SAME list surface and SAME visit (`requestId`) arrives right after `hud.receipt(...)`
             // (e.g., `Messages.finishSent` calling `hud.receipt("Sent to ...")` then `onChange?()`).
@@ -1118,6 +1136,8 @@ final class EnterpriseGlassesLink: PluginLink {
             } else if !text.isEmpty || !contentKind.isEmpty {
                 let isQN = text.contains("QUICKNOTES") || contentKind == "quicknotes"
                 if isQN {
+                    dismissNotificationPopupIfActive(restoreUnderlying: false)
+                    activeListRequestId = nil
                     lastQuickNotesMode = true
                     lastVoiceStatus = "QUICKNOTES"
                     lastVoiceText = text
@@ -1170,14 +1190,17 @@ final class EnterpriseGlassesLink: PluginLink {
             // line across partial replies, follow-up expiry and history eviction.
             let dropped = max(0, Self.intValue(object["earlierTurnCount"]) ?? 0)
             if sameCard && conversationScrollFromTail > 0 {
-                let first = conversationMaxScroll() - conversationScrollFromTail
-                let removed = Array(conversationTurns.prefix(max(0, dropped - conversationDroppedTurns)))
-                let lost = removed.isEmpty ? 0 : GlassTemplates.conversationRows(
-                    turns: removed, state: "ready", showListeningGlyph: false
-                ).count
+                let removed = max(0, dropped - conversationDroppedTurns)
+                // Offsets count scroll positions, not text lines. Count the
+                // positions in the surviving prefix before adding new text.
+                let remaining = removed == 0 ? conversationMaxScroll() :
+                    GlassTemplates.joatAssistantConversationMaxScroll(
+                        turns: Array(conversationTurns.dropFirst(removed)), state: conversationState,
+                        minLineCapacity: conversationOverlayLineCapacity)
+                let first = max(0, remaining - conversationScrollFromTail)
                 let maxScroll = GlassTemplates.joatAssistantConversationMaxScroll(
                     turns: parsedTurns, state: state, minLineCapacity: conversationOverlayLineCapacity)
-                conversationScrollFromTail = max(0, maxScroll - max(0, first - lost))
+                conversationScrollFromTail = max(0, maxScroll - first)
             } else {
                 conversationScrollFromTail = 0
             }

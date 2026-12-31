@@ -282,6 +282,9 @@ final class Brain {
                     // A dismissed card or different pair cannot inherit late stream chunks.
                     self.streamEpoch += 1
                     self.preDismissedEpoch = nil
+                    if self.enterpriseLink?.reconnectedSamePair != true {
+                        self.completedDisplayTurns = []
+                    }
                     self.rotateCardConversation()
                 }
                 pomodoro.flushRecoveryCard()
@@ -434,6 +437,9 @@ final class Brain {
     /// `modelHistory` (within 30 s) so follow-ups keep conversational context
     /// without ever colliding with `AssistantConversationSurface.retired`.
     private var earlierTurnCount = 0
+    // Display history is memory-only. Never extend the model's 30s context or
+    // restore a dismissed stream, prompt, or partially generated answer.
+    private var completedDisplayTurns: [[String: String]] = []
 
     private func rotateCardConversation() {
         cueExpiry?.cancel()
@@ -447,12 +453,22 @@ final class Brain {
         conversationVisible = false
     }
 
+    // A tool can close the card before a stream returns. Rejoin the same
+    // bounded transcript whether the next event is a question, delta or final.
+    private func appendDisplayQuestion(_ question: String) {
+        turns = completedDisplayTurns
+        streamingTurnIndex = nil
+        turns.append(["role": "user", "text": String(question.prefix(3900))])
+        trimConversationTurnsIfNeeded()
+    }
+
     private func trimConversationTurnsIfNeeded() {
         while turns.count > 16 || (turns.count > 2 && turns.reduce(0) { $0 + ($1["text"]?.utf16.count ?? 0) } > 12_000) {
-            turns.removeFirst()
-            earlierTurnCount += 1
+            let count = turns.count > 2 && turns[0]["role"] == "user" && turns[1]["role"] == "assistant" ? 2 : 1
+            turns.removeFirst(count)
+            earlierTurnCount += count
             if let idx = streamingTurnIndex {
-                streamingTurnIndex = idx > 0 ? idx - 1 : nil
+                streamingTurnIndex = idx >= count ? idx - count : nil
             }
         }
     }
@@ -954,8 +970,7 @@ final class Brain {
                 guard let self, self.streamEpoch == myEpoch, !partial.isEmpty else { return }
                 if self.preDismissedEpoch == myEpoch {
                     self.preDismissedEpoch = nil
-                    self.turns.append(["role": "user", "text": String(request.prefix(3900))])
-                    self.trimConversationTurnsIfNeeded()
+                    self.appendDisplayQuestion(request)
                 }
                 self.publishStreamingDelta(partial)
             },
@@ -974,8 +989,7 @@ final class Brain {
                     }
                 case .success(.answer(let text)):
                     if wasPreDismissed {
-                        self.turns.append(["role": "user", "text": String(request.prefix(3900))])
-                        self.trimConversationTurnsIfNeeded()
+                        self.appendDisplayQuestion(request)
                     }
                     self.appendModelHistory(role: "assistant", text: text)
                     self.finishStreamingTurn(text, armFollowUp: true)
@@ -983,8 +997,7 @@ final class Brain {
                     self.voice.say(text)
                 case .failure(let failure):
                     if wasPreDismissed {
-                        self.turns.append(["role": "user", "text": String(request.prefix(3900))])
-                        self.trimConversationTurnsIfNeeded()
+                        self.appendDisplayQuestion(request)
                     }
                     let finalAnswer = MacLink.explain(failure)
                     self.appendModelHistory(role: "assistant", text: finalAnswer)
@@ -1003,6 +1016,7 @@ final class Brain {
         appendModelHistory(role: "assistant", text: assistant)
         let shouldListen = scheduleFollowUpTimer()
         publish(user: user, assistant: assistant, state: "ready", listening: shouldListen)
+        if turns.last?["role"] == "assistant" { completedDisplayTurns = turns }
         if shouldListen { extendWindowAfterSpeech = true }
         voice.say(assistant)
     }
@@ -1399,9 +1413,9 @@ final class Brain {
     var currentTurns: [[String: String]] { turns }
 
     @MainActor
-    func beginStreamingConversationForTesting(user: String, partialAssistant: String? = nil) {
-        prepareConversationSession(now: Date())
-        lastAddressedAt = Date()
+    func beginStreamingConversationForTesting(user: String, partialAssistant: String? = nil, now: Date = Date()) {
+        prepareConversationSession(now: now)
+        lastAddressedAt = now
         streamEpoch += 1
         preDismissedEpoch = nil
         publish(user: user, assistant: nil, state: "thinking")
@@ -1536,7 +1550,7 @@ final class Brain {
         ])
     }
 
-    private func finishStreamingTurn(_ finalAnswer: String, armFollowUp: Bool = false) {
+    func finishStreamingTurn(_ finalAnswer: String, armFollowUp: Bool = false) {
         let clipped = String((finalAnswer.isEmpty ? "…" : finalAnswer).prefix(3900))
         if let idx = streamingTurnIndex,
            turns.indices.contains(idx),
@@ -1547,13 +1561,18 @@ final class Brain {
         }
         trimConversationTurnsIfNeeded()
         streamingTurnIndex = nil
+        // Only completed AI answers enter history. A ready card can also be
+        // a clarification prompt or a private dictation receipt.
+        completedDisplayTurns = turns
         let shouldListen = armFollowUp ? scheduleFollowUpTimer() : false
         sendSnapshot(state: "ready", listening: shouldListen)
     }
 
     private func publish(user: String?, assistant: String?, state: String, listening: Bool = false) {
         streamingTurnIndex = nil
-        if let user, !user.isEmpty { turns.append(["role": "user", "text": String(user.prefix(3900))]) }
+        if let user, !user.isEmpty {
+            appendDisplayQuestion(user)
+        }
         if let assistant, !assistant.isEmpty { turns.append(["role": "assistant", "text": String(assistant.prefix(3900))]) }
         trimConversationTurnsIfNeeded()
         guard !turns.isEmpty else { return }

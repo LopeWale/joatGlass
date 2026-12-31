@@ -1,51 +1,45 @@
-#!/usr/bin/env bash
-# verify_ios_fast.sh — Token-minimal, hard-fail iOS + G2 verification gate.
-#
-# Suppresses noisy [brain] runtime logs on pass (printing ONLY failures + concise summary)
-# and enforces hard exit(1) on:
-#   1. Hostile-SDK & negative-control failure modes (`test_enterprise_failure_modes.swift`)
-#   2. BLE single-rebuild / zero-!LAG timing budgets (`verify_enterprise_page_traffic.py`)
-
+#!/bin/bash
+# Fail the combined run if any suite fails. Run both simulators even when
+# XCTest or an independent Bluetooth fault scenario reports a failure.
 set -euo pipefail
+cd "$(dirname "$0")/.."
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
+LOG_DIR=$(mktemp -d /private/tmp/joat-paired.XXXXXX)
+echo "Verification logs and simulated screens in $LOG_DIR"
+PY=python3
+[ -x .venv/bin/python3 ] && PY=.venv/bin/python3
 
-REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$REPO_DIR"
-
-export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
-export NO_PROXY="127.0.0.1,localhost"
-export no_proxy="127.0.0.1,localhost"
-
-LOG_DIR="/tmp/joat_ios_fast_gate"
-mkdir -p "$LOG_DIR"
-
-PY="python3"
-[ -x ".venv/bin/python3" ] && PY=".venv/bin/python3"
-
-echo "[gate 0/2] Checking AppIntents metadata against ITMS-90626..."
-python3 scripts/check_appintents_itms.py apps/ios-companion/Sources/Intents.swift
-
-if ! xcrun simctl list devices booted 2>/dev/null | grep -q "(Booted)"; then
-  BOOT_UDID="$(xcrun simctl list devices available 2>/dev/null | grep -E "iPhone.* \([0-9A-F-]{36}\)" | head -n 1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')"
-  if [ -n "${BOOT_UDID:-}" ]; then
-    echo "[gate] Booting iOS Simulator $BOOT_UDID..."
-    xcrun simctl boot "$BOOT_UDID" >/dev/null 2>&1 || true
-    xcrun simctl bootstatus "$BOOT_UDID" -b >/dev/null 2>&1
-  fi
-fi
-
-echo "[gate 1/2] Running adversarial & negative-control failure suite..."
-if ! xcrun swift tests/ios/test_enterprise_failure_modes.swift >"$LOG_DIR/failure_modes.log" 2>&1; then
-  echo "FAIL: test_enterprise_failure_modes.swift (tail):" >&2
-  grep -E "FAIL:|error:|RESULT:" "$LOG_DIR/failure_modes.log" | tail -n 35 >&2 || tail -n 35 "$LOG_DIR/failure_modes.log" >&2
-  exit 1
-fi
-grep "FAILURE-MODE SUITE RESULT:" "$LOG_DIR/failure_modes.log"
-
-echo "[gate 2/2] Checking page traffic and BLE timing..."
-if ! "$PY" tests/ios/verify_enterprise_page_traffic.py >"$LOG_DIR/page_traffic.log" 2>&1; then
-  echo "FAIL: verify_enterprise_page_traffic.py (failures):" >&2
-  tail -n 60 "$LOG_DIR/page_traffic.log" >&2
-  exit 1
-fi
-grep "PAGE TRAFFIC CHECK PASSED" "$LOG_DIR/page_traffic.log"
-echo "[gate] PASS — full logs in $LOG_DIR"
+# All stages must use the same iPhone. Do not pick an arbitrary booted iPad.
+selected=$(xcrun simctl list devices available -j | "$PY" -c '
+import json, os, re, sys
+wanted = os.environ.get("JOAT_SIMULATOR_UDID")
+phones = [d for runtime, devices in json.load(sys.stdin)["devices"].items()
+          if re.search(r"\.iOS-(?:2[6-9]|[3-9]\d)-", runtime)
+          for d in devices if d.get("deviceTypeIdentifier", "").split(".")[-1].startswith("iPhone")
+          and (not wanted or d["udid"] == wanted)]
+if not phones:
+    sys.exit("No eligible iPhone simulator (iOS 26+) for this run")
+print(max(phones, key=lambda d: d["state"] == "Booted")["udid"])
+')
+export JOAT_SIMULATOR_UDID="$selected"
+xcrun simctl bootstatus "$selected" -b
+echo "Using iPhone simulator $selected"
+status=0
+run_suite() {
+    local name="$1" log="$LOG_DIR/$1.log"
+    shift
+    echo "Running $name"
+    if "$@" >"$log" 2>&1; then
+        grep -E 'TEST SUCCEEDED|Executed [0-9]+ tests|SUITE RESULT:|PAGE TRAFFIC CHECK PASSED|PAIRED DISPLAY PASSED|ITMS-90626 OK' "$log" | tail -n 3 || true
+    else
+        echo "FAILED $name ($log)" >&2
+        grep -E 'FAIL:|error:|RESULT:|Error:|TEST FAILED' "$log" | tail -n 25 >&2 || tail -n 12 "$log" >&2
+        status=1
+    fi
+}
+run_suite metadata "$PY" scripts/check_appintents_itms.py apps/ios-companion/Sources/Intents.swift
+run_suite paired "$PY" tests/ios/verify_paired_display.py --out-dir "$LOG_DIR"
+run_suite native bash tests/ios/test_native_scheme.sh
+run_suite failure_modes xcrun swift tests/ios/test_enterprise_failure_modes.swift
+exit "$status"
