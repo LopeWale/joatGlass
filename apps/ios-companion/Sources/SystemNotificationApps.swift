@@ -210,18 +210,12 @@ struct SystemAlertAccess: View {
             }
             NavigationLink {
                 Form {
-                    Section("Share System Notifications") {
-                        LabeledContent("Right temple", value: manager.systemBluetooth.rightSharing)
-                        LabeledContent("Left temple", value: manager.systemBluetooth.leftSharing)
-                        Button("Check Bluetooth access") { manager.refreshSystemBluetoothSnapshot() }
-                    }
+                    SharingControls(manager: manager)
                     Section {
                         Text("In Settings → Bluetooth, tap ⓘ beside G2 and check Share System Notifications if available.")
                         Text("In Settings → Notifications, choose Messages or another app and check Notification Center and Show Previews. Always showing previews can expose private content on the Lock Screen.")
                     } header: {
                         Text("On your iPhone")
-                    } footer: {
-                        Text("Authorization alone doesn’t confirm delivery to the glasses.")
                     }
                 }
                 .navigationTitle("Bluetooth sharing")

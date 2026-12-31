@@ -218,6 +218,11 @@ enum G2BusinessMagicHelper {
 
 /// Which of the saved pair's temples iOS holds a Bluetooth connection to. For display only.
 struct EnterpriseSystemBluetoothSnapshot: Equatable {
+#if canImport(CoreBluetooth)
+    /// The G2 enterprise service, as in `EvenDevicesG2SDK.swift` (`service = uuid("8450")`).
+    static let enterpriseService = CBUUID(string: "00002760-08C2-11E1-9073-0E8AC72E8450")
+
+#endif
     var leftConnectedInIOS = false
     var rightConnectedInIOS = false
     var leftNotificationAccess: Bool?
@@ -247,9 +252,6 @@ private final class PassiveBluetoothPowerMonitor: NSObject, CBCentralManagerDele
     }
     private let onStateChange: (EnterpriseBluetoothState) -> Void
 
-    /// The G2 enterprise service, as in `EvenDevicesG2SDK.swift` (`service = uuid("8450")`).
-    private static let enterpriseService = CBUUID(string: "00002760-08C2-11E1-9073-0E8AC72E8450")
-
     init(onStateChange: @escaping (EnterpriseBluetoothState) -> Void) {
         self.onStateChange = onStateChange
         super.init()
@@ -266,7 +268,7 @@ private final class PassiveBluetoothPowerMonitor: NSObject, CBCentralManagerDele
         guard let central, central.state == .poweredOn else {
             return EnterpriseSystemBluetoothSnapshot()
         }
-        let connected = central.retrieveConnectedPeripherals(withServices: [Self.enterpriseService])
+        let connected = central.retrieveConnectedPeripherals(withServices: [EnterpriseSystemBluetoothSnapshot.enterpriseService])
         let l = connected.first { $0.identifier == left }
         let r = connected.first { $0.identifier == right }
         return EnterpriseSystemBluetoothSnapshot(
@@ -2907,6 +2909,17 @@ final class EnterpriseG2SessionManager: ObservableObject {
         #else
         return systemBluetooth
         #endif
+    }
+
+    // Cached reconnects may not emit discovery. Reject any conflicting current observation.
+    var sharingPair: SharingPair? {
+        guard isReady, activeOtaOperationId == nil, let generation = readySessionGeneration,
+              let serial = readySerialNumber, let saved = settings.enterprise.savedPair(for: serial),
+              let left = UUID(uuidString: saved.leftUUID), let right = UUID(uuidString: saved.rightUUID),
+              left != right else { return nil }
+        let seen = discoveredBySerial[serial]
+        guard seen?[.left] ?? left == left, seen?[.right] ?? right == right else { return nil }
+        return SharingPair(left: left, right: right, generation: generation, owner: sessionOwnerEpoch)
     }
 
     var notificationEndpoints: Set<UUID> {
