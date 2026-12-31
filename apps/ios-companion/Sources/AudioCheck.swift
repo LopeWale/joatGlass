@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// What the glasses' mic actually sent while a note recorded.
 ///
@@ -23,6 +24,8 @@ final class AudioCheck {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Note audio", isDirectory: true)
     }
+    private let directory: URL
+    init(directory: URL = AudioCheck.folder) { self.directory = directory }
 
     private var windowStart: Date?
     private var frames = 0
@@ -34,7 +37,9 @@ final class AudioCheck {
     private let fileQueue = DispatchQueue(label: "com.joatlabs.joatbrain.audiocheck")
     private var file: FileHandle?
     private var fileNote: String?
-    private var fileBytes = 0
+    private var recordingURL: URL?
+    private static let checkpointBytes = 16_000 * MemoryLayout<Int16>.size
+    private var queuedBytes = 0
 
     /// One frame of glasses audio, on the main queue. `note`: the open note
     /// while its lane records, else nil.
@@ -70,9 +75,24 @@ final class AudioCheck {
     }
 
     /// The note was saved or discarded.
-    func noteEnded() {
+    func noteEnded(discarding noteID: String? = nil, preserving names: Set<String> = []) {
         flush(now: Date(), final: true)
+        // Delete only a file actually opened by this recorder for this note.
+        // Stored names may describe prior takes, shared files or legacy paths.
+        let owned = noteID != nil && noteID == fileNote ? recordingURL : nil
         finishFile(close: true)
+        guard let owned, !names.contains(owned.lastPathComponent.lowercased()),
+              owned.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL,
+              owned.pathExtension == "wav" else { return }
+        fileQueue.async {
+            do {
+                let values = try owned.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else { return }
+                try FileManager.default.removeItem(at: owned)
+            } catch {
+                Log.add("quicknotes audio: discarded recording cleanup failed")
+            }
+        }
     }
 
     private func flush(now: Date, final: Bool) {
@@ -94,45 +114,70 @@ final class AudioCheck {
     // MARK: The WAV
 
     private func write(_ pcm: [Int16], note: String) {
+        guard !pcm.isEmpty else { return }
         if fileNote != note { finishFile(close: true); open(note: note) }
         guard let file else { return }
         let data = pcm.withUnsafeBufferPointer { Data(buffer: $0) }   // little-endian on iPhone
-        fileBytes += data.count
-        fileQueue.async { try? file.write(contentsOf: data) }
+        // Keep a playable prefix even if iOS kills JOAT before Pause or Save.
+        // Count only for scheduling. Header lengths come from the open file.
+        let before = queuedBytes
+        queuedBytes += data.count
+        let checkpoint = before == 0 || before / Self.checkpointBytes != queuedBytes / Self.checkpointBytes
+        fileQueue.async {
+            do {
+                try file.write(contentsOf: data)
+                if checkpoint { Self.checkpoint(file) }
+            } catch {
+                Log.add("quicknotes audio: PCM write failed")
+            }
+        }
     }
 
     private func open(note: String) {
         let fm = FileManager.default
-        try? fm.createDirectory(at: Self.folder, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd_HH.mm.ss"
-        let prefix = String(note.prefix(6))
-        let url = Self.folder.appendingPathComponent("Note-\(f.string(from: Date()))-\(prefix)-\(UUID().uuidString).wav")
-        fm.createFile(atPath: url.path, contents: Self.header(dataBytes: 0))
+        let prefix = String(note.prefix(6).filter { $0.isLetter || $0.isNumber })
+        let url = directory.appendingPathComponent("Note-\(f.string(from: Date()))-\(prefix)-\(UUID().uuidString).wav")
+        guard fm.createFile(atPath: url.path, contents: Self.header(dataBytes: 0)) else { return }
         guard let h = try? FileHandle(forWritingTo: url) else { return }
         _ = try? h.seekToEnd()
         file = h
         fileNote = note
-        fileBytes = 0
+        recordingURL = url
+        queuedBytes = 0
         Log.add("quicknotes audio: saving to \(url.lastPathComponent)")
         onFileOpened?(note, url.lastPathComponent)
     }
 
+    /// Only the current writer's descriptor is touched, never a path from a
+    /// saved note. Positional writes leave subsequent frames at the end.
+    private static func checkpoint(_ file: FileHandle) {
+        guard let end = try? file.seekToEnd(), end >= 44, end - 44 <= UInt32.max - 36 else {
+            Log.add("quicknotes audio: invalid WAV length")
+            return
+        }
+        let bytes = Int(end - 44)
+        let data = header(dataBytes: bytes - bytes % 2)
+        let written = data.withUnsafeBytes { buffer in
+            Darwin.pwrite(file.fileDescriptor, buffer.baseAddress, buffer.count, 0)
+        }
+        if written != data.count { Log.add("quicknotes audio: WAV checkpoint failed") }
+    }
+
     private func finishFile(close: Bool) {
         guard let h = file else { return }
-        let bytes = fileBytes
         fileQueue.async {
-            // The sizes in the header, so the file plays as it is now.
-            _ = try? h.seek(toOffset: 0)
-            try? h.write(contentsOf: Self.header(dataBytes: bytes))
-            _ = try? h.seekToEnd()
+            Self.checkpoint(h)
             if close { try? h.close() }
         }
         if close {
             file = nil
             fileNote = nil
-            fileBytes = 0
+            recordingURL = nil
+            queuedBytes = 0
         }
     }
 

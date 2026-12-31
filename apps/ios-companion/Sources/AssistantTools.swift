@@ -3030,6 +3030,17 @@ final class PhoneToolBelt {
         return PhoneToolOutcome(lines.joined(separator: "\n"))
     }
 
+    // An unqualified spoken action must have exactly one eligible destination.
+    // Retain that same lane for the request and the subsequent glasses view.
+    static func terminalActionTarget(_ provider: String?, agents: [MacTerminal.AgentItem],
+                                     approval: Bool) -> MacTerminal.AgentItem? {
+        if let provider { return GlassesTerminal.findAgent(matching: provider, in: agents) }
+        let candidates = agents.filter {
+            approval ? ($0.pendingApprovals > 0 || !$0.pendingApprovalItems.isEmpty) : $0.busy
+        }
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
     private func runAgentTerminalAction(_ args: [String: Any]) async -> PhoneToolOutcome {
         guard let brain else { return PhoneToolOutcome("error: assistant unavailable") }
         guard let rawAction = Self.stringArg(args, "action")?.lowercased() else {
@@ -3058,6 +3069,12 @@ final class PhoneToolBelt {
             explicitTarget = nil
         }
 
+        if terminal.state.agents.isEmpty || terminal.connectionFailed {
+            await terminal.refresh()
+        }
+        let agents = terminal.state.agents
+        let chooseSession = PhoneToolOutcome("Choose a current session in Agent Terminal.", claimsLens: false)
+        guard !terminal.connectionFailed else { return chooseSession }
         switch rawAction {
         case "send_instruction":
             guard let instruction = Self.stringArg(args, "instruction") else {
@@ -3072,10 +3089,13 @@ final class PhoneToolBelt {
             let startFresh = Self.boolArg(args, "new_session") ?? false
             let openOnGlasses = Self.boolArg(args, "open_on_glasses") ?? true
 
+            guard let lane = GlassesTerminal.findAgent(matching: target.provider, in: agents) else {
+                return chooseSession
+            }
             let ok = await terminal.sendInstruction(
-                provider: target.provider,
+                provider: lane.id,
                 instruction: instruction,
-                newSession: startFresh
+                newSession: startFresh, expectedConversationID: lane.conversationID
             )
             guard ok else {
                 let err = terminal.actionError ?? "Mac Agent Terminal refused the instruction."
@@ -3086,13 +3106,15 @@ final class PhoneToolBelt {
             if openOnGlasses {
                 let spoken = "Sent to \(target.label) on your Mac."
                 dismissConversation()
-                brain.glassesTerminal.openSessionByVoice(provider: target.provider)
+                brain.glassesTerminal.openSessionByVoice(provider: lane.id)
                 return PhoneToolOutcome(receipt, claimsLens: true, spokenReceipt: spoken)
             }
             return PhoneToolOutcome(receipt, claimsLens: false)
 
         case "approve", "deny":
-            let ok = await terminal.decideApproval(decision: rawAction, provider: explicitTarget?.provider)
+            guard let lane = Self.terminalActionTarget(explicitTarget?.provider, agents: agents,
+                                                        approval: true) else { return chooseSession }
+            let ok = await terminal.decideApproval(decision: rawAction, provider: lane.id, expectedConversationID: lane.conversationID)
             guard ok else {
                 let err = terminal.actionError ?? "Could not \(rawAction) pending approval."
                 return PhoneToolOutcome("error: \(err)", claimsLens: false)
@@ -3103,17 +3125,17 @@ final class PhoneToolBelt {
                 : "Denied pending tool request\(agentSuffix) on your Mac."
             let receipt = terminal.notice ?? fallbackNotice
             if Self.boolArg(args, "open_on_glasses") == true {
-                let targetProvider = explicitTarget?.provider
-                    ?? Self.normalizeAgentTarget(terminal.state.assistantSeat)?.provider
-                    ?? "claude"
                 dismissConversation()
-                brain.glassesTerminal.openSessionByVoice(provider: targetProvider)
+                brain.glassesTerminal.openSessionByVoice(provider: lane.id)
                 return PhoneToolOutcome(receipt, claimsLens: true, spokenReceipt: receipt)
             }
             return PhoneToolOutcome(receipt, claimsLens: false)
 
         case "cancel_run":
-            let ok = await terminal.cancelRun(provider: explicitTarget?.provider)
+            guard let lane = Self.terminalActionTarget(explicitTarget?.provider, agents: agents,
+                                                        approval: false) else { return chooseSession }
+            let ok = await terminal.cancelRun(provider: lane.id, expectedConversationID: lane.conversationID,
+                                              expectedRunID: lane.runID)
             guard ok else {
                 let err = terminal.actionError ?? "Could not cancel the active run."
                 return PhoneToolOutcome("error: \(err)", claimsLens: false)
@@ -3121,11 +3143,8 @@ final class PhoneToolBelt {
             let agentSuffix = explicitTarget.map { " on \($0.label)" } ?? ""
             let receipt = terminal.notice ?? "Cancelled active run\(agentSuffix) on your Mac."
             if Self.boolArg(args, "open_on_glasses") == true {
-                let targetProvider = explicitTarget?.provider
-                    ?? Self.normalizeAgentTarget(terminal.state.assistantSeat)?.provider
-                    ?? "claude"
                 dismissConversation()
-                brain.glassesTerminal.openSessionByVoice(provider: targetProvider)
+                brain.glassesTerminal.openSessionByVoice(provider: lane.id)
                 return PhoneToolOutcome(receipt, claimsLens: true, spokenReceipt: receipt)
             }
             return PhoneToolOutcome(receipt, claimsLens: false)
@@ -3134,10 +3153,10 @@ final class PhoneToolBelt {
             let target = explicitTarget
                 ?? Self.normalizeAgentTarget(terminal.state.assistantSeat)
                 ?? ("claude", "Claude Code")
-            let laneKey = terminal.state.agents
-                .first(where: { $0.provider.lowercased() == target.provider })?.name
-                ?? target.provider
-            let ok = await terminal.newSession(lane: laneKey)
+            guard let lane = GlassesTerminal.findAgent(matching: target.provider, in: agents) else {
+                return chooseSession
+            }
+            let ok = await terminal.newSession(lane: lane.id, expectedConversationID: lane.conversationID)
             guard ok else {
                 let err = terminal.actionError ?? "Could not start a new \(target.label) session."
                 return PhoneToolOutcome("error: \(err)", claimsLens: false)
@@ -3145,7 +3164,7 @@ final class PhoneToolBelt {
             let receipt = terminal.notice ?? "Started a new \(target.label) session on your Mac."
             if Self.boolArg(args, "open_on_glasses") == true {
                 dismissConversation()
-                brain.glassesTerminal.openSessionByVoice(provider: target.provider)
+                brain.glassesTerminal.openSessionByVoice(provider: lane.id)
                 return PhoneToolOutcome(receipt, claimsLens: true, spokenReceipt: receipt)
             }
             return PhoneToolOutcome(receipt, claimsLens: false)

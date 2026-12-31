@@ -1472,6 +1472,140 @@ private enum PageThumbnailCache {
     }
 }
 
+/// The phone and the lenses control the same capture. Keep partial words out
+/// of NotesModel so each speech update doesn't reload the notebook editor.
+private struct QuickNoteSessionRow: View {
+    let reloadSavedNotes: () -> Void
+    @State private var live: QuickNotes.LiveSnapshot?
+    @State private var showing = false
+    @State private var working = false
+    @State private var receipt = ""
+    @ObservedObject private var settings = JOATSettings.shared.notes
+
+    private func refresh() {
+        let next = JOATRuntime.shared.brain?.quickNotes.liveSnapshot
+        if live?.id != next?.id {
+            if live != nil { reloadSavedNotes() }
+            if next != nil { receipt = "" }
+        }
+        if live != next { live = next }
+    }
+
+    private func perform(_ action: String, id: String?) {
+        guard !working else { return }
+        guard let notes = JOATRuntime.shared.brain?.quickNotes else {
+            receipt = "Quick Notes is still starting. Try again in a moment."
+            return
+        }
+        working = true
+        receipt = ""
+        Task { @MainActor in
+            let result = await notes.controlFromPhone(action, sessionID: id)
+            refresh()
+            if live == nil || live?.id == id { receipt = result }
+            working = false
+        }
+    }
+
+    private func status(_ note: QuickNotes.LiveSnapshot) -> String {
+        if note.discardPending { return "Waiting for discard confirmation" }
+        if note.saving { return "Finishing audio…" }
+        if note.holding { return "Hold to talk active" }
+        if !note.recording { return "Paused" }
+        let mic = note.micSource == "phone" ? "iPhone" : "Glasses"
+        return note.stalled ? "Waiting for audio · \(mic)" : "Recording · \(mic)"
+    }
+
+    var body: some View {
+        Button {
+            refresh()
+            receipt = ""
+            showing = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: live?.recording == true ? "waveform.circle.fill" : "waveform.circle")
+                    .font(.title).foregroundStyle(JoatTheme.accent)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(live?.title ?? "Quick Notes").font(.headline).foregroundStyle(.primary).lineLimit(1)
+                    Text(live.map(status) ?? "Record a conversation or review settings")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("quickNote.session")
+        .onAppear { refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: QuickNotes.liveChangedNotification)) { _ in refresh() }
+        .sheet(isPresented: $showing) {
+            NavigationStack {
+                List {
+                    if let note = live {
+                        Section {
+                            Text(note.title).font(.headline)
+                            Label(status(note), systemImage: note.recording ? "waveform" : "pause.circle")
+                                .foregroundStyle(note.stalled ? Color.orange : JoatTheme.accent)
+                            HStack {
+                                Button(note.recording ? "Pause" : "Resume") {
+                                    perform(note.recording ? "pause" : "resume", id: note.id)
+                                }
+                                .buttonStyle(.bordered)
+                                Spacer()
+                                Button("Save") { perform("stop", id: note.id) }
+                                    .buttonStyle(.borderedProminent)
+                            }
+                            .disabled(working || note.saving || note.holding || note.discardPending)
+                        }
+                        if settings.aiCuesEnabled && !note.cues.isEmpty {
+                            Section("AI cues") {
+                                ForEach(note.cues.indices.reversed(), id: \.self) { i in
+                                    Text(note.cues[i]).textSelection(.enabled)
+                                }
+                            }
+                        }
+                        Section("Live transcript") {
+                            if note.transcript.isEmpty {
+                                Text("No words captured yet.").foregroundStyle(.secondary)
+                            } else {
+                                ScrollView {
+                                    Text(note.transcript).textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .defaultScrollAnchor(.bottom)
+                                .defaultScrollAnchor(.top, for: .alignment)
+                                .frame(height: 250)
+                                .id(note.id)
+                            }
+                        }
+                    } else {
+                        Section {
+                            Button { perform("start", id: nil) } label: {
+                                Label("Start Quick Note", systemImage: "record.circle")
+                            }
+                            .disabled(working)
+                            .accessibilityIdentifier("quickNote.start")
+                        } footer: {
+                            Text("Use the same conversation on your iPhone and glasses. Closing this window keeps the recording open.")
+                        }
+                    }
+                    if working { ProgressView() }
+                    if !receipt.isEmpty { Text(receipt).font(.callout).accessibilityIdentifier("quickNote.receipt") }
+                    NavigationLink { QuickNotePreferences() } label: {
+                        Label("Conversation settings", systemImage: "slider.horizontal.3")
+                    }
+                }
+                .navigationTitle("Quick Notes")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showing = false } } }
+            }
+            .onAppear { refresh() }
+        }
+    }
+}
+
 struct NotesView: View {
     @ObservedObject var model: NotesModel
     @ObservedObject private var prep = JOATRuntime.shared.prep
@@ -1789,6 +1923,13 @@ struct NotesView: View {
                 .listRowSeparator(.hidden)
             }
 
+            if (filter == .all || filter == .voice) && searchQuery.isEmpty {
+                Section {
+                    QuickNoteSessionRow { model.reload() }
+                        .listRowBackground(JoatTheme.card)
+                }
+            }
+
             if filter == .prep {
                 prepSections(isSplit: isSplit)
             } else {
@@ -1838,7 +1979,7 @@ struct NotesView: View {
                         .foregroundStyle(JoatTheme.accent)
                     Text(emptyNotesTitle)
                         .font(.subheadline.weight(.semibold))
-                    Text("Tap New Page to write with Apple Pencil, or start a QuickNote on your Even G2 glasses.")
+                    Text("Tap New Page to write or type, or start a Quick Note from your iPhone or glasses.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -3568,6 +3709,13 @@ struct AgentsView: View {
         NavigationStack {
             List {
                 connectionSection
+                if model.configured, !readyAgents.isEmpty {
+                    Section("Sessions") {
+                        ForEach(readyAgents) { agent in
+                            sessionRow(agent)
+                        }
+                    }
+                }
                 MacPairingSection(model: model)
                 sharedConnectorsSection
                 if let login = model.state.login {
@@ -3883,6 +4031,61 @@ struct AgentsView: View {
     }
 
     @ViewBuilder
+    private func sessionRow(_ agent: MacTerminal.AgentItem) -> some View {
+        let pending = max(agent.pendingApprovals, agent.pendingApprovalItems.count)
+        let switchingDisabled = model.connectionState != .connected || model.isPerformingAction
+            || agent.busy || pending > 0
+        DisclosureGroup {
+            if let request = agent.pendingApprovalItems.first {
+                Label(request.summary.isEmpty ? request.kind : request.summary, systemImage: "hand.raised")
+                    .font(.callout)
+                    .textSelection(.enabled)
+            }
+            ForEach(Array(agent.recentMessages.enumerated()), id: \.offset) { _, message in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(message.role == "user" ? "You" : (message.role == "status" ? "Status" : agent.displayTitle))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(message.text)
+                        .font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+                .padding(.vertical, 4)
+            }
+            Button {
+                Task { await model.newSession(lane: agent.id, expectedConversationID: agent.conversationID) }
+            } label: {
+                Label("New session", systemImage: "plus.bubble")
+            }
+            .disabled(switchingDisabled)
+            if !agent.sessions.isEmpty {
+                Menu {
+                    ForEach(agent.sessions) { item in
+                        Button(item.label) {
+                            Task { await model.resumeSession(provider: agent.id, sessionKey: item.key, expectedConversationID: agent.conversationID) }
+                        }
+                    }
+                } label: {
+                    Label("Resume session", systemImage: "clock.arrow.circlepath")
+                }
+                .disabled(switchingDisabled)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(agent.activeSessionTitle ?? agent.displayTitle)
+                    .font(.headline)
+                    .lineLimit(2)
+                let status = pending > 0 ? "Approval needed" : (agent.busy ? "Working" : "Ready")
+                Text([agent.activeSessionTitle == nil ? nil : agent.displayTitle,
+                      model.connectionState == .connected ? status : "Last known session"]
+                    .compactMap { $0 }.joined(separator: " · "))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
     private func agentSection(_ agent: MacTerminal.AgentItem) -> some View {
         let badge = agentBadge(agent)
         let choices = modelChoices(for: agent)
@@ -3937,14 +4140,6 @@ struct AgentsView: View {
                 }
                 .foregroundStyle(.primary)
 
-                if agent.loggedIn {
-                    Button {
-                        Task { await model.newSession(lane: agent.name) }
-                    } label: {
-                        Label("Start new session", systemImage: "plus.bubble")
-                    }
-                    .disabled(model.isPerformingAction)
-                }
             }
 
             if agent.provider.lowercased() == "antigravity" {
@@ -4149,8 +4344,9 @@ struct AgentsView: View {
             let label = agent.provider.lowercased() == "antigravity" ? "Needs API key" : "Signed out"
             return (label, "exclamationmark.circle.fill", JoatTheme.amber)
         }
-        if agent.pendingApprovals > 0 {
-            return ("Approval (\(agent.pendingApprovals))", "hand.raised.circle.fill", JoatTheme.amber)
+        let pending = max(agent.pendingApprovals, agent.pendingApprovalItems.count)
+        if pending > 0 {
+            return ("Approval (\(pending))", "hand.raised.circle.fill", JoatTheme.amber)
         }
         if agent.busy {
             return ("Working", "bolt.horizontal.circle.fill", JoatTheme.accent)
@@ -4491,7 +4687,7 @@ private struct GlassAlertSettings: View {
 }
 
 private struct QuickNotePreferences: View {
-    @ObservedObject private var mic = JOATSettings.shared.mic
+    @AppStorage(QuickNotes.micPreferenceKey, store: JOATSettings.resolveDefaultStore()) private var microphone = "default"
     @AppStorage(QuickNotes.cuePopupKey, store: JOATSettings.resolveDefaultStore()) private var popups = true
     @AppStorage(QuickNotes.cueDurationKey, store: JOATSettings.resolveDefaultStore()) private var duration = 5
     @ObservedObject private var notes = JOATSettings.shared.notes
@@ -4500,12 +4696,19 @@ private struct QuickNotePreferences: View {
     var body: some View {
         Form {
             Section {
-                Picker("Microphone", selection: $mic.mode) {
-                    ForEach(MicModeChoice.allCases) { mode in Text(mode.title).tag(mode) }
+                Picker("Voice input", selection: $microphone) {
+                    Text("Use JOAT setting").tag("default")
+                    Text("Glasses").tag("glasses")
+                    Text("iPhone").tag("phone")
                 }
-                Toggle("Live transcript on glasses", isOn: $transcript)
-            } header: { Text("Conversation") } footer: {
-                Text("The microphone is shared with other JOAT features. You can override it for one note on the glasses. Hiding the transcript keeps it on your iPhone.")
+                .pickerStyle(.inline)
+            } header: { Text("Voice input") } footer: {
+                Text("Applies to new Quick Notes. You can switch microphones for one note on your glasses.")
+            }
+            Section {
+                Toggle("Live transcript", isOn: $transcript)
+            } header: { Text("Glasses display") } footer: {
+                Text("You can hide the live transcript on your glasses and still see it on your iPhone.")
             }
             Section {
                 Toggle("AI cues", isOn: $notes.aiCuesEnabled)

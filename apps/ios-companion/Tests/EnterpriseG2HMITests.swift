@@ -70,6 +70,8 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
     var heldCommand: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
     var onOtaEvent: ((EnterpriseOtaProgressEvent) -> Void)?
 
+    var holdClockSync = false
+    var heldSync: ((Result<Void, Error>) -> Void)?
     var syncTimeCalls = 0
     var connectedSerials: [String] = []
     var endpointRequests: [(UUID?, UUID?)] = []
@@ -81,6 +83,15 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
     /// Hardware rule from the Dec 22 log: a picture sent while the 4-mic stream runs times out.
     var audioStreaming = false
     var imagesWhileStreaming = 0
+
+    /// Real beta.17 emits opening before delivering any page input.
+    func openPage(_ page: UInt32 = 1, generation: UInt64 = 1) {
+        onEvenHubEvent?(EnterpriseHubEvent(namespace: EnterpriseG2SessionManager.namespace,
+            serialNumber: "G2SN0012345678", endpointID: UUID(), side: "left",
+            sessionGeneration: generation, attemptGeneration: 1,
+            operation: UInt64(page), phase: "opening", event: nil, failure: nil,
+            heartbeatCount: 0, details: ["pageSessionId": page]))
+    }
 
     func updateLicensesData(_ jsonData: Data) throws {}
     private(set) var scanCalls = 0
@@ -95,6 +106,10 @@ private final class MockXCTestG2SDK: G2NativeSDKProtocol {
 
     func syncTime(completion: @escaping (Result<Void, Error>) -> Void) {
         syncTimeCalls += 1
+        if holdClockSync {
+            heldSync = completion
+            return
+        }
         completion(.success(()))
     }
 
@@ -229,6 +244,223 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertEqual(state.observe(.disconnected, pair: true, wasReady: true), "lost")
     }
 
+    func testNoteRecoveryUsesActiveSourceAndRespectsWearerClose() async throws {
+        var starts = 0
+        try await withControls(prepare: { link in
+            link.recordingMicSource = { "phone" }
+            link.phoneMicStarterOverrideForTesting = { starts += 1; return true }
+        }) { h in
+            let recovery: [String: Any] = ["kind": "audio.control", "open": true, "source": "phone",
+                                           "reason": "quicknotes", "recoverStalledInput": true]
+            XCTAssertEqual(starts, 1)
+            h.link.send(["kind": "policy.set", "micMode": "glasses"])
+            XCTAssertEqual(starts, 1)
+            h.link.send(recovery)
+            XCTAssertEqual(starts, 2)
+            h.link.recordingMicSource = { nil }
+            h.link.send(recovery)
+            XCTAssertEqual(starts, 2)
+            h.emit("exit", "temple", phase: "closed")
+            h.link.send(["kind": "audio.control", "open": false])
+            h.link.send(["kind": "policy.set", "micMode": "phone"])
+            XCTAssertEqual(starts, 2)
+        }
+    }
+
+    func testWearerExitDuringOrAfterRefusedRebuildStaysClosed() async throws {
+        for exitFirst in [true, false] {
+            try await withControls { h in
+                for _ in 0..<200 where h.session.scheduler.hasPendingWork { try await Task.sleep(for: .milliseconds(10)) }
+                h.sdk.holdNext = "rebuildPage"
+                h.link.send(["kind": "hud.list", "title": "MAIL", "requestId": "mail-1",
+                             "items": ["First", "Second"], "selectable": true, "hint": "tap"])
+                for _ in 0..<150 where h.sdk.heldCommand == nil { try await Task.sleep(for: .milliseconds(10)) }
+                let finish = try XCTUnwrap(h.sdk.heldCommand)
+                h.sdk.heldCommand = nil
+                if exitFirst {
+                    // SDK sends scoped exit before it completes the interrupted command.
+                    h.emit("exit", phase: "closed")
+                    finish(.failure(.disconnected))
+                } else {
+                    // The existing page survives immediate rejection. Exit during its backoff.
+                    finish(.failure(.invalidArguments))
+                    h.emit("exit", phase: "closed")
+                }
+                let count = h.sdk.sentCommands.count
+                try await Task.sleep(for: .milliseconds(550))
+                XCTAssertTrue(h.session.scheduler.closedByWearer)
+                XCTAssertFalse(h.session.scheduler.hasPageLease)
+                XCTAssertEqual(h.sdk.sentCommands.count, count)
+                h.emit("menuStartup", page: nil)
+                for _ in 0..<150 where !h.session.scheduler.isPageActive { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertTrue(h.session.scheduler.isPageActive)
+            }
+        }
+    }
+
+    func testOldClockSyncCannotCompleteAReplacementSDKWithSameGeneration() async throws {
+        let cases: [(Bool, EnterpriseTempleSide?)] = [
+            (true, nil), (false, nil), (true, .left), (true, .right), (false, .left), (false, .right)
+        ]
+        for (automatic, lateSide) in cases {
+            let name = UUID().uuidString
+            let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { prefs.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: dir) }
+            let store = EnterpriseLicenseStore(documentsDirectory: dir, bundle: .main)
+            let sn = "G2SN0012345678"
+            _ = try store.saveImportedLicense(jsonData: JSONSerialization.data(withJSONObject: [
+                "format": "enterprise-sdk-license-v1", "app_id": "com.joat.brain",
+                "licenses": [["sn": sn, "signature": Data(repeating: 22, count: 64).base64EncodedString()]]
+            ]))
+            let settings = JOATSettings(defaults: prefs)
+            settings.enterprise.autoConnectSavedPair = true
+            settings.enterprise.autoSyncTimeOnConnect = automatic
+            settings.enterprise.upsertSavedPair(SavedG2EndpointRecord(serialNumber: sn,
+                leftUUID: UUID().uuidString, rightUUID: UUID().uuidString, lastConnectedAt: Date()))
+            var owners: [MockXCTestG2SDK] = []
+            var pending: [DispatchWorkItem] = []
+            let session = EnterpriseG2SessionManager(licenseStore: store, settings: settings,
+                sdkFactory: { _, _, _, connection, _, _, _ in
+                    let sdk = MockXCTestG2SDK()
+                    sdk.onEvent = connection
+                    sdk.holdClockSync = true
+                    owners.append(sdk)
+                    return sdk
+                }, initialBluetoothState: .poweredOn, foregroundActiveProvider: { true },
+                preConnectDiscoveryTimeout: 0, scheduleConnectionWork: { _, item in pending.append(item) })
+            var restores = 0
+            session.onPairReady = { _ in restores += 1 }
+            session.onRestoreWorkspace = { restores += 1 }
+            session.bootIfPossible()
+            defer { session.disconnect() }
+            func event(_ phase: EnterpriseConnectionPhase, _ generation: UInt64, _ reason: String? = nil,
+                       side: EnterpriseTempleSide? = nil) {
+                owners.last?.onEvent?(EnterpriseConnectionEvent(namespace: EnterpriseG2SessionManager.namespace,
+                    serialNumber: sn, side: side, endpointID: nil,
+                    sessionGeneration: generation, attemptGeneration: 1, phase: phase, failure: reason))
+            }
+            func startSync() async throws -> (Result<Void, Error>) -> Void {
+                event(.ready, 1)
+                if !automatic { session.syncClockNow() }
+                for _ in 0..<100 where owners.last?.heldSync == nil { try await Task.sleep(for: .milliseconds(10)) }
+                return try XCTUnwrap(owners.last?.heldSync)
+            }
+            let old = try await startSync()
+            XCTAssertTrue(session.hasAuthenticatedPair)
+            event(.disconnected, 1)
+            event(.connecting, 2, side: .left)
+            event(.failed, 2, "connectionFailed", side: .left)
+            if let lateSide { event(.disconnected, 2, side: lateSide) }
+            event(.disconnected, 2)
+            try XCTUnwrap(pending.popLast()).perform()
+            for attempt in 1...5 {
+                event(.failed, 2, "busy")
+                try XCTUnwrap(pending.popLast()).perform()
+                XCTAssertEqual(owners.count, attempt < 5 ? 1 : 2, "late side: \(String(describing: lateSide))")
+            }
+            let current = try await startSync()
+            let before = restores
+            old(.success(()))
+            XCTAssertFalse(session.isReady)
+            XCTAssertEqual(restores, before)
+            current(.success(()))
+            XCTAssertTrue(session.isReady)
+            XCTAssertEqual(restores, before + 1)
+
+            // Real handshake progress on another generation invalidates the
+            // retired failure. Busy alone must never evict a healthy SDK.
+            if automatic && lateSide == nil {
+                event(.disconnected, 1)
+                event(.connecting, 2, side: .left)
+                event(.failed, 2, "connectionFailed", side: .left)
+                event(.disconnected, 2)
+                try XCTUnwrap(pending.popLast()).perform()
+                for _ in 0..<4 {
+                    event(.failed, 2, "busy")
+                    try XCTUnwrap(pending.popLast()).perform()
+                }
+                event(.connecting, 3, side: .left)
+                event(.enterpriseAuthorizing, 3, side: .left)
+                event(.failed, 3, "authorizationNotificationFailed", side: .left)
+                event(.disconnected, 3)
+                try XCTUnwrap(pending.popLast()).perform()
+                for _ in 0..<5 {
+                    event(.failed, 3, "busy")
+                    try XCTUnwrap(pending.popLast()).perform()
+                }
+                XCTAssertEqual(owners.count, 2)
+            }
+        }
+    }
+
+    func testClockSyncCannotReopenAClosedWorkspace() async throws {
+        try await withControls { h in
+            h.emit("exit", "temple", phase: "closed")
+            let start = h.sdk.sentCommands.count
+            let syncs = h.sdk.syncTimeCalls
+            let synced: Result<Void, Error> = await withCheckedContinuation { continuation in
+                h.session.syncClockNow { continuation.resume(returning: $0) }
+            }
+            try synced.get()
+            XCTAssertEqual(h.sdk.syncTimeCalls, syncs + 1)
+            XCTAssertTrue(h.session.scheduler.closedByWearer)
+            XCTAssertFalse(h.session.scheduler.hasPageLease)
+            XCTAssertEqual(h.sdk.sentCommands.count, start)
+            h.emit("menuStartup", page: nil)
+            for _ in 0..<150 where !h.session.scheduler.isPageActive { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(h.session.scheduler.isPageActive)
+        }
+    }
+
+    func testIdlePageDoesNotRefreshClockOrRetireTheLivePage() async throws {
+        try await withControls { h in
+            let ref = Date()
+            h.link.clockNowProviderForTesting = { ref.addingTimeInterval(120) }
+            let before = h.sdk.sentCommands.count
+            let streaming = h.session.scheduler.isAudioStreaming
+            h.emit("timeoutPageEnter", page: nil)
+            h.link.runSpineClockMinuteTick()
+            h.emit("foregroundExit")
+            h.emit("timeoutPageExit", page: nil)
+            h.link.runSpineClockMinuteTick()
+            XCTAssertEqual(h.sdk.sentCommands.count, before)
+            XCTAssertEqual(h.session.scheduler.isAudioStreaming, streaming)
+            XCTAssertTrue(h.session.scheduler.isPageActive)
+            XCTAssertFalse(h.session.scheduler.closedByWearer)
+            h.emit("foregroundEnter")
+            h.link.runSpineClockMinuteTick()
+            XCTAssertTrue(h.sdk.sentCommands.dropFirst(before).contains {
+                $0.name == "updateText" && $0.parameters["containerName"] as? String == "time"
+            })
+        }
+    }
+
+    func testRetiredPageCannotReplayAQueuedMicEnableOrImageRetry() throws {
+        let scheduler = G2CommandScheduler()
+        let sdk = MockXCTestG2SDK()
+        scheduler.executor = sdk.executeEvenHubCommand
+        scheduler.setReady(true)
+        scheduler.noteHubLifecycleEvent(.active)
+        sdk.holdNext = "updateImage"
+        scheduler.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: Data([1]))
+        let finish = try XCTUnwrap(sdk.heldCommand)
+        sdk.heldCommand = nil
+        var cancelled = false
+        scheduler.enqueueImageUpdate(containerId: 18, containerName: "hdr-right", bmp4Data: Data([2])) {
+            if case .failure(.cancelled) = $0 { cancelled = true }
+        }
+        scheduler.enqueueAudioControl(enabled: true)
+        scheduler.noteHubLifecycleEvent(.failed, failure: "busy")
+        finish(.failure(.busy))
+        XCTAssertTrue(cancelled)
+        XCTAssertFalse(scheduler.hasPendingWork)
+        scheduler.enqueuePage(name: "createPage", parameters: [:])
+        XCTAssertEqual(sdk.sentCommands.map(\.name), ["updateImage", "createPage"])
+        XCTAssertFalse(scheduler.isAudioStreaming)
+    }
+
     func testClosedPageSurvivesBluetoothRecoveryUntilExplicitStart() async throws {
         try await withControls { h in
             h.emit("exit", "temple", phase: "closed")
@@ -266,9 +498,11 @@ final class EnterpriseG2HMITests: XCTestCase {
         settings.enterprise.autoConnectSavedPair = true
         let sdk = MockXCTestG2SDK()
         var foreground = false
+        var timers: [(TimeInterval, DispatchWorkItem)] = []
         let session = EnterpriseG2SessionManager(licenseStore: store, settings: settings,
             sdkFactory: { _, _, _, connection, _, _, _ in sdk.onEvent = connection; return sdk },
-            initialBluetoothState: .poweredOn, foregroundActiveProvider: { foreground })
+            initialBluetoothState: .poweredOn, foregroundActiveProvider: { foreground },
+            scheduleConnectionWork: { timers.append(($0, $1)) })
         session.bootIfPossible()
         defer { session.disconnect() }
         let left = UUID(), right = UUID()
@@ -283,17 +517,26 @@ final class EnterpriseG2HMITests: XCTestCase {
         event(.discovered, .right, 0)
         session.connect(serialNumber: sn)
         event(.ready, nil, 1)
+        XCTAssertTrue(session.isReady)
         let prior = sdk.endpointRequests.count
         event(.disconnected, nil, 1)
         event(.waitingForForeground, nil, 1)
+        event(.disconnected, .right, 1)
+        XCTAssertTrue(session.isConnectInProgressOrRetrying, "A retired side cannot release Even's foreground request")
         // iOS can notify the host before Even's foreground observer resumes the held pair.
         foreground = true
         session.handleAppDidBecomeActive()
-        try await Task.sleep(nanoseconds: 250_000_000)
+        try XCTUnwrap(timers.popLast()).1.perform()
         XCTAssertEqual(sdk.endpointRequests.count, prior, "Unlock must leave the held request with Even")
         event(.connecting, .left, 2)
+        XCTAssertEqual(session.leftPhase, .connecting)
         event(.failed, .left, 2, "connectionFailed")
         event(.disconnected, nil, 2)
+        event(.connecting, .right, 2)
+        event(.enterpriseAuthorizing, .left, 2)
+        XCTAssertFalse(session.isConnectInProgressOrRetrying)
+        XCTAssertEqual(session.leftPhase, .disconnected)
+        XCTAssertEqual(session.rightPhase, .disconnected)
         session.connect(serialNumber: sn)
         event(.failed, .right, 3, "authorizationNotificationFailed")
         event(.disconnected, nil, 3)
@@ -307,12 +550,18 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertEqual(sdk.endpointRequests.last?.0, left, "A failed lookup handshake cannot clear recovery")
         XCTAssertEqual(sdk.endpointRequests.last?.1, right)
         event(.ready, nil, 5)
+        XCTAssertTrue(session.isReady)
         foreground = false
         let count = sdk.endpointRequests.count
         event(.disconnected, nil, 5)
         event(.waitingForForeground, nil, 5)
+        event(.disconnected, .left, 5)
+        let fallback = try XCTUnwrap(timers.popLast())
+        XCTAssertEqual(fallback.0, 0.12)
+        event(.failed, nil, 5, "busy")
         _ = session.checkLink(reason: "locked watchdog")
-        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(fallback.1.isCancelled, "Unrelated busy must preserve the locked fallback")
+        fallback.1.perform()
         XCTAssertEqual(sdk.endpointRequests.count, count + 1)
         XCTAssertNil(sdk.endpointRequests.last?.0, "Locked fallback must stay available")
         event(.connecting, .left, 6)
@@ -321,6 +570,25 @@ final class EnterpriseG2HMITests: XCTestCase {
         foreground = true
         session.handleAppDidBecomeActive()
         XCTAssertNil(sdk.endpointRequests.last?.0, "Whole-pair ready cleared the streak")
+
+        event(.ready, nil, 7)
+        foreground = false
+        event(.disconnected, nil, 7)
+        event(.waitingForForeground, nil, 7)
+        let lockedFallback = try XCTUnwrap(timers.popLast())
+        foreground = true
+        let beforeBusy = sdk.endpointRequests.count
+        session.handleAppDidBecomeActive()
+        event(.failed, nil, 7, "busy")
+        lockedFallback.1.perform()
+        XCTAssertEqual(sdk.endpointRequests.count, beforeBusy)
+        let retry = try XCTUnwrap(timers.popLast())
+        XCTAssertEqual(retry.0, 1.35)
+        retry.1.perform()
+        XCTAssertEqual(sdk.endpointRequests.count, beforeBusy + 1, "Even consumed the hold before rejecting the resume")
+        event(.connecting, .left, 8)
+        event(.ready, nil, 8)
+        XCTAssertTrue(session.isReady)
     }
 
     func testIncompleteFirstDiscoveryReleasesConnect() async throws {
@@ -798,6 +1066,29 @@ final class EnterpriseG2HMITests: XCTestCase {
         try await flush()
         XCTAssertEqual(log, ["off", "updateImage", "on"])
         XCTAssertTrue(scheduler.isAudioStreaming)
+    }
+
+    func testInvalidInitialFixKeepsPendingMapRender() async throws {
+        try await withControls { h in
+            h.link.send(["kind": "navigation.route", "phoneFixes": true,
+                         "sessionId": "initial", "routeId": "walk", "revision": 1,
+                         "plan": ["mode": "walking",
+                                  "geometry": [["latitude": 41.923, "longitude": -87.646],
+                                               ["latitude": 41.925, "longitude": -87.646]],
+                                  "steps": [["id": "one", "maneuver": "turn_right",
+                                             "instruction": "Right on Main", "distanceAlongRouteM": 220.0]]]])
+            h.link.send(["kind": "navigation.fix", "sessionId": "initial",
+                         "latitude": 91.0, "longitude": -87.646, "accuracy": 8.0])
+            for _ in 0..<200 {
+                if h.sdk.sentCommands.contains(where: {
+                    $0.name == "updateImage" && $0.parameters["containerName"] as? String == "nav-map"
+                }) { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(h.sdk.sentCommands.contains {
+                $0.name == "updateImage" && $0.parameters["containerName"] as? String == "nav-map"
+            })
+        }
     }
 
     func testWalkRestoresMapAndTurnAfterPairLoss() async throws {
@@ -1392,6 +1683,41 @@ final class EnterpriseG2HMITests: XCTestCase {
         try await body(controls)
     }
 
+    func testGlassesPCMRequiresAckAndStopsBeforeMuteAckOrPhoneSwitch() async throws {
+        for switchToPhone in [false, true] {
+            try await withControls(prepare: { link in
+                link.recordingMicSource = { "on_demand" }
+                link.phoneMicStarterOverrideForTesting = { true }
+            }) { h in
+                let pcm = Data(repeating: 0x11, count: 640)
+                h.sdk.holdNext = "audioControl"
+                h.link.send(["kind": "audio.control", "open": true, "source": "glasses"])
+                for _ in 0..<150 where h.sdk.heldCommand == nil { try await Task.sleep(for: .milliseconds(10)) }
+                let enable = try XCTUnwrap(h.sdk.heldCommand)
+                h.sdk.heldCommand = nil
+                h.session.onAudioPCM?(pcm, "self", 10)
+                XCTAssertNil(h.link.lastGlassesDirection, "No input before acknowledgement")
+                enable(.success([:]))
+                for _ in 0..<150 where h.session.scheduler.hasPendingWork { try await Task.sleep(for: .milliseconds(10)) }
+                h.session.onAudioPCM?(pcm, "self", 20)
+                XCTAssertEqual(h.link.lastGlassesDirection, 20)
+                XCTAssertEqual(h.link.dominantSpeakerRole().selfFrames, 1)
+
+                h.sdk.holdNext = "audioControl"
+                h.link.send(["kind": "audio.control", "open": switchToPhone,
+                             "source": switchToPhone ? "phone" : "glasses"])
+                for _ in 0..<150 where h.sdk.heldCommand == nil { try await Task.sleep(for: .milliseconds(10)) }
+                let mute = try XCTUnwrap(h.sdk.heldCommand)
+                h.sdk.heldCommand = nil
+                XCTAssertTrue(h.session.scheduler.isAudioStreaming, "The old stream still has a firmware lease")
+                XCTAssertEqual(h.link.micIsCurrentlyOpen, switchToPhone)
+                h.session.onAudioPCM?(pcm, "self", 30)
+                XCTAssertEqual(h.link.lastGlassesDirection, 20, "Late frames cannot enter speaker tracking or speech input")
+                mute(.success([:]))
+            }
+        }
+    }
+
     func testPairingAndTerminalRejectOfflineStaleAndMalformedResponses() async throws {
         let token = String(repeating: "t", count: 32)
         func parse(_ host: String, credential: String) throws -> MacPairing {
@@ -1507,6 +1833,73 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
     }
 
+    func testManualDisconnectFencesDelayedReadyBeforeNextGeneration() async throws {
+        try await withControls { h in
+            h.session.disconnect()
+            h.session.connect(serialNumber: h.serial)
+            h.connection(.ready, generation: 7)
+            XCTAssertFalse(h.session.isReady, "Retired READY must not reopen the old G2 session")
+            h.connection(.ready, generation: 8)
+            XCTAssertTrue(h.session.isReady)
+        }
+    }
+
+    func testStaticTileRecoversAfterPauseRefusalsWithoutWakingClosedPage() async throws {
+        for closed in [false, true] {
+            let sdk = MockXCTestG2SDK()
+            let scheduler = G2CommandScheduler()
+            scheduler.executor = sdk.executeEvenHubCommand
+            scheduler.picturesBeforeMicProvider = { true }
+            scheduler.streamSmallImagesProvider = { false }
+            scheduler.setReady(true)
+            let presenter = GlassWorkspacePresenter(scheduler: scheduler)
+            let tile = G2ImageContainerSpec(id: 20, name: "nav-map", x: 296, y: 56,
+                                            width: 264, height: 144, bmp4Data: Data(repeating: 1, count: 19126))
+            var spec = G2PageSpec(
+                textContainers: [G2TextContainerSpec(id: 1, name: "main", x: 0, y: 0, width: 100,
+                                                      height: 40, content: "Route", isEventCapture: true)],
+                imageContainers: [tile])
+            presenter.present(spec)
+            scheduler.enqueueAudioControl(enabled: true)
+            sdk.refuse = ("audioControl", .deviceRejected, 3)
+            spec.imageContainers[0].bmp4Data = Data(repeating: 2, count: 19126)
+            presenter.present(spec)
+            for _ in 0..<250 where (sdk.refuse?.times ?? 0) > 0 { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(sdk.refuse?.times, 0)
+            scheduler.closedByWearer = closed
+            try await Task.sleep(for: .milliseconds(1200))
+            let images = sdk.sentCommands.filter { $0.name == "updateImage" }
+            XCTAssertEqual(images.count, closed ? 1 : 2)
+            XCTAssertEqual(images.last?.parameters["data"] as? Data, closed ? tile.bmp4Data : spec.imageContainers[0].bmp4Data)
+            XCTAssertEqual(sdk.imagesWhileStreaming, 0)
+            XCTAssertEqual(sdk.sentCommands.filter { $0.name == "createPage" }.count, 1)
+        }
+    }
+
+    func testImageResumeRejectionReachesCaptureOwner() async throws {
+        let scheduler = G2CommandScheduler()
+        scheduler.picturesBeforeMicProvider = { true }
+        scheduler.streamSmallImagesProvider = { false }
+        var openings = 0
+        var refusals = 0
+        scheduler.onAudioRefused = { refusals += 1 }
+        scheduler.executor = { name, parameters, done in
+            if name == "audioControl", parameters["enabled"] as? Bool == true {
+                openings += 1
+                if openings > 1 { done(.failure(.deviceRejected)); return }
+            }
+            done(.success([:]))
+        }
+        scheduler.setReady(true)
+        scheduler.enqueuePage(name: "createPage", parameters: ["widgetId": 11417])
+        scheduler.enqueueAudioControl(enabled: true)
+        scheduler.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: Data(repeating: 2, count: 19126))
+        for _ in 0..<200 where scheduler.hasPendingWork { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(openings, 2)
+        XCTAssertFalse(scheduler.isAudioStreaming)
+        XCTAssertEqual(refusals, 1, "A rejected resume cannot silently strand the wearer")
+    }
+
     func testRecoveryRejectsLateReadyWhileNewPairIsConnecting() async throws {
         try await withControls { h in
             h.connection(.disconnected)
@@ -1589,9 +1982,13 @@ final class EnterpriseG2HMITests: XCTestCase {
     func testNewSessionMenuFollowsTheDisplayedAgent() async throws {
         try await withControls { h in
             var selections = [String]()
+            var switched = [String]()
             h.link.onUplink = { _, message, _ in
-                guard let event = message["event"] as? [String: Any],
-                      event["selectedName"] as? String == "terminal-new-session" else { return }
+                guard let event = message["event"] as? [String: Any] else { return }
+                if event["selectedName"] as? String == "terminal-switch-antigravity" {
+                    switched.append((event["laneKey"] as? String ?? "") + "/" + (event["openingSelectionId"] as? String ?? ""))
+                }
+                guard event["selectedName"] as? String == "terminal-new-session" else { return }
                 selections.append(event["openingSelectionId"] as? String ?? "")
             }
             @MainActor func display(_ lane: String) async throws -> Int {
@@ -1603,7 +2000,12 @@ final class EnterpriseG2HMITests: XCTestCase {
                 return try XCTUnwrap(h.link.presenter.activeSpec?.menuItems.first { $0.itemName == "+ New session" }?.itemId)
             }
             let old = try await display("claude")
+            let formerSwitch = try XCTUnwrap(h.link.presenter.activeSpec?.menuItems.first { $0.itemName == "Switch: Antigravity" }?.itemId)
             let current = try await display("codex")
+            let currentSwitch = try XCTUnwrap(h.link.presenter.activeSpec?.menuItems.first { $0.itemName == "Switch: Antigravity" }?.itemId)
+            h.emit("menuItemClick", menuID: formerSwitch)
+            h.emit("menuItemClick", menuID: currentSwitch)
+            XCTAssertEqual(switched, ["codex/codex"])
             XCTAssertNotEqual(old, current)
             h.emit("menuItemClick", menuID: old)
             h.emit("menuItemClick", menuID: current)
@@ -1692,18 +2094,23 @@ final class EnterpriseG2HMITests: XCTestCase {
                 XCTAssertEqual(h.sdk.refuse?.times, 0, "\(command) was never refused")
                 XCTAssertFalse(h.session.scheduler.pageTransitionPending, "\(command): the screen was not drawn again")
                 if command == "createPage" {
+                    h.emit(nil, page: 43, phase: "opening")
+                    h.emit(nil, page: 43, phase: "active")
                     h.link.send(list)
                     for _ in 0..<300 where h.session.scheduler.hasPendingWork || h.session.scheduler.pageTransitionPending {
                         try await Task.sleep(nanoseconds: 10_000_000)
                     }
                 }
-                h.emit("click", "ring")
+                h.emit("click", "ring", page: command == "createPage" ? 43 : 42)
                 XCTAssertEqual(chosen, ["mail-1"], "\(command): the ring tap was dropped")
                 XCTAssertEqual(h.session.scheduler.checkInvariants(), [])
             }
         }
     }
 
+    /// Even: `isEventCapture` is for "Text and list containers; at most one per page", and only system
+    /// input names the ring. A page therefore needs exactly one such container, and a press has to do the
+    /// same thing whether it arrives as system input from the ring or a temple, or as the container's own.
     func testR1EmptyHomeFeedbackIsTextOnlyAndCannotClearAnArrival() async throws {
         try await withControls { h in
             try await listNotifications(h.link, [])
@@ -1755,9 +2162,6 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
     }
 
-    /// Even: `isEventCapture` is for "Text and list containers; at most one per page", and only system
-    /// input names the ring. A page therefore needs exactly one such container, and a press has to do the
-    /// same thing whether it arrives as system input from the ring or a temple, or as the container's own.
     func testRingPressesDoWhatTemplePressesDoOnEveryScreen() async throws {
         let screens: [(name: String, show: @MainActor (ControlFixture) async throws -> Void)] = [
             ("empty Home", { _ in }),
@@ -1905,6 +2309,236 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
     }
 
+    func testAssistantRestoresThinkingAndScrolledHistoryAfterBluetoothLoss() async throws {
+        var brain: Brain?
+        try await withControls(prepare: { link in
+            brain = Brain(stt: Transcriber(), shadow: nil, voice: Voice(), enterprise: link)
+            brain?.macMessages.stop()
+        }) { h in
+            let phone = try XCTUnwrap(brain)
+            @MainActor func content() -> String {
+                h.link.presenter.activeSpec?.textContainers.first { $0.name == "conversation" }?.content ?? ""
+            }
+            @MainActor func waitForPage() async throws {
+                for _ in 0..<200 where !h.session.scheduler.isPageActive || h.session.scheduler.hasPendingWork {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertTrue(h.session.scheduler.isPageActive)
+            }
+            phone.beginStreamingConversationForTesting(user: "What is happening?")
+            try await waitForPage()
+            let id = phone.currentConversationId
+            let turns = phone.currentTurns
+            h.connection(.disconnected)
+            h.connection(.ready, generation: 8)
+            try await waitForPage()
+            XCTAssertEqual(phone.currentConversationId, id)
+            XCTAssertEqual(phone.currentTurns, turns)
+            let thinking = content()
+            XCTAssertTrue(thinking.contains("Thinking"))
+            for _ in 0..<150 where content() == thinking { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(content().contains("Thinking"))
+            XCTAssertNotEqual(content(), thinking)
+            h.emit(nil, page: 43, generation: 8, phase: "opening")
+            h.emit(nil, page: 43, generation: 8, phase: "active")
+            let rows = (0..<12).map { ["role": "assistant", "text": "line-\($0)!"] }
+            h.link.send(["kind": "assistant.conversation", "conversationId": id, "revision": 5,
+                         "state": "answering", "turns": rows])
+            try await waitForPage()
+            h.emit("scrollUp", "ring", page: 43, generation: 8)
+            XCTAssertTrue(content().contains("line-10!"))
+            XCTAssertFalse(content().contains("line-11!"))
+            h.connection(.disconnected, generation: 8)
+            let before = h.sdk.sentCommands.count
+            h.link.send(["kind": "assistant.conversation", "conversationId": id, "revision": 6,
+                         "state": "ready", "turns": rows + [["role": "assistant", "text": "offline answer"]]])
+            XCTAssertEqual(h.sdk.sentCommands.count, before)
+            h.connection(.ready, generation: 9)
+            try await waitForPage()
+            XCTAssertTrue(content().contains("line-10!"))
+            XCTAssertFalse(content().contains("line-11!"))
+            h.emit(nil, page: 44, generation: 9, phase: "opening")
+            h.emit(nil, page: 44, generation: 9, phase: "active")
+            for _ in 0..<2 { h.emit("scrollDown", "ring", page: 44, generation: 9) }
+            XCTAssertTrue(content().contains("offline answer"))
+        }
+    }
+
+    func testRecoveryRejectsExplicitDisconnectClosedCardAndCompetingNotes() async throws {
+        for stop in ["disconnect", "exit", "notes", "dismiss"] {
+            try await withControls { h in
+                h.link.send(["kind": "assistant.conversation", "conversationId": "private", "revision": 1,
+                             "state": "ready", "turns": [["role": "assistant", "text": "private reply"]]])
+                for _ in 0..<150 where h.session.scheduler.hasPendingWork { try await Task.sleep(for: .milliseconds(10)) }
+                if stop == "exit" { h.emit("exit", "rightGlasses", phase: "closed") }
+                h.connection(.disconnected)
+                if stop == "disconnect" {
+                    h.session.disconnect()
+                    h.session.connect(serialNumber: h.serial)
+                } else if stop == "notes" {
+                    h.link.noteOwnsDisplay = { true }
+                } else if stop == "dismiss" {
+                    h.link.send(["kind": "assistant.conversation", "operation": "dismiss", "conversationId": "private"])
+                }
+                h.connection(.ready, generation: 8)
+                for _ in 0..<150 where !h.session.isReady { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertTrue(h.session.isReady, stop)
+                XCTAssertFalse(h.link.presenter.activeSpec?.textContainers.contains { $0.name == "conversation" } == true, stop)
+                if stop == "exit" { XCTAssertFalse(h.session.scheduler.hasPageLease) }
+            }
+        }
+    }
+
+    func testTerminalRefreshKeepsAssistantButNewVisitSwitchesSurface() async throws {
+        try await withControls { h in
+            @MainActor func terminal(_ visit: String, _ selection: String, _ state: String) {
+                h.link.send(["kind": "agent_terminal.view", "terminal": [
+                    "conversationId": "c1", "focus": "Claude", "state": state, "visitId": visit,
+                    "openingSelectionId": selection, "messages": [["id": "m", "role": "assistant", "text": selection]]
+                ]])
+            }
+            @MainActor func reader() -> String? {
+                h.link.presenter.activeSpec?.textContainers.first { $0.name == "conversation" }?.content
+            }
+            @MainActor func waitForPage() async throws {
+                for _ in 0..<200 where h.session.scheduler.hasPendingWork || !h.session.scheduler.isPageActive {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+            }
+            terminal("visit-a", "run-a", "running")
+            let rows = (0..<12).map { ["role": "assistant", "text": "line-\($0)!"] }
+            h.link.send(["kind": "assistant.conversation", "conversationId": "reader", "revision": 1,
+                         "state": "ready", "turns": rows])
+            try await waitForPage()
+            h.emit("scrollUp", "ring")
+            let reading = try XCTUnwrap(reader())
+            XCTAssertTrue(reading.contains("line-10!"))
+            XCTAssertFalse(reading.contains("line-11!"))
+            terminal("visit-a", "run-a", "running")
+            terminal("visit-a", "run-b", "running")
+            var stopped: [String] = []
+            h.link.onUplink = { kind, payload, _ in
+                if kind == "terminal.action", payload["action"] as? String == "cancel_terminal" {
+                    stopped.append(payload["openingSelectionId"] as? String ?? "")
+                }
+            }
+            try await waitForPage()
+            for source in ["temple", "ring"] {
+                h.emit("longPress", source)
+                h.emit("longPressRelease", source)
+            }
+            XCTAssertEqual(stopped, [])
+            XCTAssertEqual(reader(), reading)
+            h.emit("doubleClick", "temple")
+            try await waitForPage()
+            XCTAssertNil(reader())
+            h.emit("longPress", "ring")
+            h.emit("longPressRelease", "ring")
+            XCTAssertEqual(stopped, ["run-b"])
+            h.link.send(["kind": "assistant.conversation", "conversationId": "again", "revision": 1,
+                         "state": "ready", "turns": rows])
+            try await waitForPage()
+            h.emit("scrollUp", "ring")
+            try await waitForPage()
+            terminal("visit-a", "settled", "ready")
+            XCTAssertEqual(reader(), reading)
+            h.connection(.disconnected)
+            h.connection(.ready, generation: 8)
+            try await waitForPage()
+            XCTAssertEqual(reader(), reading)
+            h.emit(nil, page: 43, generation: 8, phase: "opening")
+            h.emit(nil, page: 43, generation: 8, phase: "active")
+            // The conversation wins recovery. Explicitly open a fresh terminal visit.
+            terminal("visit-c", "run-c", "running")
+            try await waitForPage()
+            XCTAssertNil(reader())
+            h.emit("longPress", "ring", page: 43, generation: 8)
+            h.emit("longPressRelease", "ring", page: 43, generation: 8)
+            XCTAssertEqual(stopped, ["run-b", "run-c"])
+            h.link.send(["kind": "assistant.conversation", "conversationId": "second", "revision": 1,
+                         "state": "ready", "turns": rows])
+            try await waitForPage()
+            XCTAssertNotNil(reader())
+            terminal("visit-b", "run-d", "ready")
+            XCTAssertNil(reader())
+        }
+    }
+
+    func testTerminalReconnectKeepsReaderAboveNewOutput() async throws {
+        try await withControls { h in
+            @MainActor func show(_ visit: String, count: Int, resumed: Bool = false) {
+                let messages = (0..<count).map { ["role": "assistant", "text": "turn-\($0)!"] }
+                h.link.send(["kind": "agent_terminal.view", "terminal": [
+                    "conversationId": "c1", "focus": "Claude", "state": "ready",
+                    "visitId": visit, "openingSelectionId": visit, "messages": messages, "resumedVisit": resumed
+                ]])
+            }
+            @MainActor func excerpt() -> [String] {
+                h.link.presenter.activeSpec?.textContainers.filter { $0.name.hasPrefix("terminal-txt") }.map(\.content) ?? []
+            }
+            show("v1", count: 12)
+            for _ in 0..<200 where h.session.scheduler.hasPendingWork { try await Task.sleep(for: .milliseconds(10)) }
+            h.emit("scrollUp", "ring")
+            let before = excerpt()
+            XCTAssertTrue(before.contains { $0.contains("turn-10!") })
+            XCTAssertFalse(before.contains { $0.contains("turn-11!") })
+            h.connection(.disconnected)
+            h.connection(.ready, generation: 8)
+            show("v2", count: 14, resumed: true)
+            XCTAssertEqual(excerpt(), before)
+            show("v2", count: 16, resumed: true)
+            XCTAssertEqual(excerpt(), before)
+            show("v3", count: 16)
+            XCTAssertTrue(excerpt().contains { $0.contains("turn-15!") })
+        }
+    }
+
+    func testContinueOnlyOffersAtEndOfCompletedReplyAndRoutesOneTap() async throws {
+        try await withControls { h in
+            var choices: [String] = []
+            h.link.onUplink = { kind, payload, _ in
+                guard kind == "input", let event = payload["event"] as? [String: Any],
+                      let action = event["selectedName"] as? String else { return }
+                choices.append(action)
+            }
+            @MainActor func offered() -> Bool {
+                h.link.presenter.activeSpec?.textContainers.contains {
+                    $0.name == "conversation" && $0.content.contains("Continue?")
+                } == true
+            }
+            @MainActor func snapshot(_ revision: Int, state: String = "ready", delay: Int = 80) {
+                h.link.send(["kind": "assistant.conversation", "conversationId": "reader",
+                    "revision": revision, "state": state, "continueAfterMs": delay,
+                    "turns": (0..<11).map { ["role": "assistant", "text": "line-\($0)"] }])
+            }
+            snapshot(1, state: "answering")
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertFalse(offered())
+            snapshot(2, delay: 0)
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertFalse(offered())
+            for (i, source) in ["ring", "rightGlasses"].enumerated() {
+                snapshot(3 + i)
+                h.emit("scrollUp", source)
+                try await Task.sleep(for: .milliseconds(150))
+                XCTAssertFalse(offered())
+                h.emit("scrollDown", source)
+                for _ in 0..<150 where !offered() || h.session.scheduler.hasPendingWork {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertTrue(offered())
+                h.emit("click", source)
+                XCTAssertFalse(offered())
+                XCTAssertEqual(choices, Array(repeating: "continue", count: i + 1))
+            }
+            snapshot(5)
+            h.emit("doubleClick", "ring")
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertFalse(offered())
+            XCTAssertEqual(choices.last, "exit")
+        }
+    }
+
     func testAssistantThinkingMovesOnlyTextAndStopsOnAnswer() async throws {
         try await withControls { h in
             @MainActor func content() -> String {
@@ -2017,11 +2651,22 @@ final class EnterpriseG2HMITests: XCTestCase {
             for _ in 0..<250 where !h.session.scheduler.isPageActive {
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
+            // The mock ACKed create without its opening. Nothing from the
+            // obsolete page may claim the new reservation, even a late opening.
+            h.emit(nil, page: 42, phase: "opening")
             h.emit(nil, page: 42, phase: "heartbeat")
+            h.emit("click", "ring", page: 42)
+            h.emit("exit", page: 42, phase: "closed")
+            h.emit("exit", page: nil, phase: "closed")
+            XCTAssertTrue(h.session.scheduler.isPageActive)
+            XCTAssertEqual(h.session.ringGestureCount, 0)
             XCTAssertEqual(h.session.heartbeatCount, 0)
             XCTAssertNil(h.session.pageResumedAt)
             h.emit(nil, page: 43, phase: "opening")
             h.emit(nil, page: 43, phase: "active")
+            h.emit(nil, page: 44, phase: "opening")
+            h.emit("click", "ring", page: 44)
+            XCTAssertEqual(h.session.ringGestureCount, 0)
             XCTAssertNil(h.session.pageResumedAt)
             for _ in 0..<150 where h.session.scheduler.hasPendingWork { try await Task.sleep(nanoseconds: 10_000_000) }
             h.emit(nil, page: 43, phase: "heartbeat")
@@ -2646,15 +3291,16 @@ final class EnterpriseG2HMITests: XCTestCase {
                 side: "left",
                 sessionGeneration: 9,
                 attemptGeneration: 1,
-                operation: UInt64(heartbeatCount),
-                phase: phase,
+                operation: 1,
+                phase: phase == "active" && event != nil ? "input" : phase,
                 event: event,
                 failure: failure,
                 heartbeatCount: heartbeatCount,
-                details: details
+                details: event == "menuStartup" ? details : details.merging(["pageSessionId": UInt32(1)]) { value, _ in value }
             )
         }
 
+        mockSDK.openPage(generation: 9)
         // A swipe on the overview moves the ">" with text alone.
         for _ in 0..<150 where !mockSDK.sentCommands.contains(where: { $0.name == "updateImage" }) {
             try await Task.sleep(nanoseconds: 10_000_000)
@@ -2801,6 +3447,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(audioOnCount, 3, "audioControl(enabled: true) must retry .notReady")
         XCTAssertTrue(uplinks.contains { $0.0 == "device" })
 
+        var currentPage: UInt32 = 1
         func makeHubEvent(phase: String, heartbeatCount: UInt32, event: String?, details: [String: Any] = [:]) -> EnterpriseHubEvent {
             EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace,
@@ -2809,12 +3456,12 @@ final class EnterpriseG2HMITests: XCTestCase {
                 side: "left",
                 sessionGeneration: 12,
                 attemptGeneration: 1,
-                operation: UInt64(heartbeatCount),
-                phase: phase,
+                operation: UInt64(currentPage),
+                phase: phase == "active" && event != nil ? "input" : phase,
                 event: event,
                 failure: nil,
                 heartbeatCount: heartbeatCount,
-                details: details
+                details: event == "menuStartup" ? details : details.merging(["pageSessionId": currentPage]) { value, _ in value }
             )
         }
 
@@ -2827,6 +3474,7 @@ final class EnterpriseG2HMITests: XCTestCase {
             }
             XCTFail("Display did not reach expected state, in flight = \(session.scheduler.inFlightCommand ?? "none")")
         }
+        mockSDK.openPage(currentPage, generation: 12)
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "closed", heartbeatCount: 3, event: "exit"))
         await waitForDisplay { !session.scheduler.hasPageLease }
         XCTAssertFalse(session.scheduler.hasPageLease)
@@ -2836,6 +3484,8 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertTrue(session.scheduler.hasPageLease)
         XCTAssertEqual(mockSDK.sentCommands.dropFirst(beforeMenu).filter { $0.name == "createPage" }.count, 1)
 
+        currentPage += 1
+        mockSDK.openPage(currentPage, generation: 12)
         let createsBeforeFailed = mockSDK.sentCommands.filter { $0.name == "createPage" }.count
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "failed", heartbeatCount: 5, event: nil))
         await waitForDisplay { !session.scheduler.hasPageLease }
@@ -2843,6 +3493,8 @@ final class EnterpriseG2HMITests: XCTestCase {
         let createsAfterFailed = mockSDK.sentCommands.filter { $0.name == "createPage" }.count
         XCTAssertEqual(createsAfterFailed, createsBeforeFailed + 1)
 
+        currentPage += 1
+        mockSDK.openPage(currentPage, generation: 12)
         // 3. menuSubitemResponse serialized with .busy retry
         mockSDK.busyTriggerOnceForCommand = "menuSubitemResponse"
         mockSDK.onEvenHubEvent?(makeHubEvent(phase: "active", heartbeatCount: 6, event: "menuSubitemSwitch", details: [
@@ -3262,13 +3914,14 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
         try? await Task.sleep(nanoseconds: 50_000_000)
 
+        mockSDK.openPage()
         var hb: UInt32 = 1
         func hubEv(_ ev: String) {
             hb += 1
             mockSDK.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
                 endpointID: leftID, side: "left", sessionGeneration: 1, attemptGeneration: 1,
-                operation: UInt64(hb), phase: "active", event: ev, failure: nil, heartbeatCount: hb, details: [:]
+                operation: 1, phase: "input", event: ev, failure: nil, heartbeatCount: hb, details: ["pageSessionId": 1]
             ))
         }
 
@@ -3360,13 +4013,15 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
         try? await Task.sleep(nanoseconds: 50_000_000)
 
+        mockSDK.openPage(generation: 21)
         var hb: UInt32 = 1
         func hubEv(_ ev: String, details: [String: Any] = [:]) {
             hb += 1
             mockSDK.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
                 endpointID: leftID, side: "left", sessionGeneration: 21, attemptGeneration: 1,
-                operation: UInt64(hb), phase: "active", event: ev, failure: nil, heartbeatCount: hb, details: details
+                operation: 1, phase: "input", event: ev, failure: nil, heartbeatCount: hb,
+                details: details.merging(["pageSessionId": 1]) { value, _ in value }
             ))
         }
 
@@ -3613,13 +4268,14 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertTrue(liveFields.isSuperset(of: ["time", "info", "pane", "hint"]))
         XCTAssertEqual(mockSDK.imagesWhileStreaming, 0, "Always-On mic must not stream while Home pictures upload")
 
+        mockSDK.openPage()
         var hb: UInt32 = 1
         func hub(_ ev: String) {
             hb += 1
             mockSDK.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
                 endpointID: leftID, side: "left", sessionGeneration: 1, attemptGeneration: 1,
-                operation: UInt64(hb), phase: "active", event: ev, failure: nil, heartbeatCount: hb, details: [:]
+                operation: 1, phase: "input", event: ev, failure: nil, heartbeatCount: hb, details: ["pageSessionId": 1]
             ))
         }
 
@@ -3832,19 +4488,25 @@ final class EnterpriseG2HMITests: XCTestCase {
                 side: side, endpointID: ep, sessionGeneration: 1, attemptGeneration: 1, phase: .ready, failure: nil
             ))
         }
+        session.scheduler.enqueuePage(name: "createPage", parameters: [:])
+        mock.openPage()
+        var frames = 0
+        session.onAudioPCM = { _, _, _ in frames += 1 }
         var publishCount = 0
         let cancellable = session.objectWillChange.sink { (_: Void) in publishCount += 1 }
         defer { cancellable.cancel() }
         let pcm = Data(repeating: 0x04, count: 3200)
+        let audioEndpoint = UUID()
         for i in 0..<50 {
             mock.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace, serialNumber: "G2SN0012345678",
-                endpointID: UUID(), side: "right", sessionGeneration: 1, attemptGeneration: 1,
-                operation: UInt64(100 + i), phase: "input", event: "audioEvent",
+                endpointID: audioEndpoint, side: "right", sessionGeneration: 1, attemptGeneration: 1,
+                operation: 1, phase: "input", event: "audioEvent",
                 failure: nil, heartbeatCount: 1,
-                details: ["audioPcm": pcm, "speakerRole": "self", "direction": (i % 5) - 2]
+                details: ["pageSessionId": 1, "audioPcm": pcm, "speakerRole": "self", "direction": (i % 5) - 2]
             ))
         }
+        XCTAssertEqual(frames, 50)
         XCTAssertLessThanOrEqual(publishCount, 2, "50 audio frames must not trigger 50-150 SwiftUI objectWillChange storms")
 
         // Verify syncClockNow restores workspace via onRestoreWorkspace instead of resetting via onPairReady
@@ -3962,6 +4624,7 @@ final class EnterpriseG2HMITests: XCTestCase {
             ))
         }
 
+        mock.openPage()
         // 1. Home contextual menu MUST lead with "Messages" and omit `position` on ALL items.
         let homeMenu = latestMenuItems()
         XCTAssertEqual(homeMenu.first?["itemName"] as? String, "Messages")
@@ -4105,20 +4768,22 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertEqual(Set(mockSDK.sentCommands.filter { $0.name == "updateImage" }.compactMap { $0.parameters["containerName"] as? String }),
                        ["hdr-right"])
 
+        mockSDK.openPage(generation: 2)
         // Verify display error copy uses "G2 display (...)" rather than misleading "EvenHub ..."
         mockSDK.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn,
             endpointID: savedLeft, side: "left", sessionGeneration: 2, attemptGeneration: 1,
-            operation: 1, phase: "failed", event: nil, failure: "transportRejected", heartbeatCount: 0, details: [:]
+            operation: 1, phase: "failed", event: nil, failure: "transportRejected", heartbeatCount: 0, details: ["pageSessionId": 1]
         ))
         XCTAssertTrue(session.lastError?.hasPrefix("G2 display ") == true, "Expected 'G2 display ...' label, got: \(session.lastError ?? "nil")")
         XCTAssertFalse(session.lastError?.contains("EvenHub") == true)
         // Wait for recovery createPage so page is active again
         try await Task.sleep(nanoseconds: 1_050_000_000)
+        mockSDK.openPage(2, generation: 2)
         mockSDK.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn,
             endpointID: savedLeft, side: "left", sessionGeneration: 2, attemptGeneration: 1,
-            operation: 2, phase: "active", event: nil, failure: nil, heartbeatCount: 1, details: [:]
+            operation: 2, phase: "active", event: nil, failure: nil, heartbeatCount: 1, details: ["pageSessionId": 2]
         ))
         XCTAssertNil(session.lastError)
 
@@ -4139,7 +4804,7 @@ final class EnterpriseG2HMITests: XCTestCase {
         mockSDK.onEvenHubEvent?(EnterpriseHubEvent(
             namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn,
             endpointID: savedLeft, side: "left", sessionGeneration: 2, attemptGeneration: 1,
-            operation: 9, phase: "active", event: "scrollDown", failure: nil, heartbeatCount: 9, details: [:]
+            operation: 2, phase: "input", event: "scrollDown", failure: nil, heartbeatCount: 9, details: ["pageSessionId": 2]
         ))
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(cards.active.count, 24)
@@ -4150,7 +4815,7 @@ final class EnterpriseG2HMITests: XCTestCase {
             mockSDK.onEvenHubEvent?(EnterpriseHubEvent(
                 namespace: EnterpriseG2SessionManager.namespace, serialNumber: sn,
                 endpointID: savedLeft, side: "left", sessionGeneration: 2, attemptGeneration: 1,
-                operation: UInt64(hb), phase: "active", event: "click", failure: nil, heartbeatCount: hb, details: [:]
+                operation: 2, phase: "input", event: "click", failure: nil, heartbeatCount: hb, details: ["pageSessionId": 2]
             ))
         }
 
@@ -4196,6 +4861,242 @@ final class EnterpriseG2HMITests: XCTestCase {
         ))
         XCTAssertFalse(session.hasAuthenticatedPair)
         XCTAssertFalse(session.isReady, "Dropping right temple must immediately clear pair readiness")
+    }
+
+    func testRerouteWithSameEndpointsAndMidpointRedrawsTheSchematic() {
+        let start = (37.775, -122.415)
+        func render(_ bend: Double, cached: Bool) -> Data {
+            let geometry = [start, (37.7753, start.1 + bend), (37.7756, start.1),
+                            (37.7759, start.1), (37.7762, start.1)]
+            return G2HudRasterizer.shared.renderNavigationTiles(
+                maneuver: "straight", mode: "walking", geometry: geometry, position: start,
+                heading: 0, speedMps: 1.5, progressM: 0, maneuverAlongM: 80,
+                maneuverLabel: "Route", quantize: cached).schematic
+        }
+        let west = render(-0.0003, cached: true)
+        let east = render(0.0003, cached: true)
+        XCTAssertNotEqual(west, east)
+        XCTAssertEqual(east, render(0.0003, cached: false))
+        XCTAssertEqual(west, render(-0.0003, cached: true))
+    }
+
+    func testClosingDuringAdmissionNeverRetriesMicOnNextPage() throws {
+        for error in [EnterpriseCommandError.busy, .notReady] {
+            for retired in [false, true] {
+                let scheduler = G2CommandScheduler()
+                var sent = [String]()
+                var complete: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
+                scheduler.executor = { name, _, done in sent.append(name); complete = done }
+                scheduler.setReady(true)
+                scheduler.noteHubLifecycleEvent(.active)
+                scheduler.enqueueAudioControl(enabled: true)
+                scheduler.enqueueShutdown()
+                if retired {
+                    scheduler.noteHubLifecycleEvent(.closed)
+                    XCTAssertTrue(scheduler.consumeIntentionalCloseFlag())
+                }
+                try XCTUnwrap(complete)(.failure(error))
+                if !retired {
+                    XCTAssertEqual(sent.last, "shutdownPage")
+                    try XCTUnwrap(complete)(.success([:]))
+                }
+                scheduler.enqueuePage(name: "createPage", parameters: ["widgetId": 11417])
+                try XCTUnwrap(complete)(.success([:]))
+                XCTAssertEqual(sent.filter { $0 == "audioControl" }.count, 1)
+                XCTAssertFalse(scheduler.hasPendingAudioEnable)
+            }
+        }
+    }
+
+    func testExplicitMuteRefusalCannotTriggerAutomaticResume() throws {
+        let scheduler = G2CommandScheduler()
+        var sent = [String]()
+        var complete: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
+        scheduler.executor = { name, args, done in
+            sent.append((args["enabled"] as? Bool).map { $0 ? "on" : "off" } ?? name)
+            complete = done
+        }
+        scheduler.setReady(true)
+        scheduler.noteHubLifecycleEvent(.active)
+        scheduler.enqueueAudioControl(enabled: true)
+        try XCTUnwrap(complete)(.success([:]))
+        scheduler.enqueueAudioControl(enabled: false)
+        scheduler.enqueueImageUpdate(containerId: 20, containerName: "map", bmp4Data: Data([1]))
+        try XCTUnwrap(complete)(.failure(.deviceRejected))
+        XCTAssertEqual(sent, ["on", "off", "off"])
+        try XCTUnwrap(complete)(.success([:]))
+        try XCTUnwrap(complete)(.success([:]))
+        XCTAssertEqual(sent, ["on", "off", "off", "updateImage"])
+        XCTAssertFalse(scheduler.audioEnabled)
+    }
+
+    func testCancelledEnableRequiresConfirmedMuteBeforePictures() throws {
+        for priority in [true, false] {
+            let scheduler = G2CommandScheduler()
+            scheduler.picturesBeforeMicProvider = { priority }
+            var commands = [String]()
+            var reports = [Bool]()
+            var complete: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
+            scheduler.onAudioStateChanged = { reports.append($0) }
+            scheduler.executor = { name, args, done in
+                commands.append((args["enabled"] as? Bool).map { $0 ? "on" : "off" } ?? name)
+                complete = done
+            }
+            scheduler.setReady(true)
+            scheduler.noteHubLifecycleEvent(.active)
+            scheduler.enqueueAudioControl(enabled: true)
+            scheduler.enqueueAudioControl(enabled: false)
+            scheduler.enqueueImageUpdate(containerId: 20, containerName: "map", bmp4Data: Data([1]))
+            try XCTUnwrap(complete)(.success([:]))
+            XCTAssertEqual(commands, ["on", "off"])
+            try XCTUnwrap(complete)(.failure(.deviceRejected))
+            XCTAssertEqual(commands, ["on", "off", "off"])
+            try XCTUnwrap(complete)(.success([:]))
+            XCTAssertEqual(commands.last, "updateImage")
+            try XCTUnwrap(complete)(.success([:]))
+            XCTAssertFalse(reports.contains(true))
+            XCTAssertFalse(scheduler.isAudioStreaming)
+            XCTAssertEqual(commands, ["on", "off", "off", "updateImage"])
+        }
+    }
+
+    func testMicDeferralBelongsToThePageThatRequestedIt() throws {
+        for failure in [false, true] {
+            let scheduler = G2CommandScheduler()
+            var time = 100.0
+            scheduler.audioDeferralClock = { time }
+            scheduler.picturesBeforeMicProvider = { true }
+            var sent = [String]()
+            var complete: ((Result<[String: Any], EnterpriseCommandError>) -> Void)?
+            scheduler.executor = { name, _, done in sent.append(name); complete = done }
+            scheduler.setReady(true)
+            for byte in [UInt8(1), UInt8(2)] {
+                sent.removeAll()
+                scheduler.enqueuePage(name: "createPage", parameters: ["widgetId": 11417])
+                scheduler.enqueueImageUpdate(containerId: 20, containerName: "nav-map", bmp4Data: Data([byte]))
+                scheduler.enqueueAudioControl(enabled: true)
+                try XCTUnwrap(complete)(.success([:]))
+                XCTAssertEqual(sent, ["createPage", "updateImage"])
+                if byte == 1 {
+                    if failure {
+                        scheduler.noteHubLifecycleEvent(.failed, failure: "timedOut")
+                        try XCTUnwrap(complete)(.failure(.transportFailed))
+                    } else {
+                        scheduler.enqueueShutdown()
+                        try XCTUnwrap(complete)(.success([:]))
+                        XCTAssertEqual(sent.last, "shutdownPage")
+                        try XCTUnwrap(complete)(.success([:]))
+                    }
+                    time += G2CommandScheduler.maxAudioEnableDeferralSeconds + 1
+                } else {
+                    try XCTUnwrap(complete)(.success([:]))
+                    XCTAssertEqual(sent, ["createPage", "updateImage", "audioControl"])
+                    try XCTUnwrap(complete)(.success([:]))
+                    XCTAssertTrue(scheduler.isAudioStreaming)
+                }
+            }
+        }
+    }
+
+    func testRejectedFirmwareTextIsRetriedOnceAndThenCached() {
+        for content in ["Replacement", String(repeating: "a", count: 1200)] {
+            let scheduler = G2CommandScheduler()
+            let presenter = GlassWorkspacePresenter(scheduler: scheduler)
+            var updates = [String]()
+            scheduler.executor = { name, params, done in
+                if name == "updateText" {
+                    updates.append(params["content"] as? String ?? "")
+                    if updates.count == 1 { done(.failure(.deviceRejected)); return }
+                }
+                done(.success([:]))
+            }
+            scheduler.setReady(true)
+            func makePage(_ value: String) -> G2PageSpec {
+                G2PageSpec(textContainers: [
+                    G2TextContainerSpec(id: 1, name: "main", x: 0, y: 0, width: 300,
+                                        height: 100, content: value, isEventCapture: true)
+                ], imageContainers: [])
+            }
+            if content.count < 1000 { presenter.present(makePage("Original")) }
+            for _ in 0..<3 { presenter.present(makePage(content)) }
+            XCTAssertEqual(updates, [content, content])
+        }
+    }
+
+    func testHeaderSupersededWhileBusyResolvesBothRequestsWithoutRetransmittingKnownBytes() async throws {
+        for (busy, replacement, expected) in [
+            (true, 1, [1, 2]), (true, 3, [1, 2, 3]), (false, 1, [1, 2, 1])
+        ] {
+            let scheduler = G2CommandScheduler()
+            var writes = [Int]()
+            var callbacks = [String]()
+            var complete: (() -> Void)?
+            scheduler.executor = { name, parameters, done in
+                if name == "updateImage", let bytes = parameters["data"] as? Data, let value = bytes.first {
+                    writes.append(Int(value))
+                    if writes.count == 2 {
+                        complete = { done(busy ? .failure(.busy) : .success([:])) }
+                        return
+                    }
+                }
+                done(.success([:]))
+            }
+            scheduler.setReady(true)
+            scheduler.enqueuePage(name: "createPage", parameters: ["widgetId": 11417])
+            scheduler.enqueueImageUpdate(containerId: 20, containerName: "hdr-left", bmp4Data: Data([1]))
+            for _ in 0..<100 where scheduler.hasPendingWork { try await Task.sleep(for: .milliseconds(10)) }
+            scheduler.enqueueImageUpdate(containerId: 20, containerName: "hdr-left", bmp4Data: Data([2])) {
+                switch $0 {
+                case .failure(.cancelled): callbacks.append("superseded")
+                case .success: callbacks.append("uploaded")
+                default: XCTFail("Unexpected image result")
+                }
+            }
+            for _ in 0..<100 where complete == nil { try await Task.sleep(for: .milliseconds(10)) }
+            scheduler.enqueueImageUpdate(containerId: 20, containerName: "hdr-left", bmp4Data: Data([UInt8(replacement)])) {
+                if case .success = $0 { callbacks.append("current") } else { XCTFail("Lost replacement image") }
+            }
+            try XCTUnwrap(complete)()
+            for _ in 0..<100 where scheduler.hasPendingWork { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(writes, expected)
+            XCTAssertEqual(callbacks, [busy ? "superseded" : "uploaded", "current"])
+        }
+    }
+
+    func testUserMuteDuringMapTransferCancelsAutomaticResume() async throws {
+        let scheduler = G2CommandScheduler()
+        scheduler.picturesBeforeMicProvider = { true }
+        var controls = [Bool]()
+        var finishImage: (() -> Void)?
+        scheduler.executor = { name, parameters, done in
+            if name == "updateImage" {
+                finishImage = { done(.success([:])) }
+                return
+            }
+            if name == "audioControl", let enabled = parameters["enabled"] as? Bool {
+                controls.append(enabled)
+                if !enabled && controls.count > 2 {
+                    done(.failure(.deviceRejected))
+                    return
+                }
+            }
+            done(.success([:]))
+        }
+        scheduler.setReady(true)
+        scheduler.enqueuePage(name: "createPage", parameters: ["widgetId": 11417])
+        scheduler.enqueueAudioControl(enabled: true)
+        scheduler.enqueueImageUpdate(containerId: 20, containerName: "nav-map",
+                                     bmp4Data: Data(repeating: 1, count: 5000))
+        for _ in 0..<100 where finishImage == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let finish = try XCTUnwrap(finishImage)
+        XCTAssertTrue(scheduler.audioEnabled)
+        XCTAssertFalse(scheduler.isAudioStreaming)
+        scheduler.enqueueAudioControl(enabled: false)
+        finish()
+        for _ in 0..<100 where scheduler.hasPendingWork { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(controls, [true, false])
+        XCTAssertFalse(scheduler.isAudioStreaming)
+        XCTAssertFalse(scheduler.audioEnabled)
     }
 
     /// Dec 22 hardware log: every picture that started with the 4-mic stream on timed out on its

@@ -3,7 +3,7 @@ import Foundation
 /// Drives the 3-level Agent Terminal capability (`AGENT TERMINAL` ->
 /// `AGENT TERMINAL · <LANE>` -> 5-container `agent_terminal.view`) directly
 /// from `JOAT Brain` on the iPhone, relaying state and actions to `MacTerminal`
-/// (`/terminal` over Tailscale) while keeping the glasses WebSocket, speech
+/// (`/terminal` over Tailscale) while keeping the Enterprise G2 display, speech
 /// recognition (`Transcriber` + `Prompts`), and JOAT Assistant on this iPhone.
 final class GlassesTerminal: BrainFeature {
     let name = "glasses terminal"
@@ -18,14 +18,15 @@ final class GlassesTerminal: BrainFeature {
 
     private enum SessionRowAction: Equatable {
         case active
-        case newSession
-        case resume(key: String)
+        // Bind both pickers to the rendered conversation, even if the names
+        // stay identical when another controller changes this lane.
+        case switchSession(resumeKey: String?, expectedConversationID: String?)
     }
 
     private struct OptimisticTurn: Equatable {
         let laneKey: String
         let userText: String
-        let baselineMessageCount: Int
+        let baselineMessages: [MacTerminal.RecentMessage]
         let runningUntil: Date
         var sawBusy: Bool
 
@@ -35,7 +36,9 @@ final class GlassesTerminal: BrainFeature {
             if let agent {
                 let approvals = max(agent.pendingApprovals, agent.pendingApprovalItems.count)
                 if approvals > 0 { return false }
-                if agent.recentMessages.count > baselineMessageCount,
+                // /v1/state is a rolling six-message tail. A quick reply can
+                // replace an old row without increasing the count or showing busy.
+                if agent.recentMessages != baselineMessages,
                    let last = agent.recentMessages.last,
                    last.role.lowercased() != "user" {
                     return false
@@ -57,10 +60,31 @@ final class GlassesTerminal: BrainFeature {
     var idlePollSeconds: TimeInterval = 3.0
 
     private var screen: Screen = .closed
-    private var visitRevision: Int = 0
+    private var visitRevision: Int = 0 {
+        didSet {
+            displayedConversationID = nil
+            resumedVisit = false
+            terminalVisitID = UUID().uuidString
+            displayedRunID = nil
+            runSelectionID = nil
+        }
+    }
+    private var displayedConversationID: String?
+    private var resumedVisit = false
+    private var terminalVisitID = UUID().uuidString
+    private var displayedRunID: String?
+    private var runSelectionID: String?
+    private func renderedSelection(_ selection: String) -> String {
+        // A delayed hold from turn A must not stop turn B in the same conversation.
+        if let runSelectionID { return runSelectionID }
+        guard let id = displayedConversationID else { return String(selection.prefix(128)) }
+        // Menu and tap events carry only the selection. Rotate it when a second
+        // controller replaces a conversation under the same provider.
+        return String(selection.prefix(63)) + "/" + String(id.prefix(64))
+    }
     private enum PickerTarget: Equatable {
         case provider(String)
-        case live(String)
+        case session(String, SessionRowAction)
     }
     private var pickerID = UUID().uuidString
     private var pickerTargets: [PickerTarget] = []
@@ -79,6 +103,9 @@ final class GlassesTerminal: BrainFeature {
     private var sessionNonceByLane: [String: Int] = [:]
     private var ownsActivePrompt = false
     private var pollTask: Task<Void, Never>?
+    private var switchingRevision: Int?
+    private var decidingRevision: Int?
+    private var decidingApprovalID: String?
 
     @MainActor
     var activeTerminal: MacTerminal {
@@ -100,6 +127,46 @@ final class GlassesTerminal: BrainFeature {
 
     func pluginConnected() {
         retireInternal(notifyMenu: false)
+    }
+
+    /// Capture a live visit before the transport resets. Never replay a prompt,
+    /// an approval, a pending mutation or a cached conversation on reconnect.
+    @MainActor
+    func prepareReconnect(canRestore: @escaping @MainActor () -> Bool = { true }) -> (@MainActor () -> Void)? {
+        guard case .liveSession(let lane, _, _) = screen else { return nil }
+        defer { retireInternal(notifyMenu: true) }
+        let mac = activeTerminal
+        guard !ownsActivePrompt, decidingRevision != visitRevision, switchingRevision != visitRevision,
+              let config = mac.config, let id = displayedConversationID,
+              let shown = mac.state.agents.first(where: { $0.id == lane }),
+              shown.conversationID == id, shown.hasApprovalCount,
+              shown.pendingApprovals == 0, shown.pendingApprovalItems.isEmpty else { return nil }
+        let fromHome = returnToSessionHome
+        var consumed = false
+        return { [weak self] in
+            guard let self, !consumed else { return }
+            consumed = true
+            guard self.screen == .closed, self.menu?.activeCapability == nil, canRestore() else { return }
+            let revision = self.visitRevision
+            Task { @MainActor [weak self] in
+                guard let self, self.visitRevision == revision, self.activeTerminal === mac,
+                      mac.config == config, canRestore(),
+                      await mac.fetchState(quiet: true, transcriptLane: lane),
+                      mac.config == config, self.activeTerminal === mac, self.visitRevision == revision,
+                      self.screen == .closed, self.menu?.activeCapability == nil, canRestore(),
+                      let current = mac.state.agents.first(where: { $0.id == lane }),
+                      current.conversationID == id, current.hasApprovalCount,
+                      current.pendingApprovals == 0, current.pendingApprovalItems.isEmpty else { return }
+                let requestID = "reconnect-" + ConfirmGate.hex(8)
+                self.visitRevision += 1
+                self.returnToSessionHome = fromHome
+                self.resumedVisit = true
+                self.screen = .liveSession(laneKey: lane, requestId: requestID, selectionId: requestID)
+                self.menu?.syncTerminalVisit(requestId: requestID)
+                self.emitCurrentTerminalViewIfOpen(force: true)
+                self.startPolling()
+            }
+        }
     }
 
     /// Called by `CapabilityMenu` when the wearer navigates away from Agent Terminal
@@ -256,18 +323,30 @@ final class GlassesTerminal: BrainFeature {
     private static func buildAgentPickerModel(from agents: [MacTerminal.AgentItem]) -> (targets: [PickerTarget], rows: [String]) {
         var providers: [(PickerTarget, String)] = []
         var live: [(PickerTarget, String)] = []
+        var create: [(PickerTarget, String)] = []
+        var saved: [(PickerTarget, String)] = []
         for agent in agents.prefix(18) {
-            let key = agent.name.isEmpty ? agent.provider : agent.name
+            let key = agent.id
             guard !key.isEmpty else { continue }
+            let label = agent.displayTitle
+            let pending = max(agent.pendingApprovals, agent.pendingApprovalItems.count) > 0
             providers.append((.provider(key), formatAgentPickerRow(agent)))
-            guard agent.installed, agent.loggedIn,
-                  let title = agent.activeSessionTitle, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            let status = max(agent.pendingApprovals, agent.pendingApprovalItems.count) > 0 ? "Review" :
-                (agent.busy ? "Running" : "Open")
-            live.append((.live(key), "\(status) · \(agent.displayTitle) · \(compactText(title, maxChars: 36))"))
+            if pending || agent.busy || agent.activeSessionTitle != nil || !agent.recentMessages.isEmpty {
+                let status = pending ? "Review" : (agent.busy ? "Running" : "Open")
+                let title = agent.activeSessionTitle ?? agent.recentMessages.last(where: { $0.role == "user" })?.text
+                    ?? agent.recentMessages.last?.text ?? "Current session"
+                live.append((.session(key, .active), "\(status) · \(label) · \(compactText(title, maxChars: 36))"))
+            }
+            guard !pending, !agent.busy, agent.installed, agent.loggedIn else { continue }
+            let start = SessionRowAction.switchSession(resumeKey: nil, expectedConversationID: agent.conversationID)
+            create.append((.session(key, start), "+ New session · \(label)"))
+            if let recent = agent.sessions.first {
+                let resume = SessionRowAction.switchSession(resumeKey: recent.key, expectedConversationID: agent.conversationID)
+                saved.append((.session(key, resume), "Resume · \(label) · \(compactText(recent.label, maxChars: 36))"))
+            }
         }
-        // Always leave a route to every provider, including setup and new sessions.
-        let choices = Array(live.prefix(20 - providers.count)) + providers
+        // Preserve the full per-agent list, setup and older sessions under the wire cap.
+        let choices = Array((live + create + saved).prefix(20 - providers.count)) + providers
         return (choices.map { $0.0 }, choices.map { $0.1 })
     }
 
@@ -430,6 +509,7 @@ final class GlassesTerminal: BrainFeature {
         returnToSessionHome = false
         screen = .liveSession(laneKey: resolvedLane, requestId: requestId, selectionId: requestId)
         lastEmittedPayloadJSON = nil
+        optimisticTurn = nil
         lastInlineError = nil
         menu?.syncTerminalVisit(requestId: requestId)
 
@@ -496,20 +576,25 @@ final class GlassesTerminal: BrainFeature {
     }
 
     @MainActor
-    private func paintSessionPicker(laneKey: String, agents: [MacTerminal.AgentItem], requestId: String?) {
+    private func paintSessionPicker(laneKey: String, agents: [MacTerminal.AgentItem], requestId: String?, error: String? = nil) {
         let built = Self.buildSessionPickerModel(laneKey: laneKey, agents: agents)
         let agent = Self.findAgent(matching: laneKey, in: agents)
         sessionRows = built.actions
         lastRenderedPickerItems = built.rows
         lastRenderedPickerSelectable = true
         lastSessionPickerTitleUpper = "AGENT TERMINAL · \(built.laneUpper)"
+        var card = Self.buildAgentTerminalCard(laneUpper: built.laneUpper, agent: agent)
+        if let error {
+            card["bright"] = "SESSION NOT OPENED\n\n" + Self.compactText(error, maxChars: 72)
+            card["dim"] = "\n\n\n\n\nChoose a session or go back"
+        }
         sendHudList(
             [
                 "title": "AGENT TERMINAL · \(built.laneUpper)",
                 "items": built.rows,
                 "hint": "tap: open · 2x tap: agents",
                 "selectable": true,
-                "terminalCard": Self.buildAgentTerminalCard(laneUpper: built.laneUpper, agent: agent),
+                "terminalCard": card,
             ],
             requestId: requestId
         )
@@ -531,7 +616,7 @@ final class GlassesTerminal: BrainFeature {
             if !trimmedTitle.isEmpty {
                 rows.append("Active · \(compactText(trimmedTitle, maxChars: 48))")
                 actions.append(.active)
-            } else if !agent.recentMessages.isEmpty {
+            } else if !agent.recentMessages.isEmpty || agent.busy || agent.pendingApprovals > 0 || !agent.pendingApprovalItems.isEmpty {
                 let fallbackTitle = activeSummary(for: agent) ?? "Current session"
                 rows.append("Active · \(fallbackTitle)")
                 actions.append(.active)
@@ -539,7 +624,7 @@ final class GlassesTerminal: BrainFeature {
         }
 
         rows.append("+ New session")
-        actions.append(.newSession)
+        actions.append(.switchSession(resumeKey: nil, expectedConversationID: agent?.conversationID))
 
         if let agent {
             for session in agent.sessions.prefix(max(0, 18 - rows.count)) {
@@ -547,7 +632,7 @@ final class GlassesTerminal: BrainFeature {
                 guard !key.isEmpty else { continue }
                 let label = session.label.trimmingCharacters(in: .whitespacesAndNewlines)
                 rows.append(label.isEmpty ? key : label)
-                actions.append(.resume(key: key))
+                actions.append(.switchSession(resumeKey: key, expectedConversationID: agent.conversationID))
             }
         }
 
@@ -570,7 +655,12 @@ final class GlassesTerminal: BrainFeature {
         }
         visitRevision += 1
         let rev = visitRevision
-        if case .agentPicker = screen { returnToSessionHome = true } else { returnToSessionHome = false }
+        switch screen {
+        case .agentPicker: returnToSessionHome = true
+        case .liveSession: break // + New session in the menu retains the back destination.
+        default: returnToSessionHome = false
+        }
+        switchingRevision = action == .active ? nil : rev
         screen = .liveSession(laneKey: laneKey, requestId: requestId, selectionId: selectionId)
         lastEmittedPayloadJSON = nil
         optimisticTurn = nil
@@ -585,44 +675,54 @@ final class GlassesTerminal: BrainFeature {
             switch action {
             case .active:
                 self.emitTerminalView(laneKey: targetName, requestId: requestId, selectionId: selectionId, force: true)
-                await terminal.fetchState(quiet: true)
+                await terminal.fetchState(quiet: true, transcriptLane: laneKey)
                 guard self.visitRevision == rev,
                       case .liveSession(let curLane, let curReq, let curSel) = self.screen,
                       curLane == laneKey, curReq == requestId, curSel == selectionId else { return }
                 self.emitTerminalView(laneKey: targetName, requestId: requestId, selectionId: selectionId, force: false)
 
-            case .newSession:
-                // Paint Level-3 immediately so the glasses never sit frozen on `+ New session`
-                // while the Mac HTTP round-trip runs over Tailscale.
-                self.lastInlineError = nil
-                self.emitTerminalView(laneKey: targetName, requestId: requestId, selectionId: selectionId, force: true, transientStatus: "Starting new session…")
-                let ok = await terminal.newSession(lane: targetName)
-                guard self.visitRevision == rev,
-                      case .liveSession(let curLane, let curReq, let curSel) = self.screen,
-                      curLane == laneKey, curReq == requestId, curSel == selectionId else { return }
-                if ok {
-                    let keyLower = targetName.lowercased()
+            case .switchSession(let resumeKey, let expectedConversationID):
+                // A lane is reused by successive sessions. While the Mac switches,
+                // do not expose the previous conversation or authorize its actions.
+                let status = resumeKey == nil ? "Starting new session…" : "Resuming session…"
+                self.emitTerminalView(laneKey: laneKey, requestId: requestId,
+                                      selectionId: selectionId, force: true, transientStatus: status)
+                let ok: Bool
+                if let agent, agent.id == laneKey, !agent.busy,
+                   agent.conversationID == expectedConversationID,
+                   agent.pendingApprovals == 0, agent.pendingApprovalItems.isEmpty,
+                   agent.installed, agent.loggedIn, !terminal.connectionFailed {
+                    if let resumeKey {
+                        ok = await terminal.resumeSession(provider: laneKey, sessionKey: resumeKey,
+                                                          expectedConversationID: expectedConversationID)
+                    } else {
+                        ok = await terminal.newSession(lane: laneKey, expectedConversationID: expectedConversationID)
+                    }
+                } else {
+                    ok = false
+                    self.lastInlineError = "Session unavailable. Go back and choose again."
+                }
+                guard self.visitRevision == rev else { return }
+                self.switchingRevision = nil
+                guard ok else {
+                    // A failed resume must not turn a subsequent tap into dictation
+                    // on the session that was open before the attempt.
+                    self.lastInlineError = self.lastInlineError ?? terminal.actionError ?? "Could not open the requested session."
+                    self.screen = .sessionPicker(laneKey: laneKey, requestId: requestId)
+                    self.menu?.syncTerminalVisit(requestId: requestId)
+                    self.paintSessionPicker(laneKey: laneKey, agents: terminal.state.agents,
+                                            requestId: requestId, error: self.lastInlineError)
+                    return
+                }
+                let keyLower = laneKey.lowercased()
+                if let sessionKey = resumeKey {
+                    self.sessionTagByLane[keyLower] = Self.sanitizeSessionTag(sessionKey)
+                } else {
                     let nextNonce = (self.sessionNonceByLane[keyLower] ?? 0) + 1
                     self.sessionNonceByLane[keyLower] = nextNonce
                     self.sessionTagByLane[keyLower] = "new-\(nextNonce)"
-                } else {
-                    self.lastInlineError = terminal.actionError ?? "Could not start a new session."
                 }
-                self.emitTerminalView(laneKey: targetName, requestId: requestId, selectionId: selectionId, force: true)
-
-            case .resume(let sessionKey):
-                self.lastInlineError = nil
-                self.emitTerminalView(laneKey: targetName, requestId: requestId, selectionId: selectionId, force: true, transientStatus: "Resuming session…")
-                let ok = await terminal.resumeSession(provider: targetName, sessionKey: sessionKey)
-                guard self.visitRevision == rev,
-                      case .liveSession(let curLane, let curReq, let curSel) = self.screen,
-                      curLane == laneKey, curReq == requestId, curSel == selectionId else { return }
-                if ok {
-                    self.sessionTagByLane[targetName.lowercased()] = Self.sanitizeSessionTag(sessionKey)
-                } else {
-                    self.lastInlineError = terminal.actionError ?? "That session could not be resumed."
-                }
-                self.emitTerminalView(laneKey: targetName, requestId: requestId, selectionId: selectionId, force: true)
+                self.emitTerminalView(laneKey: laneKey, requestId: requestId, selectionId: selectionId, force: true)
             }
 
             self.startPolling()
@@ -644,9 +744,35 @@ final class GlassesTerminal: BrainFeature {
         transientStatus: String? = nil
     ) {
         let terminal = activeTerminal
+        terminal.visibleTranscriptLane = { [weak self, weak terminal] in
+            guard let self, self.activeTerminal === terminal,
+                  case .liveSession(let lane, _, _) = self.screen else { return nil }
+            return lane
+        }
         let agents = terminal.state.agents
-        let agent = Self.findAgent(matching: laneKey, in: agents)
+        let agent = transientStatus == nil ? Self.findAgent(matching: laneKey, in: agents) : nil
         let laneName = agent.map { $0.name.isEmpty ? $0.provider : $0.name } ?? laneKey
+
+        let conversationID = agent?.conversationID
+        if let previous = displayedConversationID, previous != conversationID {
+            optimisticTurn = nil
+            if ownsActivePrompt {
+                ownsActivePrompt = false
+                prompts.cancel("terminal conversation changed")
+                lastInlineError = "Session changed. Your instruction was not sent."
+            }
+        }
+        let runID = agent?.busy == true ? agent?.runID : nil
+        if displayedRunID != runID || displayedConversationID != conversationID {
+            displayedRunID = runID
+            runSelectionID = runID == nil ? nil : UUID().uuidString
+        }
+        displayedConversationID = conversationID
+        // A poll can expose the next request before the earlier POST returns.
+        if decidingRevision == visitRevision, agent?.pendingApprovalItems.first?.id != decidingApprovalID {
+            decidingRevision = nil
+            decidingApprovalID = nil
+        }
 
         // Reconcile optimistic user turn once the Mac snapshot reflects completion or busy handover.
         let now = Date()
@@ -655,20 +781,14 @@ final class GlassesTerminal: BrainFeature {
                 opt.sawBusy = true
                 optimisticTurn = opt
             }
-            let userRecorded = agent?.recentMessages.contains(where: {
-                $0.role.lowercased() == "user"
-                    && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == opt.userText
-            }) ?? false
-            if userRecorded && !opt.isStillRunning(at: now, agent: agent) {
-                optimisticTurn = nil
-            } else if !userRecorded && !opt.isStillRunning(at: now, agent: agent) && opt.sawBusy {
+            if !opt.isStillRunning(at: now, agent: agent) {
                 optimisticTurn = nil
             }
         }
 
         let sessionTag = sessionTagByLane[laneName.lowercased()] ?? "session"
         let payload = Self.buildTerminalViewPayload(
-            returnToSessionHome: returnToSessionHome,
+            returnToSessionHome: returnToSessionHome, resumedVisit: resumedVisit, visitID: terminalVisitID,
             laneName: laneName,
             sessionTag: sessionTag,
             agent: agent,
@@ -676,7 +796,7 @@ final class GlassesTerminal: BrainFeature {
             configured: terminal.configured,
             connectionState: terminal.connectionState,
             requestId: requestId,
-            selectionId: selectionId,
+            selectionId: renderedSelection(selectionId),
             optimisticTurn: (optimisticTurn?.laneKey == laneKey) ? optimisticTurn : nil,
             inlineError: lastInlineError,
             checking: checkingRevision == visitRevision,
@@ -701,7 +821,7 @@ final class GlassesTerminal: BrainFeature {
     }
 
     private static func buildTerminalViewPayload(
-        returnToSessionHome: Bool,
+        returnToSessionHome: Bool, resumedVisit: Bool, visitID: String,
         laneName: String,
         sessionTag: String = "session",
         agent: MacTerminal.AgentItem?,
@@ -786,7 +906,7 @@ final class GlassesTerminal: BrainFeature {
 
         var rawMessages = agent?.recentMessages ?? []
         if let opt = optimisticTurn {
-            let alreadyPresent = rawMessages.contains {
+            let alreadyPresent = rawMessages != opt.baselineMessages && rawMessages.contains {
                 $0.role.lowercased() == "user"
                     && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == opt.userText
             }
@@ -795,14 +915,19 @@ final class GlassesTerminal: BrainFeature {
             }
         }
         let retainedMessages = Array(rawMessages.suffix(48))
+        let truncated = agent?.historyTruncated == true || rawMessages.count > retainedMessages.count
+            || retainedMessages.contains { $0.text.count > 4000 }
         var mappedMessages: [[String: String]] = retainedMessages.enumerated().map { idx, msg in
             [
                 "id": "m-\(idx)",
                 "role": wireRole(msg.role),
-                "text": String(msg.text.prefix(4000)),
+                "text": msg.text.count > 4000 ? "…" + String(msg.text.suffix(3999)) : msg.text,
             ]
         }
 
+        if truncated {
+            mappedMessages.insert(["id": "history-limit", "role": "status", "text": "Earlier output omitted"], at: 0)
+        }
         var title: String?
         var reason = ""
         var activityLines: [String] = []
@@ -849,6 +974,8 @@ final class GlassesTerminal: BrainFeature {
             "openingRequestId": String(requestId.prefix(128)),
             "openingSelectionId": String(selectionId.prefix(128)),
             "returnToSessionHome": returnToSessionHome,
+            "resumedVisit": resumedVisit,
+            "visitId": visitID,
             "state": transientStatus != nil && !offline ? "running" : (failed ? "failed" : state),
             "focus": focus,
             "lanes": lanes,
@@ -857,9 +984,9 @@ final class GlassesTerminal: BrainFeature {
             "terminalReason": String((offline ? reason : (transientStatus ?? reason)).prefix(64)),
             "approvals": approvalCount,
             "laneKey": laneName,
-            "conversationId": String("\(laneName)-\(sessionTag)".prefix(128)),
+            "conversationId": agent?.conversationID ?? String("\(laneName)-\(sessionTag)".prefix(128)),
             "messages": mappedMessages,
-            "historyTruncated": false,
+            "historyTruncated": truncated,
             "inputRequired": false,
             "taskRecovery": false,
             "toolCount": toolCount,
@@ -951,10 +1078,12 @@ final class GlassesTerminal: BrainFeature {
         guard pollTask == nil else { return }
         let rev = visitRevision
         pollTask = Task { @MainActor [weak self] in
+            // stopPolling already releases a cancelled task. Its eventual
+            // wake-up must not discard a replacement task's handle.
+            defer { if !Task.isCancelled, self?.visitRevision == rev { self?.pollTask = nil } }
             while !Task.isCancelled {
                 guard let self, self.visitRevision == rev,
                       case .liveSession(let laneKey, let reqId, let selId) = self.screen else {
-                    self?.pollTask = nil
                     return
                 }
                 let terminal = self.activeTerminal
@@ -965,15 +1094,13 @@ final class GlassesTerminal: BrainFeature {
                 guard !Task.isCancelled, self.visitRevision == rev,
                       case .liveSession(let curLane, let curReq, let curSel) = self.screen,
                       curLane == laneKey, curReq == reqId, curSel == selId else {
-                    self.pollTask = nil
                     return
                 }
                 guard terminal.configured else { continue }
-                await terminal.fetchState(quiet: true)
+                await terminal.fetchState(quiet: true, transcriptLane: laneKey)
                 guard !Task.isCancelled, self.visitRevision == rev,
                       case .liveSession(let afterLane, let afterReq, let afterSel) = self.screen,
                       afterLane == laneKey, afterReq == reqId, afterSel == selId else {
-                    self.pollTask = nil
                     return
                 }
                 self.emitTerminalView(laneKey: laneKey, requestId: reqId, selectionId: selId, force: false)
@@ -1033,8 +1160,8 @@ final class GlassesTerminal: BrainFeature {
                     switch target {
                     case .provider(let lane):
                         self.openSessionPickerFromAgentTap(laneKey: lane, requestId: curReq)
-                    case .live(let lane):
-                        self.openLiveSessionFromPicker(laneKey: lane, action: .active,
+                    case .session(let lane, let action):
+                        self.openLiveSessionFromPicker(laneKey: lane, action: action,
                             requestId: curReq ?? requestId ?? selection, selectionId: selection)
                     }
                 }
@@ -1116,75 +1243,41 @@ final class GlassesTerminal: BrainFeature {
                 }
 
             case "terminal-switch-claude", "terminal-switch-codex", "terminal-switch-antigravity":
-                guard screen != .closed, isMatchingRequest(requestId) else { return }
+                guard case .liveSession(let laneKey, let curReq, let origin) = screen,
+                      requestId == curReq, event.string("laneKey") == laneKey,
+                      event.string("openingSelectionId") == renderedSelection(origin),
+                      switchingRevision != visitRevision, decidingRevision != visitRevision else { return }
                 let targetProvider = String(selected.dropFirst("terminal-switch-".count))
-                let resolvedReq = requestId ?? currentRequestId ?? ("voice-" + ConfirmGate.hex(6))
-                let resolvedSel = ConfirmGate.hex(12)
-                stopPolling()
-                if ownsActivePrompt {
-                    ownsActivePrompt = false
-                    prompts.cancel("switched terminal agent")
-                }
-                visitRevision += 1
-                let rev = visitRevision
-                screen = .liveSession(laneKey: targetProvider, requestId: resolvedReq, selectionId: resolvedSel)
-                lastEmittedPayloadJSON = nil
-                optimisticTurn = nil
-                lastInlineError = nil
-                menu?.syncTerminalVisit(requestId: resolvedReq)
+                let revision = visitRevision
                 Task { @MainActor [weak self] in
-                    guard let self, self.visitRevision == rev else { return }
-                    let terminal = self.activeTerminal
-                    let resolvedLane = Self.findAgent(matching: targetProvider, in: terminal.state.agents).map {
-                        $0.name.isEmpty ? $0.provider : $0.name
-                    } ?? targetProvider
-                    self.screen = .liveSession(laneKey: resolvedLane, requestId: resolvedReq, selectionId: resolvedSel)
-                    self.emitTerminalView(laneKey: resolvedLane, requestId: resolvedReq, selectionId: resolvedSel, force: true)
-                    await terminal.fetchState(quiet: true)
-                    guard self.visitRevision == rev,
-                          case .liveSession(let curLane, let curReq, let curSel) = self.screen,
-                          curLane == resolvedLane, curReq == resolvedReq, curSel == resolvedSel else { return }
-                    self.emitTerminalView(laneKey: resolvedLane, requestId: resolvedReq, selectionId: resolvedSel, force: false)
-                    self.startPolling()
+                    guard let self, self.visitRevision == revision,
+                          self.decidingRevision != revision,
+                          event.string("openingSelectionId") == self.renderedSelection(origin) else { return }
+                    guard let agent = Self.findAgent(matching: targetProvider, in: self.activeTerminal.state.agents) else {
+                        // No unique lane for this provider. Let the wearer choose from the roster.
+                        self.openPicker(requestId: curReq)
+                        return
+                    }
+                    if self.ownsActivePrompt {
+                        self.ownsActivePrompt = false
+                        self.prompts.cancel("switched terminal agent")
+                    }
+                    self.openSessionPickerFromAgentTap(laneKey: agent.id, requestId: curReq)
                 }
 
             case "terminal-new-session":
                 guard case .liveSession(let laneKey, let curReq, let origin) = screen,
                       requestId == curReq, event.string("laneKey") == laneKey,
-                      event.string("openingSelectionId") == origin else { return }
-                // Consume the selection before yielding so replay cannot start a second session.
-                let curSel = ConfirmGate.hex(12)
-                screen = .liveSession(laneKey: laneKey, requestId: curReq, selectionId: curSel)
-                stopPolling()
-                if ownsActivePrompt {
-                    ownsActivePrompt = false
-                    prompts.cancel("started new terminal session")
-                }
-                visitRevision += 1
-                let rev = visitRevision
-                lastEmittedPayloadJSON = nil
-                optimisticTurn = nil
-                lastInlineError = nil
+                      event.string("openingSelectionId") == renderedSelection(origin) else { return }
+                guard switchingRevision != visitRevision, decidingRevision != visitRevision else { return }
+                let revision = visitRevision
                 Task { @MainActor [weak self] in
-                    guard let self, self.visitRevision == rev else { return }
-                    let terminal = self.activeTerminal
-                    let agent = Self.findAgent(matching: laneKey, in: terminal.state.agents)
-                    let targetName = agent.map { $0.name.isEmpty ? $0.provider : $0.name } ?? laneKey
-                    self.emitTerminalView(laneKey: targetName, requestId: curReq, selectionId: curSel, force: true, transientStatus: "Starting new session…")
-                    let ok = await terminal.newSession(lane: targetName)
-                    guard self.visitRevision == rev,
-                          case .liveSession(let activeLane, let activeReq, let activeSel) = self.screen,
-                          activeLane == laneKey, activeReq == curReq, activeSel == curSel else { return }
-                    if ok {
-                        let keyLower = targetName.lowercased()
-                        let nextNonce = (self.sessionNonceByLane[keyLower] ?? 0) + 1
-                        self.sessionNonceByLane[keyLower] = nextNonce
-                        self.sessionTagByLane[keyLower] = "new-\(nextNonce)"
-                    } else {
-                        self.lastInlineError = terminal.actionError ?? "Could not start a new session."
-                    }
-                    self.emitTerminalView(laneKey: targetName, requestId: curReq, selectionId: curSel, force: true)
-                    self.startPolling()
+                    guard let self, self.visitRevision == revision, self.decidingRevision != revision,
+                          event.string("openingSelectionId") == self.renderedSelection(origin) else { return }
+                    self.openLiveSessionFromPicker(
+                        laneKey: laneKey,
+                        action: .switchSession(resumeKey: nil, expectedConversationID: self.displayedConversationID),
+                        requestId: curReq, selectionId: ConfirmGate.hex(12))
                 }
 
             default:
@@ -1205,14 +1298,20 @@ final class GlassesTerminal: BrainFeature {
 
     private func handleTerminalAction(_ message: [String: Any]) {
         guard case .liveSession(let laneKey, let reqId, let selId) = screen,
+              switchingRevision != visitRevision, decidingRevision != visitRevision,
               let action = message.string("action"),
-              message.string("openingSelectionId") == String(selId.prefix(128)),
+              message.string("openingSelectionId") == renderedSelection(selId),
               message.string("laneKey") == laneKey else { return }
+        let shownConversation = displayedConversationID
+        let shownRun = displayedRunID
 
         Task { @MainActor [weak self] in
             guard let self,
                   case .liveSession(let curLane, let curReq, let curSel) = self.screen,
-                  curLane == laneKey, curReq == reqId, curSel == selId else { return }
+                  curLane == laneKey, curReq == reqId, curSel == selId,
+                  self.displayedConversationID == shownConversation, self.displayedRunID == shownRun,
+                  self.switchingRevision != self.visitRevision,
+                  self.decidingRevision != self.visitRevision else { return }
 
             let terminal = self.activeTerminal
             if terminal.connectionFailed && (action == "approve_terminal" || action == "deny_terminal") {
@@ -1220,11 +1319,17 @@ final class GlassesTerminal: BrainFeature {
                 return
             }
             let agent = Self.findAgent(matching: laneKey, in: terminal.state.agents)
+            guard agent?.conversationID == shownConversation else {
+                self.lastInlineError = "Session changed. Review the current session."
+                self.emitCurrentTerminalViewIfOpen(force: true)
+                return
+            }
             let providerName = agent.map { $0.name.isEmpty ? $0.provider : $0.name } ?? laneKey
             let displayTitle = agent?.displayTitle ?? Self.defaultDisplayTitle(for: laneKey)
 
             switch action {
             case "begin_terminal_input":
+                guard !self.ownsActivePrompt, self.optimisticTurn == nil else { return }
                 self.lastInlineError = nil
                 // The microphone only opens for an agent that can take the words.
                 guard Self.unavailability(
@@ -1238,6 +1343,7 @@ final class GlassesTerminal: BrainFeature {
                     self.emitCurrentTerminalViewIfOpen(force: true)
                     return
                 }
+                let promptVisit = self.visitRevision
                 self.ownsActivePrompt = true
                 self.prompts.ask(
                     "What should \(displayTitle) do?",
@@ -1245,7 +1351,7 @@ final class GlassesTerminal: BrainFeature {
                     ownerId: "term-" + ConfirmGate.hex(8),
                     field: "instruction"
                 ) { [weak self] said in
-                    guard let self else { return }
+                    guard let self, self.ownsActivePrompt, self.visitRevision == promptVisit else { return }
                     self.ownsActivePrompt = false
                     let clean = said?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     guard !clean.isEmpty else {
@@ -1258,12 +1364,13 @@ final class GlassesTerminal: BrainFeature {
                         // Always re-emit the live terminal view when dictation finishes empty so
                         // `EnterpriseGlassesLink`'s `terminalInlinePrompt.transcribing` clears cleanly.
                         Task { @MainActor [weak self] in
-                            self?.emitCurrentTerminalViewIfOpen(force: true)
+                            guard let self, self.visitRevision == promptVisit, !self.ownsActivePrompt else { return }
+                            self.emitCurrentTerminalViewIfOpen(force: true)
                         }
                         return
                     }
                     Task { @MainActor [weak self] in
-                        guard let self,
+                        guard let self, self.visitRevision == promptVisit, !self.ownsActivePrompt,
                               case .liveSession(let activeLane, let activeReq, let activeSel) = self.screen,
                               activeLane == laneKey, activeReq == reqId, activeSel == selId else { return }
                         await self.submitSpokenInstruction(
@@ -1271,7 +1378,8 @@ final class GlassesTerminal: BrainFeature {
                             laneKey: laneKey,
                             providerName: providerName,
                             requestId: reqId,
-                            selectionId: selId
+                            selectionId: selId,
+                            expectedConversationID: shownConversation
                         )
                     }
                 }
@@ -1280,24 +1388,41 @@ final class GlassesTerminal: BrainFeature {
                 guard let id = message.string("approvalId"), !id.isEmpty,
                       message.string("laneKey") == providerName,
                       id == agent?.pendingApprovalItems.first?.id,
-                      message.string("openingSelectionId") == String(selId.prefix(128)) else {
+                      message.string("openingSelectionId") == self.renderedSelection(selId) else {
                     self.lastInlineError = "Request changed. Review the current request."
                     self.emitCurrentTerminalViewIfOpen(force: true)
                     return
                 }
                 self.lastInlineError = nil
                 let decision = action == "approve_terminal" ? "approve" : "deny"
-                let ok = await terminal.decideApproval(decision: decision, provider: providerName, approvalID: id)
-                guard case .liveSession(laneKey, reqId, selId) = self.screen else { return }
-                if !ok { self.lastInlineError = terminal.actionError }
+                let rev = self.visitRevision
+                self.decidingRevision = rev
+                self.decidingApprovalID = id
+                let ok = await terminal.decideApproval(decision: decision, provider: providerName,
+                                                       approvalID: id, expectedConversationID: shownConversation)
+                guard self.visitRevision == rev, self.decidingRevision == rev, self.decidingApprovalID == id else { return }
+                defer {
+                    if self.decidingRevision == rev, self.decidingApprovalID == id {
+                        self.decidingRevision = nil
+                        self.decidingApprovalID = nil
+                    }
+                }
+                guard self.displayedConversationID == shownConversation else { return }
+                if !ok {
+                    self.lastInlineError = terminal.actionError ?? "Approval could not be confirmed."
+                    await terminal.fetchState(quiet: true, transcriptLane: laneKey)
+                    guard self.visitRevision == rev else { return }
+                }
                 self.emitCurrentTerminalViewIfOpen(force: true)
                 self.startPolling()
 
             case "cancel_terminal":
-                self.optimisticTurn = nil
                 self.lastInlineError = nil
-                let ok = await terminal.cancelRun(provider: providerName)
-                guard case .liveSession(laneKey, reqId, selId) = self.screen else { return }
+                let ok = await terminal.cancelRun(provider: providerName, expectedConversationID: shownConversation,
+                                                  expectedRunID: shownRun)
+                guard case .liveSession(laneKey, reqId, selId) = self.screen,
+                      self.displayedConversationID == shownConversation, self.displayedRunID == shownRun else { return }
+                if ok { self.optimisticTurn = nil }
                 if !ok { self.lastInlineError = terminal.actionError }
                 self.emitCurrentTerminalViewIfOpen(force: false)
                 self.startPolling()
@@ -1340,24 +1465,35 @@ final class GlassesTerminal: BrainFeature {
         laneKey: String,
         providerName: String,
         requestId: String,
-        selectionId: String
+        selectionId: String,
+        expectedConversationID: String?
     ) async {
         let terminal = activeTerminal
-        let baselineCount = Self.findAgent(matching: laneKey, in: terminal.state.agents)?.recentMessages.count ?? 0
+        guard let agent = Self.findAgent(matching: laneKey, in: terminal.state.agents),
+              agent.conversationID == expectedConversationID, displayedConversationID == expectedConversationID,
+              agent.id == providerName, !terminal.connectionFailed, !agent.busy,
+              agent.pendingApprovals == 0, agent.pendingApprovalItems.isEmpty,
+              agent.installed, agent.loggedIn else {
+            lastInlineError = "Not sent. Check the current agent."
+            emitCurrentTerminalViewIfOpen(force: true)
+            return
+        }
         lastInlineError = nil
         optimisticTurn = OptimisticTurn(
             laneKey: laneKey,
             userText: instruction,
-            baselineMessageCount: baselineCount,
+            baselineMessages: agent.recentMessages,
             runningUntil: Date().addingTimeInterval(5.0),
             sawBusy: false
         )
         emitTerminalView(laneKey: laneKey, requestId: requestId, selectionId: selectionId, force: false)
         startPolling()
 
-        let ok = await terminal.sendInstruction(provider: providerName, instruction: instruction)
+        let ok = await terminal.sendInstruction(provider: providerName, instruction: instruction,
+                                                expectedConversationID: expectedConversationID)
         guard case .liveSession(let curLane, let curReq, let curSel) = screen,
-              curLane == laneKey, curReq == requestId, curSel == selectionId else { return }
+              curLane == laneKey, curReq == requestId, curSel == selectionId,
+              displayedConversationID == expectedConversationID else { return }
 
         if !ok {
             optimisticTurn = nil
@@ -1378,7 +1514,7 @@ final class GlassesTerminal: BrainFeature {
                   case .liveSession(let afterLane, let afterReq, let afterSel) = self.screen,
                   afterLane == laneKey, afterReq == requestId, afterSel == selectionId,
                   terminal.configured else { return }
-            await terminal.fetchState(quiet: true)
+            await terminal.fetchState(quiet: true, transcriptLane: laneKey)
             guard self.visitRevision == rev,
                   case .liveSession(let postLane, let postReq, let postSel) = self.screen,
                   postLane == laneKey, postReq == requestId, postSel == selectionId else { return }
@@ -1566,11 +1702,10 @@ final class GlassesTerminal: BrainFeature {
     static func findAgent(matching key: String, in agents: [MacTerminal.AgentItem]) -> MacTerminal.AgentItem? {
         let lower = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return nil }
-        return agents.first {
-            $0.name.lowercased() == lower
-                || $0.provider.lowercased() == lower
-                || $0.displayTitle.lowercased() == lower
-        }
+        // Match the Mac endpoint's exact-lane precedence before provider aliases.
+        if let exact = agents.first(where: { $0.id.lowercased() == lower }) { return exact }
+        let aliases = agents.filter { $0.provider.lowercased() == lower || $0.displayTitle.lowercased() == lower }
+        return aliases.count == 1 ? aliases.first : nil
     }
 
     static func defaultDisplayTitle(for key: String) -> String {

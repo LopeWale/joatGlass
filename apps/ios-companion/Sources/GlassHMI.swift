@@ -524,8 +524,31 @@ final class GlassWorkspacePresenter {
     private var lastColorById: [Int: Int?] = [:]
     private var lastImageById: [Int: Data] = [:]
 
+    private var retriedImageEpoch: UInt64?
+    var canRetryVisibleImages: () -> Bool = { true }
+
     init(scheduler: G2CommandScheduler) {
         self.scheduler = scheduler
+        scheduler.onImagePauseExhausted = { [weak self] epoch in
+            self?.retryMissingImagesOnce(epoch: epoch)
+        }
+    }
+
+    // Static pages have no next animation frame to repair a missing picture.
+    // Re-evaluate the current tiles once, never replay a saved page or wake G2.
+    private func retryMissingImagesOnce(epoch: UInt64) {
+        guard scheduler.pageEpoch == epoch, retriedImageEpoch != epoch else { return }
+        retriedImageEpoch = epoch
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.scheduler.pageEpoch == epoch,
+                  self.scheduler.isPageActive, self.scheduler.hasPageLease,
+                  !self.scheduler.pageTransitionPending, !self.scheduler.closedByWearer,
+                  self.canRetryVisibleImages(), let current = self.activeSpec,
+                  current.imageContainers.contains(where: {
+                      !$0.bmp4Data.isEmpty && self.lastImageById[$0.id] == nil
+                  }) else { return }
+            self.commitToGlass(current)
+        }
     }
 
     func reset() {
@@ -625,6 +648,7 @@ final class GlassWorkspacePresenter {
         if prev != bounded || prevColor != t.textColor {
             lastTextById[t.id] = bounded
             lastColorById[t.id] = t.textColor
+            let textEpoch = scheduler.pageEpoch
             let expectedText = bounded
             let expectedColor = t.textColor
             scheduler.enqueueTextUpdate(
@@ -634,10 +658,9 @@ final class GlassWorkspacePresenter {
                 textColor: expectedColor
             ) { [weak self] result in
                 guard let self, case .failure = result else { return }
-                if self.lastTextById[t.id] == expectedText {
+                if self.scheduler.pageEpoch == textEpoch, self.lastTextById[t.id] == expectedText,
+                   (self.lastColorById[t.id] ?? nil) == expectedColor {
                     self.lastTextById.removeValue(forKey: t.id)
-                }
-                if (self.lastColorById[t.id] ?? nil) == expectedColor {
                     self.lastColorById.removeValue(forKey: t.id)
                 }
             }
@@ -665,6 +688,7 @@ final class GlassWorkspacePresenter {
             for img in orderedIncremental {
                 if lastImageById[img.id] != img.bmp4Data {
                     let expectedData = img.bmp4Data
+                    let imageEpoch = scheduler.pageEpoch
                     lastImageById[img.id] = expectedData
                     scheduler.enqueueImageUpdate(
                         containerId: img.id,
@@ -672,7 +696,7 @@ final class GlassWorkspacePresenter {
                         bmp4Data: expectedData
                     ) { [weak self] result in
                         guard let self, case .failure = result else { return }
-                        if self.lastImageById[img.id] == expectedData {
+                        if self.scheduler.pageEpoch == imageEpoch, self.lastImageById[img.id] == expectedData {
                             self.lastImageById.removeValue(forKey: img.id)
                         }
                     }
@@ -716,24 +740,7 @@ final class GlassWorkspacePresenter {
         // If any text container exceeds create/rebuild's 999 B initial cap,
         // push the full up-to-1,999 B text immediately via updateText.
         for t in spec.textContainers where t.content.utf8.count > G2DisplayLimits.maxCreateTextBytes {
-            let extended = G2UTF8.fitTail(t.content, maxBytes: G2DisplayLimits.maxUpdateTextBytes)
-            lastTextById[t.id] = extended
-            let expectedText = extended
-            let expectedColor = t.textColor
-            scheduler.enqueueTextUpdate(
-                containerId: t.id,
-                containerName: t.name,
-                content: expectedText,
-                textColor: expectedColor
-            ) { [weak self] result in
-                guard let self, case .failure = result else { return }
-                if self.lastTextById[t.id] == expectedText {
-                    self.lastTextById.removeValue(forKey: t.id)
-                }
-                if (self.lastColorById[t.id] ?? nil) == expectedColor {
-                    self.lastColorById.removeValue(forKey: t.id)
-                }
-            }
+            commitText(t)
         }
 
         let orderedImages = spec.imageContainers
@@ -745,6 +752,7 @@ final class GlassWorkspacePresenter {
             }
         for img in orderedImages {
             let expectedData = img.bmp4Data
+            let imageEpoch = scheduler.pageEpoch
             lastImageById[img.id] = expectedData
             scheduler.enqueueImageUpdate(
                 containerId: img.id,
@@ -752,7 +760,7 @@ final class GlassWorkspacePresenter {
                 bmp4Data: expectedData
             ) { [weak self] result in
                 guard let self, case .failure = result else { return }
-                if self.lastImageById[img.id] == expectedData {
+                if self.scheduler.pageEpoch == imageEpoch, self.lastImageById[img.id] == expectedData {
                     self.lastImageById.removeValue(forKey: img.id)
                 }
             }

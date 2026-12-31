@@ -5,6 +5,16 @@ import Combine
 /// authenticated plugin. EnterpriseGlassesLink implements it.
 protocol PluginLink: AnyObject {
     func send(_ object: [String: Any])
+    /// False when a live capture must wait for transport or page ownership.
+    @MainActor func recoverQuickNoteInput(source: String) -> Bool
+}
+
+extension PluginLink {
+    @MainActor func recoverQuickNoteInput(source: String) -> Bool {
+        send(["kind": "audio.control", "open": true, "source": source,
+              "reason": "quicknotes", "recoverStalledInput": true])
+        return true
+    }
 }
 
 /// One feature ported from the Mac engine (apps/mac/joat). It answers the

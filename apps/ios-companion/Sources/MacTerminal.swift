@@ -93,8 +93,12 @@ final class MacTerminal: ObservableObject {
         let modelOptions: [String]
         let busy: Bool
         let activeSessionTitle: String?
+        let conversationID: String?
+        let runID: String?
         let pendingApprovals: Int
+        let hasApprovalCount: Bool
         let recentMessages: [RecentMessage]
+        let historyTruncated: Bool
         let pendingApprovalItems: [PendingApprovalItem]
         let sessions: [SessionItem]
 
@@ -132,8 +136,11 @@ final class MacTerminal: ObservableObject {
             modelOptions: [String] = [],
             busy: Bool = false,
             activeSessionTitle: String? = nil,
+            conversationID: String? = nil,
+            runID: String? = nil,
             pendingApprovals: Int = 0,
             recentMessages: [RecentMessage] = [],
+            historyTruncated: Bool = false,
             pendingApprovalItems: [PendingApprovalItem] = [],
             sessions: [SessionItem] = []
         ) {
@@ -149,8 +156,12 @@ final class MacTerminal: ObservableObject {
             self.modelOptions = modelOptions
             self.busy = busy
             self.activeSessionTitle = activeSessionTitle
+            self.conversationID = conversationID
+            self.runID = runID
             self.pendingApprovals = pendingApprovals
+            self.hasApprovalCount = true
             self.recentMessages = recentMessages
+            self.historyTruncated = historyTruncated
             self.pendingApprovalItems = pendingApprovalItems
             self.sessions = sessions
         }
@@ -171,11 +182,16 @@ final class MacTerminal: ObservableObject {
             self.modelOptions = c.stringList(["modelOptions", "model_options", "options"])
             self.busy = c.bool(["busy", "running"], default: false)
             self.activeSessionTitle = c.nonEmptyString(["activeSessionTitle", "active_session_title", "sessionTitle"])
-            self.pendingApprovals = c.int(["pendingApprovals", "pending_approvals", "approvals"], default: 0)
+            self.conversationID = c.nonEmptyString(["conversationId", "conversation_id"])
+            self.runID = c.nonEmptyString(["runId", "run_id"])
+            let count = c.int(["pendingApprovals", "pending_approvals", "approvals"], default: -1)
+            self.hasApprovalCount = count >= 0
+            self.pendingApprovals = max(0, count)
             self.recentMessages = c.LossyArray(
                 RecentMessage.self,
                 forKeys: ["recentMessages", "recent_messages", "messages"]
             ).filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            self.historyTruncated = c.bool(["historyTruncated", "history_truncated"], default: false)
             self.pendingApprovalItems = c.LossyArray(
                 PendingApprovalItem.self,
                 forKeys: ["pendingApprovalItems", "pending_approval_items", "approvalItems"]
@@ -433,12 +449,23 @@ final class MacTerminal: ObservableObject {
     @Published var notice: String?
     @Published var actionError: String?
 
+    // Background and settings refreshes replace the same snapshot as the
+    // glasses poll. Keep the visible lane expanded for the entire visit.
+    var visibleTranscriptLane: (() -> String?)?
     private var viewVisible = false
     private var loginPoller: Task<Void, Never>?
     var autoSyncLocalConnectors = false
     weak var connectorsStore: ConnectorsStore?
     private var didReconcileConnectorsOnConnect = false
     private var lastStateRequest: UUID?
+    private var lastConfigRequest: UUID?
+    private var snapshotRevision = 0
+    private struct ApprovalTarget: Hashable {
+        let lane: String
+        let id: String
+    }
+    private var decisionsInFlight: Set<ApprovalTarget> = []
+    private var awaitingRemoval: Set<ApprovalTarget> = []
 
     private static func makeDefaultSession() -> URLSession {
         let c = URLSessionConfiguration.default
@@ -500,6 +527,10 @@ final class MacTerminal: ObservableObject {
             return Config(url: cleanURL, token: cleanToken)
         }.first
         if config != loaded {
+            awaitingRemoval.removeAll()
+            lastConfigRequest = nil
+            lastStateRequest = nil
+            isPerformingAction = false
             loginPoller?.cancel()
             loginPoller = nil
             state = StateSnapshot()
@@ -536,10 +567,11 @@ final class MacTerminal: ObservableObject {
         }
     }
 
-    func fetchState(quiet: Bool = false) async {
+    @discardableResult
+    func fetchState(quiet: Bool = false, transcriptLane: String? = nil) async -> Bool {
         guard configured else {
             connectionState = .unconfigured
-            return
+            return false
         }
         if !quiet, state.agents.isEmpty {
             connectionState = .loading
@@ -548,8 +580,8 @@ final class MacTerminal: ObservableObject {
         let request = UUID()
         lastStateRequest = request
         do {
-            let data = try await perform(path: "/v1/state", method: "GET")
-            guard config == owner, request == lastStateRequest, !Task.isCancelled else { return }
+            let data = try await perform(path: "/v1/state", method: "GET", transcriptLane: transcriptLane)
+            guard config == owner, request == lastStateRequest, !Task.isCancelled else { return false }
             let decoded = try Self.decodeServiceState(data)
             applySnapshot(decoded)
             if !quiet { actionError = nil }
@@ -566,13 +598,15 @@ final class MacTerminal: ObservableObject {
                     didReconcileConnectorsOnConnect = true
                 }
             }
+            return config == owner && !Task.isCancelled
         } catch {
-            guard config == owner, request == lastStateRequest, !Task.isCancelled else { return }
+            guard config == owner, request == lastStateRequest, !Task.isCancelled else { return false }
             didReconcileConnectorsOnConnect = false
             let msg = Self.describe(error)
             Log.add("mac terminal state failed: \(msg)")
             connectionState = .failed(msg)
             if !quiet { actionError = msg }
+            return false
         }
     }
 
@@ -612,60 +646,59 @@ final class MacTerminal: ObservableObject {
     }
 
     @discardableResult
-    func newSession(lane: String) async -> Bool {
-        await sendConfig(["action": "new_session", "lane": lane],
-                         logLabel: "new_session(\(lane))")
+    func newSession(lane: String, expectedConversationID: String?) async -> Bool {
+        var body: [String: Any] = ["action": "new_session", "lane": lane]
+        if let expectedConversationID { body["expectedConversationId"] = expectedConversationID }
+        return await sendConfig(body, logLabel: "new_session(\(lane))")
     }
 
     @discardableResult
-    func resumeSession(provider: String, sessionKey: String) async -> Bool {
+    func resumeSession(provider: String, sessionKey: String, expectedConversationID: String?) async -> Bool {
         let cleanProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanKey = sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanProvider.isEmpty, !cleanKey.isEmpty else {
             actionError = "Choose a session to resume."
             return false
         }
-        return await sendConfig(
-            [
-                "action": "resume_session",
-                "provider": cleanProvider,
-                "sessionKey": cleanKey,
-            ],
-            logLabel: "resume_session(\(cleanProvider))"
-        )
+        var body: [String: Any] = ["action": "resume_session", "provider": cleanProvider, "sessionKey": cleanKey]
+        if let expectedConversationID { body["expectedConversationId"] = expectedConversationID }
+        return await sendConfig(body, logLabel: "resume_session(\(cleanProvider))")
     }
 
     @discardableResult
-    func sendInstruction(provider: String, instruction: String, newSession: Bool = false) async -> Bool {
+    func sendInstruction(provider: String, instruction: String, newSession: Bool = false,
+                         expectedConversationID: String? = nil) async -> Bool {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             actionError = "Enter an instruction to send."
             return false
         }
-        return await sendConfig(
-            [
-                "action": "send_instruction",
-                "provider": provider,
-                "instruction": trimmed,
-                "newSession": newSession,
-            ],
-            logLabel: "send_instruction(\(provider))"
-        )
+        var body: [String: Any] = ["action": "send_instruction", "provider": provider,
+                                   "instruction": trimmed, "newSession": newSession]
+        if let expectedConversationID { body["expectedConversationId"] = expectedConversationID }
+        return await sendConfig(body, logLabel: "send_instruction(\(provider))")
     }
 
     @discardableResult
-    func cancelRun(provider: String? = nil) async -> Bool {
-        var body: [String: Any] = ["action": "cancel_run"]
-        let cleanProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let cleanProvider, !cleanProvider.isEmpty {
-            body["provider"] = cleanProvider
+    func cancelRun(provider: String, expectedConversationID: String?, expectedRunID: String?) async -> Bool {
+        guard let expectedRunID, !expectedRunID.isEmpty else {
+            actionError = "No confirmed run. Refresh Terminal or update JOAT on the Mac."
+            return false
         }
-        let label = (cleanProvider?.isEmpty == false) ? "cancel_run(\(cleanProvider!))" : "cancel_run"
-        return await sendConfig(body, logLabel: label)
+        guard !connectionFailed, let expectedConversationID,
+              let lane = state.agents.first(where: { $0.id == provider }),
+              lane.busy, lane.conversationID == expectedConversationID, lane.runID == expectedRunID else {
+            actionError = "Run changed. Check the current task before stopping."
+            return false
+        }
+        let body: [String: Any] = ["action": "cancel_run", "provider": provider,
+                                   "expectedConversationId": expectedConversationID, "expectedRunId": expectedRunID]
+        return await sendConfig(body, logLabel: "cancel_run(\(provider))")
     }
 
     @discardableResult
-    func decideApproval(decision: String, provider: String? = nil, approvalID: String? = nil) async -> Bool {
+    func decideApproval(decision: String, provider: String? = nil, approvalID: String? = nil,
+                        expectedConversationID: String? = nil) async -> Bool {
         let cleanDecision = decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard cleanDecision == "approve" || cleanDecision == "deny" else {
             actionError = "Decision must be 'approve' or 'deny'."
@@ -674,11 +707,13 @@ final class MacTerminal: ObservableObject {
         // A provider-only decision defaults to queue position one on the Mac.
         // Resolve a unique target and send its immutable ID even for voice.
         let target = provider?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        let matches = state.agents.filter { agent in
+        let exact = state.agents.filter { !target.isEmpty && $0.id.lowercased() == target }
+        let matches = (exact.isEmpty ? state.agents : exact).filter { agent in
             (agent.pendingApprovals > 0 || !agent.pendingApprovalItems.isEmpty)
                 && (target.isEmpty || [agent.name, agent.provider, agent.displayTitle].contains { $0.lowercased() == target })
         }
         guard !connectionFailed, matches.count == 1, let agent = matches.first,
+              expectedConversationID == nil || expectedConversationID == agent.conversationID,
               let item = agent.pendingApprovalItems.first, !item.id.isEmpty,
               approvalID.map({ $0 == item.id }) ?? (max(agent.pendingApprovals, agent.pendingApprovalItems.count) == 1)
         else {
@@ -687,10 +722,32 @@ final class MacTerminal: ObservableObject {
         }
         let lane = agent.name.isEmpty ? agent.provider : agent.name
         guard !lane.isEmpty else { actionError = "Choose an agent first."; return false }
-        let body: [String: Any] = ["action": "decide_approval", "decision": cleanDecision,
+        // Voice and a newly opened glasses visit share this client. A request
+        // still awaiting the Mac cannot be answered twice across those callers.
+        let targetID = ApprovalTarget(lane: lane, id: item.id)
+        guard !awaitingRemoval.contains(targetID) else {
+            actionError = "Decision already submitted. Waiting for the Mac to update."
+            return false
+        }
+        guard decisionsInFlight.insert(targetID).inserted else {
+            actionError = "A decision for this request is already in progress."
+            return false
+        }
+        defer { decisionsInFlight.remove(targetID) }
+        var body: [String: Any] = ["action": "decide_approval", "decision": cleanDecision,
                                    "provider": lane, "approvalId": item.id]
+        if let id = expectedConversationID ?? agent.conversationID { body["expectedConversationId"] = id }
         let label = "decide_approval(\(cleanDecision),\(lane))"
-        return await sendConfig(body, logLabel: label)
+        return await sendConfig(body, logLabel: label, approval: targetID)
+    }
+
+    private static func confirmsRemoval(_ target: ApprovalTarget, in state: StateSnapshot) -> Bool {
+        // Missing lanes, count-only pending requests and incomplete lists do
+        // not prove that an earlier decision has left the Mac's queue.
+        guard let lane = state.agents.first(where: { $0.id == target.lane }),
+              lane.hasApprovalCount, lane.pendingApprovals == lane.pendingApprovalItems.count else { return false }
+        let ids = Set(lane.pendingApprovalItems.map(\.id))
+        return !ids.contains("") && ids.count == lane.pendingApprovals && !ids.contains(target.id)
     }
 
     @discardableResult
@@ -811,28 +868,59 @@ final class MacTerminal: ObservableObject {
 
     // MARK: - Internals
 
-    private func sendConfig(_ body: [String: Any], logLabel: String, quiet: Bool = false) async -> Bool {
+    private func sendConfig(_ body: [String: Any], logLabel: String, quiet: Bool = false,
+                            approval: ApprovalTarget? = nil) async -> Bool {
         guard configured else {
             connectionState = .unconfigured
             return false
         }
+        // Background connector reconciliation cannot supersede a user action.
+        guard !quiet || lastConfigRequest == nil else { return false }
+        let request = UUID()
+        lastConfigRequest = request
+        let revision = snapshotRevision
         if !quiet {
             isPerformingAction = true
             actionError = nil
+            notice = nil
         }
         defer {
-            if !quiet { isPerformingAction = false }
+            if lastConfigRequest == request {
+                lastConfigRequest = nil
+                if !quiet { isPerformingAction = false }
+            }
         }
         let owner = config
+        var decisionConfirmed = false
         do {
             let payload = try JSONSerialization.data(withJSONObject: body)
-            let data = try await perform(path: "/v1/config", method: "POST", body: payload)
-            guard config == owner, !Task.isCancelled else { return false }
-            try await handleConfigResponse(data)
+            let data = try await perform(path: "/v1/config", method: "POST", body: payload,
+                                         transcriptLane: Self.transcriptLane(for: body))
+            guard config == owner else { return false }
+            let response = try Self.configResponse(data)
+            // The Mac may have recorded this decision even if a newer user
+            // action now owns the interface. Protect it before yielding again.
+            if let approval {
+                awaitingRemoval.insert(approval)
+                if let returned = response.snapshot {
+                    decisionConfirmed = Self.confirmsRemoval(approval, in: returned)
+                }
+            }
+            guard request == lastConfigRequest, !Task.isCancelled else { return decisionConfirmed }
+            try await handleConfigResponse(response, body: body, revision: revision, request: request)
+            guard config == owner, request == lastConfigRequest, !Task.isCancelled else { return decisionConfirmed }
+            if let approval {
+                guard Self.confirmsRemoval(approval, in: state) else {
+                    actionError = "Decision submitted but still pending. Check the Mac."
+                    notice = nil
+                    return false
+                }
+                actionError = nil
+            }
             Log.add("mac terminal: \(logLabel) ok")
             return true
         } catch {
-            guard config == owner, !Task.isCancelled else { return false }
+            guard config == owner, request == lastConfigRequest, !Task.isCancelled else { return decisionConfirmed }
             let msg = Self.describe(error)
             Log.add("mac terminal: \(logLabel) failed (\(msg))")
             if !quiet { actionError = msg }
@@ -840,7 +928,7 @@ final class MacTerminal: ObservableObject {
         }
     }
 
-    private func handleConfigResponse(_ data: Data) async throws {
+    private static func configResponse(_ data: Data) throws -> (snapshot: StateSnapshot?, notice: String?) {
         // A later GET only describes the terminal. It cannot acknowledge a
         // previous instruction whose response was lost or malformed.
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -852,23 +940,44 @@ final class MacTerminal: ObservableObject {
         let topNotice = (obj["notice"] as? String ?? obj["message"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if obj["agents"] != nil, let snapshot = try? Self.decodeServiceState(data) {
-            applySnapshot(snapshot, overrideNotice: topNotice)
-            return
+        let embedded = (obj["state"] as? [String: Any]) ?? obj
+        let returned = try? Self.decodeServiceState(JSONSerialization.data(withJSONObject: embedded))
+        return (returned, topNotice)
+    }
+
+    private func handleConfigResponse(_ response: (snapshot: StateSnapshot?, notice: String?),
+                                      body: [String: Any], revision: Int, request: UUID) async throws {
+        let (returned, topNotice) = response
+        let snapshot: StateSnapshot
+        let unconfirmed = HTTPError(status: 200, message: "Could not verify the new Mac state. Check Terminal before retrying.")
+        if let returned, revision == snapshotRevision {
+            snapshot = returned
+        } else {
+            // A concurrent poll may already have observed a newer conversation.
+            // Also require a fresh snapshot for older Macs returning only an ACK.
+            let beforeRefresh = snapshotRevision
+            let fresh = try await perform(path: "/v1/state", method: "GET",
+                                          transcriptLane: Self.transcriptLane(for: body))
+            guard beforeRefresh == snapshotRevision,
+                  let decoded = try? Self.decodeServiceState(fresh) else { throw unconfirmed }
+            snapshot = decoded
         }
-        if let nestedState = obj["state"] as? [String: Any],
-           let nestedData = try? JSONSerialization.data(withJSONObject: nestedState),
-           let snapshot = try? Self.decodeServiceState(nestedData) {
-            applySnapshot(snapshot, overrideNotice: topNotice)
-            return
+        if let action = body["action"] as? String, action == "new_session" || action == "resume_session" {
+            guard let lane = (body["lane"] ?? body["provider"]) as? String,
+                  let opened = snapshot.agents.first(where: { $0.id == lane }) else { throw unconfirmed }
+            if let previous = body["expectedConversationId"] as? String {
+                guard let current = opened.conversationID, current != previous else { throw unconfirmed }
+                if let responseID = returned?.agents.first(where: { $0.id == lane })?.conversationID,
+                   responseID != current { throw unconfirmed }
+            }
         }
-        if let topNotice, !topNotice.isEmpty {
-            notice = topNotice
-        }
-        await fetchState(quiet: true)
+        guard request == lastConfigRequest, !Task.isCancelled else { throw CancellationError() }
+        applySnapshot(snapshot, overrideNotice: topNotice)
     }
 
     private func applySnapshot(_ snapshot: StateSnapshot, overrideNotice: String? = nil) {
+        snapshotRevision &+= 1
+        awaitingRemoval = awaitingRemoval.filter { !Self.confirmsRemoval($0, in: snapshot) }
         lastStateRequest = nil
         state = snapshot
         connectionState = .connected
@@ -902,12 +1011,25 @@ final class MacTerminal: ObservableObject {
         }
     }
 
-    private func perform(path: String, method: String, body: Data? = nil) async throws -> Data {
+    private static func transcriptLane(for body: [String: Any]) -> String? {
+        guard let action = body["action"] as? String,
+              ["send_instruction", "decide_approval", "cancel_run", "resume_session", "new_session"].contains(action)
+        else { return nil }
+        return (body["lane"] ?? body["provider"]) as? String
+    }
+
+    private func perform(path: String, method: String, body: Data? = nil,
+                         transcriptLane: String? = nil) async throws -> Data {
         guard let config, let url = URL(string: config.url + path) else {
             throw URLError(.badURL)
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
+        // Older Macs ignore this optional hint. Never put unchecked input into a header.
+        if let lane = visibleTranscriptLane?() ?? transcriptLane, !lane.isEmpty, lane.utf8.count <= 128,
+           lane.utf8.allSatisfy({ (33...126).contains($0) }) {
+            request.setValue(lane, forHTTPHeaderField: "X-JOAT-Terminal-Lane")
+        }
         request.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")

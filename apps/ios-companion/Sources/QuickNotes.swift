@@ -11,7 +11,7 @@ import Foundation
 /// The phone hears through the streaming dictation engine instead of the
 /// Mac's chunked Whisper: while the note's lane is open, finished sentences
 /// go into the note and nothing reaches the wake gate (the Mac's exclusive
-/// capture lane). No raw audio is kept, so a saved note is its transcript.
+/// capture lane). Saving note audio is optional in Diagnostics.
 /// Summaries, "ask the note" and reminders from a note need a language model:
 /// they come with the Mac link (the wearer's choice, 2026-10-22).
 final class QuickNotes: VoiceCommand, PanelProvider {
@@ -87,7 +87,6 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             for i in stored.text.indices where stored.text[i].deleted && stored.text[i].deletedAt == nil {
                 stored.text[i].deletedAt = stored.text[i].updated
             }
-            purgeExpiredTrash()
         } catch {
             SafeStore.quarantine(file, error)
         }
@@ -207,6 +206,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     init(link: PluginLink, hud: Hud, directory: URL? = nil) {
         self.link = link
         self.hud = hud
+        self.audioCheck = AudioCheck(directory: directory?.appendingPathComponent("Note audio", isDirectory: true) ?? AudioCheck.folder)
         file = (directory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
             .appendingPathComponent("quicknotes.json")
         audioCheck.onFileOpened = { [weak self] noteId, fileName in
@@ -214,6 +214,8 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         }
         load()
         recoverInterrupted()
+        // A trashed text note can still identify a copied prefix during recovery.
+        purgeExpiredTrash()
         let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now() + 60, repeating: 60)
         t.setEventHandler { [weak self] in self?.pushPanelIfChanged() }
@@ -231,6 +233,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
 
     deinit {
         panelTimer?.cancel()
+        liveTicker?.cancel()
         if let defaultsObserver {
             NotificationCenter.default.removeObserver(defaultsObserver)
         }
@@ -259,11 +262,12 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         }
         let nowEnabled = Self.currentCuesEnabled(cues: cues)
         guard nowEnabled != lastKnownCuesEnabled else { return }
+        if active { publishLiveChange() }
         lastKnownCuesEnabled = nowEnabled
         cues?.syncEnabledState()
         if !nowEnabled {
             retireCueCards()
-            if active, current, page == .cues || (page == .reader && readerFrom == .cues) {
+            if active, current, page == .cues || (page == .reader && readingCue) {
                 showLive()
                 return
             }
@@ -275,6 +279,52 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         }
     }
 
+    private static func textParagraphs(_ text: String) -> [String] {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func captureLabel(_ note: VoiceNote) -> String? {
+        switch (note.audioFiles?.isEmpty == false, note.cues?.isEmpty == false) {
+        case (true, true): return "Audio and AI cues"
+        case (true, false): return "Audio"
+        case (false, true): return "AI cues"
+        default: return nil
+        }
+    }
+
+    // TextNote can hold the new words only. Preserve audio and cues under
+    // their recording ID in the same atomic write, without a second transcript.
+    private func finishTextCapture(at i: Int, target: Int?, added: [String]) -> VoiceNote? {
+        let entry = stored.voice[i]
+        let label = Self.captureLabel(entry)
+        let title: String
+        if let target {
+            let original = stored.text[target].text
+            if !added.isEmpty {
+                stored.text[target].text = Self.appending(added.joined(separator: "\n"), to: original)
+                stored.text[target].summary = nil
+            }
+            if !added.isEmpty || label != nil {
+                stored.text[target].updated = max(stored.text[target].updated, entry.updated)
+            }
+            guard let label else { stored.voice.remove(at: i); return nil }
+            let preview = original.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            title = "\(label) · \(preview.prefix(36))"
+        } else {
+            // Never copy a deleted note's title or original paragraphs.
+            guard !added.isEmpty || label != nil else { stored.voice.remove(at: i); return nil }
+            title = "Recovered QuickNote"
+        }
+        let saved = VoiceNote(id: entry.id, title: title, state: "saved",
+                              created: entry.updated, updated: entry.updated,
+                              paragraphs: target == nil ? added : [],
+                              cues: entry.cues, audioFiles: entry.audioFiles)
+        stored.voice[i] = saved
+        return saved
+    }
+
     /// A note still open when JOAT Brain stopped is saved as Save would
     /// have saved it (voice_note_capture recover at launch).
     private func recoverInterrupted() {
@@ -282,18 +332,31 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         for i in stored.voice.indices.reversed() where stored.voice[i].state == "open" {
             var entry = stored.voice[i]
             entry.paragraphs.removeAll { $0.isEmpty }
-            let original = Self.pageParagraphs(typed: entry.typed ?? "", handwriting: entry.handwriting)
-            let boundary = entry.resumedParagraphCount ?? (entry.page == true && entry.paragraphs.starts(with: original) ? original.count : 0)
-            let added = entry.paragraphs.dropFirst(max(0, boundary)).joined(separator: "\n")
-            if let target = entry.resumedTextID,
-               let t = stored.text.firstIndex(where: { $0.id == target && !$0.deleted && $0.deletedAt == nil }) {
-                if !added.isEmpty {
-                    stored.text[t].text = Self.appending(added, to: stored.text[t].text)
-                    stored.text[t].updated = entry.updated
-                    stored.text[t].summary = nil
+            if let target = entry.resumedTextID {
+                let source = stored.text.firstIndex(where: { $0.id == target })
+                let boundary: Int
+                if let count = entry.resumedParagraphCount, count > 0, count <= entry.paragraphs.count {
+                    boundary = count
+                } else if let source {
+                    let text = stored.text[source].text
+                    let copied = Self.textParagraphs(text)
+                    // A shortened original can share the same first 36 characters.
+                    // Keep the raw capture intact unless the full preview is verifiable.
+                    let preview = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                    guard !copied.isEmpty, entry.paragraphs.starts(with: copied),
+                          preview.count < 36, !preview.isEmpty, entry.title == preview else { continue }
+                    boundary = copied.count
+                } else {
+                    // Both fields were introduced together. A partial record
+                    // with no verifiable source must not publish or erase unknown words.
+                    continue
                 }
-                stored.voice.remove(at: i)
-            } else if entry.page == true || !entry.paragraphs.isEmpty || entry.audioFiles?.isEmpty == false {
+                let live: Int? = source.flatMap { stored.text[$0].deleted || stored.text[$0].deletedAt != nil ? nil : $0 }
+                _ = finishTextCapture(at: i, target: live, added: Array(entry.paragraphs.dropFirst(boundary)))
+            } else if entry.page == true || !entry.paragraphs.isEmpty || Self.captureLabel(entry) != nil {
+                let original = Self.pageParagraphs(typed: entry.typed ?? "", handwriting: entry.handwriting)
+                let boundary = entry.resumedParagraphCount ?? (entry.page == true && entry.paragraphs.starts(with: original) ? original.count : 0)
+                let added = entry.paragraphs.dropFirst(max(0, boundary)).joined(separator: "\n")
                 if entry.page == true {
                     if !added.isEmpty { entry.typed = Self.appending(added, to: entry.typed ?? "") }
                     entry.paragraphs = Self.pageParagraphs(typed: entry.typed ?? "", handwriting: entry.handwriting)
@@ -323,21 +386,24 @@ final class QuickNotes: VoiceCommand, PanelProvider {
 
     private var openIndex: Int?
     private let audioCaptureLock = NSLock()
-    private var _isCapturingNoteAudio = false
+    private var captureID: UUID?
     /// Thread-safe gate checked on the high-frequency audio ingest queue so
     /// `Brain` only dispatches `audioFrame(_:)` to `.main` when a QuickNote
     /// is actively recording.
-    nonisolated var isCapturingNoteAudio: Bool {
+    nonisolated var isCapturingNoteAudio: Bool { activeCaptureID != nil }
+    nonisolated var activeCaptureID: UUID? {
         audioCaptureLock.lock()
         defer { audioCaptureLock.unlock() }
-        return _isCapturingNoteAudio
+        return captureID
     }
     var onRecordingChanged: (() -> Void)?
     private var rec = Rec.paused {
         didSet {
             audioCaptureLock.lock()
-            _isCapturingNoteAudio = (rec == .recording)
+            captureID = rec == .recording ? UUID() : nil
             audioCaptureLock.unlock()
+            if rec == .recording { ensureTicker() } else { stopTicker() }
+            publishLiveChange()
             if rec != oldValue { onRecordingChanged?() }
         }
     }
@@ -360,8 +426,84 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     private var lastFinalEnd: Date?
     private var speechStartedAt: Date?
     private var micReopened = false
+    private var inputStalled = false
+    private var liveSessionID = UUID().uuidString
     private var noteMicSourceOverride: MicSourceOverride?
-    private var hadMicSourceOverrideInSession = false
+    static let micPreferenceKey = "joat.quicknotes.microphone"
+    private var restoreMicAfterCapture = false
+
+    private func beginNoteSession() {
+        liveSessionID = UUID().uuidString
+        inputStalled = false
+        let preference = JOATSettings.resolveDefaultStore().string(forKey: Self.micPreferenceKey)
+        noteMicSourceOverride = preference.flatMap(MicSourceOverride.init(rawValue:))
+        lastAudioAt = nil
+        lastTap = nil
+        lastFinalEnd = nil
+        speechStartedAt = nil
+    }
+
+    var recordingMicSource: String? { rec == .recording ? effectiveNoteMicSource : nil }
+    struct LiveSnapshot: Equatable {
+        let id: String
+        let title: String
+        let transcript: String
+        let cues: [String]
+        let micSource: String
+        let recording: Bool
+        let saving: Bool
+        let holding: Bool
+        let discardPending: Bool
+        let stalled: Bool
+    }
+
+    /// The iPhone follows the same capture even when the wearer hides text or leaves the G2 reader.
+    var liveSnapshot: LiveSnapshot? {
+        guard let note else { return nil }
+        var lines = note.paragraphs.filter { !$0.isEmpty }
+        if !partial.isEmpty { lines.append(partial) }
+        return LiveSnapshot(id: liveSessionID, title: note.title,
+                            transcript: lines.joined(separator: "\n"),
+                            cues: Self.currentCuesEnabled(cues: cues) ? (note.cues ?? []) : [],
+                            micSource: effectiveNoteMicSource, recording: rec == .recording,
+                            saving: finalizing || isDrainingLane, holding: holding,
+                            discardPending: discardPending, stalled: rec == .recording && inputStalled)
+    }
+
+    static let liveChangedNotification = Notification.Name("joat.quicknotes.liveChanged")
+    private var liveChangePending = false
+    private func publishLiveChange() {
+        guard !liveChangePending else { return }
+        liveChangePending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self else { return }
+            self.liveChangePending = false
+            NotificationCenter.default.post(name: Self.liveChangedNotification, object: self)
+        }
+    }
+
+    @MainActor
+    func controlFromPhone(_ action: String, sessionID: String?) async -> String {
+        if action == "start" {
+            guard !active, sessionID == nil else { return "A QuickNote is already open." }
+            let result = start(title: Self.clockTitle(), hold: false)
+            if active { menu?.openByVoice("QuickNotes") }
+            return result
+        }
+        guard active, sessionID == liveSessionID else { return "That QuickNote is no longer open." }
+        guard !finalizing, !isDrainingLane else { return "Finishing the current recording…" }
+        guard !holding else { return "Release the touchpad first." }
+        guard !discardPending else { return "Finish the discard confirmation first." }
+        switch action {
+        case "pause": return pause()
+        case "resume": return resume()
+        case "stop":
+            return await withCheckedContinuation { continuation in
+                stop { receipt in continuation.resume(returning: receipt ?? "QuickNote save cancelled.") }
+            }
+        default: return "Unknown QuickNote action."
+        }
+    }
     private var lastLivePaintAt: Date = .distantPast
     private var pendingLivePaintWork: DispatchWorkItem?
     static let livePaintThrottleSeconds: TimeInterval = 0.40
@@ -384,6 +526,13 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     /// Called whenever a recording lane opens (tap-record, long-tap hold, or voice start/resume)
     /// so `Brain` can retire any residual JOAT listening window before live dictation arrives.
     var onLaneOpened: (() -> Void)?
+    // Capture the old generation before queueing the recognizer transition.
+    // Finals for this note are still valid while Save drains the current lane.
+    var speechGeneration: (() -> Int)?
+    private var previousSpeechGeneration = 0
+    func acceptsNoteSpeech(generation: Int) -> Bool {
+        laneOpen && (generation == 0 || generation > previousSpeechGeneration)
+    }
     private var pauseGraceWork: DispatchWorkItem?
     private var holdSettleWork: DispatchWorkItem?
     private var micCloseWork: DispatchWorkItem?
@@ -436,19 +585,24 @@ final class QuickNotes: VoiceCommand, PanelProvider {
 
     /// The glasses' audio while a note records: its level in the log, and
     /// the audio itself when Diagnostics › Save note audio is on.
-    let audioCheck = AudioCheck()
+    let audioCheck: AudioCheck
 
     func audioFrame(_ samples: [Int16]) {
         lastAudioAt = Date()
         audioCheck.frame(samples, note: rec == .recording ? note?.id : nil)
         guard rec == .recording else { return }
-        if micReopened { micReopened = false; changed() }
+        if inputStalled || micReopened {
+            inputStalled = false
+            micReopened = false
+            changed()
+        }
     }
 
     func hearing(_ text: String) {
         guard wantsVolatile(at: Date()) else { return }
         if !text.isEmpty, partial.isEmpty, speechStartedAt == nil { speechStartedAt = Date() }
         partial = text
+        publishLiveChange()
         if current, page == .live {
             paintLive(force: false)
         } else {
@@ -573,7 +727,9 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         laneOpenedAt = now
         lastAudioAt = nil
         micReopened = false
+        inputStalled = false
         growing = nil
+        if noteMicSourceOverride != nil { restoreMicAfterCapture = true }
         if noteMicSourceOverride != nil || micMode == "on_demand" || !audioIsFresh {
             link.send([
                 "kind": "audio.control",
@@ -582,11 +738,15 @@ final class QuickNotes: VoiceCommand, PanelProvider {
                 "reason": "quicknotes",
             ])
         }
+        previousSpeechGeneration = speechGeneration?() ?? 0
         let openNoteId = note?.id
         if let beginSTT = beginConversationalSTT {
+            let generation = laneDrainGeneration
             Task { @MainActor [weak self] in
+                guard let self, self.laneDrainGeneration == generation, self.rec == .recording else { return }
                 let seeded = await beginSTT(prerollSince)
-                guard let self, !seeded.isEmpty, let openNoteId, self.note?.id == openNoteId else { return }
+                guard self.laneDrainGeneration == generation, self.rec == .recording,
+                      !seeded.isEmpty, let openNoteId, self.note?.id == openNoteId else { return }
                 self.audioCheck.frame(seeded, note: openNoteId)
             }
         }
@@ -606,6 +766,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
 
     private func finishLaneCloseAfterDrain() {
         isDrainingLane = false
+        publishLiveChange()
         guard active, rec == .paused, !holding else { return }
         commitPendingPartialIfNeeded()
         if holdInput != nil {
@@ -614,7 +775,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             cleanOpenSessionParagraphs()
             cues?.setHoldSuppression(false)
         }
-        scheduleOnDemandMicCloseIfNeeded(delay: 0.25)
+        releaseNoteMic(after: 0.25)
         if current, page == .live, !discardPending {
             paintLive(force: true)
         } else {
@@ -622,28 +783,28 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         }
     }
 
-    private func scheduleOnDemandMicCloseIfNeeded(delay: TimeInterval, forceForOverrideRestore: Bool = false) {
+    /// Return a note-specific mic to the global mode. In hold-to-talk mode
+    /// this closes the input. Always-on modes restore the selected source.
+    private func releaseNoteMic(after delay: TimeInterval) {
         micCloseWork?.cancel()
         micCloseWork = nil
-        let isOnDemand = JOATSettings.currentMicModeRaw() == "on_demand"
-        guard isOnDemand || forceForOverrideRestore else { return }
-        if forceForOverrideRestore, delay <= 0 {
-            if !laneOpen, prompts?.active != true {
-                link.send(["kind": "audio.control", "open": false, "reason": "quicknotes"])
-            }
-            return
-        }
+        guard restoreMicAfterCapture || JOATSettings.currentMicModeRaw() == "on_demand" else { return }
+        let generation = laneDrainGeneration
         let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, self.laneDrainGeneration == generation else { return }
             self.micCloseWork = nil
-            let stillOnDemand = JOATSettings.currentMicModeRaw() == "on_demand"
-            guard (stillOnDemand || forceForOverrideRestore),
-                  !self.laneOpen,
-                  self.prompts?.active != true else { return }
-            self.link.send(["kind": "audio.control", "open": false, "reason": "quicknotes"])
+            guard !self.laneOpen, self.prompts?.active != true else { return }
+            let mode = JOATSettings.currentMicModeRaw()
+            if mode == "on_demand" {
+                self.link.send(["kind": "audio.control", "open": false, "reason": "quicknotes"])
+            } else if self.restoreMicAfterCapture {
+                self.link.send(["kind": "audio.control", "open": true, "source": mode, "reason": "quicknotes"])
+            }
+            self.restoreMicAfterCapture = false
         }
         micCloseWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        if delay == 0 { work.perform() }
+        else { DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) }
     }
 
     private var recordedSeconds: Int {
@@ -673,6 +834,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         holding = false; holdInput = nil; laneClosedAt = nil; finalizing = false
         pendingCueWords = []
         closeCueViews()
+        beginNoteSession()
         cues?.begin(usePrep: notePrepChoice)
         notePrepChoice = true
         persist()
@@ -692,6 +854,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     /// Reopens a saved `VoiceNote` or Notebook Page so the wearer can append new
     /// dictated paragraphs from the glasses without losing existing content on Undo or Discard.
     func resumeExistingVoiceNote(_ id: String, hold: Bool = true) -> String {
+        guard !finalizing else { return "Saving quicknote…" }
         if let n = note {
             if n.id == id {
                 if !hold, rec == .paused { _ = resume() }
@@ -718,6 +881,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         pendingCueWords = []
         finishShown = false; readerOpen = false; readerTap = nil; viewedNote = nil
         closeCueViews()
+        beginNoteSession()
         cues?.begin(usePrep: notePrepChoice)
         notePrepChoice = true
         persist()
@@ -735,6 +899,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     /// Reopens ANY saved note (`VoiceNote`, Notebook `Page`, or `TextNote`) directly inside
     /// `QUICKNOTES · NEW NOTE` with its existing transcript/text loaded and recording active.
     func resumeSavedNote(_ id: String, hold: Bool = false) -> String {
+        guard !finalizing else { return "Saving quicknote…" }
         if let n = note {
             if n.id == id || resumedTextSnapshot?.id == id {
                 if !hold, rec == .paused { _ = resume() }
@@ -750,9 +915,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             return "That note no longer exists."
         }
         let t = stored.text[tIdx]
-        let initial = t.text.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+        let initial = Self.textParagraphs(t.text)
         let collapsed = t.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         let rawTitle = collapsed.isEmpty ? "QuickNote" : String(collapsed.prefix(36))
         let now = Date()
@@ -776,6 +939,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         pendingCueWords = []
         finishShown = false; readerOpen = false; readerTap = nil; viewedNote = nil
         closeCueViews()
+        beginNoteSession()
         cues?.begin(usePrep: notePrepChoice)
         notePrepChoice = true
         persist()
@@ -813,6 +977,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     }
 
     private func resume() -> String {
+        guard !finalizing else { return "Saving quicknote…" }
         guard let n = note else { return "No Voice Note is paused." }
         if rec == .recording { return "Voice Note is already recording: \(n.title)." }
         if discardPending { return "Say confirm discard voice note or keep voice note first." }
@@ -834,7 +999,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
 
     /// Touchpad held on the live page: listen until it is released.
     func holdStart() -> Bool {
-        guard let i = openIndex, !holding, rec == .paused, !discardPending else { return false }
+        guard let i = openIndex, !holding, rec == .paused, !discardPending, !finalizing else { return false }
         pauseGraceWork?.cancel()
         pauseGraceWork = nil
         holdSettleWork?.cancel()
@@ -908,7 +1073,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
                 await endSTT(true)
             }
         }
-        scheduleOnDemandMicCloseIfNeeded(delay: 0.4)
+        releaseNoteMic(after: 0.4)
         if stored.voice[i].paragraphs.indices.contains(hold.paragraph) {
             stored.voice[i].paragraphs[hold.paragraph] = ""
         }
@@ -1011,13 +1176,14 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     private func confirmDiscard() -> String {
         guard active, discardPending else { return "No Voice Note discard is awaiting confirmation." }
         let wasResumed = resumedSnapshot != nil || resumedTextSnapshot != nil
-        purgeOpen()
+        guard purgeOpen() else { return "Could not discard. Your QuickNote is still open." }
         return wasResumed
             ? "Discarded new additions and kept saved note."
-            : "Discarded Voice Note and purged its local audio and transcript."
+            : "Discarded Voice Note."
     }
 
     private func keep() -> String {
+        guard !finalizing else { return "Saving quicknote…" }
         guard let n = note, discardPending else { return "No Voice Note discard is awaiting confirmation." }
         discardPending = false
         if resumeAfterKeep {
@@ -1036,14 +1202,9 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         return "Kept Voice Note: \(n.title)."
     }
 
-    /// The exit prompt's Discard: the prompt was the question.
-    private func discardNow() {
-        guard active else { return }
-        purgeOpen()
-    }
-
-    private func purgeOpen() {
-        guard let i = openIndex else { return }
+    private func purgeOpen() -> Bool {
+        guard let i = openIndex, let id = currentOpenVoiceId else { return false }
+        let before = stored
         let needsAbortSTT = rec == .recording || holding || isDrainingLane
         if resumedTextSnapshot != nil {
             if stored.voice.indices.contains(i) { stored.voice.remove(at: i) }
@@ -1052,15 +1213,22 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         } else if stored.voice.indices.contains(i) {
             stored.voice.remove(at: i)
         }
-        clearOpen()
+        persist(notify: false)
+        guard !saveFailed else {
+            stored = before
+            if rec == .recording { _ = pause() }
+            return false
+        }
+        clearOpen(discardAudioFor: id)
         if needsAbortSTT, let endSTT = endConversationalSTT {
             Task { @MainActor in await endSTT(true) }
         }
-        persist()
+        onStoreChange?()
         changed()
+        return true
     }
 
-    private func clearOpen() {
+    private func clearOpen(discardAudioFor id: String? = nil) {
         pauseGraceWork?.cancel()
         pauseGraceWork = nil
         holdSettleWork?.cancel()
@@ -1069,10 +1237,15 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         pendingLivePaintWork = nil
         lastLivePaintAt = .distantPast
         autoCommittedPartial = nil
-        audioCheck.noteEnded()
-        let hadMicOverride = noteMicSourceOverride != nil || hadMicSourceOverrideInSession
+        if let id {
+            let retained = Set(stored.voice.flatMap { $0.audioFiles ?? [] }.map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            })
+            audioCheck.noteEnded(discarding: id, preserving: retained)
+        } else {
+            audioCheck.noteEnded()
+        }
         noteMicSourceOverride = nil
-        hadMicSourceOverrideInSession = false
         lastChunkUsedSpeechTranscriber = false
         openIndex = nil
         resumedSnapshot = nil
@@ -1085,17 +1258,14 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         pendingCueWords = []
         closeCueViews()
         cues?.end()
-        if hadMicOverride {
-            scheduleOnDemandMicCloseIfNeeded(delay: 0, forceForOverrideRestore: true)
-        } else if micCloseWork == nil {
-            scheduleOnDemandMicCloseIfNeeded(delay: 0.25)
-        }
+        releaseNoteMic(after: restoreMicAfterCapture ? 0 : 0.25)
     }
 
     /// Save: drain `SpeechAnalyzer.finalize(through:)` if listening, then persist the transcript.
-    private func stop(completion: @escaping (String) -> Void) {
+    /// A nil result releases the waiting caller without claiming the display after discard.
+    private func stop(completion: @escaping (String?) -> Void) {
         guard note != nil else { completion("No Voice Note is active."); return }
-        guard !finalizing else { completion("Saving quicknote…"); return }
+        guard !finalizing, let savingID = currentOpenVoiceId else { completion("Saving quicknote…"); return }
         pauseGraceWork?.cancel()
         pauseGraceWork = nil
         holdSettleWork?.cancel()
@@ -1112,8 +1282,13 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         finalizing = true
         changed()
 
+        let saveGeneration = laneDrainGeneration
         let completeSave: () -> Void = { [weak self] in
-            guard let self, let i = self.openIndex else { return }
+            guard let self, self.finalizing, self.laneDrainGeneration == saveGeneration,
+                  self.currentOpenVoiceId == savingID, let i = self.openIndex else {
+                completion(nil)
+                return
+            }
             self.commitPendingPartialIfNeeded()
             self.settleHold()
             self.cleanOpenSessionParagraphs()
@@ -1125,33 +1300,43 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             let textSnap = self.resumedTextSnapshot
             let priorCount = self.resumedInitialParagraphCount
             if let textSnap {
-                let temporary = self.stored.voice.remove(at: i)
                 let added = Array(sections.dropFirst(min(priorCount, sections.count)))
-                guard !added.isEmpty,
-                      let tIdx = self.stored.text.firstIndex(where: { $0.id == textSnap.id && !$0.deleted && $0.deletedAt == nil }) else {
-                    self.clearOpen()
-                    self.persist()
-                    self.changed()
-                    completion("No new words recorded; kept “\(title)” unchanged.")
-                    return
-                }
-                let existing = self.stored.text[tIdx].text
-                let addedText = added.joined(separator: "\n")
-                let combined = Self.appending(addedText, to: existing)
-                guard self.updateTextNote(textSnap.id, text: combined) else {
-                    self.stored.voice.insert(temporary, at: i)
+                let target = self.stored.text.firstIndex(where: { $0.id == textSnap.id && !$0.deleted && $0.deletedAt == nil })
+                let before = self.stored
+                let companion = self.finishTextCapture(at: i, target: target, added: added)
+                let combined = target.map { self.stored.text[$0].text }
+                self.persist(notify: false)
+                guard !self.saveFailed else {
+                    self.stored = before
                     self.finalizing = false
+                    self.releaseNoteMic(after: 0.25)
                     self.changed()
                     completion("Could not save. Your words are still in the open note. Try again.")
                     return
                 }
                 self.clearOpen()
+                self.onStoreChange?()
+                self.publishPanel?()
                 self.changed()
-                let preview = combined.count <= 72 ? combined : String(combined.prefix(69)) + "…"
-                completion("Saved QuickNote: \(preview)")
+                if let combined, !added.isEmpty {
+                    self.insightsGaveUp.remove(textSnap.id)
+                    self.scheduleTextNoteSummaryIfWarranted(textSnap.id, text: combined)
+                    let preview = combined.count <= 72 ? combined : String(combined.prefix(69)) + "…"
+                    completion("Saved QuickNote: \(preview)")
+                } else if let companion {
+                    completion(target == nil ? "Original removed. Saved additions in Recovered QuickNote."
+                        : "Saved QuickNote: \(companion.title)")
+                } else {
+                    completion("No new words recorded.")
+                }
                 return
             }
-            if sections.isEmpty {
+            // Match interruption recovery when speech recognition produced no text.
+            // Existing attachments alone do not count as a new recording on resume.
+            let newAudio = pending.audioFiles?.isEmpty == false && pending.audioFiles != snapshot?.audioFiles
+            let newCues = pending.cues?.isEmpty == false && pending.cues != snapshot?.cues
+            let attachmentsOnly = sections.count == priorCount && (newAudio || newCues)
+            if sections.isEmpty && !attachmentsOnly {
                 if let snapshot, self.stored.voice[i].id == snapshot.id {
                     self.stored.voice[i] = snapshot
                     self.clearOpen()
@@ -1167,7 +1352,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
                 completion("Nothing was recorded, so the note was discarded.")
                 return
             }
-            if let snapshot, self.stored.voice[i].id == snapshot.id {
+            if let snapshot, self.stored.voice[i].id == snapshot.id, !attachmentsOnly {
                 let added = Array(sections.dropFirst(min(priorCount, sections.count)))
                 if added.isEmpty {
                     self.stored.voice[i] = snapshot
@@ -1203,6 +1388,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             guard !self.saveFailed else {
                 self.stored.voice[i] = pending
                 self.finalizing = false
+                self.releaseNoteMic(after: 0.25)
                 self.changed()
                 completion("Could not save. Your words are still in the open note. Try again.")
                 return
@@ -1211,6 +1397,11 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             self.onStoreChange?()
             self.changed()
             self.publishPanel?()
+            if attachmentsOnly {
+                let label = newAudio ? (newCues ? "Audio and AI cues" : "Audio") : "AI cues"
+                completion("Saved Voice Note: \(title). \(label) saved without a new transcript.")
+                return
+            }
             completion("Saved Voice Note: \(title). \(sections.count) transcript section\(sections.count == 1 ? "" : "s").")
             if self.autoSummaryEnabled, self.insightsAvailable {
                 self.summarize(savedId) { receipt in Log.add("auto-summary: \(receipt)") }
@@ -1315,7 +1506,6 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         readerTap = nil
         viewedNote = nil
         rows = []
-        stopTicker()
     }
 
     #if DEBUG
@@ -1364,7 +1554,6 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         let notes = Array(listRows[min(start, listRows.count)..<min(start + Self.pageSize, listRows.count)])
         rows = [.control("+ Create new note", "start_hold")] + notes
         page = .list
-        stopTicker()
         var hints = ["tap: open · " + CapabilityMenu.backHint]
         if listIndex > 0 { hints.insert("up newer", at: 0) }
         if listIndex + 1 < count { hints.insert("down older", at: 0) }
@@ -1414,14 +1603,12 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         if finalizing { hud.receipt("Saving quicknote…"); rows = []; page = nil; return }
         if finishShown { showControls("FINISH", dynamicFinishControls(), page: .finish); return }
         paintLive(force: true)
-        ensureTicker()
     }
 
     private func showControls(_ name: String, _ controls: [(String, String)], page p: Page) {
         rows = controls.map { .control($0.0, $0.1) }
         page = p
         livePainted = nil
-        stopTicker()
         let title = note?.title ?? "Untitled"
         menu?.sendCurrent([
             "title": "QUICKNOTES · \(name)",
@@ -1452,21 +1639,28 @@ final class QuickNotes: VoiceCommand, PanelProvider {
 
     /// Where 2x tap on a reader goes: the list it was opened from, or the note.
     private var readerFrom: Page = .live
+    private var readingCue = false
 
     static func cuePopupsEnabled(in store: UserDefaults = JOATSettings.resolveDefaultStore()) -> Bool {
         store.object(forKey: cuePopupKey) as? Bool ?? true
     }
 
     private func cueArrived(_ cue: Cues.Cue) {
-        guard cues?.enabled == true, Self.cuePopupsEnabled() else { return }
-        guard let index = cues?.given.lastIndex(of: cue) else { return }
-        guard active, current, page == .live || page == .cues || page == .reader else { return }
+        guard let i = openIndex, cues?.enabled == true, let index = cues?.given.lastIndex(of: cue) else { return }
+        // A pop-up is optional. Keep the cue with its open transcript across relaunches.
+        let formatted = "\(cue.label): \(cue.title) — \(cue.body)"
+        if stored.voice[i].cues?.contains(formatted) != true {
+            stored.voice[i].cues = (stored.voice[i].cues ?? []) + [formatted]
+            persist(notify: false)
+            publishLiveChange()
+        }
+        guard current, Self.cuePopupsEnabled(), page == .live || page == .cues || page == .reader else { return }
         let id = ConfirmGate.hex(16)
         cueCards = [id: index]
         let title = cue.title.replacingOccurrences(of: " · ", with: " - ")
         link.send(["kind": "hud.text", "containerId": 2, "text": "\(title) · AI cue: \(cue.label)\n\(cue.body)",
                    "textColor": 3, "contentKind": "quickNoteCue", "traceId": id])
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.cueDuration() + 1) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.cueDuration()) { [weak self] in
             guard let self, self.cueCards[id] != nil else { return }
             self.retireCueCards()
         }
@@ -1474,7 +1668,8 @@ final class QuickNotes: VoiceCommand, PanelProvider {
 
     /// A tap on a cue's card (notification-dismiss): read that cue.
     func cueTapped(_ id: String) {
-        guard let index = cueCards.removeValue(forKey: id), active, current, page == .live || page == .cues || page == .reader else { return }
+        guard let index = cueCards.removeValue(forKey: id), active, current, Self.cuePopupsEnabled(),
+              cues?.enabled == true, page == .live || page == .cues || page == .reader else { return }
         openCue(index, from: page == .cues ? .cues : .live)
     }
 
@@ -1489,25 +1684,25 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         guard active else { return }
         var list: [Row] = []
         if notePrep != nil { list.append(.prep) }
-        let given = cues?.given ?? []
+        let given = cues?.enabled == true ? (cues?.given ?? []) : []
         list += given.indices.reversed().map { .cue($0) }
         var labels = list.map(label)
         if given.isEmpty {
-            if let cues, !cues.available { labels.append("AI cues need Gemini or Claude on this phone.") }
-            else if let cues, !cues.enabled { labels.append("AI cues are off. Turn them on in JOAT Brain.") }
-            else { labels.append("No AI cues yet. They pop up as you talk.") }
+            if let cues, !cues.enabled { labels.append("AI cues are off. Turn them on in JOAT Brain.") }
+            else if let cues, !cues.available { labels.append("AI cues need Gemini or Claude on this phone.") }
+            else { labels.append("No AI cues yet.") }
             list.append(.control(labels.last!, "cues"))
         }
         rows = list
         page = .cues
         livePainted = nil
-        stopTicker()
         menu?.sendCurrent(["title": "QUICKNOTES · AI CUES", "items": labels,
                            "hint": "tap: open · " + CapabilityMenu.backHint, "selectable": true])
     }
 
     private func openCue(_ index: Int, from: Page) {
-        guard let given = cues?.given, given.indices.contains(index) else { showCues(); return }
+        guard cues?.enabled == true, let given = cues?.given, given.indices.contains(index) else { showCues(); return }
+        readingCue = true
         let cue = given[index]
         showReader("QUICKNOTES · CUE", "\(cue.label.uppercased()) · \(Cards.age(cue.at))\n\(cue.title)\n\n\(cue.body)", from: from)
     }
@@ -1518,6 +1713,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     /// The prep note's talking points to read during the note (Even's
     /// expanded Prep Note: numbered points, scrolled by swipe), and what's in it.
     private func openPrep(from: Page) {
+        readingCue = false
         var lines: [String]
         if let note = notePrep {
             lines = ["PREP NOTES", note.title, ""]
@@ -1544,7 +1740,6 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         page = .reader
         readerFrom = from
         livePainted = nil
-        stopTicker()
         menu?.sendCurrent(["title": title, "items": [String](), "body": body,
                            "hint": CapabilityMenu.backHint, "selectable": false])
     }
@@ -1565,6 +1760,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
                     let work = DispatchWorkItem { [weak self] in
                         guard let self else { return }
                         self.pendingLivePaintWork = nil
+                        guard self.page == .live else { return }
                         self.paintLive(force: false)
                     }
                     pendingLivePaintWork = work
@@ -1578,8 +1774,8 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         let capturing = rec == .recording
         if !partial.isEmpty { lines.append(partial) }
         var notice: String?
-        if capturing, silentFor >= 5, partial.isEmpty {
-            notice = "No audio from the mic — check the glasses."
+        if capturing, silentFor >= 5 {
+            notice = effectiveNoteMicSource == "phone" ? "No audio from the iPhone mic." : "No audio from the glasses mic."
         }
         if lines.isEmpty, notice == nil {
             notice = capturing ? "Listening…" : "Tap to record, or hold to talk."
@@ -1616,7 +1812,9 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         guard liveTicker == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now() + 1, repeating: 1)
-        t.setEventHandler { [weak self] in self?.tick() }
+        t.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.checkStalledInput() }
+        }
         t.resume()
         liveTicker = t
     }
@@ -1626,30 +1824,27 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         liveTicker = nil
     }
 
-    /// Silent-stream health check while a live QuickNote is open.
-    /// Deliberately avoids 1 Hz clock-tick BLE repaints so downlink writes
-    /// never collide with live 16 kHz G2 microphone audio over BLE.
-    private func tick() {
-        guard active, page == .live, current else { stopTicker(); return }
-        guard partial.isEmpty else { return }
-        if rec == .recording, silentFor >= 5.0 {
-            if !micReopened {
-                // A muted mic makes a silent recording: ask the plugin to open it.
-                micReopened = true
-                link.send([
-                    "kind": "audio.control",
-                    "open": true,
-                    "source": effectiveNoteMicSource,
-                    "reason": "quicknotes",
-                ])
-                Log.add("quicknotes: no audio for 5.0 s, asked the plugin to reopen the mic")
-                paintLive(force: true)
-            }
+    /// Capture owns this timer. A busy transport may defer the request, and
+    /// only fresh PCM rearms a recovery accepted by the transport.
+    @MainActor
+    func checkStalledInput(now: Date = Date()) {
+        guard active, rec == .recording, !micReopened, let began = laneOpenedAt,
+              now.timeIntervalSince(lastAudioAt ?? began) >= 5 else { return }
+        let firstNotice = !inputStalled
+        inputStalled = true
+        if link.recoverQuickNoteInput(source: effectiveNoteMicSource) {
+            micReopened = true
+            Log.add("quicknotes: no frames for 5 s, requested mic recovery")
+        }
+        if firstNotice {
+            publishLiveChange()
+            if current, page == .live { paintLive(force: true) }
         }
     }
 
     /// The recorder changed: repaint within 0.25 s, coalesced.
     private func changed() {
+        publishLiveChange()
         guard !repaintPending else { return }
         repaintPending = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -1769,6 +1964,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
                 JOATSettings.resolveDefaultStore().set(next, forKey: Cues.enabledKey)
             }
             lastKnownCuesEnabled = next
+            publishLiveChange()
             cues?.syncEnabledState()
             if !next {
                 retireCueCards()
@@ -1779,8 +1975,12 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         case "toggle_mic_source":
             let nextOverride: MicSourceOverride = (effectiveNoteMicSource == "phone") ? .glasses : .phone
             noteMicSourceOverride = nextOverride
-            hadMicSourceOverrideInSession = true
+            publishLiveChange()
             if rec == .recording || holding {
+                lastAudioAt = Date()
+                micReopened = false
+                inputStalled = false
+                restoreMicAfterCapture = true
                 link.send([
                     "kind": "audio.control",
                     "open": true,
@@ -1797,7 +1997,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             finishShown = false
             hud.receipt("Saving quicknote…")
             stop { [weak self] result in
-                guard let self else { return }
+                guard let self, let result else { return }
                 if result.hasPrefix("Saved Voice Note") || result.hasPrefix("Saved QuickNote") {
                     // A save shows itself: the list with the note on top.
                     self.link.send(["kind": "assistant.overlay", "operation": "settle", "dismissAfterMs": 6_000])
@@ -1809,7 +2009,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             return
         case "discard_now":
             finishShown = false
-            discardNow()
+            if active, !purgeOpen() { receipt = "Could not discard. Your QuickNote is still open." }
         case "confirm_discard":
             receipt = confirmDiscard()
         case "keep":
@@ -1839,7 +2039,6 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         rows = ordered.map { .control($0.id == inUse ? "● \($0.title)" : $0.title, "start_prep:\($0.id)") }
             + [.control("Skip & start", "start_skip")]
         page = .prepPick
-        stopTicker()
         // Not "QUICKNOTES · PREP": the plugin draws that title as a text page.
         menu?.sendCurrent(["title": "QUICKNOTES · PREP NOTE", "items": rows.map(label),
                            "hint": "tap: start with it · " + CapabilityMenu.backHint, "selectable": true])
@@ -1950,10 +2149,10 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             if latest, insightsAvailable { lines.append("Say: summarize the last note.") }
         }
         if latest, insightsAvailable { lines += ["", "Say: ask the last note …"] }
-        let cuesOn = cues?.enabled ?? (UserDefaults.standard.object(forKey: Cues.enabledKey) as? Bool ?? false)
+        let cuesOn = Self.currentCuesEnabled(cues: cues)
         if cuesOn, let c = n.cues, !c.isEmpty { lines += ["", "AI CUES"] + c }
         lines += ["", "TRANSCRIPT"] + sections
-        if sections.isEmpty { lines.append("No transcript is available; retained audio may need recovery.") }
+        if sections.isEmpty { lines.append("No transcript is stored in this entry.") }
         let shownTitle = n.title.isEmpty ? "Untitled" : n.title
         viewedNote = (id: n.id, title: shownTitle, isTextNote: false, traceId: traceId)
         readerOpen = true
@@ -2051,7 +2250,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         if Self.keepSet.contains(lowered) { return reflect(keep()) }
         if Self.stopSet.contains(lowered) {
             stop { [weak self] result in
-                guard let self else { return }
+                guard let self, let result else { return }
                 self.menu?.openByVoice("QuickNotes")
                 self.hud.receipt(result)
                 self.say?(result)
@@ -2217,6 +2416,20 @@ final class QuickNotes: VoiceCommand, PanelProvider {
         case savedText(Int)
     }
 
+    // A text capture and its audio/cue companion are saved together. For a
+    // timestamp tie only, prefer the matching text over its empty companion.
+    // Explicit title, ID and currently viewed note selections still win.
+    private static func isCaptureCompanion(_ voice: VoiceNote, of text: TextNote) -> Bool {
+        guard voice.updated == text.updated, voice.created == voice.updated,
+              voice.page != true, voice.paragraphs.isEmpty, let label = captureLabel(voice) else { return false }
+        let prefix = "\(label) · "
+        guard voice.title.hasPrefix(prefix) else { return false }
+        let preview = String(voice.title.dropFirst(prefix.count))
+        let body = text.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return !preview.isEmpty && (preview == String(body.prefix(36)) ||
+            (preview.count < 36 && body.hasPrefix(preview + " ")))
+    }
+
     private func resolveAppendTarget(_ rawQuery: String?) -> ResolvedAppendTarget? {
         let q = (rawQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = q.lowercased()
@@ -2240,7 +2453,8 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             let newestText = activeText.first
             switch (newestVoice, newestText) {
             case let (v?, t?):
-                if v.updated >= t.updated, let vi = stored.voice.firstIndex(where: { $0.id == v.id }) {
+                if v.updated >= t.updated, !Self.isCaptureCompanion(v, of: t),
+                   let vi = stored.voice.firstIndex(where: { $0.id == v.id }) {
                     return .savedVoice(vi)
                 }
                 if let ti = stored.text.firstIndex(where: { $0.id == t.id }) {
@@ -2280,7 +2494,12 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             }
         }
         for t in activeText {
-            if t.text.lowercased().contains(lower), t.updated > bestDate, let ti = stored.text.firstIndex(where: { $0.id == t.id }) {
+            guard t.updated >= bestDate, t.text.lowercased().contains(lower) else { continue }
+            if t.updated == bestDate {
+                guard case .savedVoice(let vi)? = best,
+                      Self.isCaptureCompanion(stored.voice[vi], of: t) else { continue }
+            }
+            if let ti = stored.text.firstIndex(where: { $0.id == t.id }) {
                 bestDate = t.updated
                 best = .savedText(ti)
             }
@@ -2413,10 +2632,12 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             return PhoneToolOutcome(receipt, claimsLens: true, spokenReceipt: receipt)
 
         case "continue", "reopen":
-            dismissConversation()
             let cleanQuery = rawTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedId: String?
-            if let q = cleanQuery, !q.isEmpty, let match = resolveAppendTarget(q) {
+            if let q = cleanQuery, !q.isEmpty {
+                guard let match = resolveAppendTarget(q) else {
+                    return PhoneToolOutcome("error: no saved QuickNote matched to continue.", claimsLens: false)
+                }
                 switch match {
                 case .openVoice(let i), .savedVoice(let i): resolvedId = stored.voice[i].id
                 case .savedText(let i): resolvedId = stored.text[i].id
@@ -2434,6 +2655,7 @@ final class QuickNotes: VoiceCommand, PanelProvider {
             guard let id = resolvedId else {
                 return PhoneToolOutcome("error: no saved QuickNote matched to continue.", claimsLens: false)
             }
+            dismissConversation()
             let receipt = resumeSavedNote(id, hold: false)
             menu?.openByVoice("QuickNotes")
             hud.receipt(receipt)
@@ -2449,11 +2671,12 @@ final class QuickNotes: VoiceCommand, PanelProvider {
 
         case "stop":
             dismissConversation()
-            let receipt: String = await withCheckedContinuation { cont in
+            let receipt: String? = await withCheckedContinuation { cont in
                 stop { result in
                     cont.resume(returning: result)
                 }
             }
+            guard let receipt else { return PhoneToolOutcome("QuickNote save cancelled.") }
             menu?.openByVoice("QuickNotes")
             hud.receipt(receipt)
             return PhoneToolOutcome(receipt, claimsLens: true, spokenReceipt: receipt)
@@ -2483,29 +2706,52 @@ final class QuickNotes: VoiceCommand, PanelProvider {
     }
 
     private func deleteLatestText() -> String {
-        guard let latest = activeText.first, let i = stored.text.firstIndex(where: { $0.id == latest.id }) else {
-            return "There is no active QuickNote to remove."
+        guard !active else { return "Finish the open QuickNote before removing a saved note." }
+        let texts = activeText
+        let newestRecordingOrPage = retained.first
+        guard let latest = texts.first, let i = stored.text.firstIndex(where: { $0.id == latest.id }) else {
+            return newestRecordingOrPage == nil ? "There is no active QuickNote to remove."
+                : "Choose the recording or page to remove in Notes on your iPhone."
+        }
+        // Legacy ISO timestamps can tie after relaunch. Never break a tie by
+        // ID for a destructive voice command or skip a newer recording/page.
+        if let other = newestRecordingOrPage, other.updated >= latest.updated {
+            return "The latest item may be a recording or page. Choose the note to remove on your iPhone."
+        }
+        if texts.dropFirst().first?.updated == latest.updated {
+            return "Several notes share that time. Choose the note to remove on your iPhone."
         }
         let now = Date()
         stored.text[i].deleted = true
         stored.text[i].deletedAt = now
         stored.text[i].updated = now
+        persist(notify: false)
+        guard !saveFailed else {
+            stored.text[i] = latest
+            return "Could not remove the last QuickNote."
+        }
         lastDeletedTextId = latest.id
-        persist()
+        onStoreChange?()
         publishPanel?()
         return "Removed the last QuickNote. Say restore last note to undo."
     }
 
     private func restoreText() -> String {
         guard let id = lastDeletedTextId else { return "There is no QuickNote deletion to restore in this session." }
-        guard let i = stored.text.firstIndex(where: { $0.id == id }) else {
+        guard let i = stored.text.firstIndex(where: { $0.id == id && ($0.deleted || $0.deletedAt != nil) }) else {
             return "The deleted QuickNote is no longer available to restore."
         }
+        let before = stored.text[i]
         stored.text[i].deleted = false
         stored.text[i].deletedAt = nil
         stored.text[i].updated = Date()
+        persist(notify: false)
+        guard !saveFailed else {
+            stored.text[i] = before
+            return "Could not restore the last QuickNote."
+        }
         lastDeletedTextId = nil
-        persist()
+        onStoreChange?()
         publishPanel?()
         return "Restored the last QuickNote."
     }
@@ -3269,7 +3515,6 @@ extension QuickNotes {
         selectedOfferIndices = offer.items.count == 1 ? [0] : []
         page = .reminderPick
         livePainted = nil
-        stopTicker()
         armReminderPickerTimeout()
         sendReminderPickerPage()
     }

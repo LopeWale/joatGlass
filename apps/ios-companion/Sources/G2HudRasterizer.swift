@@ -711,11 +711,15 @@ final class G2HudRasterizer {
         let qSpeed: Double? = speedMps.map { $0 >= 0.5 ? 1.5 : 0.0 }
         let qManAlong: Double? = maneuverAlongM.map { $0.rounded() }
 
-        let geomSig: String = {
-            guard let first = geometry.first, let last = geometry.last else { return "empty" }
-            let mid = geometry[geometry.count / 2]
-            return "\(geometry.count):\(Int((first.lat * 1e5).rounded())),\(Int((first.lon * 1e5).rounded()))|\(Int((mid.lat * 1e5).rounded())),\(Int((mid.lon * 1e5).rounded()))|\(Int((last.lat * 1e5).rounded())),\(Int((last.lon * 1e5).rounded()))"
-        }()
+        // Reroutes can share both endpoints and the midpoint but diverge at
+        // any other turn. This cache lives only for the current process.
+        var route = Hasher()
+        route.combine(geometry.count)
+        for point in geometry {
+            route.combine(point.lat)
+            route.combine(point.lon)
+        }
+        let geomSig = route.finalize()
         let hKey = qHeading.map { "\(Int($0.rounded()))" } ?? "nil"
         let sKey = qSpeed.map { $0 >= 0.5 ? "m" : "s" } ?? "n"
         let mKey = qManAlong.map { "\(Int($0.rounded()))" } ?? "nil"

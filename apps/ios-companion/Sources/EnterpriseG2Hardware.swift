@@ -1081,6 +1081,7 @@ final class G2CommandScheduler {
     var onAudioStateChanged: ((Bool) -> Void)?
     /// The glasses refused to open the microphone.
     var onAudioRefused: (() -> Void)?
+    var onImagePauseExhausted: ((UInt64) -> Void)?
     /// The newest page was not accepted. Carries how many in a row, and why.
     var onPageRefused: ((_ inARow: Int, _ error: EnterpriseCommandError) -> Void)?
 
@@ -1138,6 +1139,9 @@ final class G2CommandScheduler {
     // retired the page and the mic. Keep the conservative default. A wearer can
     // allow one-fragment updates during live audio without changing page startup.
     private var audioPausedForImages = false
+    // The SDK stops delivering PCM on disable intent. That alone does not
+    // confirm that firmware stopped transmitting after a cancelled enable.
+    private var awaitingMuteConfirmation = false
     // Transport pauses are temporary. A busy retry must never become a wearer mute.
     private var imagePauseAttempts = 0
     private var retryImagePauseAt: TimeInterval = 0
@@ -1146,6 +1150,7 @@ final class G2CommandScheduler {
         imagePauseAttempts = 0
         retryImagePauseAt = 0
     }
+    var audioDeferralClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var audioEnableDeferredSince: TimeInterval?
     /// A stuck transfer must not keep the microphone off. Two 4 KB chunks plus the SDK's single
     /// whole-image retry fit comfortably inside this bound on real hardware.
@@ -1214,6 +1219,7 @@ final class G2CommandScheduler {
     private func setAudioEnabledState(_ enabled: Bool, forceNotify: Bool = false) {
         let changed = (audioEnabled != enabled)
         audioEnabled = enabled
+        awaitingMuteConfirmation = false
         if !enabled {
             audioPausedForImages = false
             resetImagePauseRetry()
@@ -1239,6 +1245,7 @@ final class G2CommandScheduler {
             inFlightPlainImage = false
             let wasAudioEnabled = audioEnabled
             audioEnabled = false
+            awaitingMuteConfirmation = false
             audioPausedForImages = false
             resetImagePauseRetry()
             audioEnableDeferredSince = nil
@@ -1283,6 +1290,18 @@ final class G2CommandScheduler {
                 Log.recordMetric("g2 image failure seq=\(commandSequence) reason=\(failure ?? "-")")
             }
             pageOwnership = .ended
+            // The SDK retires the page before completing the interrupted
+            // command. Never replay its queued microphone intent or pictures
+            // on the next page, even when the last completion reports busy.
+            pendingAudioEnabled = nil
+            pendingAudioForceSend = false
+            audioEnableDeferredSince = nil
+            currentAudioNotReadyRetries = 0
+            let droppedText = pendingText, droppedImages = pendingImages
+            pendingText.removeAll()
+            pendingImages.removeAll()
+            droppedText.values.forEach { $0.onResult?(.failure(.cancelled)) }
+            droppedImages.values.forEach { $0.onResult?(.failure(.cancelled)) }
             setAudioEnabledState(false)
             imuEnabled = false
             pendingImuControl = nil
@@ -1358,6 +1377,9 @@ final class G2CommandScheduler {
             effectiveParams.removeValue(forKey: "widgetId")
         }
         pageEpoch &+= 1
+        // A replacement page has its own picture batch and microphone deadline.
+        audioEnableDeferredSince = nil
+        currentAudioNotReadyRetries = 0
         resetImagePauseRetry()
         failedPageEpoch = nil
         pendingIntentionalCloseEvent = false
@@ -1397,6 +1419,8 @@ final class G2CommandScheduler {
         pendingImages.removeAll()
         pendingAudioEnabled = nil
         pendingAudioForceSend = false
+        audioEnableDeferredSince = nil
+        currentAudioNotReadyRetries = 0
         pendingImuControl = nil
         pendingLifecycle.removeAll { $0.name != "shutdownPage" }
         supersededText.values.forEach { $0.onResult?(.failure(.cancelled)) }
@@ -1420,6 +1444,7 @@ final class G2CommandScheduler {
             onResult?(.failure(.cancelled))
             return
         }
+        let prior = pendingText[containerId]
         pendingText[containerId] = PendingTextPatch(
             containerId: containerId,
             containerName: containerName,
@@ -1428,6 +1453,7 @@ final class G2CommandScheduler {
             epoch: pageEpoch,
             onResult: measuringGesture(onResult)
         )
+        prior?.onResult?(.failure(.cancelled))
         pump()
     }
 
@@ -1460,7 +1486,7 @@ final class G2CommandScheduler {
     }
 
     func enqueueAudioControl(enabled: Bool, force: Bool = false) {
-        if !force && inFlightCommand != "audioControl" && pendingAudioEnabled == nil && audioEnabled == enabled {
+        if !force && !awaitingMuteConfirmation && inFlightCommand != "audioControl" && pendingAudioEnabled == nil && audioEnabled == enabled {
             return
         }
         pendingAudioEnabled = enabled
@@ -1557,7 +1583,11 @@ final class G2CommandScheduler {
                     self.drainCloseWaiters()
                 }
                 op.onDone?(result)
-                if case .failure(let error) = result, op.name != "shutdownPage", self.ready, self.newestPageWasRefused {
+                // beta.17 emits closed(exit) before interrupted rebuildPage completes.
+                // The following disconnection is no longer a refusal to redraw.
+                if case .failure(let error) = result, op.name != "shutdownPage", self.ready,
+                   !self.closedByWearer, !self.pendingLifecycle.contains(where: { $0.name == "shutdownPage" }),
+                   self.newestPageWasRefused {
                     self.pagesRefusedInARow += 1
                     self.onPageRefused?(self.pagesRefusedInARow, error)
                 }
@@ -1602,7 +1632,7 @@ final class G2CommandScheduler {
         // until queued pictures are on the glasses: in the Dec 22 log every picture that started with
         // the 4-mic stream running timed out on its first chunk and retired the page and the mic.
         if let targetAudio = pendingAudioEnabled {
-            let now = ProcessInfo.processInfo.systemUptime
+            let now = audioDeferralClock()
             var deferForImages = false
             if targetAudio && !pendingImages.isEmpty && !isAudioStreaming && picturesBeforeMicProvider() {
                 if audioEnableDeferredSince == nil {
@@ -1617,18 +1647,27 @@ final class G2CommandScheduler {
                 audioEnableDeferredSince = nil
                 let wasForce = pendingAudioForceSend
                 pendingAudioForceSend = false
-                if wasForce || targetAudio != audioEnabled || (targetAudio && audioPausedForImages) {
+                if !targetAudio && audioPausedForImages {
+                    // The pause already has a firmware mute ACK. A user's mute
+                    // cancels the automatic resume, even if a second mute would fail.
+                    setAudioEnabledState(false, forceNotify: true)
+                    // onAudioStateChanged may synchronously enqueue another command.
+                    pump()
+                    return
+                } else if wasForce || awaitingMuteConfirmation || targetAudio != audioEnabled || (targetAudio && audioPausedForImages) {
+                    if !targetAudio { awaitingMuteConfirmation = true }
                     sendCommand(name: "audioControl", parameters: ["enabled": targetAudio], executor: executor) { [weak self] result in
                         guard let self, self.isPageActive, self.hasPageLease else { return }
                         switch result {
                         case .success:
                             // The SDK opened the mic, but capture was already cancelled.
                             // Send the mute even though the app still reports closed.
-                            if targetAudio && self.pendingAudioEnabled == false {
+                            self.audioPausedForImages = false
+                            if targetAudio && (self.pendingAudioEnabled == false || self.pendingLifecycle.contains { $0.name == "shutdownPage" }) {
+                                self.awaitingMuteConfirmation = true
                                 self.pendingAudioForceSend = true
                                 return
                             }
-                            self.audioPausedForImages = false
                             self.setAudioEnabledState(targetAudio, forceNotify: true)
                         case .failure:
                             if targetAudio {
@@ -1673,7 +1712,11 @@ final class G2CommandScheduler {
                 guard let self, self.isPageActive, self.hasPageLease else { return }
                 self.audioPausedForImages = false
                 if case .failure = result {
+                    // Treat a refused resume like a refused initial open.
+                    // A newer mic request or a closing page owns its own result.
+                    let notify = self.pendingAudioEnabled == nil && !self.pageTransitionPending
                     self.setAudioEnabledState(false, forceNotify: true)
+                    if notify && self.pendingAudioEnabled == nil { self.onAudioRefused?() }
                 }
             }
             return
@@ -1715,8 +1758,9 @@ final class G2CommandScheduler {
         if let nextImageId = prioritizedImageIds.first,
            let patch = pendingImages.first(where: { $0.key == nextImageId })?.value {
             // A batch containing a multi-fragment map still pauses only once.
-            if isAudioStreaming && picturesBeforeMicProvider() &&
-                (!streamSmallImagesProvider() || pendingImages.values.contains(where: { $0.data.count > 4096 })) {
+            let pauseForTransfer = isAudioStreaming && picturesBeforeMicProvider() &&
+                (!streamSmallImagesProvider() || pendingImages.values.contains(where: { $0.data.count > 4096 }))
+            if awaitingMuteConfirmation || pauseForTransfer {
                 if waitingForPause {
                     schedulePump(after: retryImagePauseAt - ProcessInfo.processInfo.systemUptime)
                     return
@@ -1780,7 +1824,12 @@ final class G2CommandScheduler {
             switch result {
             case .success:
                 self.resetImagePauseRetry()
-                self.audioPausedForImages = true
+                if self.awaitingMuteConfirmation {
+                    // An explicit off replaces the normal automatic resume.
+                    self.setAudioEnabledState(false, forceNotify: true)
+                } else {
+                    self.audioPausedForImages = true
+                }
             case .failure(let error):
                 guard self.pageEpoch == epoch, !self.pendingImages.isEmpty else { return }
                 // Leave text and explicit mic commands available while the map waits.
@@ -1797,6 +1846,9 @@ final class G2CommandScheduler {
                 self.resetImagePauseRetry()
                 Log.recordMetric("g2 images deferred pause=\(error.rawValue) count=\(dropped.count)")
                 dropped.values.forEach { $0.onResult?(.failure(error)) }
+                if error == .busy || error == .deviceRejected {
+                    self.onImagePauseExhausted?(epoch)
+                }
             }
         }
     }
@@ -1913,8 +1965,38 @@ final class G2CommandScheduler {
                     errorSummary: err.rawValue,
                     at: finishedAt
                 ))
+                // Busy refused B before it could replace A. A newer request
+                // owns this slot. Retire B before callbacks can enqueue more.
+                if err == .busy, self.ready, self.hasPageLease, self.pageEpoch == epochAtSend,
+                   let old = pendingImagePatch, let newer = self.pendingImages[old.containerId],
+                   newer.epoch == epochAtSend {
+                    self.inFlightImages.removeValue(forKey: old.containerId)
+                    self.currentBusyRetries = 0
+                    let unchanged = self.lastSentImages[old.containerId] == newer.data
+                    if unchanged { self.pendingImages.removeValue(forKey: old.containerId) }
+                    old.onResult?(.failure(.cancelled))
+                    if unchanged {
+                        if self.pageEpoch == epochAtSend && self.hasPageLease {
+                            newer.onResult?(.success(["unchanged": true]))
+                        } else {
+                            newer.onResult?(.failure(.cancelled))
+                        }
+                    }
+                    self.pump()
+                    return
+                }
+                if err == .busy, name == "updateText", let id = parameters["containerId"] as? Int,
+                   self.pendingText[id] != nil {
+                    self.currentBusyRetries = 0
+                    onComplete?(.failure(.cancelled))
+                    self.pump()
+                    return
+                }
+                // A close can be queued while the SDK is still deciding whether
+                // to accept the old page command. Never requeue it past shutdown.
+                let closing = self.pendingLifecycle.contains { $0.name == "shutdownPage" }
                 let isRetryableOp = ["updateText", "updateImage", "audioControl", "imuControl", "createPage", "rebuildPage", "shutdownPage", "menuSubitemResponse"].contains(name)
-                if err == .busy, !imagePause,
+                if err == .busy, !imagePause, !closing, self.hasPageLease,
                    self.currentBusyRetries < Self.maxBusyRetries,
                    self.ready,
                    isRetryableOp,
@@ -1925,7 +2007,7 @@ final class G2CommandScheduler {
                     self.currentBusyRetries += 1
                     self.requeueOnBusy(name: name, parameters: parameters, onDone: onDone, pendingImagePatch: pendingImagePatch)
                     self.schedulePump(after: Self.backoffDelay(attempt: self.currentBusyRetries))
-                } else if name == "audioControl",
+                } else if !closing, name == "audioControl",
                           (parameters["enabled"] as? Bool) == true,
                           err == .notReady,
                           self.currentAudioNotReadyRetries < Self.maxAudioNotReadyRetries,
@@ -2115,7 +2197,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
     ]
 
     static let otaInProgressMessage = "A firmware update is running. Use Cancel OTA if you need to stop it."
-    static let serviceMissingMessage = "These glasses did not offer the Enterprise connection. Update them to firmware 2.5.0 or later in the Even Realities app, then tap Connect."
+    static let serviceMissingMessage = "JOAT could not find the Enterprise service. Keep both temples open and nearby, then tap Connect. If this continues, check that the glasses have Enterprise-compatible firmware."
     /// Failed service discovery reports the same error as old firmware, so a pair that has
     /// worked before gets a few tries before reconnecting stops.
     static let serviceMissingRetryLimit = 3
@@ -2205,8 +2287,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
     private var disconnectLimitWork: DispatchWorkItem?
     /// The SDK gives each command 3 s: one for what it is sending now, one for the close.
     static let closeBeforeDisconnectLimit: TimeInterval = 6.5
-    // Explicit Disconnect cancels reconnect intent until Connect or re-enabling auto-connect.
-    private var manuallyDisconnected = false
+    // Disconnect holds for this launch until Connect or re-enabling auto-connect.
+    private(set) var manuallyDisconnected = false
     private var pendingAutoConnectSerial: String?
     private var desiredAutoReconnectSerial: String?
     private var preConnectDiscoverySerial: String?
@@ -2939,6 +3021,13 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     private func letGoOfPair() {
+        // A manual close suppresses the SDK's disconnected event. Retire
+        // ownership here before Connect clears the manual hold. Discovery and
+        // pre-admission errors can still use the previous generation.
+        if let serial = readySerialNumber ?? connectingSerial {
+            retiredPair = (serial, readySessionGeneration ?? latestSessionGeneration)
+        }
+        connectingSerial = nil
         cachedAdmissionSerial = nil
         outage = Outage()
         invalidatedPage = nil
@@ -3014,25 +3103,25 @@ final class EnterpriseG2SessionManager: ObservableObject {
             return
         }
         clockSyncQueued = true
+        let owner = sessionOwnerEpoch
         let targetSerial = readySerialNumber
         let targetGen = readySessionGeneration
         closingPageForDeviceWork = true
         closePage { [weak self] sameGlasses in
-            guard let self, let sdk = self.sdk, sameGlasses else {
-                self?.clockSyncQueued = false
+            guard let self, let sdk = self.sdk, sameGlasses, self.sessionOwnerEpoch == owner else {
                 completion?(.failure(EnterpriseCommandError.notReady))
                 return
             }
             self.readySyncInFlight = true
             self.closingPageForDeviceWork = false
             sdk.syncTime { [weak self] result in
-                self?.clockSyncQueued = false
-                guard let self,
+                guard let self, self.sessionOwnerEpoch == owner,
                       self.readySerialNumber == targetSerial,
                       self.readySessionGeneration == targetGen else {
                     completion?(.failure(EnterpriseCommandError.disconnected))
                     return
                 }
+                self.clockSyncQueued = false
                 self.readySyncInFlight = false
                 switch result {
                 case .success:
@@ -3046,10 +3135,12 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 case .failure(let err):
                     self.lastError = "Clock sync failed: \(err)"
                 }
-                if let restore = self.onRestoreWorkspace {
-                    restore()
-                } else if let sn = self.readySerialNumber {
-                    self.onPairReady?(sn)
+                if !self.scheduler.closedByWearer {
+                    if let restore = self.onRestoreWorkspace {
+                        restore()
+                    } else if let sn = self.readySerialNumber {
+                        self.onPairReady?(sn)
+                    }
                 }
                 completion?(result)
             }
@@ -3083,7 +3174,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
                 completion?(.success(opId))
             } catch {
                 self.lastError = "OTA failed: \(error)"
-                self.onRestoreWorkspace?()
+                if !self.scheduler.closedByWearer { self.onRestoreWorkspace?() }
                 completion?(.failure(error))
             }
         }
@@ -3100,6 +3191,11 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
 
     private func resetControlSession() {
+        // Retiring an SDK or connection invalidates both clock operations,
+        // even if a new SDK issues the same serial and generation.
+        clockSyncQueued = false
+        readySyncInFlight = false
+        closingPageForDeviceWork = false
         hubPageID = nil
         restartingControls = false
         ringGestureCount = 0
@@ -3362,9 +3458,21 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
         let rejectedCache = cachedAdmissionSerial == event.serialNumber
         if event.phase != .discovered {
-            // A late READY can arrive before the next generation has started.
-            if event.phase == .ready, retiredPair?.serial == event.serialNumber,
-               retiredPair?.generation == event.sessionGeneration { return }
+            // beta.17 increments generation before a new temple handshake. Only
+            // pre-admission status can reuse a retired generation. A delayed
+            // connecting/authorizing callback would cancel the next host retry.
+            if sdkHoldsForegroundRequest, event.side != nil,
+               event.sessionGeneration == latestSessionGeneration { return }
+            if let target = connectingSerial, readySerialNumber == nil,
+               !event.serialNumber.isEmpty, target != event.serialNumber { return }
+            if retiredPair?.serial == event.serialNumber,
+               retiredPair?.generation == event.sessionGeneration {
+                switch event.phase {
+                case .waitingForForeground, .failed:
+                    guard event.side == nil else { return }
+                default: return
+                }
+            }
             // Capture the previous state before clearing either temple. The SDK may
             // supply only a whole-pair callback, without a side or an OS error.
             let attempt = event.attemptGeneration.map { String($0) } ?? "-"
@@ -3445,6 +3553,15 @@ final class EnterpriseG2SessionManager: ObservableObject {
             if hasNativeTempleHandshake || preConnectDiscoverySerial != nil {
                 return
             }
+            // Before unlock the SDK still holds the UUID request. A busy
+            // response to another attempt must not replace the locked fallback.
+            if sdkHoldsForegroundRequest && !isForegroundActive { return }
+            // Even consumes pendingConnection before it resumes on unlock.
+            // A pair-level busy response then ends the hold, or our scheduled
+            // retry sees a phantom SDK owner and can never run.
+            if isForegroundActive, event.side == nil, event.serialNumber == pendingAutoConnectSerial {
+                sdkHoldsForegroundRequest = false
+            }
             if !manuallyDisconnected, settings.enterprise.autoConnectSavedPair,
                activeOtaOperationId == nil,
                let targetSN = resolveReconnectTargetSerial(from: event.serialNumber) {
@@ -3461,8 +3578,10 @@ final class EnterpriseG2SessionManager: ObservableObject {
 
         if event.phase == .failed && event.failure == "connectionFailed" && event.side != nil {
             admission.noteFailure(event.serialNumber)
-        } else if event.phase == .disconnected && event.side == nil {
-            admission.noteRetirement(event.serialNumber)
+        } else if event.phase == .disconnected {
+            // A temple can go down between the failed handshake and pair
+            // retirement. It neither retires the pair nor signals progress.
+            if event.side == nil { admission.noteRetirement(event.serialNumber) }
         } else if event.phase != .discovered {
             admission.progressed()
         }
@@ -3534,7 +3653,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
             }
             if readySerialNumber == event.serialNumber,
                readySessionGeneration == event.sessionGeneration,
-               (isReady || readySyncInFlight) {
+               (isReady || readySyncInFlight || closingPageForDeviceWork) {
                 return
             }
             if overallPhase != .ready { overallPhase = .ready }
@@ -3682,9 +3801,10 @@ final class EnterpriseG2SessionManager: ObservableObject {
             return
         }
         if shouldAutoSyncClockOnReady(), let sdk {
+            let owner = sessionOwnerEpoch
             readySyncInFlight = true
             sdk.syncTime { [weak self] result in
-                guard let self,
+                guard let self, self.sessionOwnerEpoch == owner,
                       self.readySerialNumber == serialNumber,
                       self.readySessionGeneration == sessionGeneration else { return }
                 self.readySyncInFlight = false
@@ -3730,22 +3850,23 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
         let signal = event.signal
         if event.pageState == .opening {
-            // G2EvenHubSession creates only with no current page. Rebuilds
-            // retain the page ID. A retired opening must never steal input.
+            // beta.17 allocates a new operation for each create, then emits
+            // opening before sending. A lease reservation alone grants no input.
             guard scheduler.hasPageLease, hubPageID == nil, let page,
                   event.operation > lastHubPageOperation,
                   page == UInt32(truncatingIfNeeded: event.operation) else { return }
             lastHubPageOperation = event.operation
             hubPageID = page
         } else if let page {
-            guard scheduler.hasPageLease, hubPageID == nil || hubPageID == page else {
+            guard scheduler.hasPageLease, hubPageID == page else {
                 rejectedPress(scheduler.hasPageLease ? "stalePage" : "inactivePage")
                 return
             }
-        } else if event.pageState == nil {
-            // beta.17 sends only menu starts and timeout diagnostics outside a page.
+        } else {
+            // Unscoped input is limited to connection-level SDK events.
+            guard event.pageState == nil else { return }
             switch signal {
-            case .menuOpened, .timeout, .microphone: break
+            case .menuOpened, .timeout: break
             default:
                 rejectedPress("missingPage")
                 return
@@ -3897,7 +4018,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         if let serial = readySerialNumber, let generation = readySessionGeneration {
             if deferredReady {
                 completeReadySequence(serialNumber: serial, sessionGeneration: generation)
-            } else {
+            } else if !scheduler.closedByWearer {
                 onRestoreWorkspace?()
             }
         } else if !settings.enterprise.autoConnectSavedPair {

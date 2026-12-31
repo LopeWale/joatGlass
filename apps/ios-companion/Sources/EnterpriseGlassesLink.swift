@@ -16,6 +16,64 @@ final class EnterpriseGlassesLink: PluginLink {
 
     var isConnected: Bool { session.isReady }
 
+    // A BLE gap may retire a page without ending the iPhone's conversation.
+    // Retain only its identity or a read-only terminal refresh, never an action.
+    private enum ResumeSurface {
+        case conversation(String)
+        case terminal(@MainActor () -> Void)
+    }
+    private var displayedSerial: String?
+    private var interrupted: (serial: String, surface: ResumeSurface)?
+    private var recoveryToken = UUID()
+    var prepareTerminalReconnect: ((@escaping @MainActor () -> Bool) -> (@MainActor () -> Void)?)?
+    var noteOwnsDisplay: () -> Bool = { false }
+    private(set) var resumingConversationID: String?
+
+    private var permitsRecovery: Bool {
+        !session.manuallyDisconnected && !session.scheduler.closedByWearer &&
+        !session.hasActiveOtaOperation && !noteOwnsDisplay() &&
+        activePrompt == nil && activeConfirm == nil && activeNotificationPopup == nil &&
+        activeAssistantOverlay == nil && terminalInlinePrompt == nil &&
+        !pendingPttHold && !pendingQuickNotesHold
+    }
+
+    private func rememberDisplayOnLoss() {
+        recoveryToken = UUID()
+        interrupted = nil
+        defer { displayedSerial = nil }
+        guard let serial = displayedSerial, permitsRecovery else { return }
+        // Stop live terminal polling even if an assistant is temporarily over
+        // the terminal. Only one foreground owner may reclaim this display.
+        if case .agentTerminal = surfaceMode {
+            let token = recoveryToken
+            if let resume = prepareTerminalReconnect?({ [weak self] in
+                guard let self, self.recoveryToken == token, self.displayedSerial == serial,
+                      self.session.isReady, self.permitsRecovery, !self.activeConversationOverlay,
+                      case .home = self.surfaceMode else { return false }
+                return true
+            }), !activeConversationOverlay {
+                interrupted = (serial, .terminal(resume))
+            }
+        }
+        if activeConversationOverlay, let id = activeConversationId {
+            switch surfaceMode {
+            case .home, .agentTerminal: interrupted = (serial, .conversation(id))
+            default: break
+            }
+        }
+    }
+
+    private func clearConversationSnapshot() {
+        activeConversationOverlay = false
+        activeConversationId = nil
+        activeConversationRevision = 0
+        conversationTurns.removeAll()
+        conversationDroppedTurns = 0
+        conversationScrollFromTail = 0
+        conversationOverlayLineCapacity = 7
+        conversationContinuePrompt = false
+    }
+
     // Active surface tracking
     private enum SurfaceMode {
         case home
@@ -47,6 +105,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var terminalApprovalID = ""
     private var terminalApprovalSummary = ""
     private var terminalSelectionID = ""
+    private var terminalVisitID = ""
     private var terminalNewSessionID = MenuID.terminalSessionBase
     private var navViewKind = ""
     private var navInteraction = "stationary"
@@ -70,6 +129,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var conversationTurns: [(role: String, text: String)] = []
     private var conversationTick: DispatchWorkItem?
     private var hubPageInBackground = false
+    // Idle firmware page, independent of foreground, normal exit and physical wear.
     private var timeoutPageVisible = false
     private var conversationDroppedTurns = 0
     private var activeConversationOverlay = false {
@@ -77,6 +137,10 @@ final class EnterpriseGlassesLink: PluginLink {
             if !activeConversationOverlay {
                 conversationTick?.cancel()
                 conversationTick = nil
+                continuationWork?.cancel()
+                continuationWork = nil
+                continuationDeadline = nil
+                conversationContinuePrompt = false
             }
         }
     }
@@ -90,6 +154,9 @@ final class EnterpriseGlassesLink: PluginLink {
     // hardware happened right as the wearer started the next follow-up.
     private var conversationOverlayLineCapacity = 7
     private var conversationContinuePrompt = false
+    private var continuationWork: DispatchWorkItem?
+    private var continuationDeadline: DispatchTime?
+    private var conversationListening = false
     private var consecutiveFailedRecoveries = 0
     private var activeReminderCardDict: [String: Any]?
     private var activeTerminalCard: (mode: String, dim: String, bright: String)?
@@ -322,6 +389,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var terminalToolCount: Int?
     private var terminalSupportsSessionMenu = true
     private var terminalScrollFromTail = 0
+    private var terminalReadingPosition: TerminalReadingPosition?
     private var terminalThinkingSince: Date?
     private var terminalLastDoneSeconds: Int?
     private var terminalSpinnerIndex = 1
@@ -340,6 +408,12 @@ final class EnterpriseGlassesLink: PluginLink {
     // Audio input source state
     var phoneMicStarterOverrideForTesting: (() -> Bool)?
     private var warmZeroFrameSkipped = false
+    // A reader can cover a recording, and a paused note can still be on screen.
+    // Only the recorder knows whether the microphone belongs to Quick Notes.
+    var recordingMicSource: (() -> String?)?
+    private var requestedMicMode: String {
+        recordingMicSource?() ?? JOATSettings.currentMicModeRaw()
+    }
     private var activeMicSource = "glasses"
     private var phoneMicWanted = false
     private var phoneMicGeneration: UInt64 = 0
@@ -432,6 +506,12 @@ final class EnterpriseGlassesLink: PluginLink {
             }
         }
 
+        self.presenter.canRetryVisibleImages = { [weak self] in
+            guard let self else { return false }
+            return self.isConnected && !self.hubPageInBackground && !self.timeoutPageVisible &&
+                !self.session.hasActiveOtaOperation && !self.session.isDisconnecting &&
+                !self.pendingPttHold && !self.pendingQuickNotesHold && self.activePrompt == nil
+        }
         self.session.scheduler.onPageRefused = { [weak self] inARow, error in
             self?.redrawAfterRefusedPage(inARow: inARow, error: error)
         }
@@ -440,8 +520,21 @@ final class EnterpriseGlassesLink: PluginLink {
             self.reportRefusedTerminalMic()
         }
 
-        self.session.onPairReady = { [weak self] _ in
+        self.session.onPairReady = { [weak self] serial in
             guard let self else { return }
+            let resume = self.interrupted?.serial == serial && self.permitsRecovery
+                ? self.interrupted?.surface : nil
+            self.interrupted = nil
+            self.displayedSerial = serial
+            if case .conversation(let id) = resume, self.activeConversationOverlay,
+               self.activeConversationId == id {
+                switch self.surfaceMode {
+                case .home, .agentTerminal: self.resumingConversationID = id
+                default: break
+                }
+            }
+            if self.resumingConversationID == nil { self.clearConversationSnapshot() }
+            defer { self.resumingConversationID = nil }
             self.updateConnectedSnapshot(true)
             self.presenter.reset()
             self.consecutiveFailedRecoveries = 0
@@ -453,7 +546,7 @@ final class EnterpriseGlassesLink: PluginLink {
                 restoreNavigation = false
                 self.surfaceMode = .home
             }
-            let micMode = JOATSettings.currentMicModeRaw()
+            let micMode = self.requestedMicMode
             if micMode == "phone" {
                 self.micIsCurrentlyOpen = false
                 self.activeMicSource = "phone"
@@ -494,10 +587,18 @@ final class EnterpriseGlassesLink: PluginLink {
             } else if case .home = self.surfaceMode {
                 // The hello handler may already have restored a live QuickNote.
                 self.renderHome(force: false)
+                if self.resumingConversationID != nil, self.activeConversationOverlay, self.permitsRecovery {
+                    self.renderAssistantConversationOverlay()
+                } else if case .terminal(let refresh) = resume {
+                    // FeatureRouter retires old visits asynchronously. Only request
+                    // current Mac state after those callbacks finish.
+                    DispatchQueue.main.async { refresh() }
+                }
             }
             self.prewarmCommonHudTilesOffMain()
         }
         self.session.onPairDisconnected = { [weak self] in
+            self?.rememberDisplayOnLoss()
             self?.updateConnectedSnapshot(false)
             self?.cancelControlHold()
             if let self, let confirmation = self.activeConfirm {
@@ -525,16 +626,21 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.glassesMicRequested = false
             self?.notificationCardLockedLines = 1
             self?.activeAssistantOverlay = nil
-            self?.activeConversationOverlay = false
+            self?.conversationTick?.cancel()
+            self?.conversationTick = nil
+            self?.continuationWork?.cancel()
+            self?.continuationWork = nil
+            // Keep accepting newer snapshots into the same scroll window.
+            if self?.activeConversationOverlay != true || self?.interrupted == nil {
+                self?.clearConversationSnapshot()
+            }
+            self?.activeToolTitle = nil
+            self?.activeToolStep = nil
             self?.inboxFeedbackTimer?.cancel()
             self?.inboxFeedbackTimer = nil
             self?.inboxFeedbackEpoch = nil
             self?.hubPageInBackground = false
             self?.timeoutPageVisible = false
-            self?.activeConversationId = nil
-            self?.activeConversationRevision = 0
-            self?.conversationScrollFromTail = 0
-            self?.conversationOverlayLineCapacity = 7
             self?.navMapRasterGeneration &+= 1
             self?.navMapRasterInFlight = false
             self?.navHeaderRasterInFlight = false
@@ -672,18 +778,35 @@ final class EnterpriseGlassesLink: PluginLink {
 
     // MARK: - PluginLink Downlinks From Brain
 
+    func recoverQuickNoteInput(source: String) -> Bool {
+        let scheduler = session.scheduler
+        guard !scheduler.closedByWearer, isConnected, scheduler.isPageActive,
+              !scheduler.pageTransitionPending, !hubPageInBackground, !timeoutPageVisible,
+              !pendingPttHold, activePrompt == nil, recordingMicSource?() == source else { return false }
+        if source == "phone" {
+            stopPhoneMic()
+        } else {
+            guard source == "glasses", !scheduler.hasPendingImages, !scheduler.hasPendingAudioEnable,
+                  scheduler.inFlightCommand != "audioControl" else { return false }
+        }
+        setMicOpen(true, source: source, force: true, refreshSpine: false)
+        return true
+    }
+
     func send(_ object: [String: Any]) {
         guard let kind = object["kind"] as? String else { return }
 
         switch kind {
         case "policy.set":
-            if let micMode = object["micMode"] as? String {
+            if let requested = object["micMode"] as? String {
+                guard !session.scheduler.closedByWearer else { return }
+                let micMode = recordingMicSource?() ?? requested
                 if micMode == "glasses" && isConnected {
                     setMicOpen(true, source: "glasses")
                 } else if micMode == "phone" && isConnected {
                     setMicOpen(true, source: "phone")
                 } else if micMode == "on_demand" {
-                    if !lastQuickNotesMode && activePrompt == nil && !pendingPttHold {
+                    if activePrompt == nil && !pendingPttHold {
                         setMicOpen(false, source: activeMicSource)
                     }
                 }
@@ -692,6 +815,12 @@ final class EnterpriseGlassesLink: PluginLink {
         case "audio.control":
             let open = (object["open"] as? Bool) ?? false
             let src = (object["source"] as? String) ?? activeMicSource
+            if open && session.scheduler.closedByWearer { return }
+            if object["recoverStalledInput"] as? Bool == true {
+                guard open, object["reason"] as? String == "quicknotes" else { return }
+                _ = recoverQuickNoteInput(source: src)
+                return
+            }
             setMicOpen(open, source: src)
 
         case "hud.panel":
@@ -1057,6 +1186,22 @@ final class EnterpriseGlassesLink: PluginLink {
             activeConversationId = incomingCid.isEmpty ? nil : incomingCid
             activeConversationRevision = incomingRev
             retireActivePromptForSurfaceTransition()
+            continuationWork?.cancel()
+            continuationWork = nil
+            let listening = object["listening"] as? Bool == true
+            if state == "ready", parsedTurns.last?.0 == "assistant",
+               let ms = Self.intValue(object["continueAfterMs"]), (1...86_400_000).contains(ms) {
+                // A follow-up window expiring updates the listening flag on the
+                // same finished reply. It must not restart the reading interval.
+                let sameReply = sameCard && conversationState == "ready" &&
+                    conversationTurns.elementsEqual(parsedTurns) { $0.role == $1.0 && $0.text == $1.1 }
+                if !sameReply || continuationDeadline == nil || listening {
+                    continuationDeadline = .now() + .milliseconds(ms)
+                }
+            } else {
+                continuationDeadline = nil
+            }
+            conversationListening = listening
             conversationTurns = parsedTurns
             conversationState = state
             conversationContinuePrompt = false
@@ -1778,7 +1923,7 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     func runSpineClockMinuteTick() {
-        guard session.isReady else { return }
+        guard session.isReady, !hubPageInBackground, !timeoutPageVisible else { return }
         guard session.scheduler.hasPageLease,
               var page = presenter.activeSpec, failedPageRecoveryWork == nil else { return }
 
@@ -1799,9 +1944,9 @@ final class EnterpriseGlassesLink: PluginLink {
         }
 
         // Keep the legacy image header out of an ongoing transfer or capture.
-        guard !session.scheduler.inFlight else { return }
+        guard !session.scheduler.inFlight, !session.scheduler.audioEnabled,
+              !session.scheduler.hasPendingAudioEnable else { return }
         if case .navigation = surfaceMode, navViewKind == "guidance", !navFixIsStale { return }
-        if case .liveVoiceAndNotes = surfaceMode, lastQuickNotesMode, micIsCurrentlyOpen { return }
         prewarmCommonHudTilesOffMain()
         refreshVisibleSurfaceForSpineTick()
     }
@@ -2075,10 +2220,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var emptyInboxVisible: Bool {
         guard case .home = surfaceMode else { return false }
         return isConnected && session.isReady && !session.isDisconnecting &&
-            !session.restartingControls && !session.scheduler.closedByWearer && !session.hasActiveOtaOperation &&
-            activePrompt == nil && activeConfirm == nil && activeNotificationPopup == nil &&
-            activeAssistantOverlay == nil && terminalInlinePrompt == nil &&
-            !pendingPttHold && !pendingQuickNotesHold && !activeConversationOverlay &&
+            !session.restartingControls && permitsRecovery && !activeConversationOverlay &&
             !hubPageInBackground && !timeoutPageVisible && homeNotificationCards.isEmpty
     }
 
@@ -2369,8 +2511,37 @@ final class EnterpriseGlassesLink: PluginLink {
             turns: conversationTurns, state: conversationState, minLineCapacity: conversationOverlayLineCapacity)
     }
 
+    private var canOfferContinuation: Bool {
+        session.isReady && !session.scheduler.closedByWearer && !session.hasActiveOtaOperation &&
+        !hubPageInBackground && !timeoutPageVisible && activeConversationOverlay &&
+        !conversationListening && conversationScrollFromTail == 0 &&
+        activeConfirm == nil && activePrompt == nil && activeNotificationPopup == nil &&
+        activeToolTitle == nil && !pendingPttHold
+    }
+
+    private func scheduleContinuation() {
+        guard let due = continuationDeadline, !conversationContinuePrompt, canOfferContinuation else {
+            continuationWork?.cancel()
+            continuationWork = nil
+            return
+        }
+        guard continuationWork == nil else { return }
+        let id = activeConversationId, revision = activeConversationRevision
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.activeConversationId == id,
+                  self.activeConversationRevision == revision, self.continuationDeadline == due else { return }
+            self.continuationWork = nil
+            guard self.canOfferContinuation else { return }
+            self.conversationContinuePrompt = true
+            self.renderAssistantConversationOverlay()
+        }
+        continuationWork = work
+        DispatchQueue.main.asyncAfter(deadline: due, execute: work)
+    }
+
     private func scheduleThinkingTick() {
-        guard !hubPageInBackground, !session.scheduler.closedByWearer,
+        scheduleContinuation()
+        guard !hubPageInBackground, !timeoutPageVisible, !session.scheduler.closedByWearer,
               activeConversationOverlay, conversationState == "thinking",
               conversationTurns.last?.role == "user", conversationScrollFromTail == 0 else {
             conversationTick?.cancel()
@@ -2381,8 +2552,9 @@ final class EnterpriseGlassesLink: PluginLink {
         let tick = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.conversationTick = nil
-            guard self.session.isReady, self.activeConversationOverlay,
-                  self.conversationState == "thinking", self.conversationScrollFromTail == 0 else { return }
+            guard self.session.isReady, !self.hubPageInBackground, !self.timeoutPageVisible,
+                  self.activeConversationOverlay, self.conversationState == "thinking",
+                  self.conversationScrollFromTail == 0 else { return }
             if !self.session.hasActiveOtaOperation && self.activeConfirm == nil &&
                self.activePrompt == nil && self.activeNotificationPopup == nil {
                 self.presenter.animateThinkingRow()
@@ -2396,12 +2568,12 @@ final class EnterpriseGlassesLink: PluginLink {
     private func renderAssistantConversationOverlay() {
         pendingRetryRestoreWork?.cancel()
         pendingRetryRestoreWork = nil
-        guard activeConversationOverlay else { return }
+        guard activeConversationOverlay, session.isReady else { return }
         scheduleThinkingTick()
         let (sl, sr) = makeSpine(label: currentUnderlayTitle())
         // Normal JOAT replies carry NO gesture footer inside the box (`AssistantConversationSurface.ts:110-112`).
         let footer: String? = {
-            if conversationContinuePrompt { return "Continue?" }
+            if conversationContinuePrompt && conversationScrollFromTail == 0 { return "Continue?" }
             if let t = activeToolTitle {
                 return ">> \(t): \(activeToolStep ?? "Working…")"
             }
@@ -3771,16 +3943,35 @@ final class EnterpriseGlassesLink: PluginLink {
         if terminalSupportsSessionMenu {
             let focused = Self.terminalAgentTitle(terminalFocus).lowercased()
             var switches: [G2MenuItemSpec] = []
-            if focused != "claude" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentClaude, itemName: "Switch: Claude")) }
-            if focused != "codex" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentCodex, itemName: "Switch: Codex")) }
-            if focused != "antigravity" { switches.append(G2MenuItemSpec(itemId: MenuID.termAgentAntigravity, itemName: "Switch: Antigravity")) }
+            if focused != "claude" { switches.append(G2MenuItemSpec(itemId: terminalNewSessionID + 1, itemName: "Switch: Claude")) }
+            if focused != "codex" { switches.append(G2MenuItemSpec(itemId: terminalNewSessionID + 2, itemName: "Switch: Codex")) }
+            if focused != "antigravity" { switches.append(G2MenuItemSpec(itemId: terminalNewSessionID + 3, itemName: "Switch: Antigravity")) }
             lead.append(contentsOf: switches.prefix(2))
             lead.append(G2MenuItemSpec(itemId: terminalNewSessionID, itemName: "+ New session"))
         }
         return lead + buildHomeMenu(excluding: [MenuID.homeTerminal])
     }
 
-    private func renderAgentTerminal() {
+    // Capture at most a screenful of wrapped rows. A fresh Mac snapshot can
+    // append output or evict older messages while the wearer is reading.
+    struct TerminalReadingPosition {
+        let start: Int
+        let rows: [String]
+
+        func offset(in lines: [String], capacity: Int, fallback: Int) -> Int {
+            guard !rows.isEmpty else { return fallback }
+            let match = lines.indices.filter { index in
+                lines[index...].starts(with: rows)
+            }.min { abs($0 - start) < abs($1 - start) }
+            guard let match else { return fallback }
+            return max(0, lines.count - match - capacity)
+        }
+    }
+
+    private func renderAgentTerminal(keepPosition: Bool = false) {
+        // The scheduler drains its queue before the new pair's ready hook.
+        // A late Mac poll must never pre-mount an old transcript or prompt.
+        guard session.isReady else { return }
         let prompt = terminalInlinePrompt
         let approvals = (prompt == nil) ? terminalApprovals : 0
         let isBlocked = (terminalState == "blocked" || terminalState == "unavailable" || terminalState == "approval_required")
@@ -3804,10 +3995,17 @@ final class EnterpriseGlassesLink: PluginLink {
            extractWorkingStepLine(maxWidth: 532).dropFirst(2) == last.text.dropFirst(3) {
             allRows.removeLast() // The running step is already on the status card.
         }
+        if keepPosition, let position = terminalReadingPosition {
+            terminalScrollFromTail = position.offset(in: allRows.map { $0.text }, capacity: bodyCap,
+                                                     fallback: terminalScrollFromTail)
+        }
         let maxScroll = max(0, allRows.count - bodyCap)
         terminalScrollFromTail = max(0, min(maxScroll, terminalScrollFromTail))
         let endIdx = max(0, allRows.count - terminalScrollFromTail)
         let startIdx = max(0, endIdx - bodyCap)
+        terminalReadingPosition = terminalScrollFromTail > 0
+            ? TerminalReadingPosition(start: startIdx, rows: allRows[startIdx..<endIdx].map { $0.text })
+            : nil
         let older = startIdx
         let newer = max(0, allRows.count - endIdx)
 
@@ -4017,10 +4215,24 @@ final class EnterpriseGlassesLink: PluginLink {
 
     // MARK: - Navigation Local Route Runner (`NavigationProgress.ts` + `NavigationController.ts`)
 
+    private func invalidateRouteTiles() {
+        navMapRasterGeneration &+= 1
+        navMapRasterInFlight = false
+        navHeaderRasterInFlight = false
+        navLastTurnBadgeBMP4 = nil
+        navLastSchematicBMP4 = nil
+        navLastSchematicPoint = nil
+        navLastSchematicUpdatedAt = .distantPast
+        navLastSchematicManeuver = ""
+    }
+
     private func applyNavigationMapObject(_ mapObj: [String: Any]) {
         if let rawGeom = mapObj["geometry"] as? [[String: Any]] {
             let pts = Self.parseNavPoints(rawGeom)
             if pts.count >= 2 {
+                if !navGeometry.elementsEqual(pts, by: { $0.latitude == $1.latitude && $0.longitude == $1.longitude }) {
+                    invalidateRouteTiles()
+                }
                 navGeometry = pts
                 if navTotalM <= 0 { navTotalM = Self.polylineDistanceM(pts) }
             }
@@ -4220,14 +4432,7 @@ final class EnterpriseGlassesLink: PluginLink {
         }
         navCoalesceWork?.cancel()
         navCoalesceWork = nil
-        navMapRasterGeneration &+= 1
-        navMapRasterInFlight = false
-        navHeaderRasterInFlight = false
-        navLastTurnBadgeBMP4 = nil
-        navLastSchematicBMP4 = nil
-        navLastSchematicPoint = nil
-        navLastSchematicUpdatedAt = .distantPast
-        navLastSchematicManeuver = ""
+        invalidateRouteTiles()
         if let firstPoint = navGeometry.first {
             navLastFixPoint = firstPoint
         }
@@ -4254,11 +4459,11 @@ final class EnterpriseGlassesLink: PluginLink {
               let lat = (object["latitude"] as? NSNumber)?.doubleValue,
               let lon = (object["longitude"] as? NSNumber)?.doubleValue,
               navGeometry.count >= 2 else { return }
-        navCoalesceWork?.cancel()
-        navCoalesceWork = nil
-
         let current = NavPoint(lat, lon)
         guard current.isValid else { return }
+        // An unusable first fix cannot replace the route's scheduled map.
+        navCoalesceWork?.cancel()
+        navCoalesceWork = nil
         let nowMs = Date().timeIntervalSince1970 * 1000.0
         navLastFixPoint = current
         noteNavigationFixArrived()
@@ -4499,14 +4704,22 @@ final class EnterpriseGlassesLink: PluginLink {
     // MARK: - Agent Terminal Handling (`GlassesTerminal.swift:803-824` + `NativeTerminalSurface.ts`)
 
     private func handleAgentTerminalView(_ object: [String: Any]) {
-        stopSurfaceTickers()
-        dismissNotificationPopupIfActive(restoreUnderlying: false)
-        activeConversationOverlay = false
-        activeAssistantOverlay = nil
-        customDetailActions = []
-        let entering = { if case .agentTerminal = self.surfaceMode { return false } else { return true } }()
-        surfaceMode = .agentTerminal
         let term = (object["terminal"] as? [String: Any]) ?? object
+        let entering = { if case .agentTerminal = self.surfaceMode { return false } else { return true } }()
+        let selection = term["openingSelectionId"] as? String ?? ""
+        // The stop target rotates for every run. Only a new navigation visit
+        // may dismiss an assistant reading surface above this terminal.
+        let visit = term["visitId"] as? String ?? selection
+        let refreshing = !entering && !visit.isEmpty && visit == terminalVisitID
+        terminalVisitID = visit
+        stopSurfaceTickers()
+        if !refreshing {
+            dismissNotificationPopupIfActive(restoreUnderlying: false)
+            activeConversationOverlay = false
+            activeAssistantOverlay = nil
+        }
+        customDetailActions = []
+        surfaceMode = .agentTerminal
         terminalReturnsToHomeList = term["returnToSessionHome"] as? Bool ?? false
         // Real `GlassesTerminal.swift:804` puts `openingRequestId` INSIDE `terminal`, not top-level!
         if let reqId = (term["openingRequestId"] as? String) ?? (object["openingRequestId"] as? String),
@@ -4518,6 +4731,7 @@ final class EnterpriseGlassesLink: PluginLink {
             terminalInlinePrompt = nil
         }
 
+        let previousLane = terminalLaneKey
         let prevConversationId = terminalConversationId
         if let focusDict = term["focus"] as? [String: Any] {
             terminalFocus = (focusDict["label"] as? String)
@@ -4535,8 +4749,13 @@ final class EnterpriseGlassesLink: PluginLink {
         if let lk = term["laneKey"] as? String, !lk.isEmpty { terminalLaneKey = lk }
         if let st = term["sessionTag"] as? String, !st.isEmpty { terminalSessionTag = st }
         terminalConversationId = (term["conversationId"] as? String) ?? ""
-        if entering || (!prevConversationId.isEmpty && prevConversationId != terminalConversationId) {
-            terminalScrollFromTail = 0
+        let sameSession = previousLane == terminalLaneKey && prevConversationId == terminalConversationId
+        let resumed = sameSession && !terminalConversationId.isEmpty && term["resumedVisit"] as? Bool == true
+        if !refreshing || !sameSession {
+            if !resumed {
+                terminalScrollFromTail = 0
+                terminalReadingPosition = nil
+            }
             terminalThinkingSince = nil
             terminalLastDoneSeconds = nil
             terminalSpinnerIndex = 1
@@ -4568,11 +4787,10 @@ final class EnterpriseGlassesLink: PluginLink {
         // Real `GlassesTerminal.swift:815` sends `"approvals": Int` (NOT `[[String: Any]]`!)
         terminalApprovalID = term["approvalId"] as? String ?? ""
         terminalApprovalSummary = term["approvalSummary"] as? String ?? ""
-        let selection = term["openingSelectionId"] as? String ?? ""
         // Menu callbacks carry only an item ID. Keep it stable while polling
         // one session, and retire it when the wearer changes sessions.
         if selection != terminalSelectionID || entering {
-            terminalNewSessionID = terminalNewSessionID >= 60_000 ? MenuID.terminalSessionBase : terminalNewSessionID + 1
+            terminalNewSessionID = terminalNewSessionID >= 60_000 ? MenuID.terminalSessionBase : terminalNewSessionID + 4
         }
         terminalSelectionID = selection
         terminalApprovals = Self.intValue(term["approvals"])
@@ -4617,7 +4835,7 @@ final class EnterpriseGlassesLink: PluginLink {
             terminalSpinnerIndex = 1
         }
 
-        renderAgentTerminal()
+        renderAgentTerminal(keepPosition: (refreshing && sameSession) || resumed)
     }
 
     // MARK: - Incoming Hardware Events (G2 Temples, Native Menu, Audio, R1 Ring)
@@ -4786,9 +5004,9 @@ final class EnterpriseGlassesLink: PluginLink {
         session.scheduler.closedByWearer = false
         presenter.reset()
         redrawCurrentSurface()
-        let micMode = JOATSettings.currentMicModeRaw()
-        if micMode == "glasses" || micMode == "phone" || activePrompt != nil || lastQuickNotesMode || pendingPttHold {
-            let targetSource = (micMode == "phone" && !pendingPttHold) ? "phone" : activeMicSource
+        let micMode = requestedMicMode
+        if micMode == "glasses" || micMode == "phone" || activePrompt != nil || pendingPttHold {
+            let targetSource = pendingPttHold ? "glasses" : (micMode == "on_demand" ? activeMicSource : micMode)
             setMicOpen(true, source: targetSource, force: true)
         }
     }
@@ -4824,7 +5042,7 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private func restoreRestingMicState(refreshSpine: Bool = true) {
-        let mode = JOATSettings.currentMicModeRaw()
+        let mode = requestedMicMode
         if mode == "phone" {
             setMicOpen(true, source: "phone", refreshSpine: refreshSpine)
         } else if mode == "glasses" {
@@ -4984,14 +5202,8 @@ final class EnterpriseGlassesLink: PluginLink {
         let cid = activeConversationId
         let rev = activeConversationRevision
         retireConversationId(cid)
-        activeConversationOverlay = false
-        activeConversationId = nil
-        activeConversationRevision = 0
-        conversationTurns.removeAll()
-        conversationScrollFromTail = 0
-        conversationOverlayLineCapacity = 7
-        conversationContinuePrompt = false
-        if activeConfirm == nil && activePrompt == nil && activeNotificationPopup == nil && activeAssistantOverlay == nil {
+        clearConversationSnapshot()
+        if session.isReady && activeConfirm == nil && activePrompt == nil && activeNotificationPopup == nil && activeAssistantOverlay == nil {
             restoreCurrentBaseSurface()
         }
         if notifyBrain {
@@ -5041,13 +5253,16 @@ final class EnterpriseGlassesLink: PluginLink {
     /// on it is dropped.
     private func redrawAfterRefusedPage(inARow: Int, error: EnterpriseCommandError) {
         refusedPageRedrawWork?.cancel()
+        refusedPageRedrawWork = nil
+        guard !session.scheduler.closedByWearer else { return }
         let delay = Self.recoveryDelay(after: inARow, reason: error.rawValue)
         Log.recordMetric("g2 page refused error=\(error.rawValue) inARow=\(inARow) redrawMs=\(Int(delay * 1000))")
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.refusedPageRedrawWork = nil
             // A page the SDK ended has its own recovery, and a newer page needs no help.
-            guard self.session.isReady, self.session.scheduler.newestPageWasRefused, self.failedPageRecoveryWork == nil,
+            guard self.session.isReady, !self.session.scheduler.closedByWearer,
+                  self.session.scheduler.newestPageWasRefused, self.failedPageRecoveryWork == nil,
                   !self.session.hasActiveOtaOperation, !self.session.restartingControls else { return }
             if self.session.scheduler.hasPageLease {
                 self.redrawCurrentSurface()
@@ -5060,14 +5275,14 @@ final class EnterpriseGlassesLink: PluginLink {
     }
 
     private var wantsGlassesMicOpen: Bool {
-        let mode = JOATSettings.currentMicModeRaw()
-        if mode == "phone" && !pendingPttHold && activeMicSource == "phone" {
+        let mode = requestedMicMode
+        if mode == "phone" && !pendingPttHold {
             return false
         }
         if mode == "glasses" {
             return true
         }
-        return activePrompt != nil || lastQuickNotesMode || pendingPttHold
+        return activePrompt != nil || pendingPttHold
     }
 
     private func ensureGlassesMicSyncedIfNeeded() {
@@ -5114,6 +5329,8 @@ final class EnterpriseGlassesLink: PluginLink {
         // genuinely stable — `active` fires on `createPage` ACK before images
         // upload, so resetting there would turn `createPage -> image fail` into a 250ms loop.
         if event.pageState?.isEnded == true {
+            continuationWork?.cancel()
+            continuationWork = nil
             conversationTick?.cancel()
             conversationTick = nil
         }
@@ -5128,6 +5345,8 @@ final class EnterpriseGlassesLink: PluginLink {
             ensureGlassesMicSyncedIfNeeded()
         } else if event.pageState == .closed {
             let wasIntentionalClose = session.scheduler.consumeIntentionalCloseFlag()
+            refusedPageRedrawWork?.cancel()
+            refusedPageRedrawWork = nil
             failedPageRecoveryWork?.cancel()
             failedPageRecoveryWork = nil
             presenter.reset()
@@ -5211,7 +5430,9 @@ final class EnterpriseGlassesLink: PluginLink {
             return
         case .menuItem(let itemId):
             if itemId >= MenuID.terminalSessionBase {
-                guard case .agentTerminal = surfaceMode, itemId == terminalNewSessionID else { return }
+                guard case .agentTerminal = surfaceMode, terminalSupportsSessionMenu,
+                      (terminalNewSessionID..<(terminalNewSessionID + 4)).contains(itemId),
+                      presenter.activeSpec?.menuItems.contains(where: { $0.itemId == itemId }) == true else { return }
             }
             cancelControlHold()
             guard !changingPage else { return }
@@ -5228,8 +5449,10 @@ final class EnterpriseGlassesLink: PluginLink {
             handleMenuSubitemSwitch(parentId: parent, subId: item)
             return
         case .timeout:
+            // Stop decorative updates only. Keep the page, audio and controls.
             timeoutPageVisible = event.event == "timeoutPageEnter"
             if !timeoutPageVisible { restoreEmptyInboxIfVisible() }
+            scheduleThinkingTick()
             // An idle timeout is not a request to reopen a closed JOAT page.
             // Only menuStartup or an explicit phone action can undo a normal exit.
             if event.event == "timeoutPageExit", !session.scheduler.closedByWearer { openPageIfMissing() }
@@ -5376,8 +5599,10 @@ final class EnterpriseGlassesLink: PluginLink {
                 renderAssistantConversationOverlay()
                 return
             } else if press == .click {
-                if conversationContinuePrompt {
+                if conversationContinuePrompt && conversationScrollFromTail == 0 {
+                    guard canOfferContinuation else { return }
                     conversationContinuePrompt = false
+                    continuationDeadline = nil
                     var evPayload: [String: Any] = [
                         "containerName": "assistant-conversation",
                         "selectedName": "continue",
@@ -5407,6 +5632,13 @@ final class EnterpriseGlassesLink: PluginLink {
         switch press {
         case .longPress:
             guard !pendingPttHold, !pendingQuickNotesHold else { return }
+            // A poll can replace the job behind an overlay. Stop belongs only to the visible working deck.
+            if case .agentTerminal = surfaceMode, terminalState == "running" {
+                guard !activeConversationOverlay, activeAssistantOverlay == nil,
+                      activeNotificationPopup == nil, terminalInlinePrompt == nil, terminalApprovals == 0,
+                      presenter.activeSpec?.textContainers.contains(where: { $0.name == "terminal-roster" }) == true
+                else { return }
+            }
             pendingLongPressStartedAt = Date()
             let onNewsRefreshTarget: Bool = {
                 if case .list(let title, _, _, _) = surfaceMode, title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "NEWS" { return true }
@@ -5927,12 +6159,9 @@ final class EnterpriseGlassesLink: PluginLink {
             emitNavigationAction("cancel")
             surfaceMode = .home
             renderHome(force: true)
-        case MenuID.termAgentClaude:
-            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "terminal-switch-claude", "requestId": activeListRequestId ?? ""]])
-        case MenuID.termAgentCodex:
-            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "terminal-switch-codex", "requestId": activeListRequestId ?? ""]])
-        case MenuID.termAgentAntigravity:
-            emitUplink("input", ["event": ["containerName": "capability-lifecycle", "selectedName": "terminal-switch-antigravity", "requestId": activeListRequestId ?? ""]])
+        case terminalNewSessionID + 1: requestTerminalSwitch("claude")
+        case terminalNewSessionID + 2: requestTerminalSwitch("codex")
+        case terminalNewSessionID + 3: requestTerminalSwitch("antigravity")
         case terminalNewSessionID:
             guard case .agentTerminal = surfaceMode, terminalSupportsSessionMenu, !terminalSelectionID.isEmpty else { return }
             emitUplink("input", [
@@ -5998,16 +6227,26 @@ final class EnterpriseGlassesLink: PluginLink {
             }
             renderNavigation()
         } else if parentId == MenuID.termAgentGroup {
-            let lane = subId == MenuID.termAgentCodex ? "codex" : (subId == MenuID.termAgentAntigravity ? "antigravity" : "claude")
-            terminalLaneKey = lane
-            emitUplink("input", [
-                "event": [
-                    "containerName": "capability-lifecycle",
-                    "selectedName": "terminal-switch-\(lane)",
-                    "requestId": activeListRequestId ?? "",
-                ]
-            ])
+            switch subId {
+            case MenuID.termAgentClaude: requestTerminalSwitch("claude")
+            case MenuID.termAgentCodex: requestTerminalSwitch("codex")
+            case MenuID.termAgentAntigravity: requestTerminalSwitch("antigravity")
+            default: break
+            }
         }
+    }
+
+    private func requestTerminalSwitch(_ lane: String) {
+        guard case .agentTerminal = surfaceMode, terminalSupportsSessionMenu, !terminalSelectionID.isEmpty else { return }
+        emitUplink("input", [
+            "event": [
+                "containerName": "capability-lifecycle",
+                "selectedName": "terminal-switch-\(lane)",
+                "laneKey": terminalLaneKey,
+                "openingSelectionId": terminalSelectionID,
+                "requestId": activeListRequestId ?? "",
+            ]
+        ])
     }
 
     private func handleBusinessEvent(_ event: EnterpriseBusinessFrameEvent) {
@@ -6092,7 +6331,10 @@ final class EnterpriseGlassesLink: PluginLink {
     private static let voicedPcmRmsThreshold: Double = 200.0
 
     private func ingestGlassesAudio(_ pcm: Data, speakerRole: String = "unknown", direction: Int? = nil) {
-        guard !pcm.isEmpty, pcm.count.isMultiple(of: 2) else { return }
+        // An SDK busy response can precede PCM revocation. Stop accepting
+        // glasses frames immediately on local mute or a switch to the phone.
+        guard activeMicSource == "glasses", glassesMicRequested, micIsCurrentlyOpen,
+              session.scheduler.isAudioStreaming, !pcm.isEmpty, pcm.count.isMultiple(of: 2) else { return }
         if !warmZeroFrameSkipped {
             warmZeroFrameSkipped = true
             if pcm.allSatisfy({ $0 == 0 }) || pcm.allSatisfy({ $0 == 0xFF }) {

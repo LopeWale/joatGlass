@@ -257,6 +257,7 @@ final class Brain {
         quickNotes.onLaneOpened = { [weak self] in
             self?.clearResidualAssistantWindowsForNote()
         }
+        quickNotes.speechGeneration = { [weak stt] in stt?.sessionGeneration ?? 0 }
         quickNotes.beginConversationalSTT = { [weak stt] prerollSince in
             await stt?.enterConversationalNoteMode(includePrerollSince: prerollSince) ?? []
         }
@@ -277,7 +278,12 @@ final class Brain {
                     BleDiagnostics.shared.syncPolicy(to: self.link)
                 }
                 self?.resetPttState()
-                self?.rotateCardConversation()
+                if let self, self.enterpriseLink?.resumingConversationID != self.conversationId {
+                    // A dismissed card or different pair cannot inherit late stream chunks.
+                    self.streamEpoch += 1
+                    self.preDismissedEpoch = nil
+                    self.rotateCardConversation()
+                }
                 pomodoro.flushRecoveryCard()
             }
             if Thread.isMainThread {
@@ -289,8 +295,11 @@ final class Brain {
         let handleAudio: @Sendable ([Int16]) -> Void = { [weak stt, weak shadow, quickNotes] samples in
             stt?.feed(samples)
             shadow?.feed(samples)
-            if quickNotes.isCapturingNoteAudio {
-                DispatchQueue.main.async { quickNotes.audioFrame(samples) }
+            if let capture = quickNotes.activeCaptureID {
+                DispatchQueue.main.async {
+                    guard quickNotes.activeCaptureID == capture else { return }
+                    quickNotes.audioFrame(samples)
+                }
             }
         }
         onGlassesConnected = handleConnect
@@ -326,6 +335,10 @@ final class Brain {
         )
         if let enterprise {
             self.enterpriseLink = enterprise
+            enterprise.noteOwnsDisplay = { [weak quickNotes] in quickNotes?.active == true }
+            enterprise.prepareTerminalReconnect = { [weak glassesTerminal] canRestore in
+                glassesTerminal?.prepareReconnect(canRestore: canRestore)
+            }
             toolBelt.onToolLifecycle = { [weak enterprise] event in
                 enterprise?.handleToolLifecycle(event)
             }
@@ -348,6 +361,7 @@ final class Brain {
     @MainActor
     private func connectOverview(to enterprise: EnterpriseGlassesLink) {
         let mac = macMessages, terminal = macTerminal, notes = quickNotes
+        enterprise.recordingMicSource = { [weak notes] in notes?.recordingMicSource }
         enterprise.macOnline = { [weak self] in
             MainActor.assumeIsolated { self?.macIsOnline() }
         }
@@ -600,7 +614,7 @@ final class Brain {
         if quickNotes.laneOpen, tagged.mode == .ambientWakeAndPrompts {
             return
         }
-        if !quickNotes.laneOpen, tagged.mode == .conversationalNote {
+        if tagged.mode == .conversationalNote, !quickNotes.acceptsNoteSpeech(generation: tagged.sessionGeneration) {
             return
         }
         if tagged.mode == .ambientWakeAndPrompts,
@@ -1318,10 +1332,12 @@ final class Brain {
                 link.send(["kind": "audio.control", "open": false])
             }
         } else if action == "continue" {
-            let open = scheduleFollowUpTimer()
-            if open, conversationVisible, !turns.isEmpty {
-                sendSnapshot(state: "ready", listening: true)
-            }
+            guard conversationVisible, !turns.isEmpty, !quickNotes.laneOpen, !prompts.active else { return }
+            let open = Self.allowsTapToContinue && scheduleFollowUpTimer()
+            // A deliberate continuation keeps the same card and model context
+            // even though the normal 30-second conversation cutoff elapsed.
+            if open { lastAddressedAt = Date() }
+            sendSnapshot(state: "ready", listening: open)
         }
         Log.add("conversation \(action)")
     }
@@ -1457,6 +1473,12 @@ final class Brain {
         scheduleCueExpiry(after: window)
     }
 
+    // Hold to Talk requires a physical hold. A timed offer must never arm
+    // that microphone or override a disabled hands-free follow-up setting.
+    private static var allowsTapToContinue: Bool {
+        conversationWindow > 0 && BleDiagnostics.currentMicModeRaw() != "on_demand"
+    }
+
     private func sendSnapshot(state: String, listening: Bool) {
         guard !turns.isEmpty else { return }
         if state == "thinking" {
@@ -1474,7 +1496,7 @@ final class Brain {
             "revision": revision,
             "state": state,
             "turns": turns,
-            "continueAfterMs": 30_000,
+            "continueAfterMs": state == "ready" && Self.allowsTapToContinue ? 30_000 : 0,
             "earlierTurnsOmitted": earlierTurnCount > 0,
             "earlierTurnCount": earlierTurnCount,
             "listening": listening,
@@ -1509,7 +1531,6 @@ final class Brain {
             "revision": revision,
             "state": "answering",
             "turns": turns,
-            "continueAfterMs": 30_000,
             "earlierTurnsOmitted": earlierTurnCount > 0,
             "earlierTurnCount": earlierTurnCount,
         ])

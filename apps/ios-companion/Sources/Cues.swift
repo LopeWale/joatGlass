@@ -67,13 +67,22 @@ final class Cues {
     private var inFlight = false
     private var generation = 0
     private var pauseTimer: DispatchWorkItem?
+    private var deferredPause = false
+    private let now: () -> Date
+    private let schedule: (TimeInterval, DispatchWorkItem) -> Void
     private var running = false
     private var holdSuppressed = false
 
     /// A cue for the open note, on the main queue.
     var onCue: ((Cue) -> Void)?
 
-    init(provider: any CueCompletionProvider = OnPhoneAI.shared) {
+    init(provider: any CueCompletionProvider = OnPhoneAI.shared,
+         now: @escaping () -> Date = Date.init,
+         schedule: @escaping (TimeInterval, DispatchWorkItem) -> Void = { delay, work in
+             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+         }) {
+        self.now = now
+        self.schedule = schedule
         self.provider = provider
     }
 
@@ -101,8 +110,7 @@ final class Cues {
         inFlight = false
         running = true
         holdSuppressed = false
-        pauseTimer?.cancel()
-        pauseTimer = nil
+        cancelPendingEvaluation()
         Log.add("cues: note opened\(prepNote.map { " with prep note “\($0.title)” (\($0.items.count) items)" } ?? " without prep")\(enabled ? "" : " (cues off)")")
     }
 
@@ -120,8 +128,7 @@ final class Cues {
         if !enabled {
             generation += 1
             inFlight = false
-            pauseTimer?.cancel()
-            pauseTimer = nil
+            cancelPendingEvaluation()
         } else if running {
             askedUpTo = transcript.count
         }
@@ -133,8 +140,7 @@ final class Cues {
         let wasSuppressed = holdSuppressed
         holdSuppressed = active
         if active {
-            pauseTimer?.cancel()
-            pauseTimer = nil
+            cancelPendingEvaluation()
         } else if wasSuppressed, running, enabled {
             consider(paused: true)
         }
@@ -146,8 +152,7 @@ final class Cues {
         running = false
         holdSuppressed = false
         inFlight = false
-        pauseTimer?.cancel()
-        pauseTimer = nil
+        cancelPendingEvaluation()
     }
 
     /// Words that went into the note.
@@ -157,15 +162,14 @@ final class Cues {
         guard !words.isEmpty else { return }
         transcript += (transcript.isEmpty ? "" : " ") + words
         guard !holdSuppressed else { return }
-        pauseTimer?.cancel()
-        pauseTimer = nil
+        cancelPendingEvaluation()
         if evaluateAsPausedBurst {
             consider(paused: true)
             return
         }
         let t = DispatchWorkItem { [weak self] in self?.consider(paused: true) }
         pauseTimer = t
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.pause, execute: t)
+        schedule(Self.pause, t)
         consider(paused: false)
     }
 
@@ -174,25 +178,40 @@ final class Cues {
         return String(transcript[start...])
     }
 
+    private func cancelPendingEvaluation() {
+        deferredPause = false
+        pauseTimer?.cancel()
+        pauseTimer = nil
+    }
+
     private func consider(paused: Bool) {
-        guard running, !holdSuppressed, enabled, available, !inFlight else { return }
+        guard running, !holdSuppressed, enabled, available else { return }
         let count = newPart.split(whereSeparator: { $0.isWhitespace }).count
-        let wait = Self.minGap - Date().timeIntervalSince(lastAsk)
-        if paused, count >= Self.pauseWords, wait <= 0 { ask(); return }
-        guard count >= Self.steadyWords else { return }
-        if wait <= 0 { ask(); return }
-        let g = generation
-        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
-            guard let self, self.generation == g else { return }
-            self.consider(paused: false)
+        guard count >= (paused ? Self.pauseWords : Self.steadyWords) else { return }
+        // The end of a short question can arrive while the previous answer
+        // is outstanding. Keep the pause until that answer or new speech.
+        if inFlight {
+            if paused { deferredPause = true }
+            return
         }
+        let wait = Self.minGap - now().timeIntervalSince(lastAsk)
+        guard wait > 0 else { ask(); return }
+        cancelPendingEvaluation()
+        let g = generation
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == g else { return }
+            self.consider(paused: paused)
+        }
+        pauseTimer = timer
+        schedule(wait, timer)
     }
 
     private func ask() {
+        cancelPendingEvaluation()
         let said = newPart
         let earlier = String(transcript.prefix(min(askedUpTo, transcript.count)).suffix(1_500))
         askedUpTo = transcript.count
-        lastAsk = Date()
+        lastAsk = now()
         inFlight = true
         let g = generation
         let started = Date()
@@ -216,7 +235,9 @@ final class Cues {
                 Log.add("cues: request failed: \(error)")
             }
             // Words that arrived while asking are judged next.
-            self.consider(paused: false)
+            let paused = self.deferredPause
+            self.deferredPause = false
+            self.consider(paused: paused)
         }
         provider.cue(system: systemBlocks, text: promptText, completion: handleReply)
     }

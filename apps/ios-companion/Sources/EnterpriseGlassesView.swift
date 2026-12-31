@@ -213,7 +213,7 @@ struct EnterpriseGlassesSheet: View {
         } header: {
             Text("Direct BLE Behavior")
         } footer: {
-            Text("JOAT Brain connects directly to your G2 temples over Bluetooth LE using EvenDevicesSDK. The Even Realities consumer app is not required.")
+            Text("JOAT connects directly to both temples. Disconnect stops retries for this session. Turn off auto-reconnect to stay disconnected after relaunch.")
         }
     }
 
