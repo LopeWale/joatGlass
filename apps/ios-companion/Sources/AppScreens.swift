@@ -3626,6 +3626,9 @@ struct DiagnosticsView: View {
                     }
                 }
                 LabeledContent(
+                    "Notification service frames (0x04)", value: String(bleDiag.notificationServiceFrames)
+                )
+                LabeledContent(
                     "Non-EvenHub Frames (0x04/0x80)",
                     value: "\(bleDiag.enterpriseBusinessFrames) (\(bleDiag.lastEnterpriseServiceSummary))"
                 )
@@ -4576,11 +4579,7 @@ private struct GlassAlertSettings: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var phone = false
-    @AppStorage(GlassAlerts.enabled, store: .standard) private var enabled = true
-    @AppStorage(GlassAlerts.filter, store: .standard) private var filter = false
-    @AppStorage(GlassAlerts.popups, store: .standard) private var popups = true
     @AppStorage(GlassAlerts.reconnect, store: .standard) private var reconnect = true
-    @ObservedObject private var mail = JOATSettings.shared.mail
     @Environment(\.openURL) private var openURL
 
     var body: some View {
@@ -4602,75 +4601,19 @@ private struct GlassAlertSettings: View {
                     }
                 }
             } else {
-                Section {
-                    LabeledContent("Right temple", value: session.systemBluetooth.rightSharing)
-                    LabeledContent("Left temple", value: session.systemBluetooth.leftSharing)
-                    Button("Check Bluetooth access") { session.refreshSystemBluetoothSnapshot() }
-                } header: {
-                    Text("iPhone system notifications")
-                } footer: {
-                    Text("In Settings → Bluetooth, tap ⓘ beside G2 and check Share System Notifications if available. For Messages and other apps, check Settings → Notifications → the app → Notification Center. Bluetooth access alone doesn’t confirm delivery. JOAT can’t select system apps for this connection.")
+                if #available(iOS 26.5, *) {
+                    PhoneForwardingSettings(manager: session)
+                } else {
+                    SystemAlertAccess(manager: session, reason: "App selection requires iOS 26.5 or later.")
                 }
-
                 Section {
-                    Toggle(isOn: $enabled) {
-                        Label("JOAT alerts on glasses", systemImage: "eyeglasses")
-                    }
-                } footer: {
-                    Text("These controls only affect JOAT cards. They don’t change iPhone system sharing.")
-                }
-
-                Section("JOAT sources") {
                     NavigationLink {
-                        GlassAlertSources()
-                    } label: {
-                        LabeledContent {
-                            Text("Select")
-                        } label: {
-                            Label("Automation apps", systemImage: "square.grid.2x2")
-                        }
-                    }
-                    NavigationLink {
-                        Form {
-                            Section("JOAT features") {
-                                GlassSourceToggle("Mail", channel: "Mail", icon: "envelope")
-                                GlassSourceToggle("Pomodoro", channel: "Pomodoro", icon: "timer")
-                            }
-                            Section {
-                                GlassSourceToggle("Mac Messages previews", channel: "Messages", icon: "desktopcomputer")
-                            } footer: {
-                                Text("Optional previews of synced conversations. Leave off to avoid duplicates. Reading and sending messages work independently.")
-                            }
-                        }
-                        .navigationTitle("JOAT alerts")
-                        .navigationBarTitleDisplayMode(.inline)
+                        CardAlertSettings()
                     } label: {
                         Label("JOAT alerts", systemImage: "bell.badge")
                     }
-                }
-                .disabled(!enabled)
-
-                Section {
-                    Toggle("JOAT pop-ups", isOn: $popups)
-                } header: {
-                    Text("Display")
                 } footer: {
-                    Text("With pop-ups off, new alerts stay in the glasses inbox until you read or clear them.")
-                }
-                .disabled(!enabled)
-                Section {
-                    Toggle("Filter messages and mail", isOn: $filter)
-                    if filter { Toggle("Direct mail only", isOn: $mail.directOnly) }
-                    if let cards = JOATRuntime.shared.brain?.cards {
-                        NavigationLink("Review filtered alerts") { FilteredAlerts(cards: cards) }
-                    }
-                } footer: {
-                    Text(filter ? "Check unknown senders for spam. If on-device screening is unavailable, your configured AI provider may receive the sender and message text. Direct mail also excludes automated messages." : "Show all JOAT alerts from enabled sources, including unknown senders and bulk mail.")
-                }
-                .disabled(!enabled)
-                Section {
-                    NavigationLink("iPhone automation setup") { GlassAutomationSetup() }
-                        .disabled(!enabled)
+                    Text("Manage alerts created by JOAT separately from iPhone system notifications.")
                 }
             }
         }
@@ -4680,6 +4623,62 @@ private struct GlassAlertSettings: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { session.refreshSystemBluetoothSnapshot() }
         }
+    }
+}
+
+private struct CardAlertSettings: View {
+    @AppStorage(GlassAlerts.enabled, store: .standard) private var enabled = true
+    @AppStorage(GlassAlerts.filter, store: .standard) private var filter = false
+    @AppStorage(GlassAlerts.popups, store: .standard) private var popups = true
+    @ObservedObject private var mail = JOATSettings.shared.mail
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: $enabled) {
+                    Label("JOAT alerts on glasses", systemImage: "eyeglasses")
+                }
+            } footer: {
+                Text("These controls only affect JOAT cards. They don’t change iPhone system sharing.")
+            }
+
+            Section("Sources") {
+                GlassSourceToggle("Mail", channel: "Mail", icon: "envelope")
+                GlassSourceToggle("Pomodoro", channel: "Pomodoro", icon: "timer")
+            }
+            .disabled(!enabled)
+
+            Section {
+                Toggle("JOAT pop-ups", isOn: $popups)
+            } header: {
+                Text("Display")
+            } footer: {
+                Text("With pop-ups off, new alerts stay in the glasses inbox until you read or clear them.")
+            }
+            .disabled(!enabled)
+            Section {
+                Toggle("Filter messages and mail", isOn: $filter)
+                if filter { Toggle("Direct mail only", isOn: $mail.directOnly) }
+                if let cards = JOATRuntime.shared.brain?.cards {
+                    NavigationLink("Review filtered alerts") { FilteredAlerts(cards: cards) }
+                }
+            } footer: {
+                Text(filter ? "Check unknown senders for spam. If on-device screening is unavailable, your configured AI provider may receive the sender and message text. Direct mail also excludes automated messages." : "Show all JOAT alerts from enabled sources, including unknown senders and bulk mail.")
+            }
+            .disabled(!enabled)
+            Section {
+                NavigationLink("Automation apps") { GlassAlertSources() }
+                NavigationLink("iPhone automation setup") { GlassAutomationSetup() }
+                GlassSourceToggle("Mac Messages previews", channel: "Messages", icon: "desktopcomputer")
+            } header: {
+                Text("Other JOAT sources")
+            } footer: {
+                Text("Optional previews of synced conversations can duplicate Messages alerts. Reading and sending messages work independently.")
+            }
+            .disabled(!enabled)
+        }
+        .navigationTitle("JOAT alerts")
+        .navigationBarTitleDisplayMode(.inline)
         .onChange(of: filter) { _, _ in JOATRuntime.shared.brain?.mail.onChange?() }
         .onChange(of: enabled) { _, _ in JOATRuntime.shared.brain?.cards.preferencesChanged() }
         .onChange(of: popups) { _, _ in JOATRuntime.shared.brain?.cards.preferencesChanged() }

@@ -6286,7 +6286,7 @@ final class EnterpriseGlassesLink: PluginLink {
         // (`enterprise-ios-sdk.md:498-502`). Record only non-EvenHub (`0x04`/`0x80`)
         // frames in diagnostics so gestures never churn `BleDiagnostics`.
         guard event.serviceRaw != 0xE0 else { return }
-        BleDiagnostics.shared.recordEnterpriseBusinessFrame(serviceRaw: event.serviceRaw, bytes: event.payload.count)
+        BleDiagnostics.shared.recordEnterpriseBusinessFrame(serviceRaw: event.serviceRaw, bytes: event.payload.count, side: event.side)
     }
 
     // MARK: - Audio Capture (Zero-Hop G2 PCM + Phone Room Mic Fallback)

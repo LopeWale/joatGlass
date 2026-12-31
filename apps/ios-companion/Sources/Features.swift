@@ -89,6 +89,7 @@ final class BleDiagnostics: ObservableObject {
 
     @Published private(set) var routeChanges: Int = 0
     @Published private(set) var lastRouteSummary: String = "—"
+    @Published private(set) var notificationServiceFrames = 0
     @Published private(set) var enterpriseBusinessFrames: Int = 0
     @Published private(set) var lastEnterpriseServiceSummary: String = "None recorded"
     @Published private(set) var bluetoothAudioActive: Bool = false
@@ -128,7 +129,11 @@ final class BleDiagnostics: ObservableObject {
         Log.add("tx policy.set micMode=\(micMode.rawValue)")
     }
 
-    func recordEnterpriseBusinessFrame(serviceRaw: UInt8, bytes: Int) {
+    func recordEnterpriseBusinessFrame(serviceRaw: UInt8, bytes: Int, side: EnterpriseTempleSide) {
+        if serviceRaw == 0x04 {
+            notificationServiceFrames += 1
+            Log.recordMetric("g2 service=0x04 side=\(side.rawValue) frames=\(notificationServiceFrames)")
+        }
         enterpriseBusinessFrames += 1
         let hex = String(format: "0x%02X", serviceRaw)
         lastEnterpriseServiceSummary = "service=\(hex) (\(bytes)B)"

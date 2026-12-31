@@ -145,11 +145,35 @@ targets:
           NSExtensionAttributes:
             NSExtensionActivationRule: 'SUBQUERY(extensionItems, $extensionItem, SUBQUERY($extensionItem.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.apple.mapkit.map-item" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.vcard" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text").@count >= 1).@count >= 1'
 
+  # Independently buildable Apple notification provider. Only embed with a
+  # provisioned, compatible transport and transport security extension.
+  JOATNotificationProvider:
+    type: extensionkit-extension
+    platform: iOS
+    deploymentTarget: "26.5"
+    sources:
+      - path: NotificationProvider
+      - path: Sources/ForwardingPreferences.swift
+      - path: NotificationExtension/Provider.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.joat.brain.notificationprovider
+        APPLICATION_EXTENSION_API_ONLY: YES
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+    entitlements:
+      path: NotificationExtension/Provider.entitlements
+      properties:
+        com.apple.developer.accessory-data-provider: true
+        com.apple.security.application-groups: [group.com.joat.brain]
+
   JOATBrainTests:
     type: bundle.unit-test
     platform: iOS
     sources:
       - path: Tests
+      - path: NotificationProvider
+      - path: Sources/ForwardingPreferences.swift
     dependencies:
       - target: JOATBrain
     settings:
@@ -161,6 +185,10 @@ targets:
         BUNDLE_LOADER: "$(TEST_HOST)"
 
 schemes:
+  JOATNotificationProvider:
+    build:
+      targets:
+        JOATNotificationProvider: all
   JOATBrain:
     build:
       targets:

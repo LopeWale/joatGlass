@@ -2909,6 +2909,21 @@ final class EnterpriseG2SessionManager: ObservableObject {
         #endif
     }
 
+    var notificationEndpoints: Set<UUID> {
+        guard let serial = readySerialNumber, let saved = settings.enterprise.savedPair(for: serial),
+              let left = UUID(uuidString: saved.leftUUID),
+              let right = UUID(uuidString: saved.rightUUID) else { return [] }
+        return Self.consistentEndpoints(pair: (left, right), discovered: discoveredBySerial[serial] ?? [:])
+    }
+
+    static func consistentEndpoints(pair: (left: UUID, right: UUID),
+                                    discovered: [EnterpriseTempleSide: UUID]) -> Set<UUID> {
+        guard pair.left != pair.right,
+              discovered[.left] == pair.left,
+              discovered[.right] == pair.right else { return [] }
+        return [pair.left, pair.right]
+    }
+
     /// Both temples' identifiers for this serial: found in this run, or saved after an earlier
     /// connection. Never one side alone.
     private func knownPair(for serialNumber: String) -> (left: UUID, right: UUID)? {
