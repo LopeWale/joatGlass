@@ -222,6 +222,14 @@ struct EnterpriseSystemBluetoothSnapshot: Equatable {
     var rightConnectedInIOS = false
     var leftNotificationAccess: Bool?
     var rightNotificationAccess: Bool?
+
+    private func sharing(_ connected: Bool, _ permission: Bool?) -> String {
+        guard connected, let permission else { return "Unavailable" }
+        return permission ? "Authorized" : "Not authorized"
+    }
+
+    var leftSharing: String { sharing(leftConnectedInIOS, leftNotificationAccess) }
+    var rightSharing: String { sharing(rightConnectedInIOS, rightNotificationAccess) }
 }
 
 #if canImport(CoreBluetooth)
@@ -2808,7 +2816,7 @@ final class EnterpriseG2SessionManager: ObservableObject {
         let pair = sn.flatMap { knownPair(for: $0) }
         let snap = monitor.inspectSystemPeripherals(left: pair?.left, right: pair?.right)
         if systemBluetooth != snap {
-            Log.recordMetric("g2 connected in iOS left=\(snap.leftConnectedInIOS) right=\(snap.rightConnectedInIOS) \(linkTrace)")
+            Log.recordMetric("g2 connected in iOS left=\(snap.leftConnectedInIOS) right=\(snap.rightConnectedInIOS) ANCS left=[\(snap.leftSharing)] right=[\(snap.rightSharing)] \(linkTrace)")
             systemBluetooth = snap
         }
         return snap

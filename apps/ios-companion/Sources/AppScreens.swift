@@ -4379,11 +4379,6 @@ private struct GlassAlertSettings: View {
     @ObservedObject private var session = JOATRuntime.shared.enterpriseSession
     @Environment(\.scenePhase) private var scenePhase
 
-    private func access(_ state: Bool?) -> String {
-        guard let state else { return "Unknown" }
-        return state ? "Authorized" : "Unconfirmed"
-    }
-
     @State private var phone = false
     @AppStorage(GlassAlerts.enabled, store: .standard) private var enabled = true
     @AppStorage(GlassAlerts.filter, store: .standard) private var filter = false
@@ -4413,20 +4408,20 @@ private struct GlassAlertSettings: View {
             } else {
                 Section {
                     Toggle(isOn: $enabled) {
-                        Label("Glasses notifications", systemImage: "eyeglasses")
+                        Label("JOAT alerts on glasses", systemImage: "eyeglasses")
                     }
                 } footer: {
-                    Text("Controls alerts sent by JOAT. Bluetooth system sharing is separate.")
+                    Text("These controls only affect JOAT cards. They don’t change iPhone system sharing.")
                 }
 
-                Section("Sources") {
+                Section("JOAT sources") {
                     NavigationLink {
                         GlassAlertSources()
                     } label: {
                         LabeledContent {
-                            Text("Select apps")
+                            Text("Select")
                         } label: {
-                            Label("Mobile apps", systemImage: "square.grid.2x2")
+                            Label("Automation apps", systemImage: "square.grid.2x2")
                         }
                     }
                     NavigationLink {
@@ -4450,7 +4445,7 @@ private struct GlassAlertSettings: View {
                 .disabled(!enabled)
 
                 Section {
-                    Toggle("Notification pop-ups", isOn: $popups)
+                    Toggle("JOAT pop-ups", isOn: $popups)
                 } header: {
                     Text("Display")
                 } footer: {
@@ -4464,19 +4459,22 @@ private struct GlassAlertSettings: View {
                         NavigationLink("Review filtered alerts") { FilteredAlerts(cards: cards) }
                     }
                 } footer: {
-                    Text(filter ? "Check unknown senders for spam. If on-device screening is unavailable, your configured AI provider may receive the sender and message text. Direct mail also excludes automated messages." : "Show all arrivals from enabled sources, including unknown senders and bulk mail.")
+                    Text(filter ? "Check unknown senders for spam. If on-device screening is unavailable, your configured AI provider may receive the sender and message text. Direct mail also excludes automated messages." : "Show all JOAT alerts from enabled sources, including unknown senders and bulk mail.")
                 }
+                Section {
+                    LabeledContent("Right temple", value: session.systemBluetooth.rightSharing)
+                    LabeledContent("Left temple", value: session.systemBluetooth.leftSharing)
+                    Button("Check Bluetooth access") { session.refreshSystemBluetoothSnapshot() }
+                } header: {
+                    Text("iPhone system notifications")
+                } footer: {
+                    Text("In Settings → Bluetooth, tap ⓘ beside G2 and check Share System Notifications if available. For Messages and other apps, check Settings → Notifications → the app → Notification Center. Bluetooth access alone doesn’t confirm delivery. JOAT can’t select system apps for this connection.")
+                }
+
                 .disabled(!enabled)
                 Section {
                     NavigationLink("iPhone automation setup") { GlassAutomationSetup() }
                         .disabled(!enabled)
-                    DisclosureGroup("Bluetooth system sharing") {
-                        LabeledContent("Left temple", value: access(session.systemBluetooth.leftNotificationAccess))
-                        LabeledContent("Right temple", value: access(session.systemBluetooth.rightNotificationAccess))
-                        Button("Check access") { session.refreshSystemBluetoothSnapshot() }
-                        Text("In Settings → Bluetooth, tap ⓘ beside your G2 to check Share System Notifications if available. Access lets the glasses receive alerts directly. It does not give JOAT the list of apps.")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }
                 }
             }
         }
@@ -4595,7 +4593,7 @@ private struct GlassAlertSources: View {
                 }
             }
         }
-        .navigationTitle("Apps")
+        .navigationTitle("Automation apps")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search apps")
         .onAppear { reload() }

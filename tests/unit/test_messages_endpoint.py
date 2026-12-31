@@ -198,11 +198,11 @@ async def test_send_is_idempotent_per_client_id(relay) -> None:
 
 async def test_send_rejects_a_forged_thread_and_a_malformed_recipient(relay) -> None:
     endpoint, _, sender = relay
-    forged = await _call(endpoint, "POST", "/v1/send", {"thread": "f" * 20, "text": "x"})
+    forged = await _call(endpoint, "POST", "/v1/send", {"thread": "f" * 20, "text": "x", "client_id": "bad"})
     assert forged[0] == 404
-    bad = await _call(endpoint, "POST", "/v1/send", {"to": 'x"; do shell script', "text": "x"})
+    bad = await _call(endpoint, "POST", "/v1/send", {"to": 'x"; do shell script', "text": "x", "client_id": "bad"})
     assert bad[0] == 400
-    both = await _call(endpoint, "POST", "/v1/send", {"to": HANDLE, "thread": "f" * 20, "text": "x"})
+    both = await _call(endpoint, "POST", "/v1/send", {"to": HANDLE, "thread": "f" * 20, "text": "x", "client_id": "bad"})
     assert both[0] == 400
     assert sender.sent == []
 
@@ -210,7 +210,7 @@ async def test_send_rejects_a_forged_thread_and_a_malformed_recipient(relay) -> 
 async def test_send_failure_is_reported_with_the_possible_commit(relay) -> None:
     endpoint, _, sender = relay
     sender.fail = MessageSendError("boom", possible_external_commit=False, code="timeout")
-    status, body = await _call(endpoint, "POST", "/v1/send", {"to": HANDLE, "text": "x"})
+    status, body = await _call(endpoint, "POST", "/v1/send", {"to": HANDLE, "text": "x", "client_id": "bad"})
     assert status == 502
     assert body["error"]["code"] == "timeout" and body["error"]["possibly_sent"] is False
 
@@ -322,7 +322,7 @@ async def test_threads_query_searches_deep_slice_and_registers_hmac_ids(relay) -
     hist_status, _ = await _call(endpoint, "GET", f"/v1/threads/{sarah_id}/messages")
     assert hist_status == 200
     send_status, _ = await _call(
-        endpoint, "POST", "/v1/send", {"thread": sarah_id, "text": "Looks good!"},
+        endpoint, "POST", "/v1/send", {"thread": sarah_id, "text": "Looks good!", "client_id": "reply"},
     )
     assert send_status == 200
     assert sender.sent[-1] == ("chat", "iMessage;-;+15559990073", "Looks good!")
@@ -485,3 +485,250 @@ async def test_only_an_authorized_request_counts_as_the_phone(relay) -> None:
     assert seen == []
     await _call(endpoint, "GET", "/v1/threads")
     assert seen == [1]
+
+
+async def test_mcp_subscription_wakes_both_waiters_and_catches_up(relay):
+    endpoint, store, _ = relay
+    endpoint._mcp._baseline = lambda: 40 + len(store.texts)
+    waiting = [asyncio.create_task(_call(endpoint, "GET", "/v1/events?after=40&wait=5"))
+               for _ in range(2)]
+    async with asyncio.timeout(2):
+        while endpoint._mcp._listeners != 2:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)
+        store.texts.append(_incoming(41))
+        for status, page in await asyncio.gather(*waiting):
+            assert status == 200 and page["after"] == 41 and len(page["texts"]) == 1
+            assert GUID not in json.dumps(page)
+    assert endpoint._mcp._watcher is None
+    store.texts.append(_incoming(42))
+    status, page = await _call(endpoint, "GET", "/v1/events?after=41&wait=5")
+    assert status == 200 and page["after"] == 42 and len(page["texts"]) == 1
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+async def test_mcp_restart_protects_send(tmp_path, uncertain):
+    state = tmp_path / "read.json"
+    request = {"client_id": "retry-token", "to": HANDLE, "text": "private text"}
+    for attempt in range(2):
+        sender = FakeSender()
+        if uncertain and not attempt:
+            sender.fail = MessageSendError("timeout", possible_external_commit=True, code="timeout")
+        endpoint = MessagesEndpoint(FakeStore(), sender, TOKEN, port=0, read_state_path=state)
+        await endpoint.start()
+        try:
+            status, data = await _call(endpoint, "POST", "/v1/send", request)
+            if uncertain:
+                assert status == 502 and data["error"]["possibly_sent"]
+            else:
+                assert status == 200 and bool(data.get("repeat")) == bool(attempt)
+            assert len(sender.sent) == int(not attempt and not uncertain)
+            conflict = await _call(endpoint, "POST", "/v1/send", dict(request, text="changed"))
+            assert conflict[0] == 400
+        finally:
+            await endpoint.stop()
+        saved = (tmp_path / "read.json.sends.sqlite").read_bytes()
+        assert all(v.encode() not in saved for v in request.values())
+
+
+async def test_mcp_lost_reply_never_repeats_send(relay, monkeypatch):
+    endpoint, _, sender = relay
+    call = endpoint._mcp.call
+
+    async def drop_result(name, **args):
+        assert name == "submit_confirmed_message"
+        await call(name, **args)
+        raise TimeoutError
+
+    monkeypatch.setattr(endpoint._mcp, "call", drop_result)
+    request = {"to": HANDLE, "text": "once", "client_id": "id"}
+    assert (await _call(endpoint, "POST", "/v1/send", request, token="bad"))[0] == 401
+    assert not sender.sent
+    status, data = await _call(endpoint, "POST", "/v1/send", request)
+    assert status == 502 and data["error"]["possibly_sent"]
+    monkeypatch.setattr(endpoint._mcp, "call", call)
+    assert (await _call(endpoint, "POST", "/v1/send", request))[1]["repeat"]
+    assert len(sender.sent) == 1
+
+
+async def test_mcp_sqlite_wakeup_and_restart_cursor(tmp_path):
+    db = _incoming_message_db(tmp_path / "chat.db", 1)
+    endpoint = MessagesEndpoint(IMessageStore(db), FakeSender(), TOKEN, port=0, poll_s=0.02)
+    await endpoint.start()
+    try:
+        for invalid in ("", "0&after=4", "9223372036854775808"):
+            assert (await _call(endpoint, "GET", "/v1/events?after=" + invalid))[0] == 400
+        _, page = await _call(endpoint, "GET", "/messages/v1/events")
+        assert page["after"] == 1
+        async with asyncio.timeout(3):
+            pending = asyncio.create_task(_call(endpoint, "GET", "/messages/v1/events?after=1&wait=8"))
+            while not endpoint._mcp._listeners:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
+            with sqlite3.connect(db) as conn:
+                conn.execute("INSERT INTO message VALUES (1, 'wake', 2, 0)")
+                conn.execute("INSERT INTO chat_message_join VALUES (2, 1)")
+            conn.close()
+            status, page = await pending
+            assert status == 200 and page["after"] == 2 and page["texts"][0]["text"] == "wake"
+    finally:
+        await endpoint.stop()
+
+
+async def test_recover_exact_thread_id_after_registry_loss(relay):
+    endpoint, store, sender = relay
+    _, page = await _call(endpoint, "GET", "/v1/threads")
+    thread = page["threads"][0]["id"]
+    endpoint._threads.clear()
+    assert (await _call(endpoint, "GET", f"/v1/threads/{thread}/messages"))[0] == 200
+    endpoint._threads.clear()
+    store.threads = [MessageThread(sender="Evan", handle="+15551112222", text="hi", at=1, chat_guid="different")]
+    assert (await _call(endpoint, "POST", "/v1/send", {"thread": thread, "text": "test", "client_id": "mismatch"}))[0] == 404
+    assert not sender.sent
+
+
+async def test_missing_id_and_corrupt_receipts_fail_closed(tmp_path):
+    state = tmp_path / "read.json"
+    (tmp_path / "read.json.sends.sqlite").write_bytes(b"broken receipt store")
+    sender = FakeSender()
+    endpoint = MessagesEndpoint(FakeStore(), sender, TOKEN, port=0, read_state_path=state)
+    await endpoint.start()
+    try:
+        request = {"to": HANDLE, "text": "test"}
+        assert (await _call(endpoint, "POST", "/v1/send", request))[0] == 400
+        assert (await _call(endpoint, "POST", "/v1/send", dict(request, client_id="retry")))[0] == 502
+        assert not sender.sent
+    finally:
+        await endpoint.stop()
+
+
+async def test_thread_receipt_survives_old_limit_and_missing_thread(tmp_path):
+    sender, store = FakeSender(), FakeStore()
+    for attempt in range(2):
+        endpoint = MessagesEndpoint(store, sender, TOKEN, port=0, read_state_path=tmp_path / "read")
+        await endpoint.start()
+        try:
+            if not attempt:
+                _, data = await _call(endpoint, "GET", "/v1/threads")
+                request = {"thread": data["threads"][0]["id"], "text": "once", "client_id": "first"}
+            else:
+                store.threads = []
+            status, result = await _call(endpoint, "POST", "/v1/send", request)
+            assert status == 200 and bool(result.get("repeat")) == bool(attempt)
+            if not attempt:
+                for i in range(129):
+                    response = await endpoint._send({"client_id": str(i), "text": "later", "to": HANDLE})
+                    assert response[0] == 200
+        finally:
+            await endpoint.stop()
+    assert len(sender.sent) == 130
+
+
+async def test_stop_closes_subscription_without_advancing_cursor(relay):
+    endpoint, *_ = relay
+    async with asyncio.timeout(2):
+        reader, writer = await asyncio.open_connection("127.0.0.1", endpoint.port)
+        writer.write(f"GET /v1/events?after=40&wait=15 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\n\r\n".encode())
+        await writer.drain()
+        while not endpoint._mcp._listeners:
+            await asyncio.sleep(0.01)
+        await endpoint.stop()
+        assert await reader.read() == b""
+        assert endpoint._mcp._watcher is None and not endpoint._polls
+        writer.close()
+
+
+async def test_two_relays_and_missing_journal_protect_same_send(tmp_path):
+    sender = FakeSender()
+    relays = [MessagesEndpoint(FakeStore(), sender, TOKEN, port=0, read_state_path=tmp_path / "read")
+              for _ in range(2)]
+    request = {"to": HANDLE, "text": "once", "client_id": "shared"}
+    for relay in relays:
+        await relay.start()
+    try:
+        replies = await asyncio.gather(*(_call(r, "POST", "/messages/v1/send", request) for r in relays))
+        assert any(status == 200 for status, _ in replies)
+        assert len(sender.sent) == 1
+        (tmp_path / "read.sends.sqlite").unlink()
+        status, result = await _call(relays[1], "POST", "/v1/send", request)
+        assert status == 502 and result["error"]["possibly_sent"] and len(sender.sent) == 1
+    finally:
+        for relay in relays:
+            await relay.stop()
+
+
+async def test_stop_before_sender_invocation_releases_reservation(relay, monkeypatch):
+    endpoint, _, sender = relay
+    paused, resume = asyncio.Event(), asyncio.Event()
+    original = endpoint._prior_send
+
+    async def pause(action, key, signature):
+        result = await original(action, key, signature)
+        if action == "reserve":
+            paused.set()
+            await resume.wait()
+        return result
+
+    monkeypatch.setattr(endpoint, "_prior_send", pause)
+    request = {"to": HANDLE, "text": "once", "client_id": "pending"}
+    async with asyncio.timeout(3):
+        pending = asyncio.create_task(_call(endpoint, "POST", "/v1/send", request))
+        await paused.wait()
+        stop = asyncio.create_task(endpoint.stop())
+        await asyncio.sleep(0)
+        resume.set()
+        assert (await pending)[0] == 502
+        await stop
+        assert not sender.sent
+        await endpoint.start()
+        assert (await _call(endpoint, "POST", "/v1/send", request))[0] == 200
+        assert len(sender.sent) == 1
+
+
+async def test_replay_after_offline_arrival(tmp_path):
+    db = _incoming_message_db(tmp_path / "chat.db", 1)
+    endpoint = MessagesEndpoint(IMessageStore(db), FakeSender(), TOKEN, port=0)
+    await endpoint.start()
+    _, page = await _call(endpoint, "GET", "/v1/events")
+    await endpoint.stop()
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO message VALUES (1, 'offline', 2, 0)")
+        conn.execute("INSERT INTO chat_message_join VALUES (2, 1)")
+    conn.close()
+    endpoint = MessagesEndpoint(IMessageStore(db), FakeSender(), TOKEN, port=0)
+    await endpoint.start()
+    try:
+        _, replay = await _call(endpoint, "GET", f"/messages/v1/events?after={page['after']}")
+        assert [item["text"] for item in replay["texts"]] == ["offline"]
+        _, next_page = await _call(endpoint, "GET", f"/v1/events?after={replay['after']}")
+        assert next_page["texts"] == []
+    finally:
+        await endpoint.stop()
+
+
+async def test_cancel_during_reservation_can_retry_after_restart(tmp_path, monkeypatch):
+    import threading
+
+    sender, state = FakeSender(), tmp_path / "read"
+    relay = MessagesEndpoint(FakeStore(), sender, TOKEN, port=0, read_state_path=state)
+    request = {"to": HANDLE, "text": "test", "client_id": "cancel"}
+    original = relay._receipt
+    paused, resume = threading.Event(), threading.Event()
+
+    def interrupt(action, key, signature):
+        if action == "reserve":
+            paused.set()
+            assert resume.wait(timeout=3)
+        return original(action, key, signature)
+
+    monkeypatch.setattr(relay, "_receipt", interrupt)
+    task = asyncio.create_task(relay._send(request))
+    assert await asyncio.to_thread(paused.wait, 2)
+    task.cancel()
+    resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not sender.sent
+    restarted = MessagesEndpoint(FakeStore(), sender, TOKEN, port=0, read_state_path=state)
+    assert (await restarted._send(request))[0] == 200
+    assert len(sender.sent) == 1

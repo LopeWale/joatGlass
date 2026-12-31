@@ -186,6 +186,21 @@ final class EnterpriseG2HMITests: XCTestCase {
             h.sdk.onEvenHubEvent?(EnterpriseHubEvent(namespace: EnterpriseG2SessionManager.namespace,
                 serialNumber: h.serial, endpointID: h.left, side: "left", sessionGeneration: 7,
                 attemptGeneration: 1, operation: 42, phase: "failed", event: nil,
+    func testSystemSharingDoesNotInferPermissionFromConnectionOrOtherTemple() {
+        var snap = EnterpriseSystemBluetoothSnapshot()
+        XCTAssertEqual(snap.rightSharing, "Unavailable")
+        snap.rightConnectedInIOS = true
+        XCTAssertEqual(snap.rightSharing, "Unavailable")
+        snap.rightNotificationAccess = true
+        XCTAssertEqual(snap.rightSharing, "Authorized")
+        XCTAssertEqual(snap.leftSharing, "Unavailable")
+        snap.leftConnectedInIOS = true
+        snap.leftNotificationAccess = false
+        XCTAssertEqual(snap.leftSharing, "Not authorized")
+        snap.rightConnectedInIOS = false
+        XCTAssertEqual(snap.rightSharing, "Unavailable")
+    }
+
                 failure: "disconnected", heartbeatCount: 0, details: ["pageSessionId": 42]))
             XCTAssertTrue(h.session.hasAuthenticatedPair)
             XCTAssertEqual(h.session.heartbeatCount, 0)

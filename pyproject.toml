@@ -21,6 +21,7 @@ dependencies = [
     # Agent Terminal: JOAT hosts Claude Code sessions (output, approvals,
     # interrupt, resume) through the official SDK over the installed CLI.
     "claude-agent-sdk>=0.2.184",
+    "mcp>=2.3.0,<3",
     # Agent Terminal: JOAT hosts an Antigravity agent (Gemini API key).
     "google-antigravity>=0.1.23",
 ]
