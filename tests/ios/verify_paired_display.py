@@ -244,7 +244,7 @@ def check_frame(name, page, mask, previous):
             tile = images[key]
             if not tile.get("bmp4Base64") or sum(interior(mask, tile).histogram()[20:]) < 40:
                 raise ValueError(f"{name}: missing image {key}")
-    if name in (*CARDS[1:3], "13b_joat_thinking_tick", "11c2_nav_repair_cursor_moved", "14_joat_reply_over_home",
+    if name in (*CARDS[1:3], "13b_joat_thinking_tick", "13c_joat_thinking_return", "11c2_nav_repair_cursor_moved", "14_joat_reply_over_home",
                 "14c_previous_answer", "14d_latest_answer", "16_joat_long_scroll_down_1", "19b_messages_stage1_partial",
                 "19c_messages_stage1_reopened_after_cancel", "27_terminal_working", "28_terminal_approval"):
         if previous.size == focus.size and not ImageChops.difference(previous, focus).getbbox():

@@ -284,6 +284,8 @@ final class Brain {
                     self.preDismissedEpoch = nil
                     if self.enterpriseLink?.reconnectedSamePair != true {
                         self.completedDisplayTurns = []
+                        self.modelHistory = []
+                        self.lastAddressedAt = .distantPast
                     }
                     self.rotateCardConversation()
                 }
@@ -474,6 +476,10 @@ final class Brain {
     }
 
     private func prepareConversationSession(now: Date) {
+        // An on-device command can supersede a pending network request too.
+        // Invalidate both its partial and final callbacks before routing.
+        streamEpoch += 1
+        preDismissedEpoch = nil
         if now.timeIntervalSince(lastAddressedAt) > 30 {
             modelHistory = []
             rotateCardConversation()
@@ -953,9 +959,7 @@ final class Brain {
         // 3. Streamed assistant turn via OnPhoneAI (Gemini / Claude / Mac SSE).
         appendModelHistory(role: "user", text: request)
         publish(user: request, assistant: nil, state: "thinking")
-        streamEpoch += 1
         let myEpoch = streamEpoch
-        preDismissedEpoch = nil
         streamingTurnIndex = nil
         let promptTurns = modelHistory
 
@@ -967,7 +971,7 @@ final class Brain {
             search: search,
             toolBelt: toolBelt,
             onDelta: { [weak self] partial in
-                guard let self, self.streamEpoch == myEpoch, !partial.isEmpty else { return }
+                guard let self, self.acceptsStream(myEpoch), !partial.isEmpty else { return }
                 if self.preDismissedEpoch == myEpoch {
                     self.preDismissedEpoch = nil
                     self.appendDisplayQuestion(request)
@@ -975,7 +979,7 @@ final class Brain {
                 self.publishStreamingDelta(partial)
             },
             completion: { [weak self] result in
-                guard let self, self.streamEpoch == myEpoch else { return }
+                guard let self, self.acceptsStream(myEpoch) else { return }
                 let wasPreDismissed = (self.preDismissedEpoch == myEpoch)
                 self.preDismissedEpoch = nil
                 switch result {
@@ -1001,7 +1005,7 @@ final class Brain {
                     }
                     let finalAnswer = MacLink.explain(failure)
                     self.appendModelHistory(role: "assistant", text: finalAnswer)
-                    self.finishStreamingTurn(finalAnswer, armFollowUp: true)
+                    self.finishStreamingTurn(finalAnswer, armFollowUp: true, saveAnswer: false)
                     if self.followUpWindowOpen { self.extendWindowAfterSpeech = true }
                     self.voice.say(finalAnswer)
                 }
@@ -1410,19 +1414,19 @@ final class Brain {
 
     var currentConversationId: String { conversationId }
     var currentRevision: Int { revision }
+    func acceptsStream(_ epoch: Int) -> Bool { streamEpoch == epoch }
     var currentTurns: [[String: String]] { turns }
 
-    @MainActor
-    func beginStreamingConversationForTesting(user: String, partialAssistant: String? = nil, now: Date = Date()) {
+    @MainActor @discardableResult
+    func beginStreamingConversationForTesting(user: String, partialAssistant: String? = nil, now: Date = Date()) -> Int {
         prepareConversationSession(now: now)
         lastAddressedAt = now
-        streamEpoch += 1
-        preDismissedEpoch = nil
         publish(user: user, assistant: nil, state: "thinking")
         streamingTurnIndex = nil
         if let partialAssistant {
             publishStreamingDelta(partialAssistant)
         }
+        return streamEpoch
     }
 
     @MainActor
@@ -1550,7 +1554,7 @@ final class Brain {
         ])
     }
 
-    func finishStreamingTurn(_ finalAnswer: String, armFollowUp: Bool = false) {
+    func finishStreamingTurn(_ finalAnswer: String, armFollowUp: Bool = false, saveAnswer: Bool = true) {
         let clipped = String((finalAnswer.isEmpty ? "…" : finalAnswer).prefix(3900))
         if let idx = streamingTurnIndex,
            turns.indices.contains(idx),
@@ -1563,7 +1567,7 @@ final class Brain {
         streamingTurnIndex = nil
         // Only completed AI answers enter history. A ready card can also be
         // a clarification prompt or a private dictation receipt.
-        completedDisplayTurns = turns
+        if saveAnswer { completedDisplayTurns = turns }
         let shouldListen = armFollowUp ? scheduleFollowUpTimer() : false
         sendSnapshot(state: "ready", listening: shouldListen)
     }

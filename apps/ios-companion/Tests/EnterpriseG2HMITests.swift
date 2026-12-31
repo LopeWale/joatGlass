@@ -2614,6 +2614,31 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
     }
 
+    func testAssistantStaleStreamAndOfflineFailuresDoNotReplaceAnswers() async throws {
+        var brain: Brain?
+        try await withControls(prepare: { link in
+            brain = Brain(stt: Transcriber(), shadow: nil, voice: Voice(), enterprise: link)
+            brain?.macMessages.stop()
+        }) { h in
+            let phone = try XCTUnwrap(brain)
+            phone.beginStreamingConversationForTesting(user: "Which gate?")
+            phone.finishStreamingTurn("C22")
+            for _ in 0..<9 {
+                phone.beginStreamingConversationForTesting(user: "Weather?")
+                phone.finishStreamingTurn("Offline", saveAnswer: false)
+            }
+            let old = phone.beginStreamingConversationForTesting(user: "Still waiting")
+            XCTAssertTrue(phone.acceptsStream(old))
+            XCTAssertEqual(phone.currentTurns.compactMap { $0["text"] }, ["Which gate?", "C22", "Still waiting"])
+            for _ in 0..<4 { h.session.onAudioPCM?(Data(repeating: 1, count: 640), "self", 0) }
+            phone.handle(.final("JOAT, what time is it?", latencyMs: 50))
+            for _ in 0..<100 where phone.acceptsStream(old) { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertFalse(phone.acceptsStream(old))
+            XCTAssertTrue(phone.currentTurns.last?["text"]?.contains("It is") == true)
+            XCTAssertFalse(phone.currentTurns.contains { $0["text"] == "Still waiting" })
+        }
+    }
+
     func testAssistantCanBrowseSeparateShortAnswers() async throws {
         try await withControls { h in
             @MainActor func content() -> String {
