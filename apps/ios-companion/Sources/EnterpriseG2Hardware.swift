@@ -2188,6 +2188,8 @@ final class EnterpriseG2SessionManager: ObservableObject {
     }
     private var readySessionGeneration: UInt64?
     private var hubPageID: UInt32?
+    // beta.17 G2EvenHubSession.allocateOperation is process-wide, even across SDK replacement.
+    private var lastHubPageOperation: UInt64 = 0
     private var readySyncInFlight = false
     private var clockSyncQueued = false
     /// JOAT's page is being closed for a clock sync or a firmware update. No feature may open one.
@@ -3728,7 +3730,12 @@ final class EnterpriseG2SessionManager: ObservableObject {
         }
         let signal = event.signal
         if event.pageState == .opening {
-            guard scheduler.hasPageLease, let page else { return }
+            // G2EvenHubSession creates only with no current page. Rebuilds
+            // retain the page ID. A retired opening must never steal input.
+            guard scheduler.hasPageLease, hubPageID == nil, let page,
+                  event.operation > lastHubPageOperation,
+                  page == UInt32(truncatingIfNeeded: event.operation) else { return }
+            lastHubPageOperation = event.operation
             hubPageID = page
         } else if let page {
             guard scheduler.hasPageLease, hubPageID == nil || hubPageID == page else {

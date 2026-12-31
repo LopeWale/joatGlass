@@ -604,6 +604,20 @@ final class GlassWorkspacePresenter {
         commitText(spec.textContainers[i])
     }
 
+    // Keep the resting pane in activeSpec so a modal or reconnect never saves
+    // a tap as inbox content. The existing text queue coalesces repeated swipes.
+    func showEmptyInboxFeedback(_ gesture: String?) {
+        guard scheduler.isPageActive, !scheduler.closedByWearer,
+              !scheduler.pageTransitionPending, !modalActive,
+              var pane = activeSpec?.textContainers.first(where: {
+                  $0.name == "pane" && $0.content == GlassTemplates.emptyInboxText
+              }) else { return }
+        if let gesture {
+            pane.content = G2FirmwareText.fitOneLine("\(gesture) · Inbox empty", maxWidth: pane.width - 4)
+        }
+        commitText(pane)
+    }
+
     private func commitText(_ t: G2TextContainerSpec) {
         let bounded = G2UTF8.fitTail(t.content, maxBytes: G2DisplayLimits.maxUpdateTextBytes)
         let prev = lastTextById[t.id]
@@ -1552,6 +1566,8 @@ enum GlassTemplates {
     /// How many notifications the overview lists at once.
     static func overviewRowCount(hasRunning: Bool) -> Int { hasRunning ? 3 : 7 }
 
+    static let emptyInboxText = "No new notifications"
+
     /// 1. JOAT overview: time, date, weather and Mac status on the first line, a tile for each
     /// running thing, then the new notifications one line each.
     /// - The list keeps its height for any number of notifications, so moving the ">", turning to
@@ -1604,7 +1620,7 @@ enum GlassTemplates {
         if notifications.isEmpty {
             texts.append(G2TextContainerSpec(
                 id: 1, name: "pane", x: left, y: top, width: right - left, height: 31,
-                content: "No new notifications", textColor: 3, paddingLength: 2, isEventCapture: true
+                content: emptyInboxText, textColor: 3, paddingLength: 2, isEventCapture: true
             ))
             hint = "“JOAT …”"
         } else {

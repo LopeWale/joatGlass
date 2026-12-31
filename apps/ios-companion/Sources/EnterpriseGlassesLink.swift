@@ -70,6 +70,7 @@ final class EnterpriseGlassesLink: PluginLink {
     private var conversationTurns: [(role: String, text: String)] = []
     private var conversationTick: DispatchWorkItem?
     private var hubPageInBackground = false
+    private var timeoutPageVisible = false
     private var conversationDroppedTurns = 0
     private var activeConversationOverlay = false {
         didSet {
@@ -525,7 +526,11 @@ final class EnterpriseGlassesLink: PluginLink {
             self?.notificationCardLockedLines = 1
             self?.activeAssistantOverlay = nil
             self?.activeConversationOverlay = false
+            self?.inboxFeedbackTimer?.cancel()
+            self?.inboxFeedbackTimer = nil
+            self?.inboxFeedbackEpoch = nil
             self?.hubPageInBackground = false
+            self?.timeoutPageVisible = false
             self?.activeConversationId = nil
             self?.activeConversationRevision = 0
             self?.conversationScrollFromTail = 0
@@ -2062,6 +2067,62 @@ final class EnterpriseGlassesLink: PluginLink {
     private func markNotification(_ index: Int, reading: Bool = false) {
         markedNotificationIndex = index
         markedNotificationId = reading || index > 0 ? homeNotificationCards[safe: index].map(Self.cardId) : nil
+    }
+
+    private var inboxFeedbackTimer: DispatchWorkItem?
+    private var inboxFeedbackEpoch: UInt64?
+
+    private var emptyInboxVisible: Bool {
+        guard case .home = surfaceMode else { return false }
+        return isConnected && session.isReady && !session.isDisconnecting &&
+            !session.restartingControls && !session.scheduler.closedByWearer && !session.hasActiveOtaOperation &&
+            activePrompt == nil && activeConfirm == nil && activeNotificationPopup == nil &&
+            activeAssistantOverlay == nil && terminalInlinePrompt == nil &&
+            !pendingPttHold && !pendingQuickNotesHold && !activeConversationOverlay &&
+            !hubPageInBackground && !timeoutPageVisible && homeNotificationCards.isEmpty
+    }
+
+    private func acknowledgeEmptyInboxInput(_ press: EnterpriseHubEvent.Press, from source: EnterpriseHubEvent.InputSource) {
+        let gesture: String
+        switch press {
+        case .click: gesture = "Tap"
+        case .doubleClick: gesture = "Double tap"
+        case .scrollUp, .scrollDown: gesture = "Swipe"
+        case .longPress, .longPressRelease: return
+        }
+        guard emptyInboxVisible else { return }
+        inboxFeedbackTimer?.cancel()
+        inboxFeedbackEpoch = session.scheduler.pageEpoch
+        presenter.showEmptyInboxFeedback(source == .ring ? "R1 " + gesture.lowercased() : gesture)
+        let timer = DispatchWorkItem { [weak self] in
+            self?.inboxFeedbackTimer = nil
+            self?.restoreEmptyInboxIfVisible()
+        }
+        inboxFeedbackTimer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: timer)
+    }
+
+    private func restoreEmptyInboxIfVisible() {
+        guard let epoch = inboxFeedbackEpoch, inboxFeedbackTimer == nil,
+              !hubPageInBackground, !timeoutPageVisible else { return }
+        // A new layout owns its own resting text. Within this same layout,
+        // defer restoration until the presenter can accept a text update.
+        guard epoch == session.scheduler.pageEpoch else {
+            inboxFeedbackEpoch = nil
+            return
+        }
+        if session.scheduler.pageTransitionPending || presenter.modalActive {
+            let retry = DispatchWorkItem { [weak self] in
+                self?.inboxFeedbackTimer = nil
+                self?.restoreEmptyInboxIfVisible()
+            }
+            inboxFeedbackTimer = retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: retry)
+            return
+        }
+        inboxFeedbackEpoch = nil
+        guard emptyInboxVisible else { return }
+        presenter.showEmptyInboxFeedback(nil)
     }
 
     private func moveNotificationMark(by step: Int) {
@@ -5132,6 +5193,7 @@ final class EnterpriseGlassesLink: PluginLink {
             // Even: "The page comes to the front or leaves it." The page itself stays. Ending a held
             // press when it leaves is JOAT's own choice, so the microphone cannot stay open.
             hubPageInBackground = !entered
+            if entered { restoreEmptyInboxIfVisible() }
             scheduleThinkingTick()
             if !entered { cancelControlHold() }
             return
@@ -5166,6 +5228,8 @@ final class EnterpriseGlassesLink: PluginLink {
             handleMenuSubitemSwitch(parentId: parent, subId: item)
             return
         case .timeout:
+            timeoutPageVisible = event.event == "timeoutPageEnter"
+            if !timeoutPageVisible { restoreEmptyInboxIfVisible() }
             // An idle timeout is not a request to reopen a closed JOAT page.
             // Only menuStartup or an explicit phone action can undo a normal exit.
             if event.event == "timeoutPageExit", !session.scheduler.closedByWearer { openPageIfMissing() }
@@ -5332,6 +5396,12 @@ final class EnterpriseGlassesLink: PluginLink {
                 dismissConversationOverlay(notifyBrain: true)
                 return
             }
+        }
+
+        if case .home = surfaceMode, homeNotificationCards.isEmpty,
+           press != .longPress, press != .longPressRelease {
+            acknowledgeEmptyInboxInput(press, from: event.source)
+            return
         }
 
         switch press {

@@ -104,6 +104,7 @@ struct EnterpriseGlassesSheet: View {
                 behaviorSection
                 licenseSection
                 scannerSection
+                R1LinkSection(session: session)
                 if session.isReady { controlsSection }
                 savedPairsSection
                 clockAndSessionSection
@@ -191,11 +192,6 @@ struct EnterpriseGlassesSheet: View {
 
     private var controlsSection: some View {
         Section {
-            LabeledContent("Last input", value: session.lastControlInput ?? "None this session")
-            LabeledContent("R1 gestures", value: String(session.ringGestureCount))
-            if let at = session.lastRingEventAt {
-                LabeledContent("Last R1 input", value: at.formatted(date: .omitted, time: .standard))
-            }
             Button {
                 session.restartControls()
             } label: {
@@ -204,9 +200,9 @@ struct EnterpriseGlassesSheet: View {
             }
             .disabled(session.hasActiveOtaOperation || session.restartingControls)
         } header: {
-            Text("R1 & temple controls")
+            Text("Glasses controls")
         } footer: {
-            Text("JOAT counts gestures the G2 identifies as R1 in this session. Zero gestures does not tell you whether the ring is paired. Restart renews the JOAT page only.")
+            Text("Restart reopens JOAT on the glasses. It keeps your Bluetooth connections.")
         }
     }
 

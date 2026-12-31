@@ -15,6 +15,7 @@ struct JOATBrainApp: App {
         AIKeychain.seedLocalGemini()
         #endif
         JOATRuntime.shared.start(reason: "launch")
+        R1PhoneLink.shared.resumeSaved()
     }
 
     var body: some Scene {

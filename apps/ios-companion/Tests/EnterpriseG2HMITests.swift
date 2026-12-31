@@ -1704,6 +1704,57 @@ final class EnterpriseG2HMITests: XCTestCase {
         }
     }
 
+    func testR1EmptyHomeFeedbackIsTextOnlyAndCannotClearAnArrival() async throws {
+        try await withControls { h in
+            try await listNotifications(h.link, [])
+            var inputs = 0
+            h.link.onUplink = { kind, _, _ in if kind == "input" { inputs += 1 } }
+            let start = h.sdk.sentCommands.count
+            h.emit("click", "ring", page: 41)
+            h.emit("click", "ring", generation: 6)
+            XCTAssertEqual(h.sdk.sentCommands.count, start)
+            h.emit("click", "ring")
+            h.emit("click", "ring")
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let feedback = h.sdk.sentCommands.dropFirst(start)
+            XCTAssertEqual(feedback.map(\.name), ["updateText"])
+            XCTAssertEqual(feedback.first?.parameters["containerName"] as? String, "pane")
+            XCTAssertEqual(feedback.first?.parameters["content"] as? String, "R1 tap · Inbox empty")
+            XCTAssertEqual(inputs, 0)
+            try await listNotifications(h.link, ["Arrived"])
+            let after = h.sdk.sentCommands.count
+            try await Task.sleep(nanoseconds: 1_150_000_000)
+            XCTAssertFalse(h.sdk.sentCommands.dropFirst(after).contains {
+                $0.parameters["containerName"] as? String == "pane"
+            })
+            XCTAssertTrue(h.link.presenter.activeSpec?.textContainers.contains {
+                $0.name == "pane" && $0.content.contains("Arrived")
+            } == true)
+            XCTAssertEqual(inputs, 0)
+        }
+    }
+
+    func testR1FeedbackDefersRestorationWhileDisplayIsAsleep() async throws {
+        try await withControls { h in
+            try await listNotifications(h.link, [])
+            h.emit("scrollDown", "ring")
+            try await Task.sleep(nanoseconds: 80_000_000)
+            XCTAssertEqual(h.sdk.sentCommands.last?.parameters["content"] as? String, "R1 swipe · Inbox empty")
+            h.emit("timeoutPageEnter")
+            let asleep = h.sdk.sentCommands.count
+            h.emit("click", "ring")
+            try await Task.sleep(nanoseconds: 1_150_000_000)
+            XCTAssertEqual(h.sdk.sentCommands.count, asleep)
+            h.emit("timeoutPageExit")
+            XCTAssertEqual(h.sdk.sentCommands.last?.parameters["content"] as? String, "No new notifications")
+            h.emit("doubleClick", "leftGlasses")
+            try await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertEqual(h.sdk.sentCommands.last?.parameters["content"] as? String, "Double tap · Inbox empty")
+            try await Task.sleep(nanoseconds: 1_050_000_000)
+            XCTAssertEqual(h.sdk.sentCommands.last?.parameters["content"] as? String, "No new notifications")
+        }
+    }
+
     /// Even: `isEventCapture` is for "Text and list containers; at most one per page", and only system
     /// input names the ring. A page therefore needs exactly one such container, and a press has to do the
     /// same thing whether it arrives as system input from the ring or a temple, or as the container's own.
@@ -1735,8 +1786,11 @@ final class EnterpriseG2HMITests: XCTestCase {
         for screen in screens {
             for press in ["click", "doubleClick", "scrollDown", "scrollUp"] {
                 var outcomes: [String: [String]] = [:]
+                // Hold the Home clock constant so a minute rollover cannot add
+                // an unrelated time update to just one of the three input paths.
+                let displayTime = Date()
                 for form in ["leftGlasses", "ring", "container"] {
-                    try await withControls { h in
+                    try await withControls(prepare: { $0.clockNowProviderForTesting = { displayTime } }) { h in
                         try await screen.show(h)
                         try await settle(h)
                         let page = try XCTUnwrap(h.sdk.sentCommands.last { ["createPage", "rebuildPage"].contains($0.name) })
@@ -1978,6 +2032,48 @@ final class EnterpriseG2HMITests: XCTestCase {
             h.connection(.disconnected)
             XCTAssertNil(h.session.lastPageTimeoutAt)
             XCTAssertNil(h.session.pageResumedAt)
+        }
+    }
+
+    func testR1ReconnectRejectsRetiredOpeningBeforeNewPage() async throws {
+        try await withControls { h in
+            h.connection(.disconnected)
+            h.connection(.ready, generation: 8)
+            for _ in 0..<150 where !h.session.scheduler.isPageActive {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(h.session.scheduler.isPageActive)
+            h.emit(nil, page: 42, generation: 8, phase: "opening")
+            h.emit(nil, page: 43, generation: 8, phase: "opening")
+            h.emit(nil, page: 43, generation: 8, phase: "active")
+            try await listNotifications(h.link, ["First", "Second"])
+            h.emit("scrollDown", "ring", page: 42, generation: 8)
+            XCTAssertEqual(h.session.ringGestureCount, 0)
+            for (press, source) in [("scrollDown", "ring"), ("scrollUp", "leftGlasses")] {
+                let count = h.sdk.sentCommands.count
+                h.emit(press, source, page: 43, generation: 8)
+                XCTAssertEqual(h.sdk.sentCommands.dropFirst(count).filter {
+                    $0.name == "updateText" && $0.parameters["containerName"] as? String == "pane-l"
+                }.count, 1)
+            }
+            XCTAssertEqual(h.session.ringGestureCount, 1)
+        }
+    }
+
+    func testR1LateOpeningCannotStealInputFromActivePage() async throws {
+        try await withControls { h in
+            try await listNotifications(h.link, ["First", "Second"])
+            let count = h.sdk.sentCommands.count
+            h.emit(nil, page: 41, phase: "opening")
+            h.emit("scrollDown", "ring", page: 41)
+            XCTAssertEqual(h.session.ringGestureCount, 0)
+            XCTAssertEqual(h.sdk.sentCommands.count, count)
+            h.emit("scrollDown", "ring", page: 42)
+            XCTAssertEqual(h.session.lastControlInput, "R1 · scrollDown")
+            XCTAssertTrue(h.sdk.sentCommands.dropFirst(count).contains {
+                $0.name == "updateText" && $0.parameters["containerName"] as? String == "pane-l"
+            })
+            XCTAssertEqual(h.session.ringGestureCount, 1)
         }
     }
 
