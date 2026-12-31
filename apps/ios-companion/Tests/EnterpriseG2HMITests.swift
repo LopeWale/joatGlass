@@ -171,21 +171,6 @@ private final class MacRelayStub: URLProtocol {
 
 @MainActor
 final class EnterpriseG2HMITests: XCTestCase {
-    func testBluetoothContextRedactsUnknownPortsAndSeparatesAudioProfiles() {
-        XCTAssertEqual(KeepAlive.audioProfile(inputs: [], outputs: [.bluetoothA2DP]),
-                       "audioIn=none audioOut=a2dp")
-        XCTAssertEqual(KeepAlive.audioProfile(inputs: [.bluetoothHFP], outputs: [.bluetoothHFP]),
-                       "audioIn=hfp audioOut=hfp")
-        XCTAssertEqual(KeepAlive.audioProfile(inputs: [.builtInMic], outputs: [.bluetoothLE, .init(rawValue: "Private Name")]),
-                       "audioIn=builtIn audioOut=le,other")
-    }
-
-    func testExportKeepsPageStateBeforeSDKInvalidatesThenDisconnects() async throws {
-        try await withControls { h in
-            h.emit(nil, phase: "heartbeat")
-            h.sdk.onEvenHubEvent?(EnterpriseHubEvent(namespace: EnterpriseG2SessionManager.namespace,
-                serialNumber: h.serial, endpointID: h.left, side: "left", sessionGeneration: 7,
-                attemptGeneration: 1, operation: 42, phase: "failed", event: nil,
     func testSystemSharingDoesNotInferPermissionFromConnectionOrOtherTemple() {
         var snap = EnterpriseSystemBluetoothSnapshot()
         XCTAssertEqual(snap.rightSharing, "Unavailable")
@@ -201,6 +186,21 @@ final class EnterpriseG2HMITests: XCTestCase {
         XCTAssertEqual(snap.rightSharing, "Unavailable")
     }
 
+    func testBluetoothContextRedactsUnknownPortsAndSeparatesAudioProfiles() {
+        XCTAssertEqual(KeepAlive.audioProfile(inputs: [], outputs: [.bluetoothA2DP]),
+                       "audioIn=none audioOut=a2dp")
+        XCTAssertEqual(KeepAlive.audioProfile(inputs: [.bluetoothHFP], outputs: [.bluetoothHFP]),
+                       "audioIn=hfp audioOut=hfp")
+        XCTAssertEqual(KeepAlive.audioProfile(inputs: [.builtInMic], outputs: [.bluetoothLE, .init(rawValue: "Private Name")]),
+                       "audioIn=builtIn audioOut=le,other")
+    }
+
+    func testExportKeepsPageStateBeforeSDKInvalidatesThenDisconnects() async throws {
+        try await withControls { h in
+            h.emit(nil, phase: "heartbeat")
+            h.sdk.onEvenHubEvent?(EnterpriseHubEvent(namespace: EnterpriseG2SessionManager.namespace,
+                serialNumber: h.serial, endpointID: h.left, side: "left", sessionGeneration: 7,
+                attemptGeneration: 1, operation: 42, phase: "failed", event: nil,
                 failure: "disconnected", heartbeatCount: 0, details: ["pageSessionId": 42]))
             XCTAssertTrue(h.session.hasAuthenticatedPair)
             XCTAssertEqual(h.session.heartbeatCount, 0)

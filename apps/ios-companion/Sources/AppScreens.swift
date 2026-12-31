@@ -4407,6 +4407,16 @@ private struct GlassAlertSettings: View {
                 }
             } else {
                 Section {
+                    LabeledContent("Right temple", value: session.systemBluetooth.rightSharing)
+                    LabeledContent("Left temple", value: session.systemBluetooth.leftSharing)
+                    Button("Check Bluetooth access") { session.refreshSystemBluetoothSnapshot() }
+                } header: {
+                    Text("iPhone system notifications")
+                } footer: {
+                    Text("In Settings → Bluetooth, tap ⓘ beside G2 and check Share System Notifications if available. For Messages and other apps, check Settings → Notifications → the app → Notification Center. Bluetooth access alone doesn’t confirm delivery. JOAT can’t select system apps for this connection.")
+                }
+
+                Section {
                     Toggle(isOn: $enabled) {
                         Label("JOAT alerts on glasses", systemImage: "eyeglasses")
                     }
@@ -4461,16 +4471,6 @@ private struct GlassAlertSettings: View {
                 } footer: {
                     Text(filter ? "Check unknown senders for spam. If on-device screening is unavailable, your configured AI provider may receive the sender and message text. Direct mail also excludes automated messages." : "Show all JOAT alerts from enabled sources, including unknown senders and bulk mail.")
                 }
-                Section {
-                    LabeledContent("Right temple", value: session.systemBluetooth.rightSharing)
-                    LabeledContent("Left temple", value: session.systemBluetooth.leftSharing)
-                    Button("Check Bluetooth access") { session.refreshSystemBluetoothSnapshot() }
-                } header: {
-                    Text("iPhone system notifications")
-                } footer: {
-                    Text("In Settings → Bluetooth, tap ⓘ beside G2 and check Share System Notifications if available. For Messages and other apps, check Settings → Notifications → the app → Notification Center. Bluetooth access alone doesn’t confirm delivery. JOAT can’t select system apps for this connection.")
-                }
-
                 .disabled(!enabled)
                 Section {
                     NavigationLink("iPhone automation setup") { GlassAutomationSetup() }
